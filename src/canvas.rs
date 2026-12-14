@@ -628,7 +628,13 @@ impl FreemindApp {
         };
         let p1 = self.view.to_screen(canvas, src.rect.center());
         let ctrl = pos2((p1.x + ptr.x) * 0.5, (p1.y + ptr.y) * 0.5 - 30.0);
-        paint_quad_dashed(painter, p1, ctrl, ptr, Stroke::new(2.0_f32, theme::DROP_TARGET));
+        paint_quad_dashed(
+            painter,
+            p1,
+            ctrl,
+            ptr,
+            Stroke::new(2.0_f32, theme::DROP_TARGET),
+        );
     }
 
     /// 绘制拖拽三区落点指示（子节点高亮框 / 上下插入横线 / 根左右侧高亮条）。

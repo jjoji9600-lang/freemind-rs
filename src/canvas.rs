@@ -628,7 +628,7 @@ impl FreemindApp {
         };
         let p1 = self.view.to_screen(canvas, src.rect.center());
         let ctrl = pos2((p1.x + ptr.x) * 0.5, (p1.y + ptr.y) * 0.5 - 30.0);
-        paint_quad_dashed(painter, p1, ctrl, ptr, Stroke::new(2.0, theme::DROP_TARGET));
+        paint_quad_dashed(painter, p1, ctrl, ptr, Stroke::new(2.0_f32, theme::DROP_TARGET));
     }
 
     /// 绘制拖拽三区落点指示（子节点高亮框 / 上下插入横线 / 根左右侧高亮条）。
@@ -643,7 +643,7 @@ impl FreemindApp {
                 painter.rect_stroke(
                     rect.expand(3.0),
                     8.0,
-                    Stroke::new(2.5, color),
+                    Stroke::new(2.5_f32, color),
                     StrokeKind::Outside,
                 );
             }
@@ -651,7 +651,7 @@ impl FreemindApp {
                 let y = rect.top() - 4.0;
                 painter.line_segment(
                     [pos2(rect.left(), y), pos2(rect.right(), y)],
-                    Stroke::new(3.0, color),
+                    Stroke::new(3.0_f32, color),
                 );
                 painter.circle_filled(pos2(rect.left(), y), 4.0, color);
             }
@@ -659,7 +659,7 @@ impl FreemindApp {
                 let y = rect.bottom() + 4.0;
                 painter.line_segment(
                     [pos2(rect.left(), y), pos2(rect.right(), y)],
-                    Stroke::new(3.0, color),
+                    Stroke::new(3.0_f32, color),
                 );
                 painter.circle_filled(pos2(rect.left(), y), 4.0, color);
             }
@@ -667,14 +667,14 @@ impl FreemindApp {
                 let x = rect.left() - 6.0;
                 painter.line_segment(
                     [pos2(x, rect.top()), pos2(x, rect.bottom())],
-                    Stroke::new(4.0, color),
+                    Stroke::new(4.0_f32, color),
                 );
             }
             DropZone::RootRight => {
                 let x = rect.right() + 6.0;
                 painter.line_segment(
                     [pos2(x, rect.top()), pos2(x, rect.bottom())],
-                    Stroke::new(4.0, color),
+                    Stroke::new(4.0_f32, color),
                 );
             }
         }
@@ -716,7 +716,7 @@ impl FreemindApp {
             painter.rect_stroke(
                 rect.expand(4.0),
                 9.0,
-                Stroke::new(if is_cur { 3.0 } else { 2.0 }, hl),
+                Stroke::new(if is_cur { 3.0_f32 } else { 2.0_f32 }, hl),
                 StrokeKind::Outside,
             );
         }
@@ -930,7 +930,7 @@ impl FreemindApp {
         painter.rect_stroke(
             r,
             (6.0 * self.view.zoom).max(2.0),
-            Stroke::new(2.0, theme::DROP_TARGET),
+            Stroke::new(2.0_f32, theme::DROP_TARGET),
             StrokeKind::Outside,
         );
         let font = FontId::proportional(
@@ -964,7 +964,7 @@ impl FreemindApp {
             )
         };
         painter.rect_filled(mr, 6.0, bg);
-        painter.rect_stroke(mr, 6.0, Stroke::new(1.0, border), StrokeKind::Inside);
+        painter.rect_stroke(mr, 6.0, Stroke::new(1.0_f32, border), StrokeKind::Inside);
 
         let inner = mr.shrink(8.0);
         let world_b = b.expand(40.0);
@@ -997,7 +997,7 @@ impl FreemindApp {
             painter.rect_stroke(
                 vp,
                 2.0,
-                Stroke::new(1.5, theme::SELECTION),
+                Stroke::new(1.5_f32, theme::SELECTION),
                 StrokeKind::Inside,
             );
         }

@@ -213,10 +213,10 @@ pub fn node_visual_themed(node: &Node, branch: usize, depth: usize, mode: ThemeM
         .and_then(parse_hex)
         .unwrap_or_else(|| contrast_text(fill));
     let border = if depth <= 1 {
-        Stroke::new(1.0, darken(fill, 0.25))
+        Stroke::new(1.0_f32, darken(fill, 0.25))
     } else {
         Stroke::new(
-            1.0,
+            1.0_f32,
             with_alpha(base, if mode.is_dark() { 170 } else { 120 }),
         )
     };

@@ -11,6 +11,16 @@ use crate::model::{MindMap, Node, NodeId};
 use egui::{pos2, vec2, Pos2, Rect, Vec2};
 use std::collections::HashMap;
 
+/// 布局模式：经典双向思维导图 或 全向右逻辑图。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LayoutMode {
+    /// 根节点居中，一级分支按 POSITION 分布在左右两侧
+    #[default]
+    MindMap,
+    /// 所有分支统一向右展开（适合技术方案、大纲拆解）
+    LogicRight,
+}
+
 /// 节点相对于父节点的分支方向。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -53,7 +63,7 @@ impl Default for Layout {
 
 impl Layout {
     /// 取节点矩形。
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn rect_of(&self, id: NodeId) -> Option<Rect> {
         self.boxes.get(&id).map(|b| b.rect)
     }
@@ -82,6 +92,10 @@ pub struct LayoutStyle {
     pub node_font: f32,
     /// 单个图标的宽度
     pub icon_w: f32,
+    /// 文本自动折行的最大宽度（None 表示不限制宽度）
+    pub max_text_w: Option<f32>,
+    /// 布局方向模式
+    pub mode: LayoutMode,
 }
 
 impl Default for LayoutStyle {
@@ -97,12 +111,14 @@ impl Default for LayoutStyle {
             level1_font: 14.5,
             node_font: 13.0,
             icon_w: 15.0,
+            max_text_w: Some(280.0),
+            mode: LayoutMode::MindMap,
         }
     }
 }
 
 impl LayoutStyle {
-    /// 根据深度取字号。
+    /// 根据深度取默认字号。
     pub fn font_size(&self, depth: usize) -> f32 {
         match depth {
             0 => self.root_font,
@@ -111,12 +127,32 @@ impl LayoutStyle {
         }
     }
 
-    /// 节点尺寸（含内边距与图标占位）。
-    pub fn node_size(&self, text_size: Vec2, _depth: usize, icon_count: usize) -> Vec2 {
+    /// 节点的实际字号：优先使用 `<font SIZE="..."/>`（限制在 8..=48 避免异常值）。
+    pub fn node_font_size(&self, node: &Node, depth: usize) -> f32 {
+        node.font
+            .as_ref()
+            .and_then(|f| f.size)
+            .map(|s| s.clamp(8.0, 48.0))
+            .unwrap_or_else(|| self.font_size(depth))
+    }
+
+    /// 节点尺寸（含内边距、图标与备注/链接徽标占位）。
+    pub fn node_size(
+        &self,
+        text_size: Vec2,
+        _depth: usize,
+        icon_count: usize,
+        badge_count: usize,
+    ) -> Vec2 {
         let icon_w = icon_count as f32 * self.icon_w;
         // 图标与文字之间留一点空隙，避免贴在一起
         let gap = if icon_count > 0 { 3.0 } else { 0.0 };
-        let w = (text_size.x + icon_w + gap + 2.0 * self.pad_x).max(self.min_w);
+        let badge_w = if badge_count > 0 {
+            badge_count as f32 * 13.0 + 4.0
+        } else {
+            0.0
+        };
+        let w = (text_size.x + icon_w + gap + badge_w + 2.0 * self.pad_x).max(self.min_w);
         let h = (text_size.y + 2.0 * self.pad_y).max(self.min_h);
         vec2(w, h)
     }
@@ -124,6 +160,21 @@ impl LayoutStyle {
     /// 图标区在节点内的宽度。
     pub fn icons_width(&self, icon_count: usize) -> f32 {
         icon_count as f32 * self.icon_w
+    }
+
+    /// 节点右侧状态徽标（备注 / 链接）数量。
+    pub fn badge_count(node: &Node) -> usize {
+        let has_note = node
+            .note
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let has_link = node
+            .link
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        usize::from(has_note) + usize::from(has_link)
     }
 }
 
@@ -164,9 +215,12 @@ struct Builder<'a, F> {
 impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
     /// 递归测量所有可见节点的尺寸。
     fn measure_node(&mut self, n: &Node, depth: usize) {
-        let font = self.style.font_size(depth);
+        let font = self.style.node_font_size(n, depth);
         let text_size = (self.measure)(n, font);
-        let size = self.style.node_size(text_size, depth, n.icons.len());
+        let badges = LayoutStyle::badge_count(n);
+        let size = self
+            .style
+            .node_size(text_size, depth, n.icons.len(), badges);
         self.sizes.insert(n.id, size);
         if n.folded {
             return;
@@ -213,19 +267,25 @@ impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
             return;
         }
 
-        // 根的子节点按 POSITION 分成左右两组，未指定时默认在右侧
-        let right: Vec<(usize, &Node)> = root
-            .children
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.position.as_deref() != Some("left"))
-            .collect();
-        let left: Vec<(usize, &Node)> = root
-            .children
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.position.as_deref() == Some("left"))
-            .collect();
+        // 逻辑图模式所有分支统一向右；思维导图模式按 POSITION 分为左右两组
+        let (right, left) = match self.style.mode {
+            LayoutMode::LogicRight => (
+                root.children.iter().enumerate().collect::<Vec<_>>(),
+                Vec::new(),
+            ),
+            LayoutMode::MindMap => (
+                root.children
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.position.as_deref() != Some("left"))
+                    .collect::<Vec<_>>(),
+                root.children
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.position.as_deref() == Some("left"))
+                    .collect::<Vec<_>>(),
+            ),
+        };
 
         // 右侧
         if !right.is_empty() {
@@ -401,5 +461,23 @@ mod tests {
         for nb in lay.boxes.values() {
             assert!(lay.bounds.contains_rect(nb.rect));
         }
+    }
+
+    #[test]
+    fn 逻辑图模式所有分支统一向右() {
+        let mut map = MindMap::with_root_text("根");
+        let l = map.add_child(1, "原本在左", None).unwrap();
+        map.find_mut(l).unwrap().position = Some("left".into());
+        let r = map.add_child(1, "原本在右", None).unwrap();
+        let style = LayoutStyle {
+            mode: LayoutMode::LogicRight,
+            ..Default::default()
+        };
+        let lay = layout(&map, &style, fake_measure);
+        let root = lay.rect_of(1).unwrap();
+        assert_eq!(lay.boxes[&l].side, Side::Right);
+        assert_eq!(lay.boxes[&r].side, Side::Right);
+        assert!(lay.rect_of(l).unwrap().left() > root.right());
+        assert!(lay.rect_of(r).unwrap().left() > root.right());
     }
 }

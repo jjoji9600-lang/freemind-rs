@@ -121,12 +121,6 @@ impl Node {
             extra_attrs: Vec::new(),
         }
     }
-
-    /// 文本是否为空
-    #[allow(dead_code)]
-    pub fn is_text_empty(&self) -> bool {
-        self.text.trim().is_empty()
-    }
 }
 
 /// 整张思维导图。
@@ -164,7 +158,7 @@ impl MindMap {
     }
 
     /// 以指定文本创建全新地图（只有根节点）。测试与 "新建空白导图" 场景使用。
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn with_root_text(text: impl Into<String>) -> Self {
         Self {
             root: Node::new(1, text),
@@ -258,7 +252,6 @@ impl MindMap {
     }
 
     /// 节点深度（根为 0）。
-    #[allow(dead_code)]
     pub fn depth_of(&self, id: NodeId) -> Option<usize> {
         fn rec(n: &Node, id: NodeId, d: usize) -> Option<usize> {
             if n.id == id {
@@ -351,7 +344,107 @@ impl MindMap {
         Some(removed)
     }
 
-    /// 把节点移动到 `new_parent` 下的 `index` 位置。禁止移动到自身或后代节点下。
+    /// 展开从根到 `id` 路径上的所有祖先节点（搜索/大纲跳转时保证目标可见）。
+    pub fn expand_ancestors(&mut self, id: NodeId) -> bool {
+        fn rec(n: &mut Node, id: NodeId) -> (bool, bool) {
+            if n.id == id {
+                return (true, false);
+            }
+            for c in &mut n.children {
+                let (found, mut changed) = rec(c, id);
+                if found {
+                    if n.folded {
+                        n.folded = false;
+                        changed = true;
+                    }
+                    return (true, changed);
+                }
+            }
+            (false, false)
+        }
+        rec(&mut self.root, id).1
+    }
+
+    /// 调整节点在同级兄弟中的上下顺序（`delta < 0` 上移，`delta > 0` 下移）。
+    /// 对根节点的一级子节点，在同侧（`left` 或 `right`）兄弟内移动，使视觉顺序一致。
+    pub fn move_sibling(&mut self, id: NodeId, delta: isize) -> bool {
+        if delta == 0 || self.is_root(id) {
+            return false;
+        }
+        let Some(parent) = self.parent_of(id) else {
+            return false;
+        };
+        let is_root_child = parent == self.root.id;
+        let Some(p) = self.find_mut(parent) else {
+            return false;
+        };
+        let Some(cur_idx) = p.children.iter().position(|c| c.id == id) else {
+            return false;
+        };
+        if is_root_child {
+            let cur_left = p.children[cur_idx].position.as_deref() == Some("left");
+            // 收集同侧下标列表
+            let same_side: Vec<usize> = p
+                .children
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| (c.position.as_deref() == Some("left")) == cur_left)
+                .map(|(i, _)| i)
+                .collect();
+            let Some(pos_in_side) = same_side.iter().position(|&i| i == cur_idx) else {
+                return false;
+            };
+            let target_side_pos = pos_in_side as isize + delta;
+            if target_side_pos < 0 || target_side_pos >= same_side.len() as isize {
+                return false;
+            }
+            let target_idx = same_side[target_side_pos as usize];
+            let item = p.children.remove(cur_idx);
+            p.children.insert(target_idx.min(p.children.len()), item);
+            return true;
+        }
+        let target = cur_idx as isize + delta;
+        if target < 0 || target >= p.children.len() as isize {
+            return false;
+        }
+        let item = p.children.remove(cur_idx);
+        p.children.insert(target as usize, item);
+        true
+    }
+
+    /// 把一棵外部或剪贴板子树插入到 `parent` 下（自动重分配运行期 id 并清理外部失效关联）。
+    pub fn insert_subtree(
+        &mut self,
+        parent: NodeId,
+        mut subtree: Node,
+        index: Option<usize>,
+    ) -> Option<NodeId> {
+        self.find(parent)?;
+        let mut next = self.next_id;
+        fn reassign(n: &mut Node, next: &mut NodeId) {
+            n.id = *next;
+            *next += 1;
+            n.file_id = None;
+            n.arrowlinks.clear();
+            for c in &mut n.children {
+                reassign(c, next);
+            }
+        }
+        reassign(&mut subtree, &mut next);
+        self.next_id = next;
+        let new_id = subtree.id;
+        let p = self.find_mut(parent)?;
+        match index {
+            Some(i) => p.children.insert(i.min(p.children.len()), subtree),
+            None => p.children.push(subtree),
+        }
+        if p.folded {
+            p.folded = false;
+        }
+        Some(new_id)
+    }
+
+    /// 移动节点到 `new_parent` 的 `index` 位置（自动修正同父节点下标偏移）。
     pub fn move_node(&mut self, id: NodeId, new_parent: NodeId, index: usize) -> bool {
         if self.is_root(id) || id == new_parent {
             return false;
@@ -369,6 +462,11 @@ impl MindMap {
         let old_index = match self.index_of(old_parent, id) {
             Some(i) => i,
             None => return false,
+        };
+        let adjusted_index = if old_parent == new_parent && old_index < index {
+            index.saturating_sub(1)
+        } else {
+            index
         };
         let node = {
             let p = match self.find_mut(old_parent) {
@@ -389,18 +487,46 @@ impl MindMap {
             }
         };
         p.folded = false;
-        let idx = index.min(p.children.len());
+        let idx = adjusted_index.min(p.children.len());
         p.children.insert(idx, node);
         true
     }
 
-    /// 收集某个节点的全部后代 id（含自身）。
-    #[allow(dead_code)]
-    pub fn subtree_ids(&self, id: NodeId) -> Vec<NodeId> {
-        match self.find(id) {
-            Some(n) => descend_ids(n),
-            None => Vec::new(),
+    /// 按关键词搜索节点（匹配文字与备注，大小写不敏感），返回深度优先顺序的节点 id 列表。
+    pub fn search(&self, query: &str) -> Vec<NodeId> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return Vec::new();
         }
+        let mut hits = Vec::new();
+        self.for_each(|n| {
+            let text_hit = n.text.to_lowercase().contains(&q);
+            let note_hit = n
+                .note
+                .as_deref()
+                .map(|s| s.to_lowercase().contains(&q))
+                .unwrap_or(false);
+            if text_hit || note_hit {
+                hits.push(n.id);
+            }
+        });
+        hits
+    }
+
+    /// 把单个节点及其子树格式化为缩进大纲文本（用于同步写入系统剪贴板）。
+    pub fn subtree_to_indented_text(&self, id: NodeId) -> Option<String> {
+        let node = self.find(id)?;
+        let mut out = String::new();
+        fn rec(n: &Node, depth: usize, out: &mut String) {
+            let indent = "  ".repeat(depth);
+            let line = n.text.replace('\n', " ");
+            out.push_str(&format!("{indent}- {line}\n"));
+            for c in &n.children {
+                rec(c, depth + 1, out);
+            }
+        }
+        rec(node, 0, &mut out);
+        Some(out.trim_end().to_string())
     }
 
     /// 深度优先遍历所有节点。

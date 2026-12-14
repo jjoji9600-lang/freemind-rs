@@ -8,12 +8,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod canvas;
 mod export;
+mod import;
 mod layout;
 mod mm;
 mod model;
 mod text;
 mod theme;
+mod ui;
 
 use std::path::Path;
 
@@ -22,6 +25,7 @@ fn main() -> eframe::Result<()> {
 
     // 命令行导出模式（不打开窗口）
     if matches!(args.first().map(String::as_str), Some("--export")) {
+        attach_parent_console();
         run_export(&args[1..]);
         return Ok(());
     }
@@ -29,6 +33,7 @@ fn main() -> eframe::Result<()> {
         args.first().map(String::as_str),
         Some("--help") | Some("-h")
     ) {
+        attach_parent_console();
         print_help();
         return Ok(());
     }
@@ -75,3 +80,19 @@ fn print_help() {
          freemind-rs --export svg assets/demo.mm demo.svg\n"
     );
 }
+
+/// Windows Release 版采用 GUI 子系统（双击不弹黑框），命令行模式下附着父终端以正常输出。
+#[cfg(windows)]
+fn attach_parent_console() {
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    // 已有控制台或输出被重定向时可能返回 0，安全忽略即可
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console() {}

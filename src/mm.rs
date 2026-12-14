@@ -9,6 +9,7 @@
 //! 编码：优先 UTF-8（自动去掉 BOM），失败时回退 GB18030，兼容国内用户用 GBK 保存的老文件。
 //! 序列化统一输出 UTF-8，并保留 `map` 的版本号，尽量让 FreeMind/Freeplane 直接打开。
 
+use crate::export::esc_xml;
 use crate::model::{ArrowLink, EdgeStyle, MindMap, Node, NodeFont, NodeId};
 use anyhow::{bail, Context, Result};
 use quick_xml::events::{BytesStart, Event};
@@ -18,7 +19,8 @@ use std::collections::{HashMap, HashSet};
 /// 默认写出的 FreeMind 版本号
 pub const DEFAULT_VERSION: &str = "1.0.1";
 
-/// 节点属性的已知键；其余属性会原样保留在 `extra_attrs` 中
+/// 节点属性的已知键（已映射到 `Node` 结构体字段）；
+/// 其余属性（如 VSHIFT、ENCRYPTED_CONTENT、CREATED、MODIFIED 等）原样保留在 `extra_attrs` 中。
 const KNOWN_NODE_ATTRS: &[&str] = &[
     "ID",
     "TEXT",
@@ -28,9 +30,6 @@ const KNOWN_NODE_ATTRS: &[&str] = &[
     "BACKGROUND_COLOR",
     "LINK",
     "STYLE",
-    "VSHIFT",
-    "ENCRYPTED_CONTENT",
-    "LOCALIZED_TEXT",
 ];
 
 // ---------------------------------------------------------------------------
@@ -73,11 +72,21 @@ pub fn parse(bytes: &[u8]) -> Result<MindMap> {
             }
             Event::Empty(e) => {
                 let name = local_name(e.name().as_ref());
-                if name == "map" {
-                    in_map = true;
-                    if let Some(v) = attr_of(&e, "VERSION") {
-                        version = Some(v);
+                match name.as_str() {
+                    "map" => {
+                        in_map = true;
+                        if let Some(v) = attr_of(&e, "VERSION") {
+                            version = Some(v);
+                        }
                     }
+                    "node" if in_map && root.is_none() => {
+                        // 兼容自闭合单节点根：<map><node TEXT="根"/></map>
+                        let raw = raw_attrs(&e);
+                        let id = counter;
+                        counter += 1;
+                        root = Some(node_from_attrs(&raw, id));
+                    }
+                    _ => {}
                 }
             }
             Event::Text(_)
@@ -124,18 +133,37 @@ fn local_name(raw: &[u8]) -> String {
     }
 }
 
-/// 读取元素全部属性到 HashMap（键转大写，值做 XML 反转义）。
-fn attr_map(e: &BytesStart) -> HashMap<String, String> {
-    let mut m = HashMap::new();
+/// 读取元素全部属性（保留原始属性名大小写和顺序，值做 XML 反转义）。
+fn raw_attrs(e: &BytesStart) -> Vec<(String, String)> {
+    let mut out = Vec::new();
     for a in e.attributes().flatten() {
-        let key = String::from_utf8_lossy(a.key.as_ref()).to_uppercase();
+        let key = String::from_utf8_lossy(a.key.as_ref()).into_owned();
         let val = a
             .unescape_value()
             .map(|v| v.into_owned())
             .unwrap_or_default();
-        m.insert(key, val);
+        out.push((key, val));
+    }
+    out
+}
+
+/// 读取元素全部属性到 HashMap（键转大写，值做 XML 反转义）。
+fn attr_map(e: &BytesStart) -> HashMap<String, String> {
+    let mut m = HashMap::new();
+    for (k, v) in raw_attrs(e) {
+        m.insert(k.to_uppercase(), v);
     }
     m
+}
+
+/// 判断 XML 属性名是否合法（防止异常字符破坏写出 XML）。
+fn is_valid_xml_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let valid_start = first.is_ascii_alphabetic() || first == '_' || first == ':';
+    valid_start && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
 }
 
 /// 读取单个属性。
@@ -167,41 +195,109 @@ fn skip_element(reader: &mut Reader<&[u8]>) -> Result<()> {
     }
 }
 
-/// 读取 `<richcontent>` 内的文本（NOTE 备注），保留段落换行。
+/// 读取 `<richcontent>` 内的文本（NOTE 备注或 NODE 富文本降级），保留段落换行，跳过 `<head>`/`<style>`。
 fn read_richcontent(reader: &mut Reader<&[u8]>) -> Result<String> {
     let mut depth = 1usize;
-    let mut buf = String::new();
+    let mut skip_head_depth: Option<usize> = None;
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur_block: Option<String> = None;
+    let mut loose = String::new();
+
+    let flush_loose = |loose: &mut String, lines: &mut Vec<String>| {
+        let t = loose.trim();
+        if !t.is_empty() {
+            lines.push(t.to_string());
+        }
+        loose.clear();
+    };
+
     loop {
-        match reader.read_event().context("解析备注内容失败")? {
+        match reader.read_event().context("解析富文本内容失败")? {
             Event::Start(e) => {
                 depth += 1;
-                let name = local_name(e.name().as_ref());
-                if name == "li" {
-                    buf.push('\n');
-                    buf.push('•');
-                    buf.push(' ');
+                if skip_head_depth.is_some() {
+                    continue;
+                }
+                let name = local_name(e.name().as_ref()).to_ascii_lowercase();
+                if matches!(name.as_str(), "head" | "style" | "script") {
+                    skip_head_depth = Some(depth - 1);
+                    continue;
+                }
+                if matches!(
+                    name.as_str(),
+                    "p" | "div" | "li" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                ) {
+                    flush_loose(&mut loose, &mut lines);
+                    let mut b = String::new();
+                    if name == "li" {
+                        b.push_str("• ");
+                    }
+                    cur_block = Some(b);
                 }
             }
             Event::Empty(e) => {
-                if local_name(e.name().as_ref()) == "br" {
-                    buf.push('\n');
+                if skip_head_depth.is_some() {
+                    continue;
+                }
+                let name = local_name(e.name().as_ref()).to_ascii_lowercase();
+                if name == "br" {
+                    if let Some(b) = cur_block.as_mut() {
+                        lines.push(b.trim().to_string());
+                        b.clear();
+                    } else {
+                        flush_loose(&mut loose, &mut lines);
+                        lines.push(String::new());
+                    }
+                } else if matches!(name.as_str(), "p" | "div") {
+                    flush_loose(&mut loose, &mut lines);
+                    lines.push(String::new());
                 }
             }
             Event::End(e) => {
                 depth -= 1;
+                if let Some(d) = skip_head_depth {
+                    if depth == d {
+                        skip_head_depth = None;
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                    continue;
+                }
                 if depth == 0 {
                     break;
                 }
-                let name = local_name(e.name().as_ref());
-                if name == "p" || name == "div" || name == "li" || name == "tr" {
-                    buf.push('\n');
+                let name = local_name(e.name().as_ref()).to_ascii_lowercase();
+                if matches!(
+                    name.as_str(),
+                    "p" | "div" | "li" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                ) {
+                    if let Some(b) = cur_block.take() {
+                        lines.push(b.trim().to_string());
+                    }
                 }
             }
             Event::Text(t) => {
-                buf.push_str(&t.unescape().unwrap_or_default());
+                if skip_head_depth.is_some() {
+                    continue;
+                }
+                let s = t.unescape().unwrap_or_default();
+                if let Some(b) = cur_block.as_mut() {
+                    b.push_str(&s);
+                } else {
+                    loose.push_str(&s);
+                }
             }
             Event::CData(t) => {
-                buf.push_str(&String::from_utf8_lossy(&t));
+                if skip_head_depth.is_some() {
+                    continue;
+                }
+                let s = String::from_utf8_lossy(&t);
+                if let Some(b) = cur_block.as_mut() {
+                    b.push_str(&s);
+                } else {
+                    loose.push_str(&s);
+                }
             }
             Event::Eof => break,
             _ => {}
@@ -210,50 +306,45 @@ fn read_richcontent(reader: &mut Reader<&[u8]>) -> Result<String> {
             bail!("备注内容嵌套过深");
         }
     }
-    Ok(clean_note(&buf))
-}
-
-/// 清理备注文本：去掉 HTML 缩进空白、压缩连续空行。
-fn clean_note(raw: &str) -> String {
-    let mut out = String::new();
-    let mut blank = 0usize;
-    for line in raw.lines() {
-        let t = line.trim();
-        if t.is_empty() {
-            blank += 1;
-            continue;
-        }
-        if !out.is_empty() {
-            out.push('\n');
-            if blank > 0 {
-                out.push('\n');
-            }
-        }
-        out.push_str(t);
-        blank = 0;
+    if let Some(b) = cur_block.take() {
+        lines.push(b.trim().to_string());
     }
-    out.trim().to_string()
+    flush_loose(&mut loose, &mut lines);
+
+    // 去掉首尾空行，保留段落内部空行（兼容 <p></p>）
+    while lines.first().map(|s| s.is_empty()).unwrap_or(false) {
+        lines.remove(0);
+    }
+    while lines.last().map(|s| s.is_empty()).unwrap_or(false) {
+        lines.pop();
+    }
+    Ok(lines.join("\n"))
 }
 
-/// 根据属性构造节点（`<node>` 的开始标签与自闭合标签共用）。
-fn node_from_attrs(attrs: &HashMap<String, String>, id: NodeId) -> Node {
+/// 根据原始属性列表构造节点（`<node>` 的开始标签与自闭合标签共用）。
+fn node_from_attrs(raw: &[(String, String)], id: NodeId) -> Node {
+    let mut upper: HashMap<String, String> = HashMap::with_capacity(raw.len());
+    for (k, v) in raw {
+        upper.insert(k.to_uppercase(), v.clone());
+    }
     let mut node = Node::new(
         id,
-        attrs
+        upper
             .get("TEXT")
             .cloned()
-            .or_else(|| attrs.get("LOCALIZED_TEXT").cloned())
+            .or_else(|| upper.get("LOCALIZED_TEXT").cloned())
             .unwrap_or_default(),
     );
-    node.file_id = attrs.get("ID").cloned();
-    node.position = attrs.get("POSITION").map(|s| s.to_lowercase());
-    node.folded = attrs.get("FOLDED").map(|v| v == "true").unwrap_or(false);
-    node.color = attrs.get("COLOR").cloned();
-    node.background = attrs.get("BACKGROUND_COLOR").cloned();
-    node.link = attrs.get("LINK").cloned();
-    node.style = attrs.get("STYLE").cloned();
-    for (k, v) in attrs {
-        if !KNOWN_NODE_ATTRS.contains(&k.as_str()) {
+    node.file_id = upper.get("ID").cloned();
+    node.position = upper.get("POSITION").map(|s| s.to_lowercase());
+    node.folded = upper.get("FOLDED").map(|v| v == "true").unwrap_or(false);
+    node.color = upper.get("COLOR").cloned();
+    node.background = upper.get("BACKGROUND_COLOR").cloned();
+    node.link = upper.get("LINK").cloned();
+    node.style = upper.get("STYLE").cloned();
+    for (k, v) in raw {
+        let ku = k.to_uppercase();
+        if !KNOWN_NODE_ATTRS.contains(&ku.as_str()) {
             node.extra_attrs.push((k.clone(), v.clone()));
         }
     }
@@ -278,7 +369,7 @@ fn parse_node_inner(
         },
     };
 
-    let attrs = attr_map(&start);
+    let attrs = raw_attrs(&start);
     let id = *counter;
     *counter += 1;
     let mut node = node_from_attrs(&attrs, id);
@@ -304,7 +395,8 @@ fn parse_node_inner(
                         skip_element(reader)?;
                     }
                     "cloud" => {
-                        node.cloud = attr_of(&e, "COLOR");
+                        // 无 COLOR 属性的 <cloud/> 也需保留（空字符串代表默认云框颜色）
+                        node.cloud = Some(attr_of(&e, "COLOR").unwrap_or_default());
                         skip_element(reader)?;
                     }
                     "edge" => {
@@ -326,8 +418,13 @@ fn parse_node_inner(
                     "richcontent" => {
                         let ty = attr_of(&e, "TYPE").unwrap_or_default().to_uppercase();
                         let content = read_richcontent(reader)?;
-                        if ty == "NOTE" && !content.trim().is_empty() {
-                            node.note = Some(content);
+                        if !content.trim().is_empty() {
+                            if ty == "NOTE" {
+                                node.note = Some(content);
+                            } else if ty == "NODE" && node.text.trim().is_empty() {
+                                // 富文本节点降级为纯文本
+                                node.text = content;
+                            }
                         }
                     }
                     _ => skip_element(reader)?,
@@ -338,7 +435,7 @@ fn parse_node_inner(
                 match name.as_str() {
                     "node" => {
                         // 自闭合子节点：<node TEXT="..."/>
-                        let child_attrs = attr_map(&e);
+                        let child_attrs = raw_attrs(&e);
                         let child = node_from_attrs(&child_attrs, *counter);
                         *counter += 1;
                         node.children.push(child);
@@ -349,7 +446,7 @@ fn parse_node_inner(
                             node.icons.push(b);
                         }
                     }
-                    "cloud" => node.cloud = attr_of(&e, "COLOR"),
+                    "cloud" => node.cloud = Some(attr_of(&e, "COLOR").unwrap_or_default()),
                     "edge" => node.edge = Some(parse_edge(&attr_map(&e))),
                     "attribute" => {
                         if let (Some(n), Some(v)) = (attr_of(&e, "NAME"), attr_of(&e, "VALUE")) {
@@ -453,7 +550,7 @@ pub fn to_xml(map: &MindMap) -> Result<String> {
     } else {
         map.version.trim()
     };
-    out.push_str(&format!("<map version=\"{}\">\n", esc(version)));
+    out.push_str(&format!("<map version=\"{}\">\n", esc_xml(version)));
     write_node(&mut out, &map.root, 1, &ids, true)?;
     out.push_str("</map>\n");
     Ok(out)
@@ -471,14 +568,14 @@ fn write_node(
     let mut attrs = String::new();
 
     if let Some(fid) = ids.get(&n.id) {
-        attrs.push_str(&format!(" ID=\"{}\"", esc(fid)));
+        attrs.push_str(&format!(" ID=\"{}\"", esc_xml(fid)));
     }
-    attrs.push_str(&format!(" TEXT=\"{}\"", esc(&n.text)));
+    attrs.push_str(&format!(" TEXT=\"{}\"", esc_xml(&n.text)));
     // 根节点的 POSITION 无意义，跳过
     if !is_root {
         if let Some(p) = &n.position {
             if p == "left" || p == "right" {
-                attrs.push_str(&format!(" POSITION=\"{}\"", esc(p)));
+                attrs.push_str(&format!(" POSITION=\"{}\"", esc_xml(p)));
             }
         }
     }
@@ -486,19 +583,21 @@ fn write_node(
         attrs.push_str(" FOLDED=\"true\"");
     }
     if let Some(c) = &n.color {
-        attrs.push_str(&format!(" COLOR=\"{}\"", esc(c)));
+        attrs.push_str(&format!(" COLOR=\"{}\"", esc_xml(c)));
     }
     if let Some(c) = &n.background {
-        attrs.push_str(&format!(" BACKGROUND_COLOR=\"{}\"", esc(c)));
+        attrs.push_str(&format!(" BACKGROUND_COLOR=\"{}\"", esc_xml(c)));
     }
     if let Some(l) = &n.link {
-        attrs.push_str(&format!(" LINK=\"{}\"", esc(l)));
+        attrs.push_str(&format!(" LINK=\"{}\"", esc_xml(l)));
     }
     if let Some(s) = &n.style {
-        attrs.push_str(&format!(" STYLE=\"{}\"", esc(s)));
+        attrs.push_str(&format!(" STYLE=\"{}\"", esc_xml(s)));
     }
     for (k, v) in &n.extra_attrs {
-        attrs.push_str(&format!(" {}=\"{}\"", k, esc(v)));
+        if is_valid_xml_name(k) {
+            attrs.push_str(&format!(" {}=\"{}\"", k, esc_xml(v)));
+        }
     }
 
     out.push_str(&indent);
@@ -511,7 +610,7 @@ fn write_node(
         let mut s = String::from(&indent);
         s.push_str("  <font");
         if let Some(name) = &f.name {
-            s.push_str(&format!(" NAME=\"{}\"", esc(name)));
+            s.push_str(&format!(" NAME=\"{}\"", esc_xml(name)));
         }
         if let Some(size) = f.size {
             s.push_str(&format!(" SIZE=\"{}\"", num(size)));
@@ -528,12 +627,20 @@ fn write_node(
 
     // 图标
     for icon in &n.icons {
-        out.push_str(&format!("{}  <icon BUILTIN=\"{}\"/>\n", indent, esc(icon)));
+        out.push_str(&format!(
+            "{}  <icon BUILTIN=\"{}\"/>\n",
+            indent,
+            esc_xml(icon)
+        ));
     }
 
     // 云框
     if let Some(c) = &n.cloud {
-        out.push_str(&format!("{}  <cloud COLOR=\"{}\"/>\n", indent, esc(c)));
+        if c.trim().is_empty() {
+            out.push_str(&format!("{}  <cloud/>\n", indent));
+        } else {
+            out.push_str(&format!("{}  <cloud COLOR=\"{}\"/>\n", indent, esc_xml(c)));
+        }
     }
 
     // 连线
@@ -541,10 +648,10 @@ fn write_node(
         let mut s = String::from(&indent);
         s.push_str("  <edge");
         if let Some(c) = &e.color {
-            s.push_str(&format!(" COLOR=\"{}\"", esc(c)));
+            s.push_str(&format!(" COLOR=\"{}\"", esc_xml(c)));
         }
         if let Some(st) = &e.style {
-            s.push_str(&format!(" STYLE=\"{}\"", esc(st)));
+            s.push_str(&format!(" STYLE=\"{}\"", esc_xml(st)));
         }
         if let Some(w) = e.width {
             s.push_str(&format!(" WIDTH=\"{}\"", num(w)));
@@ -560,15 +667,15 @@ fn write_node(
             None => continue,
         };
         let mut s = String::from(&indent);
-        s.push_str(&format!("  <arrowlink DESTINATION=\"{}\"", esc(&dest)));
+        s.push_str(&format!("  <arrowlink DESTINATION=\"{}\"", esc_xml(&dest)));
         if let Some(v) = &a.start_arrow {
-            s.push_str(&format!(" STARTARROW=\"{}\"", esc(v)));
+            s.push_str(&format!(" STARTARROW=\"{}\"", esc_xml(v)));
         }
         if let Some(v) = &a.end_arrow {
-            s.push_str(&format!(" ENDARROW=\"{}\"", esc(v)));
+            s.push_str(&format!(" ENDARROW=\"{}\"", esc_xml(v)));
         }
         if let Some(v) = &a.color {
-            s.push_str(&format!(" COLOR=\"{}\"", esc(v)));
+            s.push_str(&format!(" COLOR=\"{}\"", esc_xml(v)));
         }
         s.push_str("/>\n");
         out.push_str(&s);
@@ -579,8 +686,8 @@ fn write_node(
         out.push_str(&format!(
             "{}  <attribute NAME=\"{}\" VALUE=\"{}\"/>\n",
             indent,
-            esc(k),
-            esc(v)
+            esc_xml(k),
+            esc_xml(v)
         ));
     }
 
@@ -612,22 +719,6 @@ fn write_node(
     out.push_str(&indent);
     out.push_str("</node>\n");
     Ok(())
-}
-
-/// XML 属性/文本转义。
-fn esc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 8);
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(c),
-        }
-    }
-    out
 }
 
 /// 备注里的 HTML 文本转义（不转义引号，保持可读）。
@@ -699,7 +790,7 @@ mod tests {
         assert_eq!(a.cloud.as_deref(), Some("#ff0000"));
         assert_eq!(
             a.children[0].note.as_deref(),
-            Some("这是备注第一行\n\n第二行 & 特殊字符 <tag>")
+            Some("这是备注第一行\n第二行 & 特殊字符 <tag>")
         );
 
         let b = &map.root.children[1];
@@ -769,5 +860,59 @@ mod tests {
     fn 非导图文件报错() {
         let err = parse(b"<html><body>hi</body></html>").unwrap_err();
         assert!(err.to_string().contains("没有找到"));
+    }
+
+    #[test]
+    fn 自闭合根节点与无色云框保留() {
+        let single = r#"<map version="1.0.1"><node TEXT="孤根"/></map>"#;
+        let map = parse(single.as_bytes()).unwrap();
+        assert_eq!(map.root.text, "孤根");
+        assert_eq!(map.total_nodes(), 1);
+
+        let cloud_xml = r#"<map version="1.0.1"><node TEXT="根"><cloud/></node></map>"#;
+        let cmap = parse(cloud_xml.as_bytes()).unwrap();
+        assert_eq!(cmap.root.cloud.as_deref(), Some(""));
+        let out = to_xml(&cmap).unwrap();
+        assert!(out.contains("<cloud/>"));
+        let again = parse(out.as_bytes()).unwrap();
+        assert_eq!(again.root.cloud.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn 富文本节点降级且跳过样式头() {
+        let xml = r#"<map version="1.0.1">
+          <node>
+            <richcontent TYPE="NODE"><html><head><style>p { margin: 0; }</style></head><body>
+              <p>富文本第一行</p>
+              <p>第二行</p>
+            </body></html></richcontent>
+          </node>
+        </map>"#;
+        let map = parse(xml.as_bytes()).unwrap();
+        assert_eq!(map.root.text, "富文本第一行\n第二行");
+    }
+
+    #[test]
+    fn 保留加密与大小写扩展属性() {
+        let xml = r#"<map version="1.0.1">
+          <node TEXT="密文" ENCRYPTED_CONTENT="abc123==" VSHIFT="12" customProp="Hello"/>
+        </map>"#;
+        let map = parse(xml.as_bytes()).unwrap();
+        let out = to_xml(&map).unwrap();
+        assert!(out.contains("ENCRYPTED_CONTENT=\"abc123==\""));
+        assert!(out.contains("VSHIFT=\"12\""));
+        assert!(out.contains("customProp=\"Hello\""));
+    }
+
+    #[test]
+    fn 多行备注往返幂等() {
+        let mut map = MindMap::with_root_text("根");
+        map.root.note = Some("第一段\n\n第二段\n第三行".into());
+        let xml1 = to_xml(&map).unwrap();
+        let map1 = parse(xml1.as_bytes()).unwrap();
+        assert_eq!(map1.root.note.as_deref(), Some("第一段\n\n第二段\n第三行"));
+        let xml2 = to_xml(&map1).unwrap();
+        let map2 = parse(xml2.as_bytes()).unwrap();
+        assert_eq!(map2.root.note, map1.root.note);
     }
 }

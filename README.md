@@ -10,26 +10,31 @@
 - **FreeMind 兼容**
   - 读取 `.mm`（FreeMind 0.8 / 0.9 / 1.0+、Freeplane 生成的文件）
   - 节点属性：`TEXT` `POSITION` `FOLDED` `COLOR` `BACKGROUND_COLOR` `LINK` `STYLE`
-  - 子元素：`font` `icon` `cloud` `edge` `richcontent NOTE` `attribute` `arrowlink`
-  - 未知属性原样保留，往返保存不丢信息
+  - 子元素：`font` `icon` `cloud` `edge` `richcontent NOTE/NODE` `attribute` `arrowlink`
+  - 未知属性与加密节点属性原样保留，往返保存不丢信息
   - 编码自动识别：UTF-8（含 BOM）与 GB18030/GBK 老文件
   - 保存为标准 UTF-8 的 `.mm`，可直接用 FreeMind / Freeplane 打开
-- **编辑**
-  - 双击 / `F2` 编辑文字，`Tab` 加子节点，`Enter` 加兄弟节点
-  - `Delete` 删除子树，`空格` 折叠 / 展开，方向键按方位跳转
-  - 拖动节点挂到另一个节点下（自动阻止拖进自己的子树）
-  - `Ctrl+E` 编辑备注与超链接（FreeMind `NOTE` / `LINK`），`Ctrl+Enter` 用浏览器打开链接
+- **高效编辑**
+  - 双击 / `F2` 多行编辑（`Shift+Enter` 换行，`Enter` 确认），`Tab` 加子节点，`Enter` 加兄弟节点
+  - `Alt+↑ / Alt+↓` 上下调整同级节点顺序
+  - 拖动节点支持**三区落点**（插入到目标前/后为兄弟、挂入为子节点、拖到根节点左/右切换分支方向，自动阻止拖入自身子树）
+  - `Ctrl+C / X / V` 复制/剪切/粘贴完整子树，并与系统剪贴板联动（支持直接粘贴外部缩进大纲或 Markdown 列表）
+  - `Ctrl+F` 实时查找节点文字与备注，高亮匹配项并自动展开折叠祖先居中跳转
+  - 右键节点上下文菜单 + 可收起的**右侧属性与样式面板**：可视化编辑图标、颜色、字号/粗斜体、云框、直线/曲线连线与跨分支箭头链接（`<arrowlink>`）
+  - `Ctrl+E` 编辑备注与超链接（FreeMind `NOTE` / `LINK`），节点右侧显示 `N` / `L` 徽标并支持悬停预览，`Ctrl+Enter` 安全打开 `http/https/mailto` 链接
   - 撤销 / 重做（120 步快照），折叠全部 / 展开全部，左右均衡分配
-  - 把 `.mm` 文件直接拖进窗口即可打开
-  - 新建 / 打开前会把未保存内容自动备份到临时目录，避免误操作丢数据
-- **视图**
-  - 根节点居中、左右分支自动布局，贝塞尔连线
-  - 滚轮缩放（跟随鼠标）、拖动空白或中键平移、适应窗口
-  - 加载系统中文字体渲染中文，浅色纸张主题 + 每支一种配色
-- **导出**
-  - PNG（当前视图截图）、SVG（矢量，按布局坐标生成）
-  - OPML 2.0（可导入 Xmind / 幕布 / Workflowy 等）
-  - Markdown 大纲
+  - 支持直接拖入 `.mm` / `.opml` / `.md` 文件打开，记录最近打开的文件列表
+  - 切换文档前自动备份 + 定时静默草稿备份 + 临时文件原子写入，防止误操作或中断丢数据
+- **视图与排版**
+  - 两种布局模式：**双向思维导图（左右分支）** 与 **逻辑结构图（全向右展开）**
+  - **长文本自动折行**（默认最大 280px，可一键开关）
+  - 导航/编辑自动跟随滚动（Auto-Pan）、滚轮缩放（跟随鼠标）、拖动空白/中键平移、适应窗口
+  - **浅色纸张 / 深色护眼**双主题切换，自动持久化界面偏好
+  - 可切换的**左侧大纲树面板**与**右下角交互缩略图（Minimap）**
+  - 跨平台自动加载系统中文字体（Windows / macOS / Linux）
+- **导入与导出**
+  - **导入**：Markdown 大纲（`#` 标题、缩进列表、`>` 引用备注、链接）与 OPML 2.0
+  - **导出**：PNG（仅裁剪纯净导图画布，自动隐藏浮层）、SVG（矢量，含折行、连线、云框、箭头链接、徽标）、OPML 2.0、Markdown 大纲
   - 命令行批量导出：`--export svg|opml|md`
 
 ## 构建与运行
@@ -55,6 +60,8 @@ freemind-rs --export md   assets/demo.mm demo.md
 
 无窗口运行，内部用离屏 egui 上下文测量文字，SVG 布局与界面一致。
 
+> Windows Release 版为 GUI 子系统（双击不弹黑框），命令行模式下会自动附着父终端输出；在 PowerShell 批处理脚本中若需同步等待导出完成，可附加管道（如 `.\freemind-rs.exe --export svg assets/demo.mm demo.svg | Out-Host`）或在 CMD 中使用 `start /wait`。
+
 ## 快捷键
 
 | 操作 | 快捷键 |
@@ -62,40 +69,46 @@ freemind-rs --export md   assets/demo.mm demo.md
 | 新建 / 打开 / 保存 | `Ctrl+N` / `Ctrl+O` / `Ctrl+S` |
 | 另存为 | `Ctrl+Shift+S` |
 | 撤销 / 重做 | `Ctrl+Z` / `Ctrl+Y` |
-| 编辑文字 | 双击 或 `F2` |
+| 复制 / 剪切 / 粘贴子树 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` |
+| 查找节点 | `Ctrl+F`（`Enter` / `Shift+Enter` 跳转） |
+| 编辑文字 / 换行 | 双击 或 `F2`（编辑中 `Shift+Enter` 换行） |
 | 添加子节点 / 兄弟节点 | `Tab` / `Enter` |
+| 上移 / 下移同级顺序 | `Alt+↑` / `Alt+↓` |
 | 删除节点 | `Delete` |
 | 折叠 / 展开 | `空格` |
 | 编辑备注 / 链接 | `Ctrl+E` |
 | 打开节点链接 | `Ctrl+Enter` |
-| 按方位跳转 | 方向键 |
-| 平移 / 缩放 | 拖动空白（或中键）/ 滚轮 |
-| 适应窗口 / 100% | `F` / `Ctrl+0` |
+| 右键样式与快捷菜单 | 右键点击节点 |
+| 按方位跳转 | 方向键（自动跟随滚动） |
+| 平移 / 缩放 | 拖动空白（或中键 / 缩略图）/ 滚轮 |
+| 适应窗口 / 100% / 缩放 | `F` / `Ctrl+0` / `Ctrl+=` / `Ctrl+-` |
 
 ## 项目结构
 
 ```
 src/
-├── main.rs      入口：GUI 启动、命令行导出
-├── app.rs       应用状态、画布绘制、交互、菜单与文件操作
-├── model.rs     节点树数据模型与树操作（移动 / 删除 / 增补）
+├── main.rs      入口：GUI 启动、Windows 终端附着、命令行导出
+├── app.rs       应用核心状态、命令、剪贴板、搜索、偏好持久化与文件操作
+├── canvas.rs    画布渲染、三区拖拽、右键菜单、内联编辑、箭头拾取与缩略图
+├── ui.rs        菜单栏、工具栏、搜索条、左侧大纲面板、右侧样式面板与弹窗
+├── model.rs     节点树数据模型与树操作（移动 / 排序 / 子树粘贴 / 搜索）
 ├── mm.rs        FreeMind .mm 的解析与序列化
-├── layout.rs    思维导图自动布局（左右分支、子树块垂直居中）
-├── theme.rs     配色、节点外观、图标样式
-├── text.rs      系统字体加载与文本测量
-└── export.rs    SVG / OPML / Markdown / PNG 导出
+├── import.rs    OPML 2.0 / Markdown / 剪贴板缩进大纲导入
+├── layout.rs    思维导图与逻辑图双模式自动布局
+├── theme.rs     浅色/深色主题配色、节点外观、图标与连线样式
+├── text.rs      跨平台系统字体加载与自动折行文本测量
+└── export.rs    SVG / OPML / Markdown / 纯净画布 PNG 导出
 assets/
 └── demo.mm      示例导图
 ```
 
 ## FreeMind 兼容性说明
 
-**读取**：支持上表所有常见元素。富文本节点（`richcontent TYPE="NODE"`）会降级为纯文本；
-加密节点（`ENCRYPTED_CONTENT`）内容无法解密，按普通节点处理。
+**读取**：支持上表所有常见元素。富文本节点（`richcontent TYPE="NODE"`）会降级提取纯文本并忽略 `<head>/<style>`；
+加密节点（`ENCRYPTED_CONTENT`）内容无法解密，但原属性会完整保留不丢失。
 
 **写出**：输出标准 `<map version="…">` 结构，保留原文件的版本号；
-节点存在箭头链接时自动写出 `ID` 属性；`arrowlink` 目标会在保存时重新解析，
-悬空链接会被丢弃。
+节点存在箭头链接时自动写出 `ID` 属性；`arrowlink` 目标会在保存时重新解析，悬空链接会被丢弃。
 
 **图标**：FreeMind 的 `BUILTIN` 图标用彩色圆 + 符号近似渲染（idea / help / info /
 warning / button_ok / button_cancel / attach / bookmark / clock 等），未知图标显示为紫色圆点。
@@ -106,4 +119,9 @@ warning / button_ok / button_cancel / attach / bookmark / clock 等），未知�
 cargo test
 ```
 
-覆盖：树操作、`.mm` 解析 / 序列化往返、GBK 兼容、布局几何关系、导出格式。
+覆盖：树操作（移动/同级排序/子树粘贴/展开祖先/搜索）、`.mm` 解析与往返、GBK 兼容、OPML/Markdown/剪贴板导入、双向与逻辑图布局、折行与自定义样式导出、安全链接校验、撤销栈状态机与原子写文件。
+
+## 许可证
+
+[MIT](LICENSE) © 2026 94zuocom
+

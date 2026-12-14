@@ -112,8 +112,10 @@ pub fn to_svg(map: &MindMap, layout: &Layout, style: &LayoutStyle) -> String {
     let oy = PAD - b.top();
 
     let mut edges = String::new();
+    let mut arrows = String::new();
     let mut nodes = String::new();
     draw_edges(map, layout, &map.root, ox, oy, &mut edges);
+    draw_arrowlinks(map, layout, ox, oy, &mut arrows);
     map.for_each(|n| {
         if let Some(nb) = layout.boxes.get(&n.id) {
             draw_svg_node(n, nb, style, ox, oy, &mut nodes);
@@ -133,6 +135,7 @@ pub fn to_svg(map: &MindMap, layout: &Layout, style: &LayoutStyle) -> String {
     svg.push_str("<g font-family=\"DengXian, Microsoft YaHei, PingFang SC, SimHei, Segoe UI, sans-serif\">\n");
     svg.push_str(&edges);
     svg.push_str(&nodes);
+    svg.push_str(&arrows);
     svg.push_str("</g>\n</svg>\n");
     svg
 }
@@ -163,18 +166,75 @@ fn draw_edges(map: &MindMap, layout: &Layout, node: &Node, ox: f32, oy: f32, out
                 cb.rect.center().y + oy,
             )
         };
-        let cx = (x1 + x2) / 2.0;
-        let color = theme::edge_color(cb.branch);
-        out.push_str(&format!(
-            "<path d=\"M {x1:.1},{y1:.1} C {cx:.1},{y1:.1} {cx:.1},{y2:.1} {x2:.1},{y2:.1}\" fill=\"none\" stroke=\"{}\" stroke-width=\"2\" stroke-linecap=\"round\"/>\n",
-            theme::to_hex(color)
-        ));
+        let color = theme::edge_color_for(c, cb.branch);
+        let width = theme::edge_width_for(c);
+        if theme::edge_is_linear(c) {
+            out.push_str(&format!(
+                "<line x1=\"{x1:.1}\" y1=\"{y1:.1}\" x2=\"{x2:.1}\" y2=\"{y2:.1}\" stroke=\"{}\" stroke-width=\"{width:.1}\" stroke-linecap=\"round\"/>\n",
+                theme::to_hex(color)
+            ));
+        } else {
+            let cx = (x1 + x2) / 2.0;
+            out.push_str(&format!(
+                "<path d=\"M {x1:.1},{y1:.1} C {cx:.1},{y1:.1} {cx:.1},{y2:.1} {x2:.1},{y2:.1}\" fill=\"none\" stroke=\"{}\" stroke-width=\"{width:.1}\" stroke-linecap=\"round\"/>\n",
+                theme::to_hex(color)
+            ));
+        }
     }
     for c in &node.children {
         if layout.boxes.contains_key(&c.id) {
             draw_edges(map, layout, c, ox, oy, out);
         }
     }
+}
+
+/// 绘制可见节点之间的箭头链接（`<arrowlink>`）。
+fn draw_arrowlinks(map: &MindMap, layout: &Layout, ox: f32, oy: f32, out: &mut String) {
+    map.for_each(|n| {
+        let Some(src) = layout.boxes.get(&n.id) else {
+            return;
+        };
+        for a in &n.arrowlinks {
+            let Some(dst) = a.target.and_then(|t| layout.boxes.get(&t)) else {
+                continue;
+            };
+            let x1 = src.rect.center().x + ox;
+            let y1 = src.rect.center().y + oy;
+            let x2 = dst.rect.center().x + ox;
+            let y2 = dst.rect.center().y + oy;
+            let dx = x2 - x1;
+            let dy = y2 - y1;
+            let len = (dx * dx + dy * dy).sqrt().max(1.0);
+            // 弧线垂直方向微弯，避免与节点直线完全重合
+            let bend = (len * 0.18).clamp(24.0, 90.0);
+            let qx = (x1 + x2) * 0.5 - (dy / len) * bend;
+            let qy = (y1 + y2) * 0.5 + (dx / len) * bend;
+            let color = a
+                .color
+                .as_deref()
+                .and_then(theme::parse_hex)
+                .unwrap_or(theme::DEFAULT_ARROW);
+            let hex = theme::to_hex(color);
+            out.push_str(&format!(
+                "<path d=\"M {x1:.1},{y1:.1} Q {qx:.1},{qy:.1} {x2:.1},{y2:.1}\" fill=\"none\" stroke=\"{hex}\" stroke-width=\"1.5\" stroke-dasharray=\"5,3\"/>\n"
+            ));
+            // 终点箭头
+            let tx = x2 - qx;
+            let ty = y2 - qy;
+            let tlen = (tx * tx + ty * ty).sqrt().max(1.0);
+            let ux = tx / tlen;
+            let uy = ty / tlen;
+            let head = 8.0;
+            let wing = 4.5;
+            let p1x = x2 - ux * head - uy * wing;
+            let p1y = y2 - uy * head + ux * wing;
+            let p2x = x2 - ux * head + uy * wing;
+            let p2y = y2 - uy * head - ux * wing;
+            out.push_str(&format!(
+                "<polygon points=\"{x2:.1},{y2:.1} {p1x:.1},{p1y:.1} {p2x:.1},{p2y:.1}\" fill=\"{hex}\"/>\n"
+            ));
+        }
+    });
 }
 
 fn draw_svg_node(
@@ -188,31 +248,31 @@ fn draw_svg_node(
     let vis = theme::node_visual(node, nb.branch, nb.depth);
     let r = nb.rect;
     let (x, y, w, h) = (r.left() + ox, r.top() + oy, r.width(), r.height());
+
+    // 云框画在节点主体之下，避免半透明遮盖节点背景色
+    if let Some(cloud) = &node.cloud {
+        let c = theme::cloud_color(cloud);
+        out.push_str(&format!(
+            "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"14\" fill=\"{}\" fill-opacity=\"0.18\" stroke=\"{}\" stroke-width=\"1.5\"/>\n",
+            x - 6.0,
+            y - 6.0,
+            w + 12.0,
+            h + 12.0,
+            theme::to_hex(c),
+            theme::to_hex(c)
+        ));
+    }
+
     out.push_str(&format!(
         "<rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" rx=\"6\" fill=\"{}\" stroke=\"{}\" stroke-width=\"1\"/>\n",
         theme::to_hex(vis.fill),
         theme::to_hex(vis.border.color)
     ));
 
-    // 云框（FreeMind 的 <cloud>）
-    if let Some(cloud) = &node.cloud {
-        if let Some(c) = theme::parse_hex(cloud) {
-            out.push_str(&format!(
-                "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"14\" fill=\"{}\" fill-opacity=\"0.18\" stroke=\"{}\" stroke-width=\"1.5\"/>\n",
-                x - 6.0,
-                y - 6.0,
-                w + 12.0,
-                h + 12.0,
-                theme::to_hex(c),
-                theme::to_hex(c)
-            ));
-        }
-    }
-
-    let font_size = style.font_size(nb.depth);
+    let font_size = style.node_font_size(node, nb.depth);
     let icon_gap = if node.icons.is_empty() { 0.0 } else { 3.0 };
     let icons_w = style.icons_width(node.icons.len()) + icon_gap;
-    // 图标
+    // 图标统一位于节点左侧
     for (i, icon) in node.icons.iter().enumerate() {
         let (bg, glyph) = theme::icon_style(icon);
         let cx = r.left() + ox + style.pad_x + i as f32 * style.icon_w + 5.5;
@@ -227,36 +287,64 @@ fn draw_svg_node(
             esc_xml(glyph)
         ));
     }
-    let lines: Vec<&str> = if node.text.is_empty() {
-        vec![""]
-    } else {
-        node.text.split('\n').collect()
-    };
+    let lines = crate::text::wrap_text_approx(&node.text, font_size, style.max_text_w);
     let line_h = font_size * 1.25;
     let total_h = line_h * lines.len() as f32;
     let mut ty = r.center().y + oy - total_h / 2.0 + line_h / 2.0 + font_size * 0.35;
-    let anchor = if nb.side == Side::Left {
-        "end"
-    } else {
-        "start"
-    };
-    let tx = if nb.side == Side::Left {
-        r.right() + ox - style.pad_x - icons_w
-    } else {
-        r.left() + ox + style.pad_x + icons_w
-    };
+    // 统一在图标右侧起始绘制文字，避免左侧分支出现图标与文字重叠
+    let tx = r.left() + ox + style.pad_x + icons_w;
     let weight = if node.font.as_ref().map(|f| f.bold).unwrap_or(false) || nb.depth <= 1 {
         "bold"
     } else {
         "normal"
     };
+    let font_style = if node.font.as_ref().map(|f| f.italic).unwrap_or(false) {
+        "italic"
+    } else {
+        "normal"
+    };
     for line in &lines {
         out.push_str(&format!(
-            "<text x=\"{tx:.1}\" y=\"{ty:.1}\" font-size=\"{font_size:.1}\" font-weight=\"{weight}\" fill=\"{}\" text-anchor=\"{anchor}\">{}</text>\n",
+            "<text x=\"{tx:.1}\" y=\"{ty:.1}\" font-size=\"{font_size:.1}\" font-weight=\"{weight}\" font-style=\"{font_style}\" fill=\"{}\" text-anchor=\"start\">{}</text>\n",
             theme::to_hex(vis.text),
             esc_xml(line)
         ));
         ty += line_h;
+    }
+
+    // 右侧备注 / 链接小徽标
+    let has_note = node
+        .note
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let has_link = node
+        .link
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let mut badge_right = r.right() + ox - style.pad_x - 5.0;
+    let cy = r.center().y + oy;
+    if has_link {
+        out.push_str(&format!(
+            "<circle cx=\"{badge_right:.1}\" cy=\"{cy:.1}\" r=\"5\" fill=\"{}\"/>\n",
+            theme::to_hex(theme::LINK_BADGE)
+        ));
+        out.push_str(&format!(
+            "<text x=\"{badge_right:.1}\" y=\"{:.1}\" font-size=\"7.5\" fill=\"#ffffff\" text-anchor=\"middle\">L</text>\n",
+            cy + 2.6
+        ));
+        badge_right -= 13.0;
+    }
+    if has_note {
+        out.push_str(&format!(
+            "<circle cx=\"{badge_right:.1}\" cy=\"{cy:.1}\" r=\"5\" fill=\"{}\"/>\n",
+            theme::to_hex(theme::NOTE_BADGE)
+        ));
+        out.push_str(&format!(
+            "<text x=\"{badge_right:.1}\" y=\"{:.1}\" font-size=\"7.5\" fill=\"#ffffff\" text-anchor=\"middle\">N</text>\n",
+            cy + 2.6
+        ));
     }
 
     // 折叠标记
@@ -284,10 +372,25 @@ fn draw_svg_node(
 // PNG
 // ---------------------------------------------------------------------------
 
-/// 把 egui 截图（RGBA）保存为 PNG 文件。
-pub fn save_color_image(img: &ColorImage, path: &Path) -> Result<()> {
-    let [w, h] = img.size;
-    let raw = img.as_raw().to_vec();
+/// 把 egui 截图（RGBA）保存为 PNG 文件，可选裁剪为逻辑像素区域（用于仅导出画布）。
+pub fn save_color_image(
+    img: &ColorImage,
+    crop_logical: Option<(egui::Rect, f32)>,
+    path: &Path,
+) -> Result<()> {
+    let cropped;
+    let target = if let Some((rect, ppp)) = crop_logical {
+        if rect.is_finite() && rect.width() >= 1.0 && rect.height() >= 1.0 && ppp > 0.0 {
+            cropped = img.region(&rect, Some(ppp));
+            &cropped
+        } else {
+            img
+        }
+    } else {
+        img
+    };
+    let [w, h] = target.size;
+    let raw = target.as_raw().to_vec();
     let buffer = image::RgbaImage::from_raw(w as u32, h as u32, raw)
         .ok_or_else(|| anyhow!("截图尺寸与像素数据不匹配（{w}x{h}）"))?;
     buffer
@@ -312,7 +415,7 @@ pub fn export_headless(input: &Path, kind: &str, output: &Path) -> Result<()> {
             // egui 的字体系统要跑过一帧后才可用
             let _ = ctx.run(egui::RawInput::default(), |_| {});
             let lay = crate::layout::layout(&map, &style, |n, font| {
-                crate::text::measure_text(&ctx, &n.text, font)
+                crate::text::measure_text(&ctx, &n.text, font, style.max_text_w)
             });
             to_svg(&map, &lay, &style)
         }
@@ -397,5 +500,47 @@ mod tests {
     #[test]
     fn xml_转义() {
         assert_eq!(esc_xml("a<b>c&d\"e'"), "a&lt;b&gt;c&amp;d&quot;e&apos;");
+    }
+
+    #[test]
+    fn svg_左侧带图标节点文字不与图标重叠且支持自定义样式() {
+        let mut m = MindMap::with_root_text("根");
+        let left_id = m.add_child(1, "左侧节点", None).unwrap();
+        {
+            let n = m.find_mut(left_id).unwrap();
+            n.position = Some("left".into());
+            n.icons.push("idea".into());
+            n.cloud = Some(String::new());
+            n.link = Some("https://example.com".into());
+            n.note = Some("备注".into());
+            n.edge = Some(crate::model::EdgeStyle {
+                color: Some("#ff0000".into()),
+                style: Some("linear".into()),
+                width: Some(3.0),
+            });
+            n.arrowlinks.push(crate::model::ArrowLink {
+                destination: "ID_root".into(),
+                target: Some(1),
+                start_arrow: None,
+                end_arrow: None,
+                color: Some("#00aa00".into()),
+            });
+        }
+        let style = LayoutStyle::default();
+        let lay = crate::layout::layout(&m, &style, |n, f| {
+            egui::vec2(n.text.chars().count() as f32 * f * 0.6, f * 1.2)
+        });
+        let svg = to_svg(&m, &lay, &style);
+        // 统一使用 start 对齐，图标在左、文字在右，不重叠
+        assert!(!svg.contains("text-anchor=\"end\""));
+        assert!(svg.contains("<line "));
+        assert!(svg.contains("stroke=\"#ff0000\""));
+        assert!(svg.contains("stroke-width=\"3.0\""));
+        // 无色云框使用默认色渲染
+        assert!(svg.contains("fill-opacity=\"0.18\""));
+        // 箭头链接与徽标
+        assert!(svg.contains("<polygon points="));
+        assert!(svg.contains(">L</text>"));
+        assert!(svg.contains(">N</text>"));
     }
 }

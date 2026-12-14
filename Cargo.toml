@@ -1,0 +1,26 @@
+[package]
+name = "freemind-rs"
+version = "0.1.0"
+edition = "2021"
+description = "FreeMind (.mm) 兼容的思维导图编辑器（Rust + egui）"
+
+[features]
+# 无头截图验证：设置 EFRAME_SCREENSHOT_TO=路径.png 运行，第二帧后截图退出（eframe 内部特性）
+screenshot = ["eframe/__screenshot"]
+
+[dependencies]
+eframe = "0.31"
+egui = "0.31"
+quick-xml = "0.37"
+anyhow = "1"
+rfd = "0.15"
+image = { version = "0.25", default-features = false, features = ["png"] }
+encoding_rs = "0.8"
+webbrowser = "1.0"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

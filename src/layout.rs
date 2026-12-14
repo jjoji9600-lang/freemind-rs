@@ -1,0 +1,405 @@
+//! 思维导图自动布局。
+//!
+//! 采用经典"中心主题 + 左右分支"的树布局：
+//! - 根节点位于原点，子节点分别向右、向左展开；
+//! - 每个节点在自己的子树块内垂直居中，子树之间保持固定间距；
+//! - 折叠的节点不参与布局，只记录被隐藏的子节点数量。
+//!
+//! 布局只依赖文本测量结果，不关心具体渲染，方便单元测试。
+
+use crate::model::{MindMap, Node, NodeId};
+use egui::{pos2, vec2, Pos2, Rect, Vec2};
+use std::collections::HashMap;
+
+/// 节点相对于父节点的分支方向。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+    Center,
+}
+
+/// 单个节点的布局结果。
+#[derive(Clone, Debug)]
+pub struct NodeBox {
+    /// 节点矩形（世界坐标，根节点中心为原点）
+    pub rect: Rect,
+    /// 深度，根为 0
+    pub depth: usize,
+    /// 所在分支方向
+    pub side: Side,
+    /// 因折叠而隐藏的直接子节点数量（0 表示没有隐藏子节点）
+    pub hidden_children: usize,
+    /// 所属主分支序号（用于配色；左侧分支从 4 起偏移）
+    pub branch: usize,
+}
+
+/// 整张图的布局结果。
+#[derive(Clone, Debug)]
+pub struct Layout {
+    pub boxes: HashMap<NodeId, NodeBox>,
+    /// 所有节点矩形的外接矩形
+    pub bounds: Rect,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            boxes: HashMap::new(),
+            bounds: Rect::ZERO,
+        }
+    }
+}
+
+impl Layout {
+    /// 取节点矩形。
+    #[allow(dead_code)]
+    pub fn rect_of(&self, id: NodeId) -> Option<Rect> {
+        self.boxes.get(&id).map(|b| b.rect)
+    }
+}
+
+/// 布局参数（单位与 egui 的逻辑像素一致）。
+#[derive(Clone, Debug)]
+pub struct LayoutStyle {
+    /// 父节点边缘到子节点边缘的水平距离
+    pub h_gap: f32,
+    /// 相邻兄弟节点之间的垂直距离
+    pub v_gap: f32,
+    /// 节点左右内边距
+    pub pad_x: f32,
+    /// 节点上下内边距
+    pub pad_y: f32,
+    /// 节点最小宽度
+    pub min_w: f32,
+    /// 节点最小高度
+    pub min_h: f32,
+    /// 根节点字号
+    pub root_font: f32,
+    /// 一级分支字号
+    pub level1_font: f32,
+    /// 其余节点字号
+    pub node_font: f32,
+    /// 单个图标的宽度
+    pub icon_w: f32,
+}
+
+impl Default for LayoutStyle {
+    fn default() -> Self {
+        Self {
+            h_gap: 46.0,
+            v_gap: 14.0,
+            pad_x: 12.0,
+            pad_y: 7.0,
+            min_w: 42.0,
+            min_h: 28.0,
+            root_font: 18.0,
+            level1_font: 14.5,
+            node_font: 13.0,
+            icon_w: 15.0,
+        }
+    }
+}
+
+impl LayoutStyle {
+    /// 根据深度取字号。
+    pub fn font_size(&self, depth: usize) -> f32 {
+        match depth {
+            0 => self.root_font,
+            1 => self.level1_font,
+            _ => self.node_font,
+        }
+    }
+
+    /// 节点尺寸（含内边距与图标占位）。
+    pub fn node_size(&self, text_size: Vec2, _depth: usize, icon_count: usize) -> Vec2 {
+        let icon_w = icon_count as f32 * self.icon_w;
+        // 图标与文字之间留一点空隙，避免贴在一起
+        let gap = if icon_count > 0 { 3.0 } else { 0.0 };
+        let w = (text_size.x + icon_w + gap + 2.0 * self.pad_x).max(self.min_w);
+        let h = (text_size.y + 2.0 * self.pad_y).max(self.min_h);
+        vec2(w, h)
+    }
+
+    /// 图标区在节点内的宽度。
+    pub fn icons_width(&self, icon_count: usize) -> f32 {
+        icon_count as f32 * self.icon_w
+    }
+}
+
+/// 计算整张图的布局。
+///
+/// `measure(node, font_size)` 返回该节点文本在指定字号下的宽高，由调用方（egui）提供。
+pub fn layout(map: &MindMap, style: &LayoutStyle, measure: impl Fn(&Node, f32) -> Vec2) -> Layout {
+    let mut b = Builder {
+        style,
+        measure,
+        sizes: HashMap::new(),
+        block_h: HashMap::new(),
+        boxes: HashMap::new(),
+    };
+    b.measure_node(&map.root, 0);
+    b.calc_block(&map.root);
+    b.place_root(&map.root);
+
+    let mut bounds = Rect::NOTHING;
+    for nb in b.boxes.values() {
+        bounds = bounds.union(nb.rect);
+    }
+    Layout {
+        boxes: b.boxes,
+        bounds,
+    }
+}
+
+/// 布局构建器：缓存尺寸与子树块高度，避免重复测量。
+struct Builder<'a, F> {
+    style: &'a LayoutStyle,
+    measure: F,
+    sizes: HashMap<NodeId, Vec2>,
+    block_h: HashMap<NodeId, f32>,
+    boxes: HashMap<NodeId, NodeBox>,
+}
+
+impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
+    /// 递归测量所有可见节点的尺寸。
+    fn measure_node(&mut self, n: &Node, depth: usize) {
+        let font = self.style.font_size(depth);
+        let text_size = (self.measure)(n, font);
+        let size = self.style.node_size(text_size, depth, n.icons.len());
+        self.sizes.insert(n.id, size);
+        if n.folded {
+            return;
+        }
+        for c in &n.children {
+            self.measure_node(c, depth + 1);
+        }
+    }
+
+    /// 递归计算每个节点所属"子树块"的高度。
+    fn calc_block(&mut self, n: &Node) {
+        let own_h = self.sizes[&n.id].y;
+        if n.folded || n.children.is_empty() {
+            self.block_h.insert(n.id, own_h);
+            return;
+        }
+        let mut total = 0.0;
+        for (i, c) in n.children.iter().enumerate() {
+            self.calc_block(c);
+            if i > 0 {
+                total += self.style.v_gap;
+            }
+            total += self.block_h[&c.id];
+        }
+        self.block_h.insert(n.id, total.max(own_h));
+    }
+
+    /// 放置根节点及其左右两棵子树。
+    fn place_root(&mut self, root: &Node) {
+        let size = self.sizes[&root.id];
+        let rect = Rect::from_center_size(Pos2::ZERO, size);
+        let hidden = if root.folded { root.children.len() } else { 0 };
+        self.boxes.insert(
+            root.id,
+            NodeBox {
+                rect,
+                depth: 0,
+                side: Side::Center,
+                hidden_children: hidden,
+                branch: 0,
+            },
+        );
+        if root.folded {
+            return;
+        }
+
+        // 根的子节点按 POSITION 分成左右两组，未指定时默认在右侧
+        let right: Vec<(usize, &Node)> = root
+            .children
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.position.as_deref() != Some("left"))
+            .collect();
+        let left: Vec<(usize, &Node)> = root
+            .children
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.position.as_deref() == Some("left"))
+            .collect();
+
+        // 右侧
+        if !right.is_empty() {
+            let total = self.group_height(&right);
+            let mut y = -total / 2.0;
+            for (branch, c) in &right {
+                let ch = self.block_h[&c.id];
+                let cy = y + ch / 2.0;
+                let cx = rect.right() + self.style.h_gap + self.sizes[&c.id].x / 2.0;
+                self.place(c, cx, cy, Side::Right, 1, *branch);
+                y += ch + self.style.v_gap;
+            }
+        }
+        // 左侧（配色从色板后半段开始，左右更容易区分）
+        if !left.is_empty() {
+            let total = self.group_height(&left);
+            let mut y = -total / 2.0;
+            for (branch, c) in &left {
+                let ch = self.block_h[&c.id];
+                let cy = y + ch / 2.0;
+                let cx = rect.left() - self.style.h_gap - self.sizes[&c.id].x / 2.0;
+                self.place(c, cx, cy, Side::Left, 1, *branch + 4);
+                y += ch + self.style.v_gap;
+            }
+        }
+    }
+
+    /// 一组兄弟节点占据的总高度。
+    fn group_height(&self, nodes: &[(usize, &Node)]) -> f32 {
+        let mut total = 0.0;
+        for (i, (_, c)) in nodes.iter().enumerate() {
+            if i > 0 {
+                total += self.style.v_gap;
+            }
+            total += self.block_h[&c.id];
+        }
+        total
+    }
+
+    /// 递归放置一个节点及其子树（`cx` 为节点中心 x）。
+    fn place(&mut self, n: &Node, cx: f32, cy: f32, side: Side, depth: usize, branch: usize) {
+        let size = self.sizes[&n.id];
+        let rect = Rect::from_center_size(pos2(cx, cy), size);
+        let hidden = if n.folded { n.children.len() } else { 0 };
+        self.boxes.insert(
+            n.id,
+            NodeBox {
+                rect,
+                depth,
+                side,
+                hidden_children: hidden,
+                branch,
+            },
+        );
+        if n.folded || n.children.is_empty() {
+            return;
+        }
+
+        let block_top = cy - self.block_h[&n.id] / 2.0;
+        let mut y = block_top;
+        for c in &n.children {
+            let cs = self.sizes[&c.id];
+            let ccy = y + self.block_h[&c.id] / 2.0;
+            let ccx = match side {
+                Side::Left => rect.left() - self.style.h_gap - cs.x / 2.0,
+                _ => rect.right() + self.style.h_gap + cs.x / 2.0,
+            };
+            self.place(c, ccx, ccy, side, depth + 1, branch);
+            y += self.block_h[&c.id] + self.style.v_gap;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 测试用文本测量：中文按 13px/字，英文按 7px/字符，行高 = 字号 * 1.2。
+    fn fake_measure(n: &Node, font: f32) -> Vec2 {
+        let w: f32 = n
+            .text
+            .chars()
+            .map(|c| if c.is_ascii() { font * 0.55 } else { font })
+            .sum();
+        vec2(w, font * 1.2)
+    }
+
+    #[test]
+    fn 根节点在原点且子节点在右侧() {
+        let mut map = MindMap::with_root_text("根");
+        let a = map.add_child(1, "甲", None).unwrap();
+        let b = map.add_child(1, "乙", None).unwrap();
+        let style = LayoutStyle::default();
+        let l = layout(&map, &style, fake_measure);
+
+        let root = l.rect_of(1).unwrap();
+        assert_eq!(root.center(), Pos2::ZERO);
+        let ra = l.rect_of(a).unwrap();
+        let rb = l.rect_of(b).unwrap();
+        // 右侧分支
+        assert!(ra.left() > root.right(), "子节点应在根节点右侧");
+        assert!(rb.left() > root.right());
+        // 兄弟节点不重叠
+        assert!(ra.bottom() <= rb.top(), "兄弟节点垂直方向不应重叠");
+        // 全部在根右侧时，根应垂直居中于两子节点之间
+        let mid = (ra.center().y + rb.center().y) / 2.0;
+        assert!((mid - root.center().y).abs() < 0.01);
+    }
+
+    #[test]
+    fn 左侧分支镜像() {
+        let mut map = MindMap::with_root_text("根");
+        let l = map.add_child(1, "左", None).unwrap();
+        map.find_mut(l).unwrap().position = Some("left".into());
+        let r = map.add_child(1, "右", None).unwrap();
+        let style = LayoutStyle::default();
+        let lay = layout(&map, &style, fake_measure);
+        let root = lay.rect_of(1).unwrap();
+        assert!(lay.rect_of(l).unwrap().right() < root.left());
+        assert!(lay.rect_of(r).unwrap().left() > root.right());
+        assert_eq!(lay.boxes[&l].side, Side::Left);
+        assert_eq!(lay.boxes[&r].side, Side::Right);
+    }
+
+    #[test]
+    fn 折叠节点不产生子节点布局() {
+        let mut map = MindMap::with_root_text("根");
+        let a = map.add_child(1, "甲", None).unwrap();
+        let a1 = map.add_child(a, "甲1", None).unwrap();
+        let style = LayoutStyle::default();
+        let open = layout(&map, &style, fake_measure);
+        assert!(open.rect_of(a1).is_some());
+        assert!(open.rect_of(a).unwrap().bottom() > open.rect_of(a1).unwrap().top());
+
+        map.find_mut(a).unwrap().folded = true;
+        let closed = layout(&map, &style, fake_measure);
+        assert!(closed.rect_of(a1).is_none(), "折叠后孙节点不应出现在布局中");
+        assert_eq!(closed.boxes[&a].hidden_children, 1);
+    }
+
+    #[test]
+    fn 子树在垂直方向居中于父节点() {
+        let mut map = MindMap::with_root_text("根");
+        let a = map.add_child(1, "甲", None).unwrap();
+        map.add_child(a, "甲1", None);
+        map.add_child(a, "甲2", None);
+        map.add_child(a, "甲3", None);
+        let style = LayoutStyle::default();
+        let lay = layout(&map, &style, fake_measure);
+        let pa = lay.rect_of(a).unwrap();
+        let kids: Vec<Rect> = map
+            .find(a)
+            .unwrap()
+            .children
+            .iter()
+            .map(|c| lay.rect_of(c.id).unwrap())
+            .collect();
+        let top = kids.iter().map(|r| r.top()).fold(f32::INFINITY, f32::min);
+        let bottom = kids
+            .iter()
+            .map(|r| r.bottom())
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(((top + bottom) / 2.0 - pa.center().y).abs() < 0.01);
+    }
+
+    #[test]
+    fn 布局边界包含所有节点() {
+        let mut map = MindMap::with_root_text("根");
+        let a = map.add_child(1, "一个比较长的子节点名称", None).unwrap();
+        map.add_child(a, "孙节点", None);
+        let style = LayoutStyle::default();
+        let lay = layout(&map, &style, fake_measure);
+        for nb in lay.boxes.values() {
+            assert!(lay.bounds.contains_rect(nb.rect));
+        }
+    }
+}

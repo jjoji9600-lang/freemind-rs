@@ -1,5 +1,8 @@
 # freemind-rs
 
+[![CI](https://github.com/jjoji9600-lang/freemind-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/jjoji9600-lang/freemind-rs/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/jjoji9600-lang/freemind-rs)](https://github.com/jjoji9600-lang/freemind-rs/releases/latest)
+
 用 **Rust + egui/eframe** 编写的桌面思维导图编辑器，兼容 **FreeMind `.mm`** 文件格式。
 单文件原生程序，无 WebView、无 Node 依赖，同时支持命令行批量导出。
 
@@ -36,6 +39,18 @@
   - **导入**：Markdown 大纲（`#` 标题、缩进列表、`>` 引用备注、链接）与 OPML 2.0
   - **导出**：PNG（仅裁剪纯净导图画布，自动隐藏浮层）、SVG（矢量，含折行、连线、云框、箭头链接、徽标）、OPML 2.0、Markdown 大纲
   - 命令行批量导出：`--export svg|opml|md`
+
+## 下载
+
+从 [Releases](https://github.com/jjoji9600-lang/freemind-rs/releases/latest) 下载对应平台的压缩包，解压后直接运行：
+
+| 平台 | 压缩包 | 说明 |
+| --- | --- | --- |
+| Windows x64 | `freemind-rs-windows-x86_64.zip` | 单文件 `freemind-rs.exe`；未签名，首次运行可能出现 SmartScreen 提示 |
+| Linux x64 | `freemind-rs-linux-x86_64.tar.gz` | 需要系统自带 X11/Wayland 与 OpenGL 环境 |
+| macOS (Apple Silicon) | `freemind-rs-macos-arm64.zip` | 未签名，首次运行前执行 `xattr -dr com.apple.quarantine freemind-rs` |
+
+压缩包内含程序、示例导图 `demo.mm`、README 和 LICENSE。
 
 ## 构建与运行
 

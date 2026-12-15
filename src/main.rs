@@ -15,6 +15,8 @@ mod import;
 mod layout;
 mod mm;
 mod model;
+#[cfg(feature = "perf")]
+mod perf;
 mod rich;
 mod text;
 mod theme;
@@ -38,6 +40,19 @@ fn main() -> eframe::Result<()> {
         attach_parent_console();
         print_help();
         return Ok(());
+    }
+    // T68 性能基线工具；仅启用 `perf` feature 时可用。
+    #[cfg(feature = "perf")]
+    if matches!(
+        args.first().map(String::as_str),
+        Some("--perf") | Some("--perf-gui")
+    ) {
+        attach_parent_console();
+        if args[0] == "--perf" {
+            let code = perf::run_headless(&args[1..]);
+            std::process::exit(code);
+        }
+        return perf::run_gui(&args[1..]);
     }
 
     // 打开图形界面：第一个参数如果是 .mm 文件则加载

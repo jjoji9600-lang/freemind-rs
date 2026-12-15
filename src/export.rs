@@ -466,6 +466,7 @@ pub fn esc_xml(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn sample_map() -> MindMap {
         let mut m = MindMap::with_root_text("项目计划");
@@ -564,5 +565,135 @@ mod tests {
         assert!(svg.contains("<polygon points="));
         assert!(svg.contains(">L</text>"));
         assert!(svg.contains(">N</text>"));
+    }
+
+    /// T78：空标题、引号/尖括号/和号、SVG 空布局等边界不 panic 且保持转义。
+    #[test]
+    fn t78_空标题与xml转义边界() {
+        let mut m = MindMap::with_root_text("");
+        let a = m.add_child(1, "", None).unwrap();
+        m.add_child(a, "", None).unwrap();
+        {
+            let node = m.find_mut(a).unwrap();
+            node.note = Some("备注 \"引号\" & <标签>\n第二行".into());
+            node.link = Some("https://example.com/?a=1&b=\"2\"".into());
+        }
+        let opml = to_opml(&m);
+        assert!(opml.contains("<title></title>"));
+        assert!(opml.contains("<outline text=\"\""));
+        assert!(opml.contains("_note=\"备注 &quot;引号&quot; &amp; &lt;标签&gt;"));
+        assert!(opml.contains("url=\"https://example.com/?a=1&amp;b=&quot;2&quot;\""));
+        let md = to_markdown(&m);
+        assert!(md.starts_with("# （空节点）\n"));
+        assert!(md.contains("## （空节点）\n"));
+        assert!(md.contains("- （空节点）\n"));
+
+        let special = MindMap::with_root_text("A<B&\"😀");
+        let style = LayoutStyle::default();
+        let lay = crate::layout::layout(&special, &style, |n, f| {
+            egui::vec2(n.text.chars().count() as f32 * f * 0.6, f * 1.2)
+        });
+        let svg = to_svg_with_base(&special, &lay, &style, None);
+        assert!(svg.contains("A&lt;B&amp;&quot;😀"));
+        // 空布局（Rect::NOTHING）应退化为空 SVG，而不是产生 NaN/无效坐标。
+        let empty_svg = to_svg_with_base(&special, &Layout::default(), &style, None);
+        assert_eq!(empty_svg, "<svg xmlns=\"http://www.w3.org/2000/svg\"/>");
+    }
+
+    /// T78：较深的树仍能导出 OPML/Markdown 并完成布局与 SVG（不递归爆栈）。
+    #[test]
+    fn t78_深树导出与布局可完成() {
+        let mut m = MindMap::with_root_text("根");
+        let mut parent = 1;
+        for i in 0..400 {
+            parent = m.add_child(parent, format!("层{i}"), None).unwrap();
+        }
+        let opml = to_opml(&m);
+        assert_eq!(opml.matches("<outline ").count(), 401);
+        assert!(opml.contains("text=\"层399\""));
+        let md = to_markdown(&m);
+        assert!(md.contains("- 层399"));
+        let style = LayoutStyle::default();
+        let lay = crate::layout::layout(&m, &style, |n, f| {
+            egui::vec2(n.text.chars().count() as f32 * f * 0.6, f * 1.2)
+        });
+        let svg = to_svg_with_base(&m, &lay, &style, None);
+        assert!(svg.contains(">层399</text>"));
+    }
+
+    /// T78：导出入口的错误路径（不支持格式、输入缺失、输出不可写）与样本库导出冒烟。
+    #[test]
+    fn t78_导出入口错误与样本冒烟() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("t78-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("in.mm");
+        std::fs::write(
+            &input,
+            "<map version=\"1.0.1\"><node TEXT=\"根 &amp; 子\"><node TEXT=\"子\"/></node></map>",
+        )
+        .unwrap();
+
+        let out = dir.join("out.opml");
+        export_headless(&input, "opml", &out).unwrap();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(text.starts_with("<?xml"));
+        assert!(text.contains("根 &amp; 子"));
+
+        let out_md = dir.join("out.markdown");
+        export_headless(&input, "markdown", &out_md).unwrap();
+        assert!(std::fs::read_to_string(&out_md)
+            .unwrap()
+            .starts_with("# 根 & 子\n"));
+
+        let bad = dir.join("bad.xyz");
+        let err = export_headless(&input, "docx", &bad).unwrap_err();
+        assert!(err.to_string().contains("不支持的导出格式"));
+        assert!(!bad.exists());
+
+        let missing = dir.join("missing.mm");
+        let missing_out = dir.join("missing.md");
+        assert!(export_headless(&missing, "md", &missing_out).is_err());
+        assert!(!missing_out.exists());
+
+        let as_dir = dir.join("as-dir");
+        std::fs::create_dir_all(&as_dir).unwrap();
+        let err = export_headless(&input, "md", &as_dir).unwrap_err();
+        assert!(
+            err.to_string().contains("写入"),
+            "错误应说明写入失败：{err}"
+        );
+
+        let samples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("samples");
+        let mut sample_count = 0;
+        for entry in std::fs::read_dir(&samples)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+        {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("mm") {
+                continue;
+            }
+            sample_count += 1;
+            let stem = path
+                .file_stem()
+                .unwrap()
+                .to_string_lossy()
+                .replace('.', "_");
+            let sample_opml = dir.join(format!("{stem}.opml"));
+            export_headless(&path, "opml", &sample_opml).unwrap();
+            assert!(std::fs::read_to_string(&sample_opml)
+                .unwrap()
+                .starts_with("<?xml"));
+            let sample_md = dir.join(format!("{stem}.md"));
+            export_headless(&path, "md", &sample_md).unwrap();
+            assert!(std::fs::read_to_string(&sample_md)
+                .unwrap()
+                .starts_with("# "));
+        }
+        assert!(sample_count >= 6, "样本库应至少包含 6 个 .mm 文件");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

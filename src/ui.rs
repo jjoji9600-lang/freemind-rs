@@ -3,7 +3,7 @@
 use crate::app::{ExportKind, FreemindApp, ImportKind};
 use crate::icons;
 use crate::layout::LayoutMode;
-use crate::model::{Node, NodeId};
+use crate::model::{ChildSort, Node, NodeId, SearchScope};
 use crate::theme::{self, ThemeMode};
 use eframe::egui::{self, Align2, Color32, Context, Key, Sense, Stroke, StrokeKind, Ui, Vec2};
 
@@ -33,7 +33,7 @@ impl FreemindApp {
                 let has_sel = self.selected.is_some();
                 if ui
                     .add_enabled(has_sel, egui::Button::new("＋ 子节点"))
-                    .on_hover_text("Tab")
+                    .on_hover_text("Tab / Insert")
                     .clicked()
                 {
                     self.add_child_node(ctx);
@@ -68,16 +68,22 @@ impl FreemindApp {
                     self.do_redo(ctx);
                 }
                 ui.separator();
-                if ui.button("适应窗口").on_hover_text("F").clicked() {
+                if ui
+                    .button("适应窗口")
+                    .on_hover_text("Ctrl+Shift+F")
+                    .clicked()
+                {
                     self.fit_pending = true;
                 }
                 if ui
                     .selectable_label(self.search.open, "🔍 搜索")
-                    .on_hover_text("Ctrl+F")
+                    .on_hover_text("Ctrl+F 查找；Ctrl+H 查找替换")
                     .clicked()
                 {
                     if self.search.open {
                         self.search.open = false;
+                        self.search.replace_open = false;
+                        self.search.confirm_lossy = false;
                     } else {
                         self.open_search();
                     }
@@ -181,6 +187,17 @@ impl FreemindApp {
                 }
             }
         });
+        ui.separator();
+        if ui.button("恢复草稿…").clicked() {
+            if !self.reopen_draft_recovery() {
+                self.set_status(ctx, "没有发现可恢复的草稿");
+            }
+            ui.close_menu();
+        }
+        if ui.button("历史版本…").clicked() {
+            self.open_history_view(ctx);
+            ui.close_menu();
+        }
         if ui.button("保存 (Ctrl+S)").clicked() {
             self.save_document(ctx);
             ui.close_menu();
@@ -227,6 +244,17 @@ impl FreemindApp {
 
     fn edit_menu(&mut self, ui: &mut Ui, ctx: &Context) {
         if ui
+            .add_enabled(
+                !self.replace_blocked(),
+                egui::Button::new("查找与替换 (Ctrl+H)"),
+            )
+            .clicked()
+        {
+            self.open_replace();
+            ui.close_menu();
+        }
+        ui.separator();
+        if ui
             .add_enabled(!self.undo.is_empty(), egui::Button::new("撤销 (Ctrl+Z)"))
             .clicked()
         {
@@ -246,15 +274,87 @@ impl FreemindApp {
             .selected
             .map(|id| !self.map.is_root(id))
             .unwrap_or(false);
+        let sel_valid = self.selected.filter(|id| self.map.find(*id).is_some());
+        let can_promote = sel_valid
+            .map(|id| self.map.can_promote(id))
+            .unwrap_or(false);
+        let can_demote = sel_valid.map(|id| self.map.can_demote(id)).unwrap_or(false);
+        let selected_ids = self.selected_ids();
+        let selected_count = selected_ids.len();
+        let can_delete = selected_ids.iter().any(|id| !self.map.is_root(*id));
+        let insert_parent_count = self.batch_top_level_selected().len();
+        let can_insert_parent = insert_parent_count > 0;
+        let copy_label = if selected_count > 1 {
+            format!("复制选中节点（{selected_count} 个） (Ctrl+C)")
+        } else {
+            "复制子树 (Ctrl+C)".to_string()
+        };
+        let cut_label = if selected_count > 1 {
+            format!("剪切选中节点（{selected_count} 个） (Ctrl+X)")
+        } else {
+            "剪切子树 (Ctrl+X)".to_string()
+        };
+        let paste_label = if self.clipboard.len() > 1 {
+            format!("粘贴 {} 个节点为子节点 (Ctrl+V)", self.clipboard.len())
+        } else {
+            "粘贴为子节点 (Ctrl+V)".to_string()
+        };
+        let insert_parent_label = if insert_parent_count > 1 {
+            format!("插入共同父节点（{insert_parent_count} 个）")
+        } else {
+            "插入父节点".to_string()
+        };
+        ui.menu_button("选择", |ui| {
+            if ui.button("全选 (Ctrl+A)").clicked() {
+                self.select_all_nodes(ctx);
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(not_root, egui::Button::new("选同级（全部兄弟）"))
+                .clicked()
+            {
+                self.select_siblings(ctx);
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(has_sel, egui::Button::new("直接孩子（仅下一层）"))
+                .clicked()
+            {
+                self.select_direct_children(ctx);
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(has_sel, egui::Button::new("整分支（含自身及全部后代）"))
+                .clicked()
+            {
+                self.select_branch(ctx);
+                ui.close_menu();
+            }
+        });
+        ui.separator();
         if ui
-            .add_enabled(has_sel, egui::Button::new("复制子树 (Ctrl+C)"))
+            .add_enabled(has_sel, egui::Button::new(copy_label))
             .clicked()
         {
             self.copy_selected(ctx);
             ui.close_menu();
         }
         if ui
-            .add_enabled(not_root, egui::Button::new("剪切子树 (Ctrl+X)"))
+            .add_enabled(has_sel, egui::Button::new("复制节点纯文字 (Ctrl+Shift+C)"))
+            .clicked()
+        {
+            self.copy_selected_text(ctx);
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(not_root, egui::Button::new("快速复制分支 (Ctrl+D)"))
+            .clicked()
+        {
+            self.duplicate_selected_branch(ctx);
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(can_delete, egui::Button::new(cut_label))
             .clicked()
         {
             self.cut_selected(ctx);
@@ -262,8 +362,8 @@ impl FreemindApp {
         }
         if ui
             .add_enabled(
-                has_sel && self.clipboard.is_some(),
-                egui::Button::new("粘贴为子节点 (Ctrl+V)"),
+                has_sel && !self.clipboard.is_empty(),
+                egui::Button::new(paste_label),
             )
             .clicked()
         {
@@ -272,7 +372,7 @@ impl FreemindApp {
         }
         ui.separator();
         if ui
-            .add_enabled(has_sel, egui::Button::new("添加子节点 (Tab)"))
+            .add_enabled(has_sel, egui::Button::new("添加子节点 (Tab / Insert)"))
             .clicked()
         {
             self.add_child_node(ctx);
@@ -283,6 +383,37 @@ impl FreemindApp {
             .clicked()
         {
             self.add_sibling_node(ctx);
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(
+                has_sel,
+                egui::Button::new("在上方插入兄弟节点 (Shift+Enter)"),
+            )
+            .clicked()
+        {
+            self.add_sibling_before_node(ctx);
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(can_insert_parent, egui::Button::new(insert_parent_label))
+            .clicked()
+        {
+            self.insert_parent_node(ctx);
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(can_promote, egui::Button::new("升一级 (Alt+←)"))
+            .clicked()
+        {
+            self.promote_selected(ctx);
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(can_demote, egui::Button::new("降一级 (Alt+→)"))
+            .clicked()
+        {
+            self.demote_selected(ctx);
             ui.close_menu();
         }
         if ui
@@ -304,6 +435,13 @@ impl FreemindApp {
             ui.close_menu();
         }
         if ui
+            .add_enabled(has_sel, egui::Button::new("插入当前时间 (UTC) (F5)"))
+            .clicked()
+        {
+            self.insert_current_time(ctx);
+            ui.close_menu();
+        }
+        if ui
             .add_enabled(not_root, egui::Button::new("上移同级顺序 (Alt+↑)"))
             .clicked()
         {
@@ -317,12 +455,71 @@ impl FreemindApp {
             self.move_selected_sibling(ctx, 1);
             ui.close_menu();
         }
+        if has_sel && not_root {
+            ui.menu_button("排序同级节点", |ui| {
+                for mode in [ChildSort::Text, ChildSort::Natural, ChildSort::Date] {
+                    if ui.button(mode.label()).clicked() {
+                        self.sort_siblings(mode, ctx);
+                        ui.close_menu();
+                    }
+                }
+            });
+        }
+        if has_sel {
+            ui.menu_button("排序子节点", |ui| {
+                for mode in [ChildSort::Text, ChildSort::Natural, ChildSort::Date] {
+                    if ui.button(mode.label()).clicked() {
+                        self.sort_selected_children(mode, ctx);
+                        ui.close_menu();
+                    }
+                }
+            });
+        }
         if ui
-            .add_enabled(not_root, egui::Button::new("删除节点 (Delete)"))
+            .add_enabled(has_sel, egui::Button::new("合并相邻同级节点"))
+            .on_hover_text("单选时与下一个同级合并；多选时合并连续的同级节点；备注冲突先预览")
+            .clicked()
+        {
+            self.merge_selected_siblings(ctx);
+            ui.close_menu();
+        }
+        let delete_label = if selected_count > 1 {
+            format!("删除选中节点（{} 个） (Delete)", selected_count)
+        } else {
+            "删除节点 (Delete)".to_string()
+        };
+        if ui
+            .add_enabled(can_delete, egui::Button::new(delete_label))
             .clicked()
         {
             self.delete_selected(ctx);
             ui.close_menu();
+        }
+        if ui
+            .add_enabled(
+                not_root,
+                egui::Button::new("删除节点但保留孩子 (Shift+Delete)"),
+            )
+            .on_hover_text("把直接孩子按原顺序提升到该节点位置；仅作用于主选节点，根节点不可用")
+            .clicked()
+        {
+            self.delete_selected_keep_children(ctx);
+            ui.close_menu();
+        }
+        if selected_count > 0 {
+            ui.menu_button(format!("批量改色（{} 个）", selected_count), |ui| {
+                if ui.button("恢复默认背景").clicked() {
+                    self.set_selected_background(None, ctx);
+                    ui.close_menu();
+                }
+                ui.separator();
+                for (label, hex) in theme::PRESET_COLORS {
+                    if ui.button(*label).clicked() {
+                        self.set_selected_background(Some(*hex), ctx);
+                        ui.close_menu();
+                    }
+                }
+            });
         }
         ui.separator();
         if ui.button("查找节点 (Ctrl+F)").clicked() {
@@ -353,7 +550,7 @@ impl FreemindApp {
     }
 
     fn view_menu(&mut self, ui: &mut Ui, ctx: &Context) {
-        if ui.button("适应窗口 (F)").clicked() {
+        if ui.button("适应窗口 (Ctrl+Shift+F)").clicked() {
             self.fit_pending = true;
             ui.close_menu();
         }
@@ -464,13 +661,42 @@ impl FreemindApp {
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut self.search.query)
                                 .desired_width(190.0)
-                                .hint_text("搜索节点文字或备注…"),
+                                .hint_text("搜索标题或备注…"),
                         );
                         if self.search.focus_input {
                             resp.request_focus();
                             self.search.focus_input = false;
                         }
                         if resp.changed() {
+                            self.search.confirm_lossy = false;
+                            self.refresh_search(true);
+                        }
+                        let scope_before = self.search.scope;
+                        egui::ComboBox::from_id_salt("search_scope")
+                            .selected_text(match self.search.scope {
+                                SearchScope::Both => "标题+备注",
+                                SearchScope::Title => "仅标题",
+                                SearchScope::Note => "仅备注",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.search.scope,
+                                    SearchScope::Both,
+                                    "标题+备注",
+                                );
+                                ui.selectable_value(
+                                    &mut self.search.scope,
+                                    SearchScope::Title,
+                                    "仅标题",
+                                );
+                                ui.selectable_value(
+                                    &mut self.search.scope,
+                                    SearchScope::Note,
+                                    "仅备注",
+                                );
+                            });
+                        if self.search.scope != scope_before {
+                            self.search.confirm_lossy = false;
                             self.refresh_search(true);
                         }
                         let enter = resp.has_focus() && ctx.input(|i| i.key_pressed(Key::Enter));
@@ -481,6 +707,8 @@ impl FreemindApp {
                         }
                         if esc {
                             self.search.open = false;
+                            self.search.replace_open = false;
+                            self.search.confirm_lossy = false;
                         }
 
                         let count_text = if self.search.query.trim().is_empty() {
@@ -488,7 +716,12 @@ impl FreemindApp {
                         } else if self.search.matches.is_empty() {
                             "无匹配".to_string()
                         } else {
-                            format!("{}/{}", self.search.current + 1, self.search.matches.len())
+                            format!(
+                                "{}/{} · {} 处",
+                                self.search.current + 1,
+                                self.search.matches.len(),
+                                self.search.occurrences
+                            )
                         };
                         ui.label(
                             egui::RichText::new(count_text)
@@ -512,8 +745,57 @@ impl FreemindApp {
                         }
                         if ui.button("×").on_hover_text("关闭 (Esc)").clicked() {
                             self.search.open = false;
+                            self.search.replace_open = false;
+                            self.search.confirm_lossy = false;
                         }
                     });
+                    if self.search.open && self.search.replace_open {
+                        ui.horizontal(|ui| {
+                            ui.label("替换：");
+                            let replace_resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.search.replace)
+                                    .desired_width(190.0)
+                                    .hint_text("替换为…"),
+                            );
+                            if replace_resp.changed() {
+                                self.search.confirm_lossy = false;
+                            }
+                            let can_replace = !self.search.query.trim().is_empty()
+                                && !self.search.matches.is_empty()
+                                && !self.replace_blocked();
+                            let allow_lossy = self.search.confirm_lossy;
+                            let current_label = if allow_lossy {
+                                "确认替换当前"
+                            } else {
+                                "替换当前"
+                            };
+                            if ui
+                                .add_enabled(can_replace, egui::Button::new(current_label))
+                                .on_hover_text("只替换当前命中节点中的第一处")
+                                .clicked()
+                            {
+                                self.replace_current(ctx, allow_lossy);
+                            }
+                            let all_label = if allow_lossy {
+                                "确认全部替换"
+                            } else {
+                                "全部替换"
+                            };
+                            if ui
+                                .add_enabled(can_replace, egui::Button::new(all_label))
+                                .on_hover_text("替换当前范围内的全部出现，一步撤销")
+                                .clicked()
+                            {
+                                self.replace_all(ctx, allow_lossy);
+                            }
+                        });
+                        if self.search.confirm_lossy {
+                            ui.colored_label(
+                                Color32::from_rgb(0xd9, 0x77, 0x06),
+                                "部分命中含富文本标题或带格式备注，继续替换将只保留纯文本；请再次点击「确认…」按钮。",
+                            );
+                        }
+                    }
                 });
             });
     }
@@ -523,9 +805,9 @@ impl FreemindApp {
     // -----------------------------------------------------------------------
 
     pub(crate) fn outline_panel(&mut self, ctx: &Context) {
-        let mut jump_target: Option<NodeId> = None;
+        let mut outline_click: Option<(NodeId, bool, bool)> = None;
         let mut toggle_fold_id: Option<NodeId> = None;
-        let selected = self.selected;
+        let selected_ids = self.selected_ids();
         let muted = self.prefs.theme.text_muted();
 
         egui::SidePanel::left("outline_panel")
@@ -549,20 +831,26 @@ impl FreemindApp {
                         ui,
                         &self.map.root,
                         0,
-                        selected,
+                        &selected_ids,
                         muted,
-                        &mut jump_target,
+                        &mut outline_click,
                         &mut toggle_fold_id,
                     );
                 });
             });
 
         if let Some(id) = toggle_fold_id {
-            self.selected = Some(id);
+            self.select_only(id);
             self.toggle_fold(ctx);
         }
-        if let Some(id) = jump_target {
-            self.jump_to_node(id);
+        if let Some((id, command, shift)) = outline_click {
+            if command {
+                self.toggle_select_node(id);
+            } else if shift {
+                self.select_range_to(id);
+            } else {
+                self.jump_to_node(id);
+            }
         }
     }
 
@@ -958,7 +1246,7 @@ impl FreemindApp {
                 } else {
                     ui.label(
                         egui::RichText::new(
-                            "双击编辑 · Tab 子节点 · Enter 兄弟 · Alt+↑↓ 排序 · 右键样式 · Ctrl+F 查找",
+                            "双击编辑 · Tab 子节点 · Enter 兄弟 · Alt+↑↓ 排序 · 右键样式 · Ctrl+F 查找 · Ctrl+H 替换",
                         )
                         .color(self.prefs.theme.text_muted())
                         .small(),
@@ -1003,12 +1291,47 @@ impl FreemindApp {
                     ui.label("双击 / F2：编辑文字（Shift+Enter 换行，Enter 确认）；富文本节点会打开富文本编辑器");
                     ui.label("菜单「编辑 → 编辑富文本…」：加粗、斜体、颜色、列表与图片；双击普通节点重命名");
                     ui.label("富文本图片：菜单里插入本地图片，地图已保存时复制到 map 同级的 images/ 目录，SVG 导出会内嵌");
-                    ui.label("Tab：添加子节点；Enter：添加兄弟节点");
-                    ui.label("Delete：删除节点；空格：折叠 / 展开");
-                    ui.label("Alt+↑ / Alt+↓：上移 / 下移同级节点顺序");
-                    ui.label("Ctrl+C / X / V：复制 / 剪切 / 粘贴子树（兼容外部多行大纲）");
+                    ui.label("Tab / Insert：添加子节点；Enter：添加下方兄弟；Shift+Enter：上方插入兄弟");
+                    ui.label("直接键入：编辑选中节点（追加到原文字后）；F5：插入当前 UTC 时间");
                     ui.label(
-                        "拖动节点：三区插入（节点上方/下方为兄弟，中部为子节点，根左/右换侧）",
+                        "拆分：编辑中 Ctrl+Shift+K 按光标拆分；组合字符/emoji 不截断，原节点保留子树、备注与 ID",
+                    );
+                    ui.label(
+                        "合并：编辑/右键菜单；单选并下一个同级，多选连续同级；备注冲突先预览，箭头与 LINK 改指保留节点",
+                    );
+                    ui.label(
+                        "合并限制：富文本节点、多个不同 LINK、冲突扩展属性或非相邻选择会拒绝；视觉样式以第一个节点为准",
+                    );
+                    ui.label("Delete：删除节点；空格：折叠 / 展开");
+                    ui.label("Shift+Delete：删除节点但保留孩子（提升直接孩子；引用受影响时确认，根不可用）");
+                    ui.label("多选：Ctrl+点击增减，Shift+点击选同父连续兄弟；画布与大纲同步高亮");
+                    ui.label("批量操作：Delete 批量删除选中（只删最上层，根不删）；编辑菜单/右键可批量改色");
+                    ui.label(
+                        "框选：空白处按住 Shift 拖动；普通空白拖动与中键仍平移。Ctrl/Cmd+框选追加到原选区",
+                    );
+                    ui.label(
+                        "范围选择：编辑菜单「选择」含全选 (Ctrl+A)、选同级（全部兄弟）、直接孩子（仅下一层）、整分支（含自身与后代）",
+                    );
+                    ui.label(
+                        "多选移动/复制：拖动任一已选节点整组移动，按住 Ctrl 整组复制；去重祖先并按文档顺序；循环/非法落点整组拒绝",
+                    );
+                    ui.label(
+                        "多选剪贴：Ctrl+C / X / V 批量处理顶层节点（根节点不参与批量操作）；每次操作一次撤销；Ctrl+Shift+C 仍只复制主选纯文字",
+                    );
+                    ui.label(
+                        "共同父节点：编辑/右键菜单「插入共同父节点」按第一个目标的位置归组全部顶层选中节点",
+                    );
+                    ui.label("Alt+↑ / Alt+↓：上移 / 下移同级节点顺序");
+                    ui.label("排序：编辑/右键菜单按文字、自然数或日期稳定排序同级或子节点；缺日期排末尾");
+                    ui.label(
+                        "Alt+← / Alt+→：升一级 / 降一级；插入父节点/共同父节点在编辑菜单或右键菜单",
+                    );
+                    ui.label(
+                        "Ctrl+C / X / V：复制 / 剪切 / 粘贴子树；多选时批量处理顶层节点（忽略根、祖先去重、文档顺序；兼容外部多行大纲）",
+                    );
+                    ui.label("Ctrl+Shift+C：复制节点纯文字；Ctrl+D：快速复制分支");
+                    ui.label(
+                        "拖动节点：三区插入（节点上方/下方为兄弟，中部为子节点，根左/右换侧）；按住 Ctrl 拖动复制；多选时整组移动/复制",
                     );
                     ui.label("右键节点：弹出样式、图标、云框、箭头链接等快捷菜单");
                     ui.label(
@@ -1017,13 +1340,24 @@ impl FreemindApp {
                     ui.label("Ctrl+E：编辑选中节点的备注与链接；Ctrl+Enter：安全打开链接");
                     ui.separator();
                     ui.strong("导航与视图");
-                    ui.label("方向键：按方位跳转（自动滚动跟随）；Ctrl+F：查找节点");
+                    ui.label(
+                        "方向键：按方位跳转（自动滚动跟随）；Ctrl+F：查找节点；Ctrl+H：查找与替换",
+                    );
+                    ui.label(
+                        "查找替换：范围可选标题/备注/两者；显示“当前/节点数 · 命中处数”；替换当前每次只换一处，全部替换一步撤销",
+                    );
+                    ui.label(
+                        "富文本标题或带格式备注的替换会先提示，再次点击确认才转为纯文本；空查询不修改文档",
+                    );
                     ui.label("滚轮：缩放；拖动空白处 / 中键拖动 / 缩略图拖动：平移");
-                    ui.label("F：适应窗口；Ctrl+0 / Ctrl+= / Ctrl+-：100% / 放大 / 缩小");
+                    ui.label("Ctrl+Shift+F：适应窗口；Ctrl+0 / Ctrl+= / Ctrl+-：100% / 放大 / 缩小");
                     ui.separator();
                     ui.strong("文件");
                     ui.label("Ctrl+N / O / S：新建 / 打开 / 保存；Ctrl+Shift+S：另存为");
                     ui.label("Ctrl+Z / Ctrl+Y：撤销 / 重做；拖入 .mm / .opml / .md 直接打开");
+                    ui.label("文件 → 恢复草稿…：列出备份草稿；按副本恢复，不覆盖原文件");
+                    ui.label("文件 → 历史版本…：按 ID 对比历史快照，可恢复单分支；可配置间隔与保留上限");
+                    ui.label("外部修改或另一实例编辑时：保存前提示冲突，可选重新加载/另存为/取消");
                     ui.separator();
                     ui.label(
                         egui::RichText::new("导出的 .mm 文件可直接用 FreeMind / Freeplane 打开")
@@ -1058,6 +1392,103 @@ impl FreemindApp {
             self.show_about &= open;
         }
 
+        // T13：启动草稿恢复窗口。恢复按副本打开，不删除备份、不覆盖原文件。
+        if self.draft_recovery.is_some() {
+            let mut open = true;
+            let mut restore = false;
+            let mut dismiss = false;
+            let (entries, mut selected, mut message) = match self.draft_recovery.as_ref() {
+                Some(r) => (r.entries.clone(), r.selected, r.message.clone()),
+                None => return,
+            };
+            egui::Window::new("草稿恢复")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_size([660.0, 440.0])
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(
+                        "检测到以下草稿。可按副本恢复为新的未保存文档，不会覆盖原文件，也不会删除备份。",
+                    );
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(300.0)
+                        .show(ui, |ui| {
+                            for (i, entry) in entries.iter().enumerate() {
+                                let mut label = format!(
+                                    "{}  ·  {}  ·  {}\n",
+                                    entry.file_label(),
+                                    entry.modified_label,
+                                    entry.source.short_label()
+                                );
+                                if entry.valid {
+                                    label.push_str(&format!(
+                                        "{} 个节点 · 预览：{}",
+                                        entry.nodes, entry.preview
+                                    ));
+                                } else {
+                                    label.push_str(&format!("无法恢复：{}", entry.preview));
+                                }
+                                if ui.selectable_label(selected == i, label).clicked()
+                                    && selected != i
+                                {
+                                    selected = i;
+                                    message.clear();
+                                }
+                            }
+                        });
+                    if let Some(entry) = entries.get(selected) {
+                        ui.separator();
+                        ui.label(format!("备份文件：{}", entry.path.display()));
+                        ui.label(entry.source_label());
+                        if entry.valid {
+                            ui.label(format!(
+                                "修改时间：{} · 共 {} 个节点",
+                                entry.modified_label, entry.nodes
+                            ));
+                            ui.label(format!("预览：{}", entry.preview));
+                        } else {
+                            ui.colored_label(
+                                Color32::from_rgb(0xb4, 0x1c, 0x1c),
+                                format!("无法恢复：{}", entry.preview),
+                            );
+                        }
+                    }
+                    if !message.is_empty() {
+                        ui.colored_label(Color32::from_rgb(0xb4, 0x1c, 0x1c), &message);
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let can_restore =
+                            entries.get(selected).map(|e| e.valid).unwrap_or(false);
+                        if ui
+                            .add_enabled(can_restore, egui::Button::new("按副本恢复"))
+                            .clicked()
+                        {
+                            restore = true;
+                        }
+                        if ui.button("稍后处理").clicked() {
+                            dismiss = true;
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new("“稍后处理”不会删除任何备份；恢复后请另存为新文件。")
+                            .color(muted)
+                            .small(),
+                    );
+                });
+            if !open || dismiss {
+                self.dismiss_draft_recovery();
+                self.set_status(ctx, "已暂不处理草稿，备份文件保留");
+            } else if restore {
+                self.restore_draft(selected, ctx);
+            } else if let Some(r) = self.draft_recovery.as_mut() {
+                r.selected = selected;
+                r.message = message;
+            }
+        }
+
         if self.show_close_dialog {
             let mut open = true;
             egui::Window::new("退出确认")
@@ -1068,9 +1499,7 @@ impl FreemindApp {
                 .show(ctx, |ui| {
                     ui.label("文档有未保存的修改，退出前要保存吗？");
                     ui.horizontal(|ui| {
-                        if ui.button("保存并退出").clicked() && self.save_document(ctx) {
-                            self.allow_close = true;
-                            self.show_close_dialog = false;
+                        if ui.button("保存并退出").clicked() && self.close_after_save(ctx) {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         if ui.button("不保存退出").clicked() {
@@ -1079,12 +1508,12 @@ impl FreemindApp {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         if ui.button("取消").clicked() {
-                            self.show_close_dialog = false;
+                            self.cancel_close_dialog(ctx);
                         }
                     });
                 });
             if !open {
-                self.show_close_dialog = false;
+                self.cancel_close_dialog(ctx);
             }
         }
 
@@ -1106,6 +1535,11 @@ impl FreemindApp {
                 .as_ref()
                 .map(|e| e.link.clone())
                 .unwrap_or_default();
+            let confirm_lossy = self
+                .note_editor
+                .as_ref()
+                .map(|e| e.confirm_lossy)
+                .unwrap_or(false);
             egui::Window::new("节点备注与链接")
                 .open(&mut open)
                 .default_size([460.0, 320.0])
@@ -1129,8 +1563,19 @@ impl FreemindApp {
                                 .desired_width(f32::INFINITY),
                         );
                     });
+                    if confirm_lossy {
+                        ui.colored_label(
+                            Color32::from_rgb(0xd9, 0x77, 0x06),
+                            "此备注含富文本 / 列表 / 链接 / 图片等格式，继续保存将只保留纯文本，格式会丢失。再次点击保存以确认。",
+                        );
+                    }
                     ui.horizontal(|ui| {
-                        if ui.button("保存").clicked() {
+                        let save_label = if confirm_lossy {
+                            "确认丢失格式并保存"
+                        } else {
+                            "保存"
+                        };
+                        if ui.button(save_label).clicked() {
                             save = true;
                         }
                         if ui.button("取消").clicked() {
@@ -1141,19 +1586,21 @@ impl FreemindApp {
             if !open || cancel {
                 self.note_editor = None;
             } else if save {
-                self.push_undo();
-                if let Some(n) = self.map.find_mut(id) {
-                    n.note = if buf.trim().is_empty() {
-                        None
-                    } else {
-                        Some(buf)
-                    };
-                    let l = link.trim().to_string();
-                    n.link = if l.is_empty() { None } else { Some(l) };
+                // T02：修改备注会丢失富文本格式时先提示一次，用户再次点击保存才真正降级
+                let confirmed = self
+                    .note_editor
+                    .as_ref()
+                    .map(|e| e.confirm_lossy)
+                    .unwrap_or(false);
+                if self.note_edit_loses_formatting(id, &buf) && !confirmed {
+                    if let Some(e) = self.note_editor.as_mut() {
+                        e.confirm_lossy = true;
+                        e.buf = buf;
+                        e.link = link;
+                    }
+                } else {
+                    let _ = self.apply_note_edit(id, &buf, &link, true, ctx);
                 }
-                self.touch();
-                self.note_editor = None;
-                self.set_status(ctx, "备注/链接已更新");
             } else if let Some(e) = self.note_editor.as_mut() {
                 e.buf = buf;
                 e.link = link;
@@ -1373,6 +1820,523 @@ impl FreemindApp {
                 e.status = status;
             }
         }
+
+        // T04：有损保存风险确认。默认不覆盖；Esc 等同取消。
+        if self.pending_save.is_some() {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.cancel_pending_save(ctx);
+            } else {
+                let mut open = true;
+                let mut do_cancel = false;
+                let mut do_overwrite = false;
+                let mut do_copy = false;
+                let (path, from_save_as, risks) = match self.pending_save.as_ref() {
+                    Some(p) => (p.path.clone(), p.from_save_as, p.risks.clone()),
+                    None => return,
+                };
+                let total: usize = risks.iter().map(|r| r.count).sum();
+                egui::Window::new("保存风险提示")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "写入 {} 时，有 {} 类内容无法完整保留（共 {} 处）：",
+                                path.display(),
+                                risks.len(),
+                                total
+                            ))
+                            .strong(),
+                        );
+                        for r in &risks {
+                            ui.label(format!("• {}：{} 处", r.what, r.count));
+                        }
+                        ui.separator();
+                        ui.label("在确认前不会修改原文件；取消后文件字节和未保存状态保持不变。");
+                        if from_save_as {
+                            ui.label(
+                                egui::RichText::new(
+                                    "这是另存为操作；“仍然保存”将写入刚选择的新路径。",
+                                )
+                                .color(muted)
+                                .small(),
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new(
+                                    "推荐“另存为副本…”以保留原文件；原文件将保持不变。",
+                                )
+                                .color(muted)
+                                .small(),
+                            );
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("取消").clicked() {
+                                do_cancel = true;
+                            }
+                            if !from_save_as && ui.button("另存为副本…").clicked() {
+                                do_copy = true;
+                            }
+                            if ui.button("仍然保存").clicked() {
+                                do_overwrite = true;
+                            }
+                        });
+                    });
+                if !open || do_cancel {
+                    self.cancel_pending_save(ctx);
+                } else if do_overwrite {
+                    self.confirm_pending_save(ctx);
+                } else if do_copy {
+                    let parent = path.parent().map(|p| p.to_path_buf());
+                    let suggested = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(|s| format!("{s}-副本.mm"))
+                        .unwrap_or_else(|| "副本.mm".to_string());
+                    let mut dlg = rfd::FileDialog::new()
+                        .add_filter("FreeMind 思维导图", &["mm"])
+                        .set_file_name(suggested);
+                    if let Some(dir) = parent {
+                        dlg = dlg.set_directory(dir);
+                    }
+                    if let Some(new_path) = dlg.save_file() {
+                        let new_path = if new_path.extension().is_none() {
+                            new_path.with_extension("mm")
+                        } else {
+                            new_path
+                        };
+                        self.confirm_pending_save_as(&new_path, ctx);
+                    }
+                }
+            }
+        }
+
+        // T12：外部修改 / 删除 / 第二实例编辑冲突。默认不覆盖；仅提供重新加载、另存为、取消。
+        if self.pending_conflict.is_some() {
+            let mut open = true;
+            let mut do_cancel = false;
+            let mut do_reload = false;
+            let mut do_save_as = false;
+            let conflict = match self.pending_conflict.as_ref() {
+                Some(c) => c.clone(),
+                None => return,
+            };
+            egui::Window::new("保存冲突")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "保存 {} 前检测到磁盘文件已变化，尚未写入。",
+                            conflict.path.display()
+                        ))
+                        .strong(),
+                    );
+                    if conflict.other_instance {
+                        ui.label("• 文件正在另一个 freemind-rs 实例中编辑。");
+                    }
+                    if conflict.deleted {
+                        ui.label("• 文件已被外部删除或移走；不会自动重建原文件。");
+                    } else if conflict.changed {
+                        ui.label("• 文件内容已被外部修改。");
+                    }
+                    ui.separator();
+                    ui.label("请选择重新加载、另存为或取消；确认前不会覆盖原文件。");
+                    ui.horizontal(|ui| {
+                        if ui.button("取消").clicked() {
+                            do_cancel = true;
+                        }
+                        if ui.button("另存为…").clicked() {
+                            do_save_as = true;
+                        }
+                        if ui
+                            .add_enabled(!conflict.deleted, egui::Button::new("重新加载"))
+                            .clicked()
+                        {
+                            do_reload = true;
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new(
+                            "重新加载前会先备份当前未保存修改；另存为会写入新文件，原文件保持不变。",
+                        )
+                        .color(muted)
+                        .small(),
+                    );
+                });
+            if !open || do_cancel {
+                self.cancel_conflict(ctx);
+            } else if do_reload {
+                self.reload_conflicted_file(ctx);
+            } else if do_save_as {
+                self.conflict_save_as(ctx);
+            }
+        }
+
+        // T18：删除但保留孩子时，仅有受影响的引用才先确认。
+        if self.pending_keep_delete.is_some() {
+            let mut open = true;
+            let mut confirm = false;
+            let mut cancel = false;
+            let pending = match self.pending_keep_delete.as_ref() {
+                Some(pending) => pending.clone(),
+                None => return,
+            };
+            egui::Window::new("删除但保留孩子")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("节点“{}”存在受影响的引用：", pending.text))
+                            .strong(),
+                    );
+                    if pending.incoming_arrows > 0 {
+                        ui.label(format!(
+                            "• 其它节点指向该节点的箭头链接 {} 条：继续删除会移除这些链接。",
+                            pending.incoming_arrows
+                        ));
+                    }
+                    if pending.outgoing_arrows > 0 {
+                        ui.label(format!(
+                            "• 该节点自身的箭头链接 {} 条：将随节点一起移除。",
+                            pending.outgoing_arrows
+                        ));
+                    }
+                    if pending.link_refs > 0 {
+                        ui.label(format!(
+                            "• 其它节点的本地链接（LINK=\"#ID\"）指向该节点 {} 处：删除后可能失效，不会自动改写。",
+                            pending.link_refs
+                        ));
+                    }
+                    ui.separator();
+                    ui.label("继续会把直接孩子按原顺序提升到该节点的位置；一次撤销可恢复原树与箭头链接。");
+                    ui.horizontal(|ui| {
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                        if ui.button("删除并保留孩子").clicked() {
+                            confirm = true;
+                        }
+                    });
+                });
+            if confirm {
+                self.confirm_keep_delete(ctx);
+            } else if cancel || !open {
+                self.cancel_keep_delete(ctx);
+            }
+        }
+
+        // T17：多个节点都有备注时，合并前先展示文字/备注预览并确认。
+        if self.pending_merge.is_some() {
+            let mut open = true;
+            let mut confirm = false;
+            let mut cancel = false;
+            let pending = match self.pending_merge.as_ref() {
+                Some(pending) => pending.clone(),
+                None => return,
+            };
+            egui::Window::new("合并相邻同级节点")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "将把 {} 个相邻同级节点合并到第一个节点。",
+                            pending.run.len()
+                        ))
+                        .strong(),
+                    );
+                    ui.label("合并后的文字：");
+                    let mut text_preview = pending.text.clone();
+                    ui.add(
+                        egui::TextEdit::multiline(&mut text_preview)
+                            .desired_rows(3)
+                            .desired_width(520.0)
+                            .interactive(false),
+                    );
+                    ui.label(format!(
+                        "备注冲突：{} 个节点都带备注，合并后备注将按顺序拼接为纯文本。",
+                        pending.note_sources
+                    ));
+                    if pending.note_formatting_lost {
+                        ui.label("原备注中的富文本格式在合并后备注中将不保留（转为纯文本）。");
+                    }
+                    if let Some(note) = pending.note.as_deref() {
+                        ui.label("合并后的备注：");
+                        let mut note_preview = note.to_string();
+                        ui.add(
+                            egui::TextEdit::multiline(&mut note_preview)
+                                .desired_rows(3)
+                                .desired_width(520.0)
+                                .interactive(false),
+                        );
+                    }
+                    if pending.children_added
+                        + pending.arrows_added
+                        + pending.attributes_added
+                        + pending.extra_attributes_added
+                        + pending.extra_xml_added
+                        > 0
+                    {
+                        ui.label(format!(
+                            "将按原顺序追加子节点 {} 个、箭头 {} 条、属性 {} 项、扩展属性 {} 项、未知元素 {} 个。",
+                            pending.children_added,
+                            pending.arrows_added,
+                            pending.attributes_added,
+                            pending.extra_attributes_added,
+                            pending.extra_xml_added
+                        ));
+                    }
+                    ui.label("指向被合并节点的箭头与 LINK=\"#ID\" 会改指向保留节点，避免悬空；图标会合并去重。");
+                    ui.label("视觉样式以第一个节点为准，其它被合并节点的颜色/字体/云框/连线样式不会复制。");
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                        if ui.button("合并").clicked() {
+                            confirm = true;
+                        }
+                    });
+                });
+            if confirm {
+                self.confirm_merge(ctx);
+            } else if cancel || !open {
+                self.cancel_merge(ctx);
+            }
+        }
+
+        // T14：历史版本窗口。只显示本应用生成且来源匹配的快照；恢复单分支可撤销。
+        if self.history_view.is_some() {
+            let mut open = true;
+            let mut select_version: Option<usize> = None;
+            let mut select_change: Option<usize> = None;
+            let mut restore_requested = false;
+            let mut manual_capture = false;
+            let mut settings_changed = false;
+            let view = match self.history_view.as_ref() {
+                Some(view) => view.clone(),
+                None => return,
+            };
+            let mut interval = self.prefs.history_interval_secs;
+            let mut limit = self.prefs.history_limit;
+            egui::Window::new("历史版本")
+                .open(&mut open)
+                .default_size([820.0, 600.0])
+                .resizable(true)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    let source_label = view
+                        .source
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "未命名文档".to_string());
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "来源：{source_label}  ·  自动快照间隔 {} 秒  ·  每个来源保留最近 {} 版",
+                            self.prefs.history_interval_secs, self.prefs.history_limit
+                        ))
+                        .color(muted)
+                        .small(),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "按稳定 ID 对比当前文档与该历史版本；无显式 ID 的节点跨会话身份不稳定。恢复仅处理所选分支（含子树与旧位置），可撤销且不会自动保存到磁盘。",
+                        )
+                        .color(muted)
+                        .small(),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("自动快照间隔（秒）");
+                        if ui
+                            .add(egui::DragValue::new(&mut interval).range(1..=86_400).speed(1.0))
+                            .changed()
+                        {
+                            settings_changed = true;
+                        }
+                        ui.label("保留版本数");
+                        let mut limit_u64 = limit as u64;
+                        if ui
+                            .add(egui::DragValue::new(&mut limit_u64).range(1..=200).speed(1.0))
+                            .changed()
+                        {
+                            limit = limit_u64 as usize;
+                            settings_changed = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                view.source.is_some(),
+                                egui::Button::new("立即记录版本"),
+                            )
+                            .on_hover_text("为当前已命名文件写一版全 ID 快照；内容未变时跳过")
+                            .clicked()
+                        {
+                            manual_capture = true;
+                        }
+                    });
+                    if !view.message.is_empty() {
+                        ui.colored_label(theme::SELECTION, &view.message);
+                    }
+                    ui.separator();
+                    ui.label(egui::RichText::new("历史版本（新 → 旧）").strong());
+                    if view.versions.is_empty() {
+                        ui.label("暂无历史版本：保存文档或点击“立即记录版本”后生成。");
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt("history_versions")
+                            .max_height(150.0)
+                            .show(ui, |ui| {
+                                for (i, version) in view.versions.iter().enumerate() {
+                                    let label = if version.valid {
+                                        format!(
+                                            "#{} · {} · {} 个节点",
+                                            i + 1,
+                                            version.modified_label,
+                                            version.nodes
+                                        )
+                                    } else {
+                                        format!("#{} · {} · 无法解析", i + 1, version.modified_label)
+                                    };
+                                    if ui.selectable_label(view.selected == i, label).clicked()
+                                        && view.selected != i
+                                    {
+                                        select_version = Some(i);
+                                    }
+                                }
+                            });
+                    }
+                    ui.separator();
+                    if let Some(version) = view.versions.get(view.selected) {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "当前文档相对该版本的变化（按 ID；{}）",
+                                version
+                                    .path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_default()
+                            ))
+                            .strong(),
+                        );
+                        if view.changes.is_empty() {
+                            if version.valid {
+                                ui.label("当前文档与该历史版本内容相同。");
+                            } else {
+                                ui.label("该历史版本无法解析，未计算对比。");
+                            }
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("history_changes")
+                                .max_height(240.0)
+                                .show(ui, |ui| {
+                                    for (i, change) in view.changes.iter().enumerate() {
+                                        let label = format!(
+                                            "[{}] {} · {}",
+                                            change.kind.label(),
+                                            change.text,
+                                            change.detail
+                                        );
+                                        if ui
+                                            .selectable_label(
+                                                view.selected_change == Some(i),
+                                                label,
+                                            )
+                                            .on_hover_text(format!("稳定 ID：{}", change.id))
+                                            .clicked()
+                                        {
+                                            select_change = Some(i);
+                                        }
+                                    }
+                                });
+                        }
+                        let can_restore = view
+                            .selected_change
+                            .and_then(|i| view.changes.get(i))
+                            .map(|change| change.restorable)
+                            .unwrap_or(false);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(can_restore, egui::Button::new("恢复所选分支（可撤销）"))
+                                .on_hover_text(
+                                    "仅恢复该节点及其子树到旧版本的内容与位置；根节点、新增节点及 ID 冲突时会拒绝",
+                                )
+                                .clicked()
+                            {
+                                restore_requested = true;
+                            }
+                            ui.label(
+                                egui::RichText::new("恢复不会写入磁盘，可用 Ctrl+Z 撤销")
+                                    .color(muted)
+                                    .small(),
+                            );
+                        });
+                    } else if view.source.is_none() {
+                        ui.label("保存为已命名文件后才会生成历史版本。");
+                    }
+                });
+
+            if settings_changed {
+                self.prefs.history_interval_secs = interval.clamp(1, 86_400);
+                self.prefs.history_limit = limit.clamp(1, 200);
+                self.prefs.save();
+                self.prune_current_history();
+                let keep = self.history_view.as_ref().and_then(|v| v.diff_for.clone());
+                let message = self
+                    .history_view
+                    .as_ref()
+                    .map(|v| v.message.clone())
+                    .unwrap_or_default();
+                self.reload_history_view(keep.as_deref(), message);
+            }
+            if let Some(i) = select_version {
+                self.select_history_version(i);
+            }
+            if let Some(i) = select_change {
+                if let Some(view) = self.history_view.as_mut() {
+                    view.selected_change = Some(i);
+                }
+            }
+            if manual_capture {
+                let keep = self.history_view.as_ref().and_then(|v| v.diff_for.clone());
+                let message = if self.capture_history_version().is_some() {
+                    "已记录新的历史版本".to_string()
+                } else {
+                    "未新增版本：内容与最新版本相同，或无法写入历史目录".to_string()
+                };
+                self.reload_history_view(keep.as_deref(), message);
+            }
+            if restore_requested {
+                let target = self.history_view.as_ref().and_then(|view| {
+                    let version = view.versions.get(view.selected)?;
+                    let change = view.changes.get(view.selected_change?)?;
+                    Some((version.path.clone(), change.id.clone(), change.text.clone()))
+                });
+                if let Some((path, id, text)) = target {
+                    match self.restore_history_branch(&path, &id, ctx) {
+                        Ok(()) => {
+                            let message = format!("已恢复分支“{text}”（可撤销；尚未保存到磁盘）");
+                            self.reload_history_view(Some(&path), message);
+                        }
+                        Err(e) => {
+                            if let Some(view) = self.history_view.as_mut() {
+                                view.message = e;
+                            }
+                        }
+                    }
+                }
+            }
+            if !open {
+                self.history_view = None;
+            }
+        }
     }
 }
 
@@ -1408,9 +2372,9 @@ fn draw_outline_tree(
     ui: &mut Ui,
     node: &Node,
     depth: usize,
-    selected: Option<NodeId>,
+    selected: &[NodeId],
     muted: Color32,
-    jump_target: &mut Option<NodeId>,
+    outline_click: &mut Option<(NodeId, bool, bool)>,
     toggle_fold: &mut Option<NodeId>,
 ) {
     ui.horizontal(|ui| {
@@ -1428,14 +2392,23 @@ fn draw_outline_tree(
         } else {
             node.text.lines().next().unwrap_or("").to_string()
         };
-        let is_sel = selected == Some(node.id);
+        let is_sel = selected.contains(&node.id);
         if ui.selectable_label(is_sel, label).clicked() {
-            *jump_target = Some(node.id);
+            let mods = ui.input(|i| i.modifiers);
+            *outline_click = Some((node.id, mods.command, mods.shift));
         }
     });
     if !node.folded {
         for c in &node.children {
-            draw_outline_tree(ui, c, depth + 1, selected, muted, jump_target, toggle_fold);
+            draw_outline_tree(
+                ui,
+                c,
+                depth + 1,
+                selected,
+                muted,
+                outline_click,
+                toggle_fold,
+            );
         }
     }
 }

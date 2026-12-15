@@ -9,11 +9,16 @@ use crate::export;
 use crate::import;
 use crate::layout::{self, Layout, LayoutMode, LayoutStyle};
 use crate::mm;
-use crate::model::{ArrowLink, EdgeStyle, MindMap, Node, NodeFont, NodeId};
+use crate::model::{
+    node_title_plain, ArrowLink, ChildSort, EdgeStyle, ExtraXml, MindMap, Node, NodeFont, NodeId,
+    SaveRisk, SearchScope,
+};
 use crate::text;
 use crate::theme::ThemeMode;
 use eframe::egui::{self, Context, Key, Pos2, Rect, Vec2};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 视图变换：屏幕坐标 = 画布中心 + pan + 世界坐标 * zoom
 #[derive(Clone, Copy, Debug)]
@@ -52,6 +57,15 @@ pub(crate) struct Editing {
 pub(crate) struct Dragging {
     pub(crate) id: NodeId,
     pub(crate) pointer: Pos2,
+    /// 按住 Ctrl/Cmd 拖动时复制而不是移动（T19）
+    pub(crate) copy: bool,
+}
+
+/// 空白画布上的框选矩形（屏幕坐标；T20）。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Marquee {
+    pub(crate) start: Pos2,
+    pub(crate) current: Pos2,
 }
 
 /// 拖拽落点区域类型。
@@ -81,6 +95,8 @@ pub(crate) struct NoteEditor {
     pub(crate) id: NodeId,
     pub(crate) buf: String,
     pub(crate) link: String,
+    /// 已提示过“保存会丢失备注富文本格式”，等待用户确认
+    pub(crate) confirm_lossy: bool,
 }
 
 /// 富文本编辑对话框状态（编辑 `<body>` 内部的 HTML 标记）。
@@ -92,7 +108,193 @@ pub(crate) struct RichEditor {
     pub(crate) status: String,
 }
 
-/// 搜索栏状态（`Ctrl+F`）。
+/// 有损保存待确认状态：保存前展示风险，默认不覆盖原文件。
+#[derive(Clone)]
+pub(crate) struct PendingSave {
+    /// 本次请求写入的目标路径（保存或另存为）
+    pub(crate) path: PathBuf,
+    /// 汇总后的风险列表（说明类 + 数量）
+    pub(crate) risks: Vec<SaveRisk>,
+    /// 是否由显式“另存为”触发（是则不再提供“另存为副本”按钮）
+    pub(crate) from_save_as: bool,
+}
+
+/// “删除但保留孩子”待确认状态（T18）：仅当删除会影响引用时弹出。
+#[derive(Clone, Debug)]
+pub(crate) struct PendingKeepDelete {
+    pub(crate) id: NodeId,
+    pub(crate) text: String,
+    /// 其它节点指向该节点的箭头链接数（删除时移除）
+    pub(crate) incoming_arrows: usize,
+    /// 该节点自身的箭头链接数（随节点移除）
+    pub(crate) outgoing_arrows: usize,
+    /// 其它节点 `LINK="#ID"` 指向该节点的数量（不会自动改写）
+    pub(crate) link_refs: usize,
+}
+
+/// 合并相邻同级节点的预览/执行计划（T17）。
+///
+/// 当多个节点都带备注时先展示 `note`/文本等预览，确认后再执行；
+/// 无备注冲突时直接按计划合并。
+#[derive(Clone, Debug)]
+pub(crate) struct MergePlan {
+    pub(crate) run: Vec<NodeId>,
+    pub(crate) survivor: NodeId,
+    pub(crate) text: String,
+    pub(crate) note: Option<String>,
+    pub(crate) note_html: Option<String>,
+    pub(crate) note_sources: usize,
+    pub(crate) note_formatting_lost: bool,
+    pub(crate) children_added: usize,
+    pub(crate) arrows_added: usize,
+    pub(crate) attributes_added: usize,
+    pub(crate) extra_attributes_added: usize,
+    pub(crate) extra_xml_added: usize,
+    /// 合并后保留的唯一 LINK；多个不同链接在规划阶段拒绝
+    pub(crate) unique_link: Option<String>,
+}
+
+/// 当前文件在磁盘上的已知内容指纹（T12）。
+#[derive(Clone, Debug)]
+pub(crate) struct DiskState {
+    pub(crate) path: PathBuf,
+    pub(crate) hash: u64,
+}
+
+/// 保存前发现的外部冲突，等待用户选择重新加载/另存为/取消（T12）。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PendingConflict {
+    pub(crate) path: PathBuf,
+    /// 文件内容被外部改写
+    pub(crate) changed: bool,
+    /// 文件被外部删除或移走
+    pub(crate) deleted: bool,
+    /// 另一 freemind-rs 实例正在编辑该文件
+    pub(crate) other_instance: bool,
+}
+
+/// 草稿来源（T13）：用于区分已命名文件、未命名文档与旧版无来源备份。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DraftSource {
+    Named(PathBuf),
+    Unnamed,
+    Unknown,
+}
+
+impl DraftSource {
+    /// 列表中显示的短标签（文件名/未命名/来源未知）。
+    pub(crate) fn short_label(&self) -> String {
+        match self {
+            DraftSource::Named(p) => p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "已命名文件".to_string()),
+            DraftSource::Unnamed => "未命名文档".to_string(),
+            DraftSource::Unknown => "来源未知".to_string(),
+        }
+    }
+
+    /// 详情中的完整来源说明。
+    pub(crate) fn detail_label(&self) -> String {
+        match self {
+            DraftSource::Named(p) => format!("来源：{}", p.display()),
+            DraftSource::Unnamed => "来源：未命名文档".to_string(),
+            DraftSource::Unknown => "来源：未知（旧备份，无来源信息）".to_string(),
+        }
+    }
+}
+
+/// 一个可恢复的备份/草稿文件（T13）。
+#[derive(Clone, Debug)]
+pub(crate) struct DraftEntry {
+    pub(crate) path: PathBuf,
+    pub(crate) source: DraftSource,
+    pub(crate) modified: SystemTime,
+    pub(crate) modified_label: String,
+    /// 根节点起前几个非空节点文字的预览；无效文件为错误说明。
+    pub(crate) preview: String,
+    pub(crate) nodes: usize,
+    pub(crate) valid: bool,
+}
+
+impl DraftEntry {
+    /// 备份文件名（用于列表展示）。
+    pub(crate) fn file_label(&self) -> String {
+        self.path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| self.path.display().to_string())
+    }
+
+    /// 来源完整说明（用于详情展示）。
+    pub(crate) fn source_label(&self) -> String {
+        self.source.detail_label()
+    }
+}
+
+/// 启动时草稿恢复窗口的状态（T13）。
+#[derive(Clone, Debug)]
+pub(crate) struct DraftRecovery {
+    pub(crate) entries: Vec<DraftEntry>,
+    pub(crate) selected: usize,
+    pub(crate) message: String,
+}
+
+/// 历史版本对比出的变更类型（T14）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HistoryKind {
+    Added,
+    Deleted,
+    Modified,
+    Moved,
+}
+
+impl HistoryKind {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            HistoryKind::Added => "新增",
+            HistoryKind::Deleted => "删除",
+            HistoryKind::Modified => "修改",
+            HistoryKind::Moved => "移动",
+        }
+    }
+}
+
+/// 历史版本对比中的一项变更（按稳定 ID 对比；T14）。
+#[derive(Clone, Debug)]
+pub(crate) struct HistoryChange {
+    pub(crate) kind: HistoryKind,
+    pub(crate) id: String,
+    pub(crate) text: String,
+    pub(crate) detail: String,
+    /// 是否可恢复；新增节点与根节点不可恢复
+    pub(crate) restorable: bool,
+}
+
+/// 一个由本应用生成的历史版本文件（带 `kind=history` 元数据；T14）。
+#[derive(Clone, Debug)]
+pub(crate) struct HistoryVersion {
+    pub(crate) path: PathBuf,
+    pub(crate) modified_label: String,
+    pub(crate) nodes: usize,
+    pub(crate) valid: bool,
+}
+
+/// 历史版本窗口状态（T14）。
+#[derive(Clone, Debug)]
+pub(crate) struct HistoryView {
+    pub(crate) source: Option<PathBuf>,
+    pub(crate) versions: Vec<HistoryVersion>,
+    pub(crate) selected: usize,
+    pub(crate) changes: Vec<HistoryChange>,
+    pub(crate) diff_for: Option<PathBuf>,
+    pub(crate) selected_change: Option<usize>,
+    pub(crate) message: String,
+    /// 计算变更列表时的 `map_rev`，窗口打开期间文档变化后据此刷新
+    pub(crate) diff_map_rev: u64,
+}
+
+/// 搜索/替换栏状态（`Ctrl+F` 查找、`Ctrl+H` 查找替换；T06）。
 #[derive(Default)]
 pub(crate) struct SearchState {
     pub(crate) open: bool,
@@ -100,6 +302,16 @@ pub(crate) struct SearchState {
     pub(crate) matches: Vec<NodeId>,
     pub(crate) current: usize,
     pub(crate) focus_input: bool,
+    /// 替换为文本（T06）
+    pub(crate) replace: String,
+    /// 是否展开替换行（`Ctrl+H` 打开，T06）
+    pub(crate) replace_open: bool,
+    /// 查找/替换范围（T06）
+    pub(crate) scope: SearchScope,
+    /// 当前替换命中富文本标题/备注，等待用户再次确认降级（T02/T06）
+    pub(crate) confirm_lossy: bool,
+    /// 当前范围下的总命中次数（同一节点多处分别计数，T06）
+    pub(crate) occurrences: usize,
 }
 
 /// 方向键导航方向。
@@ -136,6 +348,10 @@ pub(crate) struct AppPrefs {
     pub(crate) show_outline: bool,
     pub(crate) show_inspector: bool,
     pub(crate) show_minimap: bool,
+    /// 历史快照自动记录间隔（秒；T14）
+    pub(crate) history_interval_secs: u64,
+    /// 每个来源文件保留的历史版本上限（T14）
+    pub(crate) history_limit: usize,
     pub(crate) recent_files: Vec<PathBuf>,
 }
 
@@ -148,6 +364,8 @@ impl Default for AppPrefs {
             show_outline: false,
             show_inspector: false,
             show_minimap: true,
+            history_interval_secs: 300,
+            history_limit: 30,
             recent_files: Vec::new(),
         }
     }
@@ -165,13 +383,18 @@ impl AppPrefs {
     }
 
     pub(crate) fn load() -> Self {
-        let mut prefs = Self::default();
         let Some(path) = Self::config_path() else {
-            return prefs;
+            return Self::default();
         };
-        let Ok(content) = std::fs::read_to_string(path) else {
-            return prefs;
-        };
+        match std::fs::read_to_string(path) {
+            Ok(content) => Self::from_text(&content),
+            Err(_) => Self::default(),
+        }
+    }
+
+    /// 从偏好文本解析；未知键忽略，越界的历史配置钳制到允许范围（T14）。
+    fn from_text(content: &str) -> Self {
+        let mut prefs = Self::default();
         for line in content.lines() {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
@@ -195,6 +418,16 @@ impl AppPrefs {
                 "show_outline" => prefs.show_outline = v.trim() == "true",
                 "show_inspector" => prefs.show_inspector = v.trim() == "true",
                 "show_minimap" => prefs.show_minimap = v.trim() != "false",
+                "history_interval_secs" => {
+                    if let Ok(secs) = v.trim().parse::<u64>() {
+                        prefs.history_interval_secs = secs.clamp(1, 86_400);
+                    }
+                }
+                "history_limit" => {
+                    if let Ok(limit) = v.trim().parse::<usize>() {
+                        prefs.history_limit = limit.clamp(1, 200);
+                    }
+                }
                 "recent" => {
                     let p = PathBuf::from(v.trim());
                     if !v.trim().is_empty() && !prefs.recent_files.contains(&p) {
@@ -215,6 +448,11 @@ impl AppPrefs {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
+        let _ = write_file_atomic(&path, self.to_text().as_bytes());
+    }
+
+    /// 序列化偏好文本（保存与 T14 往返测试共用）。
+    fn to_text(&self) -> String {
         let mut out = String::new();
         out.push_str(&format!(
             "theme={}\n",
@@ -235,10 +473,15 @@ impl AppPrefs {
         out.push_str(&format!("show_outline={}\n", self.show_outline));
         out.push_str(&format!("show_inspector={}\n", self.show_inspector));
         out.push_str(&format!("show_minimap={}\n", self.show_minimap));
+        out.push_str(&format!(
+            "history_interval_secs={}\n",
+            self.history_interval_secs
+        ));
+        out.push_str(&format!("history_limit={}\n", self.history_limit));
         for p in self.recent_files.iter().take(10) {
             out.push_str(&format!("recent={}\n", p.display()));
         }
-        let _ = write_file_atomic(&path, out.as_bytes());
+        out
     }
 
     pub(crate) fn record_recent(&mut self, path: &Path) {
@@ -263,14 +506,20 @@ pub struct FreemindApp {
     pub(crate) layout_editing: Option<NodeId>,
     pub(crate) view: View,
     pub(crate) selected: Option<NodeId>,
+    /// 多选集合（始终包含主选区；普通单选时只有一项；T08）
+    pub(crate) multi_selected: Vec<NodeId>,
+    /// Shift 连续选择的锚点（同一父节点下；T08）
+    pub(crate) selection_anchor: Option<NodeId>,
     pub(crate) editing: Option<Editing>,
     pub(crate) drag: Option<Dragging>,
+    /// 空白画布 Shift 拖动形成的框选矩形；松开时结算选区（T20）
+    pub(crate) marquee: Option<Marquee>,
     /// 拖拽时的三区落点目标
     pub(crate) drop_target: Option<DropTarget>,
     /// 正在创建跨分支箭头链接的源节点
     pub(crate) linking_from: Option<NodeId>,
-    /// 内部节点剪贴板（保留完整元数据与子树）
-    pub(crate) clipboard: Option<Node>,
+    /// 内部节点剪贴板（保留完整元数据与子树；批量时按文档顺序保存多个顶层子树；T21）
+    pub(crate) clipboard: Vec<Node>,
     /// 上次复制时写入系统剪贴板的文本（用于区分内部无损粘贴还是外部文本粘贴）
     pub(crate) clipboard_text: Option<String>,
     pub(crate) undo: Vec<MindMap>,
@@ -290,6 +539,28 @@ pub struct FreemindApp {
     pub(crate) note_editor: Option<NoteEditor>,
     /// 富文本编辑器（与备注编辑器互斥使用）
     pub(crate) rich_editor: Option<RichEditor>,
+    /// 有损保存待确认（T04）
+    pub(crate) pending_save: Option<PendingSave>,
+    /// 当前文件在磁盘上的已知内容指纹（T12）
+    pub(crate) disk_state: Option<DiskState>,
+    /// 当前文件的跨实例编辑锁（T12）：(文件路径, 锁文件句柄)
+    pub(crate) doc_lock: Option<(PathBuf, std::fs::File)>,
+    /// 是否检测到另一实例正在编辑当前文件（T12）
+    pub(crate) other_instance: bool,
+    /// 保存冲突待确认（T12）
+    pub(crate) pending_conflict: Option<PendingConflict>,
+    /// “删除但保留孩子”的引用确认窗口状态（T18）
+    pub(crate) pending_keep_delete: Option<PendingKeepDelete>,
+    /// 合并相邻同级节点的备注冲突预览（T17）
+    pub(crate) pending_merge: Option<MergePlan>,
+    /// 备份/草稿根目录覆盖（测试使用；T13/T15）。None 时使用系统临时目录。
+    pub(crate) backup_root: Option<PathBuf>,
+    /// 启动时发现的可恢复草稿窗口状态（T13）
+    pub(crate) draft_recovery: Option<DraftRecovery>,
+    /// 历史版本窗口状态（T14）
+    pub(crate) history_view: Option<HistoryView>,
+    /// 本进程是否已完成启动草稿扫描（避免关闭窗口后再次弹出）
+    pub(crate) drafts_scanned: bool,
     pub(crate) search: SearchState,
     pub(crate) prefs: AppPrefs,
     pub(crate) canvas: Rect,
@@ -307,6 +578,10 @@ pub struct FreemindApp {
     pub(crate) last_autosave_time: f64,
     /// 上一次定时备份时的 map_rev
     pub(crate) last_autosave_rev: u64,
+    /// 上一次定时历史快照的时间戳（egui 秒；T14）
+    pub(crate) last_history_time: f64,
+    /// 上一次定时历史快照时的 map_rev（T14）
+    pub(crate) last_history_rev: u64,
     /// 启动时命令行传入的文件
     pub(crate) initial_path: Option<PathBuf>,
 }
@@ -345,11 +620,14 @@ impl FreemindApp {
                 zoom: 1.0,
             },
             selected: Some(1),
+            multi_selected: vec![1],
+            selection_anchor: Some(1),
             editing: None,
             drag: None,
+            marquee: None,
             drop_target: None,
             linking_from: None,
-            clipboard: None,
+            clipboard: Vec::new(),
             clipboard_text: None,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -365,6 +643,17 @@ impl FreemindApp {
             png_need_frame: false,
             note_editor: None,
             rich_editor: None,
+            pending_save: None,
+            backup_root: None,
+            draft_recovery: None,
+            history_view: None,
+            drafts_scanned: false,
+            disk_state: None,
+            doc_lock: None,
+            other_instance: false,
+            pending_conflict: None,
+            pending_keep_delete: None,
+            pending_merge: None,
             search: SearchState::default(),
             prefs,
             canvas: Rect::NOTHING,
@@ -377,6 +666,8 @@ impl FreemindApp {
             cached_visible_nodes,
             last_autosave_time: now,
             last_autosave_rev: 1,
+            last_history_time: now,
+            last_history_rev: 1,
             initial_path,
         }
     }
@@ -406,13 +697,471 @@ impl FreemindApp {
         }
     }
 
-    pub(crate) fn fix_selection(&mut self) {
-        if let Some(id) = self.selected {
-            if self.map.find(id).is_none() {
-                self.selected = Some(self.map.root.id);
+    /// 取得当前完整选区：主选区在最前，去重并过滤已不存在的节点（T08）。
+    pub(crate) fn selected_ids(&self) -> Vec<NodeId> {
+        let mut ids = Vec::new();
+        if let Some(sel) = self.selected {
+            if self.map.find(sel).is_some() {
+                ids.push(sel);
+            }
+        }
+        for &id in &self.multi_selected {
+            if Some(id) != self.selected && !ids.contains(&id) && self.map.find(id).is_some() {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
+    /// 节点是否在选区内（T08）。
+    pub(crate) fn is_multi_selected(&self, id: NodeId) -> bool {
+        self.selected == Some(id) || self.multi_selected.contains(&id)
+    }
+
+    /// 单选（普通点击、导航、新节点等；T08）。
+    pub(crate) fn select_only(&mut self, id: NodeId) {
+        self.selected = Some(id);
+        self.multi_selected = vec![id];
+        self.selection_anchor = Some(id);
+    }
+
+    /// 清空选区（点击画布空白；T08）。
+    pub(crate) fn clear_selection(&mut self) {
+        self.selected = None;
+        self.multi_selected.clear();
+        self.selection_anchor = None;
+    }
+
+    /// 更新主选区但保留已有多选（用于编辑主节点等单节点操作；T08）。
+    pub(crate) fn set_primary_selection(&mut self, id: NodeId) {
+        if self.multi_selected.contains(&id) {
+            self.selected = Some(id);
+        } else {
+            self.select_only(id);
+        }
+    }
+
+    /// Ctrl 点选：已选则移除，未选则加入（T08）。
+    pub(crate) fn toggle_select_node(&mut self, id: NodeId) {
+        if self.map.find(id).is_none() {
+            return;
+        }
+        // 容错：主选区未在集合中时先补入，避免直接赋值 selected 造成状态不一致
+        if let Some(sel) = self.selected {
+            if !self.multi_selected.contains(&sel) && self.map.find(sel).is_some() {
+                self.multi_selected.insert(0, sel);
+            }
+        }
+        if self.multi_selected.contains(&id) {
+            self.multi_selected.retain(|x| *x != id);
+            if self.selected == Some(id) {
+                self.selected = self.multi_selected.last().copied();
+            }
+            if self.selection_anchor == Some(id) {
+                self.selection_anchor = self.selected;
+            }
+            if self.multi_selected.is_empty() {
+                self.selected = None;
+                self.selection_anchor = None;
             }
         } else {
-            self.selected = Some(self.map.root.id);
+            self.multi_selected.push(id);
+            self.selected = Some(id);
+            self.selection_anchor = Some(id);
+        }
+    }
+
+    /// Shift 点选：选择锚点与当前节点之间的同父连续兄弟（T08）。
+    pub(crate) fn select_range_to(&mut self, id: NodeId) {
+        if self.map.find(id).is_none() {
+            return;
+        }
+        let Some(parent) = self.map.parent_of(id) else {
+            self.select_only(id);
+            return;
+        };
+        let anchor = match self.selection_anchor {
+            Some(a) => a,
+            None => match self.selected {
+                Some(sel) => {
+                    self.selection_anchor = Some(sel);
+                    sel
+                }
+                None => {
+                    self.select_only(id);
+                    return;
+                }
+            },
+        };
+        if anchor == id || self.map.parent_of(anchor) != Some(parent) {
+            self.select_only(id);
+            return;
+        }
+        let Some(siblings) = self
+            .map
+            .find(parent)
+            .map(|p| p.children.iter().map(|c| c.id).collect::<Vec<_>>())
+        else {
+            self.select_only(id);
+            return;
+        };
+        let (Some(ai), Some(ci)) = (
+            siblings.iter().position(|x| *x == anchor),
+            siblings.iter().position(|x| *x == id),
+        ) else {
+            self.select_only(id);
+            return;
+        };
+        let (lo, hi) = if ai <= ci { (ai, ci) } else { (ci, ai) };
+        self.multi_selected = siblings[lo..=hi].to_vec();
+        self.selected = Some(id);
+        // 锚点保持不变，允许再次 Shift 从同一锚点扩展/收缩范围
+    }
+
+    /// 取主选节点为根的子树 ID（含自身，按文档顺序）；T20。
+    fn subtree_ids(&self, id: NodeId) -> Vec<NodeId> {
+        fn walk(node: &Node, out: &mut Vec<NodeId>) {
+            out.push(node.id);
+            for child in &node.children {
+                walk(child, out);
+            }
+        }
+        let mut ids = Vec::new();
+        if let Some(node) = self.map.find(id) {
+            walk(node, &mut ids);
+        }
+        ids
+    }
+
+    /// 全选整图（含根；T20）。保留当前主选（仍存在时），否则主选落到第一个节点。
+    pub(crate) fn select_all_nodes(&mut self, ctx: &Context) {
+        let mut ids = Vec::new();
+        self.map.for_each(|node| ids.push(node.id));
+        let Some(&first) = ids.first() else {
+            return;
+        };
+        let primary = self
+            .selected
+            .filter(|id| self.map.find(*id).is_some())
+            .unwrap_or(first);
+        self.selected = Some(primary);
+        self.multi_selected = ids;
+        self.selection_anchor = Some(primary);
+        self.set_status(
+            ctx,
+            format!("已选择全部 {} 个节点（含根）", self.multi_selected.len()),
+        );
+    }
+
+    /// 选择主选节点的全部同级兄弟（同一父节点、按文档顺序；T20）。
+    pub(crate) fn select_siblings(&mut self, ctx: &Context) {
+        let Some(primary) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
+            self.set_status(ctx, "请先选择一个节点");
+            return;
+        };
+        let Some(parent) = self.map.parent_of(primary) else {
+            self.set_status(ctx, "根节点没有同级节点");
+            return;
+        };
+        let Some(siblings) = self
+            .map
+            .find(parent)
+            .map(|p| p.children.iter().map(|child| child.id).collect::<Vec<_>>())
+        else {
+            return;
+        };
+        if siblings.is_empty() {
+            self.set_status(ctx, "没有同级节点");
+            return;
+        }
+        self.selected = Some(primary);
+        self.multi_selected = siblings;
+        self.selection_anchor = Some(primary);
+        self.set_status(
+            ctx,
+            format!("已选择 {} 个同级节点", self.multi_selected.len()),
+        );
+    }
+
+    /// 只选择主选节点的直接孩子（不含孙级；T20）。主选落到第一个孩子。
+    pub(crate) fn select_direct_children(&mut self, ctx: &Context) {
+        let Some(primary) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
+            self.set_status(ctx, "请先选择一个节点");
+            return;
+        };
+        let Some(children) = self
+            .map
+            .find(primary)
+            .map(|p| p.children.iter().map(|child| child.id).collect::<Vec<_>>())
+        else {
+            return;
+        };
+        let Some(&first) = children.first() else {
+            self.set_status(ctx, "当前节点没有直接孩子");
+            return;
+        };
+        self.selected = Some(first);
+        self.multi_selected = children;
+        self.selection_anchor = Some(first);
+        self.set_status(
+            ctx,
+            format!(
+                "已选择 {} 个直接孩子（仅下一层）",
+                self.multi_selected.len()
+            ),
+        );
+    }
+
+    /// 选择主选节点的整条分支（当前节点及全部后代；T20）。
+    pub(crate) fn select_branch(&mut self, ctx: &Context) {
+        let Some(primary) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
+            self.set_status(ctx, "请先选择一个节点");
+            return;
+        };
+        let ids = self.subtree_ids(primary);
+        self.selected = Some(primary);
+        self.selection_anchor = Some(primary);
+        let count = ids.len();
+        self.multi_selected = ids;
+        self.set_status(
+            ctx,
+            format!("已选择整分支 {count} 个节点（含自身及全部后代）"),
+        );
+    }
+
+    /// 按文档顺序取得与屏幕框选矩形相交的可见节点（T20）。
+    pub(crate) fn nodes_in_screen_rect(&self, canvas: Rect, screen: Rect) -> Vec<NodeId> {
+        let mut ids = Vec::new();
+        self.map.for_each(|node| {
+            if let Some(nb) = self.layout.boxes.get(&node.id) {
+                if self.view.rect_to_screen(canvas, nb.rect).intersects(screen) {
+                    ids.push(node.id);
+                }
+            }
+        });
+        ids
+    }
+
+    /// 应用框选结果：默认替换选区；按住 Ctrl/Cmd 时追加（T20）。
+    pub(crate) fn select_marquee(&mut self, ids: &[NodeId], additive: bool, ctx: &Context) {
+        if ids.is_empty() {
+            if additive {
+                self.set_status(ctx, "框选未命中节点；已保留原选区");
+            } else {
+                self.clear_selection();
+                self.set_status(ctx, "框选未命中节点");
+            }
+            return;
+        }
+        if additive {
+            let mut merged = self.selected_ids();
+            for &id in ids {
+                if self.map.find(id).is_some() && !merged.contains(&id) {
+                    merged.push(id);
+                }
+            }
+            let primary = self
+                .selected
+                .filter(|id| merged.contains(id))
+                .or_else(|| merged.first().copied());
+            self.selected = primary;
+            self.multi_selected = merged;
+            self.selection_anchor = primary;
+            self.set_status(
+                ctx,
+                format!(
+                    "框选追加 {} 个，共 {} 个节点",
+                    ids.len(),
+                    self.selected_ids().len()
+                ),
+            );
+        } else {
+            let valid: Vec<NodeId> = ids
+                .iter()
+                .copied()
+                .filter(|id| self.map.find(*id).is_some())
+                .collect();
+            let Some(&primary) = valid.first() else {
+                self.clear_selection();
+                return;
+            };
+            self.selected = Some(primary);
+            self.multi_selected = valid;
+            self.selection_anchor = Some(primary);
+            self.set_status(ctx, format!("框选了 {} 个节点", self.multi_selected.len()));
+        }
+    }
+
+    /// 结束空白画布框选（松开鼠标或失去按压时调用），结算选区并清除矩形（T20）。
+    pub(crate) fn finish_marquee(&mut self, ctx: &Context, canvas: Rect) {
+        let Some(marquee) = self.marquee.take() else {
+            return;
+        };
+        let screen = Rect::from_two_pos(marquee.start, marquee.current);
+        let ids = self.nodes_in_screen_rect(canvas, screen);
+        let additive = ctx.input(|i| i.modifiers.command);
+        self.select_marquee(&ids, additive, ctx);
+    }
+
+    /// 从一个选区中取出批量操作顶层目标：忽略根、去掉“祖先也在选区”的后代，
+    /// 并按文档顺序返回；T21。用于批量移动/剪切/复制及共用父节点。
+    fn top_level_ids(&self, selected: &[NodeId]) -> Vec<NodeId> {
+        let root = self.map.root.id;
+        if selected.is_empty() {
+            return Vec::new();
+        }
+        if selected.len() == 1 {
+            let id = selected[0];
+            return if id != root && self.map.find(id).is_some() {
+                vec![id]
+            } else {
+                Vec::new()
+            };
+        }
+        let candidates: Vec<NodeId> = selected
+            .iter()
+            .copied()
+            .filter(|id| *id != root && self.map.find(*id).is_some())
+            .collect();
+        let top: Vec<NodeId> = candidates
+            .iter()
+            .copied()
+            .filter(|id| {
+                let mut cur = self.map.parent_of(*id);
+                while let Some(parent) = cur {
+                    if parent != root && candidates.contains(&parent) {
+                        return false;
+                    }
+                    cur = self.map.parent_of(parent);
+                }
+                true
+            })
+            .collect();
+        let mut out = Vec::new();
+        self.map.for_each(|node| {
+            if top.contains(&node.id) && !out.contains(&node.id) {
+                out.push(node.id);
+            }
+        });
+        out
+    }
+
+    /// 当前选区对应的批量顶层目标（不含根、按文档顺序；T21）。
+    pub(crate) fn batch_top_level_selected(&self) -> Vec<NodeId> {
+        self.top_level_ids(&self.selected_ids())
+    }
+
+    /// 复制操作的源节点：单选根节点保留原有“复制整树”行为；其余情况按批量
+    /// 目标处理（不含根、去重祖先、按文档顺序；T21）。
+    fn copy_source_ids(&self) -> Vec<NodeId> {
+        let selected = self.selected_ids();
+        if selected.len() == 1 && selected.first() == Some(&self.map.root.id) {
+            return vec![self.map.root.id];
+        }
+        self.top_level_ids(&selected)
+    }
+
+    /// 拖拽组：若按下的节点是多选成员且不是根，则移动/复制全部顶层选中节点；
+    /// 否则只处理该节点（T21）。
+    pub(crate) fn drag_group_for(&self, drag_id: NodeId) -> Vec<NodeId> {
+        if self.map.is_root(drag_id) {
+            return vec![drag_id];
+        }
+        let selected = self.selected_ids();
+        if selected.len() > 1 && selected.contains(&drag_id) {
+            let group = self.top_level_ids(&selected);
+            if !group.is_empty() {
+                return group;
+            }
+        }
+        vec![drag_id]
+    }
+
+    /// 设为多选并指定主选；用于批量移动/复制后的选区恢复（T21）。
+    fn select_group(&mut self, ids: &[NodeId], primary: NodeId) {
+        let valid: Vec<NodeId> = ids
+            .iter()
+            .copied()
+            .filter(|id| self.map.find(*id).is_some())
+            .collect();
+        if valid.is_empty() {
+            self.clear_selection();
+            return;
+        }
+        let primary = if valid.contains(&primary) {
+            primary
+        } else {
+            valid[0]
+        };
+        self.selected = Some(primary);
+        self.multi_selected = valid;
+        self.selection_anchor = Some(primary);
+    }
+
+    /// 多个顶层子树的缩进文字，换行连接；用于系统剪贴板文本（T21）。
+    fn forest_to_text(&self, ids: &[NodeId]) -> String {
+        ids.iter()
+            .filter_map(|id| self.map.subtree_to_indented_text(*id))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// 从文档中摘除一组互不为祖先的节点，保留节点数据、ID 与引用；返回
+    /// 文档顺序的节点列表（T21 批量移动/共同父节点使用）。调用方须先验证节点
+    /// 与其父节点存在。
+    fn detach_nodes_for_move(&mut self, ids: &[NodeId]) -> Option<Vec<Node>> {
+        let mut removed = Vec::with_capacity(ids.len());
+        // 逆文档顺序摘除，避免同一父节点中后续下标移动影响前面节点。
+        for id in ids.iter().rev() {
+            let parent = self.map.parent_of(*id)?;
+            let idx = self.map.index_of(parent, *id)?;
+            let p = self.map.find_mut(parent)?;
+            removed.push(p.children.remove(idx));
+        }
+        removed.reverse();
+        Some(removed)
+    }
+
+    /// 撤销/重做后修复选区：过滤失效节点、去重、主选区必须属于集合（T08）。
+    pub(crate) fn fix_selection(&mut self) {
+        let mut present: Vec<NodeId> = Vec::new();
+        self.map.for_each(|n| present.push(n.id));
+        self.multi_selected.retain(|id| present.contains(id));
+        let mut seen: Vec<NodeId> = Vec::new();
+        self.multi_selected.retain(|id| {
+            if seen.contains(id) {
+                false
+            } else {
+                seen.push(*id);
+                true
+            }
+        });
+        if let Some(id) = self.selected {
+            if self.map.find(id).is_none() {
+                self.selected = None;
+            }
+        }
+        if self.selected.is_none() {
+            self.selected = self.multi_selected.first().copied();
+        }
+        if let Some(id) = self.selected {
+            if !self.multi_selected.contains(&id) {
+                self.multi_selected.insert(0, id);
+            }
+        } else {
+            let root = self.map.root.id;
+            self.selected = Some(root);
+            self.multi_selected = vec![root];
+        }
+        if self
+            .selection_anchor
+            .map(|id| !self.multi_selected.contains(&id) || self.map.find(id).is_none())
+            .unwrap_or(false)
+        {
+            self.selection_anchor = self.selected;
+        }
+        if self.selection_anchor.is_none() {
+            self.selection_anchor = self.selected;
         }
     }
 
@@ -420,6 +1169,17 @@ impl FreemindApp {
         self.editing = None;
         self.note_editor = None;
         self.rich_editor = None;
+        self.pending_save = None;
+        self.pending_conflict = None;
+        self.pending_keep_delete = None;
+        self.pending_merge = None;
+        self.marquee = None;
+        self.history_view = None;
+        self.last_history_time = 0.0;
+        self.last_history_rev = 0;
+        self.doc_lock = None;
+        self.disk_state = None;
+        self.other_instance = false;
         self.drag = None;
         self.drop_target = None;
         self.linking_from = None;
@@ -481,20 +1241,43 @@ impl FreemindApp {
     // 文件操作、导入、导出与定时草稿备份
     // -----------------------------------------------------------------------
 
+    /// 备份/草稿目录：优先使用测试或自定义覆盖，默认系统临时目录下的 freemind-rs-backup。
+    fn backup_dir(&self) -> PathBuf {
+        self.backup_root
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("freemind-rs-backup"))
+    }
+
+    /// 当前文档的草稿来源标记：未命名文档与已命名文件分开记录（T13）。
+    fn current_draft_source(&self) -> DraftSource {
+        match &self.file_path {
+            Some(p) => DraftSource::Named(p.clone()),
+            None => DraftSource::Unnamed,
+        }
+    }
+
     /// 新建/打开前自动备份当前未保存内容（避免误操作丢数据），返回备份路径。
     pub(crate) fn backup_current(&mut self, _ctx: &Context) -> Option<PathBuf> {
         if !self.dirty {
             return None;
         }
         let xml = mm::to_xml(&self.map).ok()?;
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let dir = std::env::temp_dir().join("freemind-rs-backup");
+        let dir = self.backup_dir();
         std::fs::create_dir_all(&dir).ok()?;
-        let path = dir.join(format!("backup-{ts}.mm"));
+        // 纳秒时间戳 + 冲突序号，保证短时间多次备份（如已命名/未命名文档连续切换）互不覆盖。
+        let mut path = dir.join(format!("backup-{ts}.mm"));
+        let mut seq = 1;
+        while path.exists() {
+            path = dir.join(format!("backup-{ts}-{seq}.mm"));
+            seq += 1;
+        }
         write_file_atomic(&path, xml.as_bytes()).ok()?;
+        let source = self.current_draft_source();
+        write_backup_meta(&path, &source);
         Some(path)
     }
 
@@ -510,11 +1293,577 @@ impl FreemindApp {
         self.last_autosave_time = now;
         self.last_autosave_rev = self.map_rev;
         if let Ok(xml) = mm::to_xml(&self.map) {
-            let dir = std::env::temp_dir().join("freemind-rs-backup");
-            if std::fs::create_dir_all(&dir).is_ok() {
-                let _ = write_file_atomic(&dir.join("autosave.mm"), xml.as_bytes());
+            let dir = self.backup_dir();
+            let path = dir.join("autosave.mm");
+            if std::fs::create_dir_all(&dir).is_ok()
+                && write_file_atomic(&path, xml.as_bytes()).is_ok()
+            {
+                write_backup_meta(&path, &self.current_draft_source());
             }
         }
+    }
+
+    /// 扫描备份目录，生成带来源、时间与预览的草稿列表（T13）。
+    pub(crate) fn scan_drafts(&self) -> Vec<DraftEntry> {
+        let dir = self.backup_dir();
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut entries = Vec::new();
+        for item in rd.flatten() {
+            let path = item.path();
+            let is_mm = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.to_ascii_lowercase().ends_with(".mm"))
+                .unwrap_or(false);
+            if !is_mm {
+                continue;
+            }
+            let modified = item
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            let source = read_backup_source(&path);
+            let (preview, nodes, valid) = match std::fs::read(&path) {
+                Ok(bytes) => match mm::parse(&bytes) {
+                    Ok(map) => (draft_preview(&map), map.total_nodes(), true),
+                    Err(e) => (format!("无法解析：{e}"), 0, false),
+                },
+                Err(e) => (format!("无法读取：{e}"), 0, false),
+            };
+            entries.push(DraftEntry {
+                path,
+                source,
+                modified,
+                modified_label: format_system_time_utc(modified),
+                preview,
+                nodes,
+                valid,
+            });
+        }
+        entries.sort_by(|a, b| {
+            b.modified
+                .cmp(&a.modified)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        entries
+    }
+
+    // -----------------------------------------------------------------------
+    // 历史版本（T14）：全 ID 快照、按 ID 对比、只清理本应用生成的过期版本、恢复单分支
+    // -----------------------------------------------------------------------
+
+    /// 历史版本目录：`<备份目录>/history`，与草稿/自动备份分开。
+    fn history_dir(&self) -> PathBuf {
+        self.backup_dir().join("history")
+    }
+
+    /// 列出属于指定来源、且带本应用 `kind=history` 元数据的快照（新→旧）。
+    fn history_entries_for_source(&self, source: &Path) -> Vec<(PathBuf, SystemTime)> {
+        let dir = self.history_dir();
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut entries = Vec::new();
+        for item in rd.flatten() {
+            let path = item.path();
+            let is_mm = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(|ext| ext.eq_ignore_ascii_case("mm"))
+                .unwrap_or(false);
+            if !is_mm {
+                continue;
+            }
+            let Some(meta_source) = read_history_source(&path) else {
+                continue;
+            };
+            if !paths_same(&meta_source, source) {
+                continue;
+            }
+            let modified = item
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            entries.push((path, modified));
+        }
+        entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+        entries
+    }
+
+    /// 列出当前来源的历史版本；损坏文件仍列出但标记 `valid=false`（T14）。
+    pub(crate) fn list_history_versions(&self, source: &Path) -> Vec<HistoryVersion> {
+        self.history_entries_for_source(source)
+            .into_iter()
+            .map(|(path, modified)| {
+                let (nodes, valid) = match std::fs::read(&path) {
+                    Ok(bytes) => match mm::parse(&bytes) {
+                        Ok(map) => (map.total_nodes(), true),
+                        Err(_) => (0, false),
+                    },
+                    Err(_) => (0, false),
+                };
+                HistoryVersion {
+                    path,
+                    modified_label: format_system_time_utc(modified),
+                    nodes,
+                    valid,
+                }
+            })
+            .collect()
+    }
+
+    /// 清理当前来源超出保留上限的本应用历史快照；不碰无 `kind=history` 元数据的文件。
+    fn prune_history_for_source(&self, source: &Path, limit: usize) -> usize {
+        let limit = limit.max(1);
+        let mut removed = 0usize;
+        for (path, _) in self
+            .history_entries_for_source(source)
+            .into_iter()
+            .skip(limit)
+        {
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+            let _ = std::fs::remove_file(backup_meta_path(&path));
+        }
+        removed
+    }
+
+    /// 用户修改保留上限后立即按当前来源清理一次（T14）。
+    pub(crate) fn prune_current_history(&mut self) {
+        if let Some(source) = self.file_path.clone() {
+            let _ = self.prune_history_for_source(&source, self.prefs.history_limit);
+        }
+    }
+
+    /// 为当前已命名文件写一个全 ID 历史快照；与最新版本内容相同则跳过（T14）。
+    pub(crate) fn capture_history_version(&mut self) -> Option<PathBuf> {
+        let source = self.file_path.clone()?;
+        let xml = mm::to_xml_with_all_ids(&self.map).ok()?;
+        let entries = self.history_entries_for_source(&source);
+        if let Some((latest, _)) = entries.first() {
+            if std::fs::read(latest)
+                .map(|bytes| bytes == xml.as_bytes())
+                .unwrap_or(false)
+            {
+                return None;
+            }
+        }
+        let dir = self.history_dir();
+        std::fs::create_dir_all(&dir).ok()?;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let key = lock_key(&source);
+        let mut path = dir.join(format!("history-{key:016x}-{ts}.mm"));
+        let mut seq = 1;
+        while path.exists() {
+            path = dir.join(format!("history-{key:016x}-{ts}-{seq}.mm"));
+            seq += 1;
+        }
+        write_file_atomic(&path, xml.as_bytes()).ok()?;
+        if !write_history_meta(&path, &source) {
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+        let _ = self.prune_history_for_source(&source, self.prefs.history_limit);
+        self.last_history_rev = self.map_rev;
+        Some(path)
+    }
+
+    /// 定时历史快照：有未保存修改且达到配置间隔时写一版（T14）。
+    fn tick_history(&mut self, ctx: &Context) {
+        if !self.dirty || self.map_rev == self.last_history_rev || self.file_path.is_none() {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let interval = self.prefs.history_interval_secs.max(1) as f64;
+        if now - self.last_history_time < interval {
+            return;
+        }
+        self.last_history_time = now;
+        self.last_history_rev = self.map_rev;
+        let _ = self.capture_history_version();
+    }
+
+    /// 打开历史版本窗口（T14）；未命名文档也允许进入以查看配置说明。
+    pub(crate) fn open_history_view(&mut self, _ctx: &Context) {
+        let message = if self.file_path.is_none() {
+            "当前文档尚未保存到文件：历史快照仅对已命名文件启用，可先保存。".to_string()
+        } else {
+            String::new()
+        };
+        self.reload_history_view(None, message);
+    }
+
+    /// 重新列出当前文件的历史版本，并计算选中版本相对当前文档的 ID 对比（T14）。
+    pub(crate) fn reload_history_view(&mut self, keep_version: Option<&Path>, mut message: String) {
+        let source = self.file_path.clone();
+        let versions = source
+            .as_ref()
+            .map(|source| self.list_history_versions(source))
+            .unwrap_or_default();
+        let selected = keep_version
+            .and_then(|path| versions.iter().position(|v| v.path == path))
+            .unwrap_or(0)
+            .min(versions.len().saturating_sub(1));
+        let selected_version = versions.get(selected).cloned();
+        let (diff_for, changes) = match selected_version {
+            Some(version) if version.valid => match self.diff_history_version(&version.path) {
+                Ok(changes) => (Some(version.path), changes),
+                Err(e) => {
+                    if message.is_empty() {
+                        message = e;
+                    }
+                    (Some(version.path), Vec::new())
+                }
+            },
+            Some(version) => {
+                if message.is_empty() {
+                    message = "该历史版本无法解析，未计算对比".to_string();
+                }
+                (Some(version.path), Vec::new())
+            }
+            None => (None, Vec::new()),
+        };
+        self.history_view = Some(HistoryView {
+            source,
+            versions,
+            selected,
+            changes,
+            diff_for,
+            selected_change: None,
+            message,
+            diff_map_rev: self.map_rev,
+        });
+    }
+
+    /// 选择某个历史版本并重算对比（T14）。
+    pub(crate) fn select_history_version(&mut self, index: usize) {
+        let Some(version) = self
+            .history_view
+            .as_ref()
+            .and_then(|view| view.versions.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        let result = if version.valid {
+            self.diff_history_version(&version.path)
+        } else {
+            Err("该历史版本无法解析，未计算对比".to_string())
+        };
+        if let Some(view) = self.history_view.as_mut() {
+            view.selected = index;
+            view.selected_change = None;
+            view.diff_for = Some(version.path);
+            match result {
+                Ok(changes) => {
+                    view.changes = changes;
+                    view.message.clear();
+                }
+                Err(e) => {
+                    view.changes = Vec::new();
+                    view.message = e;
+                }
+            }
+            view.diff_map_rev = self.map_rev;
+        }
+    }
+
+    /// 当前文档变化后刷新历史窗口中的对比（保持选中版本，T14）。
+    pub(crate) fn refresh_history_diff_if_stale(&mut self) {
+        let Some(view) = self.history_view.as_ref() else {
+            return;
+        };
+        if view.diff_map_rev == self.map_rev {
+            return;
+        }
+        let Some(path) = view.diff_for.clone() else {
+            if let Some(view) = self.history_view.as_mut() {
+                view.diff_map_rev = self.map_rev;
+            }
+            return;
+        };
+        let result = self.diff_history_version(&path);
+        if let Some(view) = self.history_view.as_mut() {
+            match result {
+                Ok(changes) => {
+                    view.changes = changes;
+                    view.message.clear();
+                }
+                Err(e) => {
+                    view.changes = Vec::new();
+                    view.message = e;
+                }
+            }
+            view.selected_change = None;
+            view.diff_map_rev = self.map_rev;
+        }
+    }
+
+    /// 按稳定 ID 对比历史版本与当前文档（T14）。
+    pub(crate) fn diff_history_version(
+        &self,
+        version_path: &Path,
+    ) -> Result<Vec<HistoryChange>, String> {
+        let bytes = std::fs::read(version_path).map_err(|e| format!("读取历史版本失败：{e}"))?;
+        let old_map = mm::parse(&bytes).map_err(|e| format!("解析历史版本失败：{e}"))?;
+        let old_ids = mm::all_ids(&old_map);
+        let new_ids = mm::all_ids(&self.map);
+        let old_nodes = collect_history_nodes(&old_map, &old_ids);
+        let new_nodes = collect_history_nodes(&self.map, &new_ids);
+        let old_root_id = old_ids.get(&old_map.root.id).cloned().unwrap_or_default();
+        let new_root_id = new_ids.get(&self.map.root.id).cloned().unwrap_or_default();
+        Ok(diff_history_changes(
+            &old_nodes,
+            &new_nodes,
+            &old_root_id,
+            &new_root_id,
+        ))
+    }
+
+    /// 从历史版本恢复单分支（含子树、旧位置与相对顺序；T14）。
+    ///
+    /// 只恢复该节点及其子树；根节点不支持。恢复前校验稳定 ID 冲突；恢复后重映射
+    /// 新旧子树的箭头引用，并推入一条撤销记录。
+    pub(crate) fn restore_history_branch(
+        &mut self,
+        version_path: &Path,
+        id: &str,
+        ctx: &Context,
+    ) -> Result<(), String> {
+        let bytes = std::fs::read(version_path).map_err(|e| format!("读取历史版本失败：{e}"))?;
+        let old_map = mm::parse(&bytes).map_err(|e| format!("解析历史版本失败：{e}"))?;
+        let old_ids = mm::all_ids(&old_map);
+        let old_runtime = old_ids
+            .iter()
+            .find_map(|(runtime, file_id)| (file_id == id).then_some(*runtime))
+            .ok_or_else(|| "历史版本中没有该节点".to_string())?;
+        if old_runtime == old_map.root.id {
+            return Err("根节点（整图）不支持按分支恢复".to_string());
+        }
+        let old_node = old_map
+            .find(old_runtime)
+            .ok_or_else(|| "历史版本节点不存在".to_string())?;
+        let old_parent_runtime = old_map
+            .parent_of(old_runtime)
+            .ok_or_else(|| "根节点不支持按分支恢复".to_string())?;
+        let old_parent_id = old_ids
+            .get(&old_parent_runtime)
+            .cloned()
+            .ok_or_else(|| "历史版本旧父节点没有稳定 ID".to_string())?;
+        let old_index = old_map
+            .index_of(old_parent_runtime, old_runtime)
+            .unwrap_or(0);
+        let old_subtree_ids: Vec<String> = collect_subtree_ids(old_node)
+            .into_iter()
+            .filter_map(|runtime| old_ids.get(&runtime).cloned())
+            .collect();
+
+        let current_ids = mm::all_ids(&self.map);
+        let current_runtime_by_id = reverse_node_ids(&current_ids);
+        let target_current = current_runtime_by_id.get(id).copied();
+        if let Some(target) = target_current {
+            if target == self.map.root.id {
+                return Err("根节点（整图）不支持按分支恢复".to_string());
+            }
+        }
+        let mut removed_set: HashSet<NodeId> = HashSet::new();
+        if let Some(target) = target_current {
+            if let Some(node) = self.map.find(target) {
+                removed_set.extend(collect_subtree_ids(node));
+            }
+        }
+        let current_outside_ids: Vec<String> = current_ids
+            .iter()
+            .filter(|(runtime, _)| !removed_set.contains(runtime))
+            .map(|(_, file_id)| file_id.clone())
+            .collect();
+        let collisions: Vec<String> = old_subtree_ids
+            .iter()
+            .filter(|file_id| current_outside_ids.contains(file_id))
+            .cloned()
+            .collect();
+        if !collisions.is_empty() {
+            let shown = collisions
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("、");
+            return Err(format!(
+                "恢复冲突：ID {} 在当前文档的其他分支中仍被使用，已取消恢复",
+                shown
+            ));
+        }
+        let Some(old_parent_current) = current_runtime_by_id.get(&old_parent_id).copied() else {
+            return Err("旧父节点在当前文档中不存在，无法只恢复该分支".to_string());
+        };
+        if removed_set.contains(&old_parent_current) {
+            return Err("旧父节点位于将被替换的子树内，无法安全恢复".to_string());
+        }
+
+        // 预校验通过后再分配运行期 ID 并修改地图
+        let mut old_to_new: HashMap<NodeId, NodeId> = HashMap::new();
+        let restored = clone_history_subtree(&mut self.map, old_node, &mut old_to_new);
+        let new_root = restored.id;
+        self.push_undo();
+        if let Some(target) = target_current {
+            if let Some(parent) = self.map.parent_of(target) {
+                if let Some(parent_node) = self.map.find_mut(parent) {
+                    if let Some(pos) = parent_node.children.iter().position(|c| c.id == target) {
+                        parent_node.children.remove(pos);
+                    }
+                }
+            }
+        }
+        let inserted = match self.map.find_mut(old_parent_current) {
+            Some(parent) => {
+                let idx = old_index.min(parent.children.len());
+                parent.children.insert(idx, restored);
+                parent.folded = false;
+                true
+            }
+            None => false,
+        };
+        if !inserted {
+            // 预校验已保证旧父节点存在；仍保留回滚兜底
+            if let Some(previous) = self.undo.pop() {
+                self.map = previous;
+            }
+            return Err("旧父节点在当前文档中不存在，已取消恢复".to_string());
+        }
+
+        let post_ids = mm::all_ids(&self.map);
+        let post_runtime_by_id = reverse_node_ids(&post_ids);
+        if let Some(node) = self.map.find_mut(new_root) {
+            remap_restored_arrowlinks(node, &old_to_new, &old_ids, &post_runtime_by_id);
+        }
+        if !removed_set.is_empty() {
+            remap_outside_arrowlinks(
+                &mut self.map.root,
+                new_root,
+                &removed_set,
+                &current_ids,
+                &post_runtime_by_id,
+            );
+        }
+        self.map.resolve_arrowlinks();
+        self.map.expand_ancestors(new_root);
+        self.touch();
+        self.select_only(new_root);
+        self.ensure_visible_pending = Some(new_root);
+        self.set_status(ctx, format!("已恢复历史分支：{}（可撤销）", old_node.text));
+        Ok(())
+    }
+
+    /// 启动时扫描一次备份目录；有草稿则打开恢复窗口（T13）。
+    pub(crate) fn check_startup_drafts(&mut self) {
+        if self.drafts_scanned {
+            return;
+        }
+        self.drafts_scanned = true;
+        let _ = self.reopen_draft_recovery();
+    }
+
+    /// 手动重新扫描备份目录并打开草稿恢复窗口；没有可恢复草稿时返回 false（T13）。
+    pub(crate) fn reopen_draft_recovery(&mut self) -> bool {
+        let entries = self.scan_drafts();
+        if entries.is_empty() {
+            self.draft_recovery = None;
+            return false;
+        }
+        // 默认选中第一个可恢复条目；若全部损坏则选第一个，由用户决定稍后处理。
+        let selected = entries.iter().position(|e| e.valid).unwrap_or(0);
+        self.draft_recovery = Some(DraftRecovery {
+            entries,
+            selected,
+            message: String::new(),
+        });
+        true
+    }
+
+    /// 稍后处理/关闭草稿恢复窗口：不删除任何备份文件（T13）。
+    pub(crate) fn dismiss_draft_recovery(&mut self) {
+        self.draft_recovery = None;
+    }
+
+    /// 恢复失败：在窗口和状态栏提示，保留草稿窗口与备份文件。
+    fn draft_fail(&mut self, ctx: &Context, msg: String) {
+        if let Some(r) = self.draft_recovery.as_mut() {
+            r.message = msg.clone();
+        }
+        self.set_status(ctx, msg);
+    }
+
+    /// 将草稿按“副本”恢复到当前文档（T13）。
+    ///
+    /// - 不写入或覆盖任何原文件；恢复后的文档没有文件路径且标记为未保存，需用户另存；
+    /// - 不删除备份文件；
+    /// - 当前文档有未保存修改时先另存一份备份，备份失败则取消恢复；
+    /// - 备份损坏或消失时拒绝恢复并保留原文档。
+    pub(crate) fn restore_draft(&mut self, index: usize, ctx: &Context) -> bool {
+        let Some(entry) = self
+            .draft_recovery
+            .as_ref()
+            .and_then(|r| r.entries.get(index))
+            .cloned()
+        else {
+            return false;
+        };
+        let bytes = match std::fs::read(&entry.path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.draft_fail(ctx, format!("无法读取草稿：{e}；备份文件保留"));
+                return false;
+            }
+        };
+        let map = match mm::parse(&bytes) {
+            Ok(m) => m,
+            Err(e) => {
+                self.draft_fail(ctx, format!("草稿无法解析：{e}；备份文件保留"));
+                return false;
+            }
+        };
+        // 先保住当前未保存工作；备份失败则不用草稿覆盖当前文档。
+        let safety_backup = if self.dirty {
+            match self.backup_current(ctx) {
+                Some(p) => Some(p),
+                None => {
+                    self.draft_fail(
+                        ctx,
+                        "当前文档有未保存修改且无法备份，已取消恢复；请先保存当前文档".to_string(),
+                    );
+                    return false;
+                }
+            }
+        } else {
+            None
+        };
+        self.reset_transient_state();
+        self.map = map;
+        self.map_rev += 1;
+        self.undo.clear();
+        self.redo.clear();
+        self.select_only(self.map.root.id);
+        self.file_path = None;
+        self.dirty = true;
+        self.fit_pending = true;
+        self.draft_recovery = None;
+        self.drafts_scanned = true;
+        let mut msg = format!(
+            "已按副本恢复草稿（{}）；原文件与备份均未改动，请另存为新文件",
+            entry.source_label()
+        );
+        if let Some(p) = safety_backup {
+            msg.push_str(&format!("；恢复前的未保存修改已备份到 {}", p.display()));
+        }
+        self.set_status(ctx, msg);
+        true
     }
 
     pub(crate) fn action_new(&mut self, ctx: &Context) {
@@ -523,7 +1872,7 @@ impl FreemindApp {
         self.map = MindMap::new();
         self.undo.clear();
         self.redo.clear();
-        self.selected = Some(self.map.root.id);
+        self.select_only(self.map.root.id);
         self.file_path = None;
         self.dirty = false;
         self.map_rev += 1;
@@ -549,6 +1898,11 @@ impl FreemindApp {
 
     /// 打开外部文件（自动识别 `.mm` / `.opml` / `.md`），覆盖前自动备份。
     pub(crate) fn open_path_with_backup(&mut self, path: &Path, ctx: &Context) {
+        // T12：目标文件已经打开时沿用当前文档，避免重复打开/误覆盖未保存修改。
+        if self.same_path_as_current(path) {
+            self.set_status(ctx, format!("{} 已打开，沿用当前文档", path.display()));
+            return;
+        }
         let backup = self.backup_current(ctx);
         let ext = path
             .extension()
@@ -562,10 +1916,11 @@ impl FreemindApp {
         };
         if ok {
             if let Some(p) = backup {
-                self.set_status(
-                    ctx,
-                    format!("已打开 {}（旧内容备份到 {}）", path.display(), p.display()),
-                );
+                let mut msg = format!("已打开 {}（旧内容备份到 {}）", path.display(), p.display());
+                if self.other_instance {
+                    msg.push_str("；另一实例正在编辑，保存时将提示冲突");
+                }
+                self.set_status(ctx, msg);
             }
         }
     }
@@ -579,12 +1934,24 @@ impl FreemindApp {
                     self.map_rev += 1;
                     self.undo.clear();
                     self.redo.clear();
-                    self.selected = Some(self.map.root.id);
+                    self.select_only(self.map.root.id);
                     self.file_path = Some(path.to_path_buf());
                     self.dirty = false;
                     self.fit_pending = true;
+                    // T12：记录磁盘内容基线并获取跨实例编辑锁
+                    self.remember_disk_state(path, &bytes);
                     self.prefs.record_recent(path);
-                    self.set_status(ctx, format!("已打开 {}", path.display()));
+                    if self.other_instance {
+                        self.set_status(
+                            ctx,
+                            format!(
+                                "已打开 {}（另一实例正在编辑；保存时将提示冲突）",
+                                path.display()
+                            ),
+                        );
+                    } else {
+                        self.set_status(ctx, format!("已打开 {}", path.display()));
+                    }
                     true
                 }
                 Err(e) => {
@@ -679,7 +2046,7 @@ impl FreemindApp {
         self.map_rev += 1;
         self.undo.clear();
         self.redo.clear();
-        self.selected = Some(self.map.root.id);
+        self.select_only(self.map.root.id);
         self.file_path = None;
         self.dirty = true;
         self.fit_pending = true;
@@ -687,13 +2054,37 @@ impl FreemindApp {
 
     /// 保存到当前路径（无路径则弹出另存为），返回是否成功。
     pub(crate) fn save_document(&mut self, ctx: &Context) -> bool {
+        if self.pending_save.is_some() {
+            self.set_status(ctx, "请先处理保存风险提示");
+            return false;
+        }
+        if self.pending_conflict.is_some() {
+            self.set_status(ctx, "请先处理保存冲突提示");
+            return false;
+        }
         match self.file_path.clone() {
-            Some(path) => self.write_file(&path, ctx),
+            Some(path) => {
+                if self.check_external_conflict(&path, ctx) {
+                    return false;
+                }
+                if self.risky_save_guard(&path, false, ctx) {
+                    return false;
+                }
+                self.write_file(&path, ctx)
+            }
             None => self.save_as(ctx),
         }
     }
 
     pub(crate) fn save_as(&mut self, ctx: &Context) -> bool {
+        if self.pending_save.is_some() {
+            self.set_status(ctx, "请先处理保存风险提示");
+            return false;
+        }
+        if self.pending_conflict.is_some() {
+            self.set_status(ctx, "请先处理保存冲突提示");
+            return false;
+        }
         let default_name = self
             .file_path
             .as_ref()
@@ -714,13 +2105,246 @@ impl FreemindApp {
         } else {
             path
         };
-        self.file_path = Some(path.clone());
-        if self.write_file(&path, ctx) {
-            self.prefs.record_recent(&path);
+        self.save_as_path(&path, ctx)
+    }
+
+    /// 将当前文档另存到指定路径（另存为与冲突处理复用；T12）。
+    fn save_as_path(&mut self, path: &Path, ctx: &Context) -> bool {
+        if self.check_external_conflict(path, ctx) {
+            return false;
+        }
+        if self.risky_save_guard(path, true, ctx) {
+            return false;
+        }
+        self.file_path = Some(path.to_path_buf());
+        if self.write_file(path, ctx) {
+            self.prefs.record_recent(path);
             true
         } else {
             false
         }
+    }
+
+    /// 保存前拦截：把未保留内容 / 无法解析的箭头列为风险并等待确认。
+    ///
+    /// 返回 true 表示已转为待确认状态、未写入文件；无风险时返回 false。
+    fn risky_save_guard(&mut self, path: &Path, from_save_as: bool, ctx: &Context) -> bool {
+        let risks = self.map.save_risks();
+        if risks.is_empty() {
+            return false;
+        }
+        self.pending_save = Some(PendingSave {
+            path: path.to_path_buf(),
+            risks,
+            from_save_as,
+        });
+        self.set_status(ctx, "检测到可能丢失的内容，请先确认保存方式");
+        true
+    }
+
+    /// 用户在风险提示中明确选择“仍然保存”：写回目标路径，并清理解析阶段的保留风险。
+    pub(crate) fn confirm_pending_save(&mut self, ctx: &Context) -> bool {
+        let Some(pending) = self.pending_save.take() else {
+            return false;
+        };
+        // 等待风险确认期间外部文件也可能变化；若冲突则恢复待保存提示，不写入。
+        if self.check_external_conflict(&pending.path, ctx) {
+            self.pending_save = Some(pending);
+            return false;
+        }
+        self.file_path = Some(pending.path.clone());
+        if self.write_file(&pending.path, ctx) {
+            self.prefs.record_recent(&pending.path);
+            self.set_status(
+                ctx,
+                format!(
+                    "已按确认写入 {}（未保留内容已丢弃）",
+                    pending.path.display()
+                ),
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 用户选择“另存为副本…”：写入新路径并把当前文档切换到副本，原文件保持不变。
+    pub(crate) fn confirm_pending_save_as(&mut self, path: &Path, ctx: &Context) -> bool {
+        let Some(pending) = self.pending_save.take() else {
+            return false;
+        };
+        if pending.path.as_path() == path {
+            self.pending_save = Some(pending);
+            self.set_status(ctx, "请选择与原文件不同的路径，或使用“仍然保存”");
+            return false;
+        }
+        self.file_path = Some(path.to_path_buf());
+        if self.write_file(path, ctx) {
+            self.prefs.record_recent(path);
+            self.set_status(
+                ctx,
+                format!("已另存副本 {}；原文件保持不变", path.display()),
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 取消待确认保存：不写文件，原文件与未保存状态保持不变。
+    pub(crate) fn cancel_pending_save(&mut self, ctx: &Context) {
+        if self.pending_save.take().is_some() {
+            self.set_status(ctx, "已取消保存，原文件未改动");
+        }
+    }
+
+    /// 新建/打开前若目标即当前文件，则沿用当前文档（T12：同路径复用文档）。
+    fn same_path_as_current(&self, path: &Path) -> bool {
+        self.file_path
+            .as_deref()
+            .map(|current| paths_same(current, path))
+            .unwrap_or(false)
+    }
+
+    /// 获取当前文件的跨实例编辑锁；被其它实例占用时设置 `other_instance`（T12）。
+    fn acquire_doc_lock(&mut self, path: &Path) {
+        if let Some((locked_path, _)) = &self.doc_lock {
+            if !self.other_instance && paths_same(locked_path, path) {
+                return;
+            }
+        }
+        self.doc_lock = None;
+        self.other_instance = false;
+        let lock_dir = self.backup_dir().join("locks");
+        if std::fs::create_dir_all(&lock_dir).is_err() {
+            // 锁目录不可用时只依赖内容指纹，不因此阻塞普通保存
+            return;
+        }
+        let lock_path = lock_dir.join(format!("{:016x}.lock", lock_key(path)));
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+        {
+            Ok(f) => f,
+            Err(_) => return,
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                self.doc_lock = Some((path.to_path_buf(), file));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                self.other_instance = true;
+            }
+            Err(std::fs::TryLockError::Error(_)) => {
+                // 系统不支持或权限异常：不把普通保存误判为冲突，内容指纹仍生效
+            }
+        }
+    }
+
+    /// 记录刚打开/保存成功文件的内容指纹，并刷新编辑锁（T12）。
+    fn remember_disk_state(&mut self, path: &Path, bytes: &[u8]) {
+        self.disk_state = Some(DiskState {
+            path: path.to_path_buf(),
+            hash: content_hash(bytes),
+        });
+        self.acquire_doc_lock(path);
+    }
+
+    /// 保存前检查外部改写/删除与第二实例编辑；冲突时进入待确认状态并返回 true（T12）。
+    fn check_external_conflict(&mut self, path: &Path, ctx: &Context) -> bool {
+        if self.pending_conflict.is_some() {
+            return true;
+        }
+        if !self.same_path_as_current(path) {
+            return false;
+        }
+        let mut conflict = PendingConflict {
+            path: path.to_path_buf(),
+            ..PendingConflict::default()
+        };
+        if self.other_instance {
+            // 另一实例可能已关闭：重新尝试获取锁
+            self.acquire_doc_lock(path);
+            if self.other_instance {
+                conflict.other_instance = true;
+            }
+        }
+        if let Some(state) = self
+            .disk_state
+            .as_ref()
+            .filter(|s| paths_same(&s.path, path))
+        {
+            match std::fs::read(path) {
+                Ok(bytes) => {
+                    if content_hash(&bytes) != state.hash {
+                        conflict.changed = true;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => conflict.deleted = true,
+                Err(_) => conflict.changed = true,
+            }
+        }
+        if conflict.changed || conflict.deleted || conflict.other_instance {
+            self.set_status(
+                ctx,
+                "检测到文件外部变化或其它实例编辑，保存已暂停；原文件未覆盖",
+            );
+            self.pending_conflict = Some(conflict);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 冲突窗口“取消”：不写文件，保留当前未保存状态（T12）。
+    pub(crate) fn cancel_conflict(&mut self, ctx: &Context) {
+        if self.pending_conflict.take().is_some() {
+            self.set_status(ctx, "已取消保存，外部文件未被覆盖");
+        }
+    }
+
+    /// 冲突窗口“重新加载”：先备份当前未保存修改，再从磁盘重载（T12）。
+    pub(crate) fn reload_conflicted_file(&mut self, ctx: &Context) -> bool {
+        let Some(conflict) = self.pending_conflict.clone() else {
+            return false;
+        };
+        if conflict.deleted {
+            self.set_status(ctx, "文件已被外部删除或移走，无法重新加载；请另存为");
+            return false;
+        }
+        let backup = if self.dirty {
+            match self.backup_current(ctx) {
+                Some(p) => Some(p),
+                None => {
+                    self.set_status(ctx, "当前未保存修改无法备份，已取消重新加载");
+                    return false;
+                }
+            }
+        } else {
+            None
+        };
+        // load_file 成功后会重置冲突确认状态；失败时保留冲突窗口与当前文档。
+        if !self.load_file(&conflict.path, ctx) {
+            return false;
+        }
+        let mut msg = format!("已重新加载外部修改后的 {}", conflict.path.display());
+        if let Some(p) = backup {
+            msg.push_str(&format!("；重载前的未保存修改已备份到 {}", p.display()));
+        }
+        self.set_status(ctx, msg);
+        true
+    }
+
+    /// 冲突窗口“另存为…”：清除冲突状态并复用现有另存为流程（T12）。
+    pub(crate) fn conflict_save_as(&mut self, ctx: &Context) -> bool {
+        if self.pending_conflict.is_none() {
+            return false;
+        }
+        self.pending_conflict = None;
+        self.save_as(ctx)
     }
 
     fn write_file(&mut self, path: &Path, ctx: &Context) -> bool {
@@ -728,11 +2352,17 @@ impl FreemindApp {
             Ok(xml) => match write_file_atomic(path, xml.as_bytes()) {
                 Ok(_) => {
                     self.dirty = false;
+                    // 解析阶段未保留内容已随本次写入丢弃；无法解析的箭头仍由 save_risks() 动态提示
+                    self.map.clear_save_risks();
+                    // 记录本次写入内容作为后续外部修改检测基线，并刷新跨实例锁（T12）
+                    self.remember_disk_state(path, xml.as_bytes());
+                    // 保存成功后记录一版历史快照（内容未变时自动跳过；T14）
+                    self.capture_history_version();
                     self.set_status(ctx, format!("已保存 {}", path.display()));
                     true
                 }
                 Err(e) => {
-                    self.set_status(ctx, format!("写入失败：{e}"));
+                    self.set_status(ctx, format!("写入失败：{e}（原文件未改动，可重试）"));
                     false
                 }
             },
@@ -832,7 +2462,7 @@ impl FreemindApp {
             prev_dirty,
             just_opened: true,
         });
-        self.selected = Some(id);
+        self.set_primary_selection(id);
         self.ensure_visible_pending = Some(id);
     }
 
@@ -846,9 +2476,12 @@ impl FreemindApp {
             self.map.remove_node(ed.id);
             self.map_rev += 1;
         }
-        self.selected = parent
+        let next = parent
             .filter(|id| self.map.find(*id).is_some())
             .or(Some(self.map.root.id));
+        if let Some(id) = next {
+            self.select_only(id);
+        }
     }
 
     pub(crate) fn commit_edit(&mut self, ctx: &Context) {
@@ -876,7 +2509,7 @@ impl FreemindApp {
             self.touch();
             self.set_status(ctx, "已修改节点文字");
         }
-        self.selected = Some(ed.id);
+        self.set_primary_selection(ed.id);
         self.ensure_visible_pending = Some(ed.id);
     }
 
@@ -887,8 +2520,143 @@ impl FreemindApp {
         if ed.is_new {
             self.rollback_new_edit(ed);
         } else {
-            self.selected = Some(ed.id);
+            self.set_primary_selection(ed.id);
         }
+    }
+
+    /// 在当前内联编辑缓冲区中按字符光标拆分节点（T17）。
+    ///
+    /// 原节点保留前半段及其子节点、备注、LINK、ID、箭头等全部既有信息；新兄弟节点
+    /// 接收后半段并复制视觉样式，但不复制备注、链接、属性、ID 与箭头。光标落在
+    /// 组合字符/常见 emoji 序列内部时自动对齐到安全边界；只允许在文字内部拆分。
+    pub(crate) fn split_editing_at(&mut self, char_index: usize, ctx: &Context) -> bool {
+        let Some(ed) = self.editing.as_ref() else {
+            self.set_status(ctx, "请先进入节点编辑再按光标拆分");
+            return false;
+        };
+        let id = ed.id;
+        let buf = ed.buf.clone();
+        let Some(parent) = self.map.parent_of(id) else {
+            self.set_status(ctx, "根节点不支持拆分");
+            return false;
+        };
+        if self
+            .map
+            .find(id)
+            .map(|n| n.rich_html.is_some())
+            .unwrap_or(false)
+        {
+            self.set_status(ctx, "富文本节点不支持按光标拆分");
+            return false;
+        }
+        let Some(boundary) = grapheme_safe_split_index(&buf, char_index) else {
+            self.set_status(ctx, "请把光标放在文字中间再拆分");
+            return false;
+        };
+        let mut chars = buf.chars();
+        let first: String = chars.by_ref().take(boundary).collect();
+        let second: String = chars.collect();
+        // 记录原节点的视觉样式与根级方向，之后复制到新兄弟节点。
+        let (position, font, color, background, style, icons, cloud, edge) = {
+            let Some(node) = self.map.find(id) else {
+                self.set_status(ctx, "节点已不存在");
+                return false;
+            };
+            (
+                if parent == self.map.root.id {
+                    node.position.clone()
+                } else {
+                    None
+                },
+                node.font.clone(),
+                node.color.clone(),
+                node.background.clone(),
+                node.style.clone(),
+                node.icons.clone(),
+                node.cloud.clone(),
+                node.edge.clone(),
+            )
+        };
+        let prev_dirty = self.dirty;
+        self.push_undo();
+        if let Some(node) = self.map.find_mut(id) {
+            node.text = first;
+        }
+        let Some(new_id) = self.map.add_sibling(id, second, true) else {
+            if let Some(prev) = self.undo.pop() {
+                self.map = prev;
+                self.dirty = prev_dirty;
+            }
+            self.set_status(ctx, "无法插入拆分后的兄弟节点");
+            return false;
+        };
+        if let Some(node) = self.map.find_mut(new_id) {
+            node.position = position;
+            node.font = font;
+            node.color = color;
+            node.background = background;
+            node.style = style;
+            node.icons = icons;
+            node.cloud = cloud;
+            node.edge = edge;
+            node.folded = false;
+        }
+        self.editing = None;
+        self.touch();
+        self.select_only(new_id);
+        self.ensure_visible_pending = Some(new_id);
+        self.set_status(ctx, "已按光标拆分节点");
+        true
+    }
+
+    /// 处理直接键入与 IME 事件（T16）。
+    ///
+    /// - IME 组合期间（含候选确认的 Enter 所在帧）返回 true 并消费文本/IME 事件，
+    ///   避免 Enter 等落入全局快捷键而创建新节点；
+    /// - 普通可打印文本（排除 Ctrl/Alt 组合与纯空白）会先取 IME 提交文本，再开始编辑
+    ///   当前主选节点；文本追加到原文字末尾，Esc 可取消，原有文字不变。
+    fn handle_direct_typing(&mut self, ctx: &Context) -> bool {
+        let (ime_active, typed) =
+            ctx.input(|i| typing_events(&i.events, i.modifiers.command, i.modifiers.alt));
+        let meaningful = typed.chars().any(|c| !c.is_whitespace() && !c.is_control());
+        if !ime_active && !meaningful {
+            return false;
+        }
+        if meaningful {
+            self.begin_direct_typing(&typed, ctx);
+        }
+        // 消费本帧的文本/IME 事件，避免刚打开的 TextEdit 再次插入同一批字符。
+        ctx.input_mut(|i| {
+            i.events
+                .retain(|e| !matches!(e, egui::Event::Text(_) | egui::Event::Ime(_)));
+        });
+        true
+    }
+
+    /// 在当前主选节点上按已键入文本开始内联编辑（追加到原文字末尾；T16）。
+    fn begin_direct_typing(&mut self, typed: &str, ctx: &Context) -> bool {
+        if typed.is_empty() {
+            return false;
+        }
+        let Some(id) = self.selected else {
+            return false;
+        };
+        let (is_rich, current) = match self.map.find(id) {
+            Some(node) => (node.rich_html.is_some(), node.text.clone()),
+            None => return false,
+        };
+        if is_rich {
+            self.set_status(ctx, "富文本节点请用 F2 或双击进行富文本编辑");
+            return false;
+        }
+        let buf = format!("{current}{typed}");
+        let prev_dirty = self.dirty;
+        self.start_edit(id, false, prev_dirty);
+        if let Some(ed) = self.editing.as_mut() {
+            ed.buf = buf;
+        }
+        self.set_status(ctx, "直接键入编辑：Enter 确认，Esc 取消");
+        true
     }
 
     pub(crate) fn add_child_node(&mut self, ctx: &Context) {
@@ -909,6 +2677,15 @@ impl FreemindApp {
     }
 
     pub(crate) fn add_sibling_node(&mut self, ctx: &Context) {
+        self.add_sibling_node_at(ctx, true);
+    }
+
+    /// 在选中节点上方插入兄弟节点（T16，Shift+Enter）；根节点下等价于添加子节点。
+    pub(crate) fn add_sibling_before_node(&mut self, ctx: &Context) {
+        self.add_sibling_node_at(ctx, false);
+    }
+
+    fn add_sibling_node_at(&mut self, ctx: &Context, after: bool) {
         let Some(sel) = self.selected else {
             self.add_child_node(ctx);
             return;
@@ -921,7 +2698,7 @@ impl FreemindApp {
         };
         let prev_dirty = self.dirty;
         self.push_undo();
-        if let Some(id) = self.map.add_sibling(sel, "", true) {
+        if let Some(id) = self.map.add_sibling(sel, "", after) {
             if let Some(pos) = inherit_pos {
                 if let Some(n) = self.map.find_mut(id) {
                     n.position = Some(pos);
@@ -931,35 +2708,848 @@ impl FreemindApp {
             self.start_edit(id, true, prev_dirty);
             self.set_status(
                 ctx,
-                "输入兄弟节点文字，Enter 确认，Shift+Enter 换行，Esc 取消",
+                if after {
+                    "输入兄弟节点文字，Enter 确认，Shift+Enter 换行，Esc 取消"
+                } else {
+                    "输入上方兄弟节点文字，Enter 确认，Shift+Enter 换行，Esc 取消"
+                },
             );
         }
     }
 
+    /// 在当前编辑缓冲区或主选节点文字末尾追加当前 UTC 时间（T16）。
+    ///
+    /// 时间格式为 `YYYY-MM-DD HH:MM:SS UTC`；编辑中只改缓冲区，Esc 可丢弃；
+    /// 非编辑状态记一次撤销。界面菜单明确标注 UTC，避免误认为本地时间。
+    pub(crate) fn insert_current_time(&mut self, ctx: &Context) {
+        let stamp = format_system_time_utc(SystemTime::now());
+        if let Some(ed) = self.editing.as_mut() {
+            if !ed.buf.is_empty()
+                && !ed
+                    .buf
+                    .chars()
+                    .last()
+                    .map(|c| c.is_whitespace())
+                    .unwrap_or(true)
+            {
+                ed.buf.push(' ');
+            }
+            ed.buf.push_str(&stamp);
+            self.set_status(ctx, "已插入当前时间（UTC）");
+            return;
+        }
+        let Some(id) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
+            self.set_status(ctx, "请先选择一个节点");
+            return;
+        };
+        self.push_undo();
+        if let Some(node) = self.map.find_mut(id) {
+            if !node.text.is_empty()
+                && !node
+                    .text
+                    .chars()
+                    .last()
+                    .map(|c| c.is_whitespace())
+                    .unwrap_or(true)
+            {
+                node.text.push(' ');
+            }
+            node.text.push_str(&stamp);
+        }
+        self.touch();
+        self.set_status(ctx, "已插入当前时间（UTC）");
+    }
+
+    /// 解析当前选择应合并的节点：按文档顺序返回，第一个节点为保留节点（T17）。
+    ///
+    /// 单选时与下一个相邻同级合并；多选时要求全部为同一父节点下的连续同级节点。
+    fn resolve_merge_run(&self) -> Result<Vec<NodeId>, String> {
+        let selected = self.selected_ids();
+        if selected.is_empty() {
+            return Err("请先选择要合并的节点".into());
+        }
+        if selected.len() == 1 {
+            let first = selected[0];
+            let Some(parent) = self.map.parent_of(first) else {
+                return Err("根节点不能合并".into());
+            };
+            let Some(children) = self.map.find(parent).map(|p| &p.children) else {
+                return Err("父节点已不存在".into());
+            };
+            let Some(pos) = children.iter().position(|n| n.id == first) else {
+                return Err("节点已不存在".into());
+            };
+            let Some(next) = children.get(pos + 1).map(|n| n.id) else {
+                return Err("没有下一个相邻同级节点可合并".into());
+            };
+            return Ok(vec![first, next]);
+        }
+        if selected.iter().any(|id| self.map.parent_of(*id).is_none()) {
+            return Err("根节点不能合并".into());
+        }
+        let Some(parent) = self.map.parent_of(selected[0]) else {
+            return Err("根节点不能合并".into());
+        };
+        if selected
+            .iter()
+            .any(|id| self.map.parent_of(*id) != Some(parent))
+        {
+            return Err("只能合并同一父节点下的相邻同级节点".into());
+        }
+        let Some(children) = self.map.find(parent).map(|p| &p.children) else {
+            return Err("父节点已不存在".into());
+        };
+        let mut pairs: Vec<(usize, NodeId)> = Vec::with_capacity(selected.len());
+        for id in selected {
+            let Some(pos) = children.iter().position(|n| n.id == id) else {
+                return Err("节点已不存在".into());
+            };
+            pairs.push((pos, id));
+        }
+        pairs.sort_by_key(|(pos, _)| *pos);
+        if pairs.windows(2).any(|w| w[1].0 != w[0].0 + 1) {
+            return Err("只能合并同一父节点下相邻的同级节点".into());
+        }
+        Ok(pairs.into_iter().map(|(_, id)| id).collect())
+    }
+
+    /// 生成合并后的文本、备注、子节点计数等，并校验可无损保留的元数据（T17）。
+    fn plan_merge(&self, run: &[NodeId]) -> Result<MergePlan, String> {
+        if run.len() < 2 {
+            return Err("至少需要两个相邻同级节点才能合并".into());
+        }
+        let survivor = run[0];
+        let Some(parent) = self.map.parent_of(survivor) else {
+            return Err("根节点不能合并".into());
+        };
+        let Some(children) = self.map.find(parent).map(|p| &p.children) else {
+            return Err("父节点已不存在".into());
+        };
+        let mut last: Option<usize> = None;
+        for id in run {
+            let Some(pos) = children.iter().position(|n| n.id == *id) else {
+                return Err("合并节点已变化，请重新选择".into());
+            };
+            if let Some(prev) = last {
+                if pos != prev + 1 {
+                    return Err("只能合并同一父节点下相邻的同级节点".into());
+                }
+            }
+            last = Some(pos);
+        }
+        let mut nodes: Vec<&Node> = Vec::with_capacity(run.len());
+        for id in run {
+            let Some(node) = self.map.find(*id) else {
+                return Err("合并节点已不存在".into());
+            };
+            nodes.push(node);
+        }
+        if nodes.iter().any(|n| n.rich_html.is_some()) {
+            return Err("合并包含富文本节点，暂不支持；请先转为纯文本".into());
+        }
+        // 一个节点只能保留一个 LINK：多个不同链接会丢失信息，直接拒绝。
+        let mut links: Vec<String> = Vec::new();
+        for node in &nodes {
+            if let Some(link) = node.link.as_deref().filter(|s| !s.is_empty()) {
+                if !links.iter().any(|existing| existing == link) {
+                    links.push(link.to_string());
+                }
+            }
+        }
+        if links.len() > 1 {
+            return Err(format!(
+                "合并节点包含多个不同链接（{} 个），无法无损保留",
+                links.len()
+            ));
+        }
+        // 扩展属性同名不同值无法同时写回；同名同值可去重。
+        let mut extra_attrs: Vec<(String, String)> = Vec::new();
+        for node in &nodes {
+            for (key, value) in &node.extra_attrs {
+                if let Some((_, prev)) = extra_attrs.iter().find(|(k, _)| k == key) {
+                    if prev != value {
+                        return Err(format!("合并节点包含冲突的扩展属性：{key}"));
+                    }
+                } else {
+                    extra_attrs.push((key.clone(), value.clone()));
+                }
+            }
+        }
+        let note_nodes: Vec<&Node> = nodes
+            .iter()
+            .copied()
+            .filter(|n| {
+                n.note
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+            })
+            .collect();
+        let note_sources = note_nodes.len();
+        let (note, note_html, note_formatting_lost) = if note_sources == 0 {
+            (None, None, false)
+        } else if note_sources == 1 {
+            let source = note_nodes[0];
+            (source.note.clone(), source.note_html.clone(), false)
+        } else {
+            let mut combined = String::new();
+            let mut lost = false;
+            for source in &note_nodes {
+                if !combined.is_empty() {
+                    combined.push_str("\n\n");
+                }
+                if let Some(text) = source.note.as_deref() {
+                    combined.push_str(text);
+                }
+                if source
+                    .note_html
+                    .as_deref()
+                    .map(crate::rich::html_body_has_formatting)
+                    .unwrap_or(false)
+                {
+                    lost = true;
+                }
+            }
+            (Some(combined), None, lost)
+        };
+        let text = merge_combined_text(&nodes);
+        let children_added = nodes.iter().skip(1).map(|n| n.children.len()).sum();
+        let arrows_added = nodes.iter().skip(1).map(|n| n.arrowlinks.len()).sum();
+        let attributes_added = nodes.iter().skip(1).map(|n| n.attributes.len()).sum();
+        let extra_attributes_added = nodes.iter().skip(1).map(|n| n.extra_attrs.len()).sum();
+        let extra_xml_added = nodes.iter().skip(1).map(|n| n.extra_xml.len()).sum();
+        Ok(MergePlan {
+            run: run.to_vec(),
+            survivor,
+            text,
+            note,
+            note_html,
+            note_sources,
+            note_formatting_lost,
+            children_added,
+            arrows_added,
+            attributes_added,
+            extra_attributes_added,
+            extra_xml_added,
+            unique_link: links.into_iter().next(),
+        })
+    }
+
+    /// 合并相邻同级节点；多个备注需要拼接时先展示预览确认（T17）。
+    pub(crate) fn merge_selected_siblings(&mut self, ctx: &Context) {
+        if self.editing.is_some() {
+            self.set_status(ctx, "请先结束当前编辑再合并节点");
+            return;
+        }
+        let run = match self.resolve_merge_run() {
+            Ok(run) => run,
+            Err(msg) => {
+                self.set_status(ctx, msg);
+                return;
+            }
+        };
+        let plan = match self.plan_merge(&run) {
+            Ok(plan) => plan,
+            Err(msg) => {
+                self.set_status(ctx, msg);
+                return;
+            }
+        };
+        if plan.note_sources > 1 {
+            self.pending_merge = Some(plan);
+            self.set_status(ctx, "多个节点带备注：请检查合并预览后确认");
+            return;
+        }
+        self.apply_merge_plan(&plan, ctx);
+    }
+
+    /// 确认备注冲突的合并预览（T17）。
+    pub(crate) fn confirm_merge(&mut self, ctx: &Context) {
+        let Some(pending) = self.pending_merge.take() else {
+            return;
+        };
+        match self.plan_merge(&pending.run) {
+            Ok(plan) => self.apply_merge_plan(&plan, ctx),
+            Err(msg) => self.set_status(ctx, msg),
+        }
+    }
+
+    /// 取消备注冲突的合并预览（T17）。
+    pub(crate) fn cancel_merge(&mut self, ctx: &Context) {
+        if self.pending_merge.take().is_some() {
+            self.set_status(ctx, "已取消合并");
+        }
+    }
+
+    /// 合并后若需要为保留节点补一个文件内 ID，则生成当前地图未使用的新 ID。
+    fn unique_merge_id(&self, runtime: NodeId) -> String {
+        let used: HashSet<String> = mm::all_ids(&self.map).into_values().collect();
+        let base = format!("ID_{runtime}");
+        let mut candidate = base.clone();
+        let mut suffix = 1;
+        while used.contains(&candidate) {
+            candidate = format!("{base}_{suffix}");
+            suffix += 1;
+        }
+        candidate
+    }
+
+    /// 执行合并计划：文字、备注、子树、图标、属性、箭头按原顺序并入保留节点（T17）。
+    ///
+    /// 被合并节点的文件内 ID 不再保留；保留节点优先沿用自身 ID，必要时接管被合并
+    /// 节点的 ID，或为仍有入边箭头的无 ID 节点生成新 ID。所有仍存活节点上指向被合并
+    /// 节点的箭头与 `LINK="#ID"` 重映射到保留节点，避免悬空。
+    fn apply_merge_plan(&mut self, plan: &MergePlan, ctx: &Context) {
+        let run = plan.run.clone();
+        let survivor = plan.survivor;
+        let Some(_parent) = self.map.parent_of(survivor) else {
+            self.set_status(ctx, "根节点不能合并");
+            return;
+        };
+        let Some(run_ok) = self.plan_merge(&run).ok() else {
+            self.set_status(ctx, "合并节点已变化，请重新选择");
+            return;
+        };
+        if run_ok.survivor != survivor {
+            self.set_status(ctx, "合并节点已变化，请重新选择");
+            return;
+        }
+        let removed_runtime: HashSet<NodeId> = run.iter().skip(1).copied().collect();
+        let run_set: HashSet<NodeId> = run.iter().copied().collect();
+        let run_file_ids: HashSet<String> = run
+            .iter()
+            .filter_map(|id| {
+                self.map
+                    .find(*id)
+                    .and_then(|n| n.file_id.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .collect();
+        let survivor_own_id = self
+            .map
+            .find(survivor)
+            .and_then(|n| n.file_id.clone())
+            .filter(|s| !s.trim().is_empty());
+        let first_removed_id = run.iter().skip(1).find_map(|id| {
+            self.map
+                .find(*id)
+                .and_then(|n| n.file_id.clone())
+                .filter(|s| !s.trim().is_empty())
+        });
+        let mut survivor_id = survivor_own_id.or(first_removed_id);
+        let mut need_id = false;
+        self.map.for_each(|node| {
+            for arrow in &node.arrowlinks {
+                if let Some(target) = arrow.target {
+                    if run_set.contains(&target) {
+                        need_id = true;
+                    }
+                } else if run_file_ids.contains(&arrow.destination) {
+                    need_id = true;
+                }
+            }
+        });
+        if need_id && survivor_id.is_none() {
+            survivor_id = Some(self.unique_merge_id(survivor));
+        }
+        let mut removed_ids: Vec<String> = Vec::new();
+        for id in &run {
+            if let Some(fid) = self.map.find(*id).and_then(|n| n.file_id.clone()) {
+                if fid.trim().is_empty() || Some(&fid) == survivor_id.as_ref() {
+                    continue;
+                }
+                if !removed_ids.contains(&fid) {
+                    removed_ids.push(fid);
+                }
+            }
+        }
+
+        self.push_undo();
+        // 依次搬移被合并节点的子树、箭头、图标、属性与未知元素，保持原始顺序。
+        for merged in run.iter().skip(1) {
+            let Some((children, arrows, icons, attributes, extra_attrs, extra_xml)) =
+                self.map.find_mut(*merged).map(|node| {
+                    (
+                        std::mem::take(&mut node.children),
+                        std::mem::take(&mut node.arrowlinks),
+                        std::mem::take(&mut node.icons),
+                        std::mem::take(&mut node.attributes),
+                        std::mem::take(&mut node.extra_attrs),
+                        std::mem::take(&mut node.extra_xml),
+                    )
+                })
+            else {
+                continue;
+            };
+            let base_children = self
+                .map
+                .find(survivor)
+                .map(|n| n.children.len())
+                .unwrap_or(0);
+            let mut adjusted_extra: Vec<ExtraXml> = extra_xml
+                .into_iter()
+                .map(|mut extra| {
+                    extra.after_children = extra.after_children.saturating_add(base_children);
+                    extra
+                })
+                .collect();
+            let Some(target) = self.map.find_mut(survivor) else {
+                continue;
+            };
+            target.children.extend(children);
+            target.arrowlinks.extend(arrows);
+            for icon in icons {
+                if !target.icons.contains(&icon) {
+                    target.icons.push(icon);
+                }
+            }
+            target.attributes.extend(attributes);
+            for (key, value) in extra_attrs {
+                if !target.extra_attrs.iter().any(|(k, _)| k == &key) {
+                    target.extra_attrs.push((key, value));
+                }
+            }
+            target.extra_xml.append(&mut adjusted_extra);
+        }
+        if let Some(target) = self.map.find_mut(survivor) {
+            target.text = plan.text.clone();
+            target.note = plan.note.clone();
+            target.note_html = plan.note_html.clone();
+            target.link = plan.unique_link.clone();
+            if let Some(id) = survivor_id.clone() {
+                target.file_id = Some(id);
+            }
+            target.folded = false;
+        }
+        // 直接从父节点摘除被合并节点，其子树与箭头已搬移，不能用 remove_node 再清理。
+        for merged in run.iter().skip(1) {
+            let Some(id) = self.map.parent_of(*merged) else {
+                continue;
+            };
+            if let Some(parent_node) = self.map.find_mut(id) {
+                if let Some(pos) = parent_node.children.iter().position(|n| n.id == *merged) {
+                    parent_node.children.remove(pos);
+                }
+            }
+        }
+        remap_merge_references(
+            &mut self.map.root,
+            survivor,
+            &removed_runtime,
+            survivor_id.as_deref(),
+            &removed_ids,
+        );
+        self.touch();
+        self.select_only(survivor);
+        self.ensure_visible_pending = Some(survivor);
+        self.set_status(ctx, format!("已合并 {} 个同级节点", run.len()));
+    }
+
+    /// 在选中节点与父节点之间插入新父节点，并进入命名编辑。
+    pub(crate) fn insert_parent_node(&mut self, ctx: &Context) {
+        let targets = self.batch_top_level_selected();
+        if targets.is_empty() {
+            self.set_status(ctx, "根节点不能插入父节点");
+            return;
+        }
+        if targets.len() == 1 {
+            let id = targets[0];
+            if !self.map.can_insert_parent(id) {
+                self.set_status(ctx, "根节点不能插入父节点");
+                return;
+            }
+            let prev_dirty = self.dirty;
+            self.push_undo();
+            if let Some(new_id) = self.map.insert_parent(id, "") {
+                self.touch();
+                self.start_edit(new_id, true, prev_dirty);
+                self.set_status(
+                    ctx,
+                    "输入新父节点文字，Enter 确认，Shift+Enter 换行，Esc 取消",
+                );
+            } else {
+                self.undo.pop();
+                self.set_status(ctx, "无法插入父节点");
+            }
+            return;
+        }
+
+        // 多选：在第一个目标的原位置插入一个新父节点，再把所有顶层目标按文档顺序
+        // 移入其下；节点 ID、子树、备注与引用保持不变（T21）。
+        let first = targets[0];
+        let Some(first_parent) = self.map.parent_of(first) else {
+            self.set_status(ctx, "无法插入共同父节点：节点已不存在");
+            return;
+        };
+        let Some(first_index) = self.map.index_of(first_parent, first) else {
+            self.set_status(ctx, "无法插入共同父节点：找不到节点位置");
+            return;
+        };
+        if targets
+            .iter()
+            .any(|id| self.map.find(*id).is_none() || self.map.parent_of(*id).is_none())
+        {
+            self.set_status(ctx, "无法插入共同父节点：节点已不存在");
+            return;
+        }
+        let root_id = self.map.root.id;
+        let removed_before = targets
+            .iter()
+            .filter(|id| {
+                self.map.parent_of(**id) == Some(first_parent)
+                    && self
+                        .map
+                        .index_of(first_parent, **id)
+                        .map(|idx| idx < first_index)
+                        .unwrap_or(false)
+            })
+            .count();
+        let inherited_position = if first_parent == root_id {
+            self.map.find(first).and_then(|n| n.position.clone())
+        } else {
+            None
+        };
+        let prev_dirty = self.dirty;
+        self.push_undo();
+        let Some(detached) = self.detach_nodes_for_move(&targets) else {
+            if let Some(prev) = self.undo.pop() {
+                self.map = prev;
+                self.dirty = prev_dirty;
+            }
+            self.set_status(ctx, "无法插入共同父节点");
+            return;
+        };
+        let insert_at = first_index.saturating_sub(removed_before);
+        let Some(new_id) = self.map.add_child(first_parent, "", Some(insert_at)) else {
+            if let Some(prev) = self.undo.pop() {
+                self.map = prev;
+                self.dirty = prev_dirty;
+            }
+            self.set_status(ctx, "无法插入共同父节点");
+            return;
+        };
+        if let Some(parent_node) = self.map.find_mut(new_id) {
+            parent_node.position = inherited_position;
+            parent_node.children = detached;
+            // 进入共同父节点后不再是根的直接子节点，清除根级分支方向。
+            for child in &mut parent_node.children {
+                child.position = None;
+            }
+        } else {
+            if let Some(prev) = self.undo.pop() {
+                self.map = prev;
+                self.dirty = prev_dirty;
+            }
+            self.set_status(ctx, "无法插入共同父节点");
+            return;
+        }
+        let moved = targets.len();
+        self.touch();
+        self.start_edit(new_id, true, prev_dirty);
+        self.set_status(
+            ctx,
+            format!(
+                "已插入共同父节点（{moved} 个节点）；输入文字，Enter 确认，Shift+Enter 换行，Esc 取消"
+            ),
+        );
+    }
+
+    /// 将选中节点升一级（保留子树、ID、顺序与引用）。
+    pub(crate) fn promote_selected(&mut self, ctx: &Context) {
+        let Some(id) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
+            self.set_status(ctx, "请先选择一个节点");
+            return;
+        };
+        if !self.map.can_promote(id) {
+            self.set_status(ctx, "根节点或根的直接子节点不能升一级");
+            return;
+        }
+        self.push_undo();
+        if self.map.promote_node(id) {
+            self.touch();
+            self.set_primary_selection(id);
+            self.ensure_visible_pending = Some(id);
+            self.set_status(ctx, "已升一级");
+        } else {
+            self.undo.pop();
+            self.set_status(ctx, "无法升一级");
+        }
+    }
+
+    /// 将选中节点降一级，挂到前一个同级节点下。
+    pub(crate) fn demote_selected(&mut self, ctx: &Context) {
+        let Some(id) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
+            self.set_status(ctx, "请先选择一个节点");
+            return;
+        };
+        if !self.map.can_demote(id) {
+            self.set_status(ctx, "根节点或第一个同级节点不能降一级");
+            return;
+        }
+        self.push_undo();
+        if self.map.demote_node(id) {
+            self.touch();
+            self.set_primary_selection(id);
+            self.ensure_visible_pending = Some(id);
+            self.set_status(ctx, "已降一级");
+        } else {
+            self.undo.pop();
+            self.set_status(ctx, "无法降一级");
+        }
+    }
+
+    /// 删除当前选区（T09：多选时只删除最上层节点；根节点不可删除；一次撤销）。
+    ///
+    /// 选区同时包含根节点时根节点被忽略，其余可删除节点照常处理。
     pub(crate) fn delete_selected(&mut self, ctx: &Context) {
+        let selection = self.selected_ids();
+        if selection.is_empty() {
+            return;
+        }
+        let selected_set = selection.clone();
+        let root = self.map.root.id;
+        // 只保留非根、且没有被其它非根选中祖先的节点（最上层）
+        let targets: Vec<NodeId> = selection
+            .iter()
+            .copied()
+            .filter(|id| !self.map.is_root(*id))
+            .filter(|id| {
+                let mut cur = self.map.parent_of(*id);
+                while let Some(parent) = cur {
+                    if parent != root && selected_set.contains(&parent) {
+                        return false;
+                    }
+                    cur = self.map.parent_of(parent);
+                }
+                true
+            })
+            .collect();
+        if targets.is_empty() {
+            self.set_status(ctx, "根节点不能删除");
+            return;
+        }
+        let single = selection.len() == 1;
+        // 单选保持原有后继选择：下一兄弟 / 上一兄弟 / 父节点
+        let single_next = if single {
+            let id = targets[0];
+            let parent = self.map.parent_of(id).unwrap_or(root);
+            let idx = self.map.index_of(parent, id).unwrap_or(0);
+            match self.map.find(parent).map(|p| &p.children) {
+                Some(list) if idx + 1 < list.len() => Some(list[idx + 1].id),
+                Some(list) if idx > 0 => Some(list[idx - 1].id),
+                _ => Some(parent),
+            }
+        } else {
+            None
+        };
+        // 多选删除后选区落在第一个被删目标的父节点（父节点不会在被删目标内）
+        let batch_next = targets
+            .first()
+            .and_then(|id| self.map.parent_of(*id))
+            .or(Some(root));
+        self.push_undo();
+        let mut removed = 0usize;
+        for id in &targets {
+            if self.map.remove_node(*id).is_some() {
+                removed += 1;
+            }
+        }
+        if removed == 0 {
+            self.undo.pop();
+            self.set_status(ctx, "未删除任何节点");
+            return;
+        }
+        self.touch();
+        let next = single_next.or(batch_next).or(Some(root));
+        if let Some(id) = next {
+            self.select_only(id);
+        } else {
+            self.clear_selection();
+        }
+        if single {
+            self.set_status(ctx, "已删除节点");
+        } else {
+            self.set_status(ctx, format!("已删除 {removed} 个节点"));
+        }
+    }
+
+    /// 统计“删除但保留孩子”会影响的引用（T18）。
+    ///
+    /// 返回（指向该节点的箭头链接数、该节点自身的箭头链接数、其它节点 `LINK="#ID"` 指向数）。
+    fn keep_delete_ref_counts(&self, id: NodeId) -> (usize, usize, usize) {
+        let Some(node) = self.map.find(id) else {
+            return (0, 0, 0);
+        };
+        let outgoing = node.arrowlinks.len();
+        let file_id = node
+            .file_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
+        let mut incoming = 0usize;
+        let mut link_refs = 0usize;
+        self.map.for_each(|n| {
+            if n.id == id {
+                return;
+            }
+            for a in &n.arrowlinks {
+                if a.target == Some(id) {
+                    incoming += 1;
+                } else if a.target.is_none() {
+                    if let Some(fid) = file_id.as_deref() {
+                        if a.destination == fid {
+                            incoming += 1;
+                        }
+                    }
+                }
+            }
+            if let Some(fid) = file_id.as_deref() {
+                if n.link
+                    .as_deref()
+                    .and_then(|link| link.strip_prefix('#'))
+                    .map(|rest| rest == fid)
+                    .unwrap_or(false)
+                {
+                    link_refs += 1;
+                }
+            }
+        });
+        (incoming, outgoing, link_refs)
+    }
+
+    /// 删除当前主选节点但保留其直接孩子（T18，Shift+Delete）。
+    ///
+    /// 若存在受影响的箭头或本地链接，先弹出确认窗口；无引用时直接删除。
+    pub(crate) fn delete_selected_keep_children(&mut self, ctx: &Context) {
         let Some(id) = self.selected else {
+            self.set_status(ctx, "请先选择一个节点");
+            return;
+        };
+        let Some(text) = self.map.find(id).map(|n| n.text.clone()) else {
             return;
         };
         if self.map.is_root(id) {
             self.set_status(ctx, "根节点不能删除");
             return;
         }
-        let parent = self.map.parent_of(id).unwrap_or(self.map.root.id);
-        let next = {
-            let idx = self.map.index_of(parent, id).unwrap_or(0);
-            let siblings = self.map.find(parent).map(|p| &p.children);
-            match siblings {
-                Some(list) if idx + 1 < list.len() => Some(list[idx + 1].id),
-                Some(list) if idx > 0 => Some(list[idx - 1].id),
-                _ => Some(parent),
-            }
-        };
-        self.push_undo();
-        if self.map.remove_node(id).is_some() {
-            self.touch();
-            self.selected = next;
-            self.set_status(ctx, "已删除节点");
+        let (incoming_arrows, outgoing_arrows, link_refs) = self.keep_delete_ref_counts(id);
+        if incoming_arrows + outgoing_arrows + link_refs > 0 {
+            self.pending_keep_delete = Some(PendingKeepDelete {
+                id,
+                text,
+                incoming_arrows,
+                outgoing_arrows,
+                link_refs,
+            });
+            return;
         }
+        self.perform_keep_delete(id, &text, ctx);
+    }
+
+    /// 确认“删除但保留孩子”（T18），先重新确认节点仍存在且不是根。
+    pub(crate) fn confirm_keep_delete(&mut self, ctx: &Context) {
+        let Some(pending) = self.pending_keep_delete.take() else {
+            return;
+        };
+        if self.map.find(pending.id).is_none() {
+            self.set_status(ctx, "节点已不存在，已取消删除");
+            return;
+        }
+        if self.map.is_root(pending.id) {
+            self.set_status(ctx, "根节点不能删除");
+            return;
+        }
+        self.perform_keep_delete(pending.id, &pending.text, ctx);
+    }
+
+    /// 取消“删除但保留孩子”的引用确认（T18）。
+    pub(crate) fn cancel_keep_delete(&mut self, ctx: &Context) {
+        if self.pending_keep_delete.take().is_some() {
+            self.set_status(ctx, "已取消删除，节点与引用保持不变");
+        }
+    }
+
+    /// 真正执行“删除但保留孩子”：一次撤销、选中首个被提升的孩子或父节点（T18）。
+    fn perform_keep_delete(&mut self, id: NodeId, text: &str, ctx: &Context) {
+        if self.map.is_root(id) {
+            self.set_status(ctx, "根节点不能删除");
+            return;
+        }
+        let parent = self.map.parent_of(id);
+        self.push_undo();
+        let Some(promoted) = self.map.remove_node_keep_children(id) else {
+            self.undo.pop();
+            self.set_status(ctx, "无法删除节点");
+            return;
+        };
+        self.touch();
+        let next = promoted
+            .first()
+            .copied()
+            .or(parent)
+            .unwrap_or(self.map.root.id);
+        self.select_only(next);
+        self.ensure_visible_pending = Some(next);
+        if promoted.is_empty() {
+            self.set_status(ctx, format!("已删除节点“{text}”"));
+        } else {
+            self.set_status(
+                ctx,
+                format!("已删除节点“{text}”并保留 {} 个孩子", promoted.len()),
+            );
+        }
+    }
+
+    /// 排序当前主选节点的同级节点（父节点下的直接孩子；T19）。
+    pub(crate) fn sort_siblings(&mut self, mode: ChildSort, ctx: &Context) {
+        let Some(id) = self.selected else {
+            self.set_status(ctx, "请先选择一个节点");
+            return;
+        };
+        let Some(parent) = self.map.parent_of(id) else {
+            self.set_status(ctx, "根节点没有同级节点；请使用“排序子节点”");
+            return;
+        };
+        self.sort_children_of(parent, mode, ctx);
+    }
+
+    /// 排序当前主选节点的直接孩子（T19）；根节点也可作为父节点。
+    pub(crate) fn sort_selected_children(&mut self, mode: ChildSort, ctx: &Context) {
+        let Some(id) = self.selected else {
+            self.set_status(ctx, "请先选择一个节点");
+            return;
+        };
+        if self.map.find(id).is_none() {
+            return;
+        }
+        self.sort_children_of(id, mode, ctx);
+    }
+
+    /// 对 `parent` 的直接孩子做稳定排序；无实际变化时不留下撤销记录（T19）。
+    fn sort_children_of(&mut self, parent: NodeId, mode: ChildSort, ctx: &Context) {
+        let Some(child_count) = self.map.find(parent).map(|n| n.children.len()) else {
+            return;
+        };
+        if child_count < 2 {
+            self.set_status(ctx, "子节点不足两个，无需排序");
+            return;
+        }
+        self.push_undo();
+        if !self.map.sort_children(parent, mode) {
+            self.undo.pop();
+            self.set_status(ctx, "同级顺序未变化");
+            return;
+        }
+        self.touch();
+        let selected_valid = self
+            .selected
+            .map(|id| self.map.find(id).is_some())
+            .unwrap_or(false);
+        if !selected_valid {
+            self.select_only(parent);
+        }
+        self.ensure_visible_pending = self.selected.or(Some(parent));
+        self.set_status(ctx, format!("已按{}排序同级节点", mode.label()));
     }
 
     /// 上移或下移同级兄弟顺序（`delta < 0` 上移，`delta > 0` 下移）。
@@ -987,33 +3577,155 @@ impl FreemindApp {
         }
     }
 
-    /// 复制选中节点及其子树（同步写入系统剪贴板）。
+    /// 复制选中节点及其子树；多选时忽略根、去掉祖先已选中的后代，按文档顺序
+    /// 保存全部顶层子树并写入系统剪贴板（T21）。
     pub(crate) fn copy_selected(&mut self, ctx: &Context) {
-        let Some(id) = self.selected else {
+        let ids = self.copy_source_ids();
+        if ids.is_empty() {
+            self.set_status(ctx, "请先选择要复制的节点");
             return;
-        };
-        let Some(node) = self.map.find(id).cloned() else {
+        }
+        let nodes: Vec<Node> = ids
+            .iter()
+            .filter_map(|id| self.map.find(*id).cloned())
+            .collect();
+        if nodes.len() != ids.len() {
+            self.set_status(ctx, "复制失败：节点已不存在");
             return;
-        };
-        let text = self.map.subtree_to_indented_text(id).unwrap_or_default();
-        self.clipboard = Some(node);
+        }
+        let text = self.forest_to_text(&ids);
+        self.clipboard = nodes;
         self.clipboard_text = Some(text.clone());
         ctx.copy_text(text);
-        self.set_status(ctx, "已复制节点（含子树）");
+        let status = if ids.len() == 1 {
+            "已复制节点（含子树）".to_string()
+        } else {
+            format!("已复制 {} 个顶层节点（含子树）", ids.len())
+        };
+        self.set_status(ctx, status);
     }
 
-    /// 剪切选中节点及其子树。
+    /// 剪切选中节点及其子树；多选时按顶层目标批量剪切，一次撤销（T21）。
     pub(crate) fn cut_selected(&mut self, ctx: &Context) {
+        let ids = self.batch_top_level_selected();
+        if ids.is_empty() {
+            let selected = self.selected_ids();
+            let root_only = !selected.is_empty() && selected.iter().all(|id| self.map.is_root(*id));
+            self.set_status(
+                ctx,
+                if root_only {
+                    "根节点不能剪切"
+                } else {
+                    "请先选择非根节点"
+                },
+            );
+            return;
+        }
+        let nodes: Vec<Node> = ids
+            .iter()
+            .filter_map(|id| self.map.find(*id).cloned())
+            .collect();
+        if nodes.len() != ids.len() {
+            self.set_status(ctx, "剪切失败：节点已不存在；未修改文档");
+            return;
+        }
+        let text = self.forest_to_text(&ids);
+        let prev_dirty = self.dirty;
+        // 单选剪切保持原有的后继选择（下一兄弟 / 上一兄弟 / 父节点）；
+        // 多选剪切后选区落到第一个目标的父节点（T21）。
+        let follow = if ids.len() == 1 {
+            let id = ids[0];
+            let parent = self.map.parent_of(id).unwrap_or(self.map.root.id);
+            let idx = self.map.index_of(parent, id).unwrap_or(0);
+            match self.map.find(parent).map(|p| &p.children) {
+                Some(list) if idx + 1 < list.len() => list[idx + 1].id,
+                Some(list) if idx > 0 => list[idx - 1].id,
+                _ => parent,
+            }
+        } else {
+            ids.first()
+                .and_then(|id| self.map.parent_of(*id))
+                .unwrap_or(self.map.root.id)
+        };
+        self.push_undo();
+        for id in ids.iter().rev() {
+            if self.map.remove_node(*id).is_none() {
+                if let Some(prev) = self.undo.pop() {
+                    self.map = prev;
+                    self.dirty = prev_dirty;
+                }
+                self.set_status(ctx, "剪切失败；未修改文档");
+                return;
+            }
+        }
+        self.clipboard = nodes;
+        self.clipboard_text = Some(text.clone());
+        ctx.copy_text(text);
+        self.touch();
+        self.select_only(follow);
+        let status = if ids.len() == 1 {
+            "已剪切节点（含子树）".to_string()
+        } else {
+            format!("已剪切 {} 个顶层节点（含子树）", ids.len())
+        };
+        self.set_status(ctx, status);
+    }
+
+    /// 复制当前主选节点的纯文字到系统剪贴板；不改写内部子树剪贴板（T19）。
+    pub(crate) fn copy_selected_text(&mut self, ctx: &Context) {
         let Some(id) = self.selected else {
+            self.set_status(ctx, "请先选择一个节点");
+            return;
+        };
+        let Some(text) = self.map.find(id).map(|n| n.text.clone()) else {
+            return;
+        };
+        ctx.copy_text(text.clone());
+        // 纯文字已占据系统剪贴板：清掉内部子树剪贴板，避免随后 Ctrl+V 误粘贴旧分支；
+        // 同时记录文本，便于沿用“外部文本是否等于上次复制”的判定。
+        self.clipboard.clear();
+        self.clipboard_text = Some(text);
+        self.set_status(ctx, "已复制节点纯文字");
+    }
+
+    /// 快速复制当前主选分支为同级兄弟（T19，Ctrl+D）。
+    ///
+    /// 副本经 `insert_subtree` 重新分配运行期 ID 并清除文件内 ID/箭头链接，
+    /// 不会产生重复 ID；一次撤销。
+    pub(crate) fn duplicate_selected_branch(&mut self, ctx: &Context) {
+        let Some(id) = self.selected else {
+            self.set_status(ctx, "请先选择一个节点");
             return;
         };
         if self.map.is_root(id) {
-            self.set_status(ctx, "根节点不能剪切");
+            self.set_status(ctx, "根节点不能复制为同级分支");
             return;
         }
-        self.copy_selected(ctx);
-        self.delete_selected(ctx);
-        self.set_status(ctx, "已剪切节点（含子树）");
+        let Some(parent) = self.map.parent_of(id) else {
+            return;
+        };
+        let Some(index) = self.map.index_of(parent, id) else {
+            return;
+        };
+        let Some(subtree) = self.map.find(id).cloned() else {
+            return;
+        };
+        let parent_is_root = parent == self.map.root.id;
+        self.push_undo();
+        if let Some(new_id) = self.map.insert_subtree(parent, subtree, Some(index + 1)) {
+            if !parent_is_root {
+                if let Some(node) = self.map.find_mut(new_id) {
+                    node.position = None;
+                }
+            }
+            self.touch();
+            self.select_only(new_id);
+            self.ensure_visible_pending = Some(new_id);
+            self.set_status(ctx, "已快速复制分支");
+        } else {
+            self.undo.pop();
+            self.set_status(ctx, "复制分支失败");
+        }
     }
 
     /// 粘贴到当前选中节点下：优先检测外部剪贴板文本，若与上次内部复制一致则无损粘贴完整子树。
@@ -1023,24 +3735,54 @@ impl FreemindApp {
             .filter(|id| self.map.find(*id).is_some())
             .unwrap_or(self.map.root.id);
 
+        // 系统剪贴板在 Windows 上可能把换行规范化为 CRLF；比较时统一换行，
+        // 避免批量复制后的 Ctrl+V 被误判为外部文本而丢失元数据（T21）。
+        let normalize = |text: &str| {
+            text.replace("\r\n", "\n")
+                .replace('\r', "\n")
+                .trim()
+                .to_string()
+        };
         let use_internal = match (external_text, self.clipboard_text.as_deref()) {
             (None, _) => true,
-            (Some(ext), Some(saved)) => ext.trim() == saved.trim(),
+            (Some(ext), Some(saved)) => normalize(ext) == normalize(saved),
             (Some(_), None) => false,
         };
 
-        if use_internal {
-            if let Some(sub) = self.clipboard.clone() {
-                self.push_undo();
+        if use_internal && !self.clipboard.is_empty() {
+            let subtrees = self.clipboard.clone();
+            let count = subtrees.len();
+            let prev_dirty = self.dirty;
+            self.push_undo();
+            let mut new_ids = Vec::with_capacity(count);
+            for sub in subtrees {
                 if let Some(new_id) = self.map.insert_subtree(parent, sub, None) {
-                    self.touch();
-                    self.selected = Some(new_id);
-                    self.ensure_visible_pending = Some(new_id);
-                    self.set_status(ctx, "已粘贴子树");
-                    return;
+                    new_ids.push(new_id);
                 } else {
-                    self.undo.pop();
+                    if let Some(prev) = self.undo.pop() {
+                        self.map = prev;
+                        self.dirty = prev_dirty;
+                    }
+                    self.set_status(ctx, "粘贴失败；未修改文档");
+                    return;
                 }
+            }
+            if let Some(&first) = new_ids.first() {
+                self.touch();
+                self.select_group(&new_ids, first);
+                self.ensure_visible_pending = Some(first);
+                let status = if count == 1 {
+                    "已粘贴子树".to_string()
+                } else {
+                    format!("已粘贴 {count} 个顶层子树")
+                };
+                self.set_status(ctx, status);
+                return;
+            }
+            // 空剪贴板不会进入此分支；保险回滚，避免留下空撤销记录。
+            if let Some(prev) = self.undo.pop() {
+                self.map = prev;
+                self.dirty = prev_dirty;
             }
         }
 
@@ -1056,7 +3798,7 @@ impl FreemindApp {
                 }
                 if let Some(id) = last_id {
                     self.touch();
-                    self.selected = Some(id);
+                    self.select_only(id);
                     self.ensure_visible_pending = Some(id);
                     self.set_status(ctx, "已从剪贴板粘贴为子节点");
                     return;
@@ -1176,6 +3918,27 @@ impl FreemindApp {
         self.set_status(ctx, "已更新节点背景色");
     }
 
+    /// 批量设置当前选区所有节点的背景色（`None` 恢复主题默认）；一次撤销记录（T09）。
+    pub(crate) fn set_selected_background(&mut self, hex: Option<&str>, ctx: &Context) {
+        let ids = self.selected_ids();
+        if ids.is_empty() {
+            self.set_status(ctx, "请先选择节点");
+            return;
+        }
+        self.push_undo();
+        for id in &ids {
+            if let Some(n) = self.map.find_mut(*id) {
+                n.background = hex.map(str::to_string);
+            }
+        }
+        self.touch();
+        if ids.len() == 1 {
+            self.set_status(ctx, "已更新节点背景色");
+        } else {
+            self.set_status(ctx, format!("已更新 {} 个节点背景色", ids.len()));
+        }
+    }
+
     /// 设置节点文字色（`None` 自动反色）。
     pub(crate) fn set_node_color(&mut self, id: NodeId, hex: Option<&str>, ctx: &Context) {
         self.push_undo();
@@ -1272,7 +4035,6 @@ impl FreemindApp {
                 color: None,
             });
         }
-        self.map.serialize_ids = true;
         self.touch();
         self.set_status(ctx, "已添加跨分支箭头链接");
     }
@@ -1321,7 +4083,72 @@ impl FreemindApp {
             id,
             buf: note,
             link,
+            confirm_lossy: false,
         });
+    }
+
+    /// 判断本次备注文本改动是否会丢失备注里的富文本/列表/链接等格式（T02）。
+    pub(crate) fn note_edit_loses_formatting(&self, id: NodeId, new_note: &str) -> bool {
+        let Some(n) = self.map.find(id) else {
+            return false;
+        };
+        if n.note.as_deref().unwrap_or("") == new_note {
+            return false;
+        }
+        n.note_html
+            .as_deref()
+            .map(crate::rich::html_body_has_formatting)
+            .unwrap_or(false)
+    }
+
+    /// 应用备注与链接编辑。
+    ///
+    /// 当备注文本改动会丢失富文本格式且 `allow_lossy` 为 false 时，不做任何修改并返回 false；
+    /// 由界面先提示用户确认。标题富文本 `rich_html` 不会在这里被触碰（T02）。
+    pub(crate) fn apply_note_edit(
+        &mut self,
+        id: NodeId,
+        buf: &str,
+        link: &str,
+        allow_lossy: bool,
+        ctx: &Context,
+    ) -> bool {
+        let Some(node) = self.map.find(id) else {
+            self.note_editor = None;
+            return true;
+        };
+        let old_note = node.note.clone().unwrap_or_default();
+        let old_html = node.note_html.clone();
+        let changed = buf != old_note;
+        let lossy = changed
+            && old_html
+                .as_deref()
+                .map(crate::rich::html_body_has_formatting)
+                .unwrap_or(false);
+        if lossy && !allow_lossy {
+            return false;
+        }
+        self.push_undo();
+        if let Some(n) = self.map.find_mut(id) {
+            if changed {
+                if buf.trim().is_empty() {
+                    n.note = None;
+                    n.note_html = None;
+                } else {
+                    n.note = Some(buf.to_string());
+                    // 保留原 <head>/外框；正文按纯文本重建（用户已确认时会丢失正文格式）
+                    n.note_html = old_html.as_deref().map(|raw| {
+                        crate::rich::rebuild_html(Some(raw), &crate::rich::plain_to_note_body(buf))
+                    });
+                }
+            }
+            let l = link.trim().to_string();
+            n.link = if l.is_empty() { None } else { Some(l) };
+        }
+        self.touch();
+        self.note_editor = None;
+        self.set_status(ctx, "备注/链接已更新");
+        true
     }
 
     /// 重命名 / F2：富文本节点打开富文本对话框，普通节点走内联编辑。
@@ -1356,7 +4183,7 @@ impl FreemindApp {
         if self.editing.is_some() {
             self.commit_edit(ctx);
         }
-        self.selected = Some(id);
+        self.set_primary_selection(id);
         self.note_editor = None;
         self.rich_editor = Some(RichEditor {
             id,
@@ -1371,8 +4198,9 @@ impl FreemindApp {
             self.rich_editor = None;
             return;
         }
+        let original = self.map.find(id).and_then(|n| n.rich_html.clone());
         let inner = crate::rich::body_inner(markup);
-        let full = format!("<html><head></head><body>{inner}</body></html>");
+        let full = crate::rich::rebuild_html(original.as_deref(), &inner);
         let doc = crate::rich::parse_html(&full);
         let plain = crate::rich::html_to_plain(&full);
         let has_fmt = crate::rich::has_formatting(&doc);
@@ -1465,13 +4293,28 @@ impl FreemindApp {
     // -----------------------------------------------------------------------
 
     pub(crate) fn open_search(&mut self) {
+        self.open_search_bar(false);
+    }
+
+    /// `Ctrl+H`：打开搜索栏并展开替换行（T06）。
+    pub(crate) fn open_replace(&mut self) {
+        self.open_search_bar(true);
+    }
+
+    fn open_search_bar(&mut self, replace_open: bool) {
         self.search.open = true;
+        self.search.replace_open = replace_open;
         self.search.focus_input = true;
+        self.search.confirm_lossy = false;
         self.refresh_search(false);
     }
 
     pub(crate) fn refresh_search(&mut self, jump: bool) {
-        self.search.matches = self.map.search(&self.search.query);
+        self.search.matches = match self.search.scope {
+            SearchScope::Both => self.map.search(&self.search.query),
+            scope => self.map.search_in_scope(&self.search.query, scope),
+        };
+        self.search.occurrences = self.search_occurrence_count();
         if self.search.matches.is_empty() {
             self.search.current = 0;
             return;
@@ -1483,6 +4326,250 @@ impl FreemindApp {
             let id = self.search.matches[self.search.current];
             self.jump_to_node(id);
         }
+    }
+
+    /// 统计当前范围和查询的总命中次数（同一字段多处分别计数；T06）。
+    fn search_occurrence_count(&self) -> usize {
+        let query = self.search.query.trim();
+        if query.is_empty() {
+            return 0;
+        }
+        let scope = self.search.scope;
+        let mut count = 0usize;
+        self.map.for_each(|node| {
+            if matches!(scope, SearchScope::Title | SearchScope::Both) {
+                count += ci_match_ranges(&node_title_plain(node), query).len();
+            }
+            if matches!(scope, SearchScope::Note | SearchScope::Both) {
+                if let Some(note) = node.note.as_deref() {
+                    count += ci_match_ranges(note, query).len();
+                }
+            }
+        });
+        count
+    }
+
+    /// 生成“全部替换”计划：只包含实际发生变化的字段，并统计会丢失格式的
+    /// 富文本标题/备注（T02/T06）。在写入前完成全部计算，保证失败不部分执行。
+    fn plan_replace_all(
+        &self,
+        query: &str,
+        replacement: &str,
+        scope: SearchScope,
+    ) -> ReplaceAllPlan {
+        let mut plan = ReplaceAllPlan::default();
+        self.map.for_each(|node| {
+            let mut field = ReplaceFieldPlan::default();
+            if matches!(scope, SearchScope::Title | SearchScope::Both) {
+                let old = node_title_plain(node);
+                let (new, count) = replace_ci_literal(&old, query, replacement, None);
+                if count > 0 && new != old {
+                    field.title = Some(new);
+                    field.occurrences += count;
+                    field.title_lossy = node
+                        .rich_html
+                        .as_deref()
+                        .map(crate::rich::html_body_has_formatting)
+                        .unwrap_or(false);
+                }
+            }
+            if matches!(scope, SearchScope::Note | SearchScope::Both) {
+                if let Some(old) = node.note.as_deref() {
+                    let (new, count) = replace_ci_literal(old, query, replacement, None);
+                    if count > 0 && new != old {
+                        field.note = Some(new);
+                        field.occurrences += count;
+                        field.note_lossy = node
+                            .note_html
+                            .as_deref()
+                            .map(crate::rich::html_body_has_formatting)
+                            .unwrap_or(false);
+                    }
+                }
+            }
+            if field.occurrences == 0 {
+                return;
+            }
+            if field.title_lossy {
+                plan.lossy_titles += 1;
+            }
+            if field.note_lossy {
+                plan.lossy_notes += 1;
+            }
+            plan.occurrences += field.occurrences;
+            plan.changes.push((node.id, field));
+        });
+        plan
+    }
+
+    /// 单个替换：仅替换当前命中节点中按范围的第一处（T06）。
+    /// 若该字段含富文本格式且未确认，则不修改任何内容并请求确认（T02）。
+    /// 存在活动节点编辑或有待确认对话框时拒绝替换，避免覆盖未提交的编辑。
+    pub(crate) fn replace_current(&mut self, ctx: &Context, allow_lossy: bool) {
+        if self.replace_blocked() {
+            self.search.confirm_lossy = false;
+            self.set_status(ctx, "请先完成当前编辑或关闭对话框，再执行替换");
+            return;
+        }
+        let query = self.search.query.trim().to_string();
+        if query.is_empty() {
+            self.search.confirm_lossy = false;
+            self.set_status(ctx, "查找内容为空，未替换任何内容");
+            return;
+        }
+        if self.search.matches.is_empty() {
+            self.search.confirm_lossy = false;
+            self.set_status(ctx, "没有可替换的匹配");
+            return;
+        }
+        let current = self.search.current.min(self.search.matches.len() - 1);
+        let id = self.search.matches[current];
+        let Some((title, note, title_lossy, note_lossy)) = self.map.find(id).map(|node| {
+            (
+                node_title_plain(node),
+                node.note.clone(),
+                node.rich_html
+                    .as_deref()
+                    .map(crate::rich::html_body_has_formatting)
+                    .unwrap_or(false),
+                node.note_html
+                    .as_deref()
+                    .map(crate::rich::html_body_has_formatting)
+                    .unwrap_or(false),
+            )
+        }) else {
+            self.refresh_search(false);
+            self.search.confirm_lossy = false;
+            self.set_status(ctx, "当前匹配已不存在，请重试");
+            return;
+        };
+        let replacement = self.search.replace.clone();
+        // 同一节点同时命中标题与备注时，按“标题优先”只替换第一处（T06）。
+        let title_matches = matches!(self.search.scope, SearchScope::Title | SearchScope::Both)
+            && !ci_match_ranges(&title, &query).is_empty();
+        let note_matches = matches!(self.search.scope, SearchScope::Note | SearchScope::Both)
+            && note
+                .as_deref()
+                .map(|n| !ci_match_ranges(n, &query).is_empty())
+                .unwrap_or(false);
+        enum TargetField {
+            Title,
+            Note,
+        }
+        let (field, new_text, lossy) = if title_matches {
+            let (new, count) = replace_ci_literal(&title, &query, &replacement, Some(1));
+            if new == title || count == 0 {
+                self.search.confirm_lossy = false;
+                self.set_status(ctx, "替换文本与原文相同，未修改");
+                return;
+            }
+            (TargetField::Title, new, title_lossy)
+        } else if note_matches {
+            let old = note.unwrap_or_default();
+            let (new, count) = replace_ci_literal(&old, &query, &replacement, Some(1));
+            if new == old || count == 0 {
+                self.search.confirm_lossy = false;
+                self.set_status(ctx, "替换文本与原文相同，未修改");
+                return;
+            }
+            (TargetField::Note, new, note_lossy)
+        } else {
+            self.search.confirm_lossy = false;
+            self.set_status(ctx, "当前匹配不在所选范围或已改变，请重试");
+            return;
+        };
+        if lossy && !allow_lossy {
+            self.search.confirm_lossy = true;
+            self.set_status(
+                ctx,
+                "当前命中含富文本格式，继续替换将只保留纯文本；再次点击替换按钮确认",
+            );
+            return;
+        }
+        self.push_undo();
+        if let Some(node) = self.map.find_mut(id) {
+            match field {
+                TargetField::Title => apply_title_replacement(node, new_text),
+                TargetField::Note => apply_note_replacement(node, new_text),
+            }
+        }
+        self.touch();
+        self.search.confirm_lossy = false;
+        self.refresh_search(self.search.open);
+        let remaining = self.search.occurrences;
+        self.set_status(
+            ctx,
+            if remaining > 0 {
+                format!("已替换 1 处，剩余 {remaining} 处")
+            } else {
+                "已替换 1 处，已无匹配".to_string()
+            },
+        );
+    }
+
+    /// 全部替换：替换当前范围内所有节点、所有字段的全部出现，一次撤销（T06）。
+    /// 需要降级富文本标题/备注格式时先确认；未确认时不写入任何内容（T02）。
+    pub(crate) fn replace_all(&mut self, ctx: &Context, allow_lossy: bool) {
+        if self.replace_blocked() {
+            self.search.confirm_lossy = false;
+            self.set_status(ctx, "请先完成当前编辑或关闭对话框，再执行替换");
+            return;
+        }
+        let query = self.search.query.trim().to_string();
+        if query.is_empty() {
+            self.search.confirm_lossy = false;
+            self.set_status(ctx, "查找内容为空，未替换任何内容");
+            return;
+        }
+        let replacement = self.search.replace.clone();
+        let plan = self.plan_replace_all(&query, &replacement, self.search.scope);
+        if plan.occurrences == 0 {
+            self.search.confirm_lossy = false;
+            self.set_status(ctx, "没有需要替换的命中，未修改");
+            return;
+        }
+        if !allow_lossy && (plan.lossy_titles > 0 || plan.lossy_notes > 0) {
+            self.search.confirm_lossy = true;
+            self.set_status(
+                ctx,
+                format!(
+                    "有 {} 个富文本标题、{} 个带格式备注将在替换时只保留纯文本；再次点击「全部替换」确认",
+                    plan.lossy_titles, plan.lossy_notes
+                ),
+            );
+            return;
+        }
+        let nodes = plan.changes.len();
+        let occurrences = plan.occurrences;
+        self.push_undo();
+        for (id, change) in plan.changes {
+            if let Some(node) = self.map.find_mut(id) {
+                if let Some(title) = change.title {
+                    apply_title_replacement(node, title);
+                }
+                if let Some(note) = change.note {
+                    apply_note_replacement(node, note);
+                }
+            }
+        }
+        self.touch();
+        self.search.confirm_lossy = false;
+        self.refresh_search(self.search.open);
+        self.set_status(ctx, format!("已替换 {occurrences} 处（{nodes} 个节点）"));
+    }
+
+    /// 批量替换是否应被当前活动编辑/对话框暂时阻止（T06）。
+    pub(crate) fn replace_blocked(&self) -> bool {
+        self.editing.is_some()
+            || self.note_editor.is_some()
+            || self.rich_editor.is_some()
+            || self.pending_save.is_some()
+            || self.draft_recovery.is_some()
+            || self.pending_conflict.is_some()
+            || self.pending_keep_delete.is_some()
+            || self.pending_merge.is_some()
+            || self.history_view.is_some()
+            || self.show_close_dialog
     }
 
     pub(crate) fn search_step(&mut self, forward: bool) {
@@ -1507,7 +4594,7 @@ impl FreemindApp {
         if self.map.expand_ancestors(id) {
             self.map_rev += 1;
         }
-        self.selected = Some(id);
+        self.select_only(id);
         self.center_node_pending = Some(id);
     }
 
@@ -1590,7 +4677,7 @@ impl FreemindApp {
 
     pub(crate) fn navigate(&mut self, dir: NavDir) {
         let Some(sel) = self.selected else {
-            self.selected = Some(self.map.root.id);
+            self.select_only(self.map.root.id);
             return;
         };
         let Some(cur) = self.layout.boxes.get(&sel) else {
@@ -1618,7 +4705,7 @@ impl FreemindApp {
             }
         }
         if let Some((_, id)) = best {
-            self.selected = Some(id);
+            self.select_only(id);
             self.ensure_visible_pending = Some(id);
         }
     }
@@ -1627,6 +4714,8 @@ impl FreemindApp {
     // 三区拖拽提交
     // -----------------------------------------------------------------------
 
+    /// 结束节点拖拽：支持多选整组移动/复制、顶层去重、按文档顺序、循环拒绝与
+    /// 原子失败；一次撤销（T21）。
     pub(crate) fn finish_drag(&mut self, ctx: &Context) {
         let Some(drag) = self.drag.take() else {
             return;
@@ -1634,15 +4723,36 @@ impl FreemindApp {
         let Some(drop) = self.drop_target.take() else {
             return;
         };
-        if drop.node_id == drag.id {
+        let copy = drag.copy || ctx.input(|i| i.modifiers.command);
+        let group = self.drag_group_for(drag.id);
+        if group.is_empty() {
             return;
         }
-        if self.map.is_descendant_of(drop.node_id, drag.id) {
-            self.set_status(ctx, "不能把节点移动到它自己的子节点下");
+        if group.iter().any(|id| self.map.is_root(*id)) {
+            self.set_status(
+                ctx,
+                if copy {
+                    "根节点不能复制为其他分支"
+                } else {
+                    "根节点不能移动"
+                },
+            );
+            return;
+        }
+        // 组内节点不能充当落点；遇到时整次操作拒绝，避免任何部分执行。
+        if group.contains(&drop.node_id) {
+            return;
+        }
+        if !copy
+            && group
+                .iter()
+                .any(|id| self.map.is_descendant_of(drop.node_id, *id))
+        {
+            self.set_status(ctx, "不能把选中的节点移动到自己或自己的子节点下");
             return;
         }
 
-        let (new_parent, index, new_pos) = match drop.zone {
+        let (new_parent, base_index, new_pos) = match drop.zone {
             DropZone::RootLeft => {
                 let idx = self.map.root.children.len();
                 (self.map.root.id, idx, Some("left".to_string()))
@@ -1652,11 +4762,10 @@ impl FreemindApp {
                 (self.map.root.id, idx, Some("right".to_string()))
             }
             DropZone::Into => {
-                let idx = self
-                    .map
-                    .find(drop.node_id)
-                    .map(|n| n.children.len())
-                    .unwrap_or(0);
+                let Some(node) = self.map.find(drop.node_id) else {
+                    return;
+                };
+                let idx = node.children.len();
                 (drop.node_id, idx, None)
             }
             DropZone::Before | DropZone::After => {
@@ -1679,24 +4788,129 @@ impl FreemindApp {
                 (parent, idx, pos)
             }
         };
+        // 目标父节点必须存在；移动时还不能位于任一源节点自身或子树内（阻止循环）。
+        if self.map.find(new_parent).is_none() {
+            return;
+        }
+        if !copy
+            && group
+                .iter()
+                .any(|id| *id == new_parent || self.map.is_descendant_of(new_parent, *id))
+        {
+            self.set_status(ctx, "不能把选中的节点移动到自己或自己的子节点下");
+            return;
+        }
 
+        let root_id = self.map.root.id;
+        let before_dirty = self.dirty;
+        if copy {
+            let mut subtrees = Vec::with_capacity(group.len());
+            for id in &group {
+                let Some(subtree) = self.map.find(*id).cloned() else {
+                    return;
+                };
+                subtrees.push(subtree);
+            }
+            self.push_undo();
+            let mut new_ids = Vec::with_capacity(group.len());
+            for (offset, subtree) in subtrees.into_iter().enumerate() {
+                let Some(new_id) =
+                    self.map
+                        .insert_subtree(new_parent, subtree, Some(base_index + offset))
+                else {
+                    if let Some(prev) = self.undo.pop() {
+                        self.map = prev;
+                        self.dirty = before_dirty;
+                    }
+                    self.set_status(ctx, "复制失败；未修改文档");
+                    return;
+                };
+                if let Some(node) = self.map.find_mut(new_id) {
+                    // 根级节点才保留分支方向；复制到非根层级时清除根级 POSITION。
+                    node.position = if new_parent == root_id {
+                        new_pos.clone()
+                    } else {
+                        None
+                    };
+                }
+                new_ids.push(new_id);
+            }
+            let Some(&fallback) = new_ids.first() else {
+                if let Some(prev) = self.undo.pop() {
+                    self.map = prev;
+                    self.dirty = before_dirty;
+                }
+                return;
+            };
+            let primary = group
+                .iter()
+                .position(|id| *id == drag.id)
+                .and_then(|idx| new_ids.get(idx).copied())
+                .unwrap_or(fallback);
+            self.touch();
+            self.select_group(&new_ids, primary);
+            self.ensure_visible_pending = Some(primary);
+            let status = if group.len() == 1 {
+                "已复制节点（Ctrl 拖动）".to_string()
+            } else {
+                format!("已复制 {} 个节点（Ctrl 拖动）", group.len())
+            };
+            self.set_status(ctx, status);
+            return;
+        }
+
+        // 移动：先计算组内处于目标位置之前的节点数，摘除后修正插入下标。
+        let removed_before = group
+            .iter()
+            .filter(|id| {
+                self.map.parent_of(**id) == Some(new_parent)
+                    && self
+                        .map
+                        .index_of(new_parent, **id)
+                        .map(|idx| idx < base_index)
+                        .unwrap_or(false)
+            })
+            .count();
+        let insert_index = base_index.saturating_sub(removed_before);
         self.push_undo();
-        if self.map.move_node(drag.id, new_parent, index) {
-            if new_parent == self.map.root.id {
-                if let Some(p) = new_pos {
-                    if let Some(n) = self.map.find_mut(drag.id) {
-                        n.position = Some(p);
+        let Some(detached) = self.detach_nodes_for_move(&group) else {
+            if let Some(prev) = self.undo.pop() {
+                self.map = prev;
+                self.dirty = before_dirty;
+            }
+            self.set_status(ctx, "移动失败；未修改文档");
+            return;
+        };
+        if let Some(parent_node) = self.map.find_mut(new_parent) {
+            let at = insert_index.min(parent_node.children.len());
+            parent_node.children.splice(at..at, detached);
+            parent_node.folded = false;
+        } else {
+            if let Some(prev) = self.undo.pop() {
+                self.map = prev;
+                self.dirty = before_dirty;
+            }
+            self.set_status(ctx, "移动失败；未修改文档");
+            return;
+        }
+        for id in &group {
+            if let Some(node) = self.map.find_mut(*id) {
+                if new_parent == root_id {
+                    if let Some(pos) = &new_pos {
+                        node.position = Some(pos.clone());
                     }
                 }
             }
-            self.touch();
-            self.selected = Some(drag.id);
-            self.ensure_visible_pending = Some(drag.id);
-            self.set_status(ctx, "已移动节点");
-        } else {
-            self.undo.pop();
-            self.set_status(ctx, "移动失败");
         }
+        self.touch();
+        self.select_group(&group, drag.id);
+        self.ensure_visible_pending = Some(drag.id);
+        let status = if group.len() == 1 {
+            "已移动节点".to_string()
+        } else {
+            format!("已移动 {} 个节点", group.len())
+        };
+        self.set_status(ctx, status);
     }
 
     // -----------------------------------------------------------------------
@@ -1704,14 +4918,29 @@ impl FreemindApp {
     // -----------------------------------------------------------------------
 
     pub(crate) fn handle_shortcuts(&mut self, ctx: &Context) {
-        // 允许在任何时候按 Ctrl+F 唤起搜索栏
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::F))
+        // 允许在没有节点编辑/弹窗时用 Ctrl+F 查找、Ctrl+H 查找替换（T06）
+        let search_shortcut = ctx.input(|i| {
+            i.modifiers.command
+                && !i.modifiers.shift
+                && (i.key_pressed(Key::F) || i.key_pressed(Key::H))
+        });
+        if search_shortcut
             && self.editing.is_none()
             && self.note_editor.is_none()
             && self.rich_editor.is_none()
+            && self.pending_save.is_none()
+            && self.draft_recovery.is_none()
+            && self.pending_conflict.is_none()
+            && self.pending_keep_delete.is_none()
+            && self.pending_merge.is_none()
+            && self.history_view.is_none()
             && !self.show_close_dialog
         {
-            self.open_search();
+            if ctx.input(|i| i.key_pressed(Key::H)) {
+                self.open_replace();
+            } else {
+                self.open_search();
+            }
             return;
         }
 
@@ -1719,6 +4948,12 @@ impl FreemindApp {
         if self.editing.is_some()
             || self.note_editor.is_some()
             || self.rich_editor.is_some()
+            || self.pending_save.is_some()
+            || self.draft_recovery.is_some()
+            || self.pending_conflict.is_some()
+            || self.pending_keep_delete.is_some()
+            || self.pending_merge.is_some()
+            || self.history_view.is_some()
             || self.show_close_dialog
             || self.show_help
             || self.show_about
@@ -1739,13 +4974,20 @@ impl FreemindApp {
             return;
         }
 
+        // T16：直接键入/IME 事件优先于本帧的全局快捷键，避免候选确认 Enter 建新节点。
+        if self.handle_direct_typing(ctx) {
+            return;
+        }
+
         let ctrl = ctx.input(|i| i.modifiers.command);
         let shift = ctx.input(|i| i.modifiers.shift);
         let alt = ctx.input(|i| i.modifiers.alt);
         let kp = |k: Key| ctx.input(|i| i.key_pressed(k));
 
         if ctrl {
-            if kp(Key::N) {
+            if kp(Key::A) && !shift {
+                self.select_all_nodes(ctx);
+            } else if kp(Key::N) {
                 self.action_new(ctx);
             } else if kp(Key::O) {
                 self.action_open(ctx);
@@ -1764,11 +5006,20 @@ impl FreemindApp {
             } else if kp(Key::Y) {
                 self.do_redo(ctx);
             } else if kp(Key::C) {
-                self.copy_selected(ctx);
+                if shift {
+                    self.copy_selected_text(ctx);
+                } else {
+                    self.copy_selected(ctx);
+                }
+            } else if kp(Key::D) {
+                self.duplicate_selected_branch(ctx);
             } else if kp(Key::X) {
                 self.cut_selected(ctx);
             } else if kp(Key::E) {
                 self.open_note_editor(ctx);
+            } else if kp(Key::F) {
+                // T16：F 让位给直接键入，适应窗口改用 Ctrl+Shift+F
+                self.fit_pending = true;
             } else if kp(Key::Enter) {
                 self.open_link(ctx);
             } else if kp(Key::Equals) || kp(Key::Plus) {
@@ -1786,20 +5037,34 @@ impl FreemindApp {
                 self.move_selected_sibling(ctx, -1);
             } else if kp(Key::ArrowDown) {
                 self.move_selected_sibling(ctx, 1);
+            } else if kp(Key::ArrowLeft) {
+                self.promote_selected(ctx);
+            } else if kp(Key::ArrowRight) {
+                self.demote_selected(ctx);
             }
             return;
         }
 
-        if kp(Key::Tab) {
+        if kp(Key::Tab) || kp(Key::Insert) {
             self.add_child_node(ctx);
         } else if kp(Key::Enter) {
-            self.add_sibling_node(ctx);
+            if shift {
+                self.add_sibling_before_node(ctx);
+            } else {
+                self.add_sibling_node(ctx);
+            }
         } else if kp(Key::Delete) {
-            self.delete_selected(ctx);
+            if shift {
+                self.delete_selected_keep_children(ctx);
+            } else {
+                self.delete_selected(ctx);
+            }
         } else if kp(Key::F2) {
             if let Some(id) = self.selected {
                 self.edit_node(id, ctx);
             }
+        } else if kp(Key::F5) {
+            self.insert_current_time(ctx);
         } else if kp(Key::Space) {
             self.toggle_fold(ctx);
         } else if kp(Key::Escape) {
@@ -1808,10 +5073,8 @@ impl FreemindApp {
             } else if self.search.open {
                 self.search.open = false;
             } else {
-                self.selected = None;
+                self.clear_selection();
             }
-        } else if kp(Key::F) {
-            self.fit_pending = true;
         } else if kp(Key::ArrowUp) {
             self.navigate(NavDir::Up);
         } else if kp(Key::ArrowDown) {
@@ -1850,6 +5113,26 @@ impl FreemindApp {
         }
     }
 
+    /// 退出确认中点击“取消”或关闭确认窗口：保持当前未保存修改与窗口打开（T15）。
+    pub(crate) fn cancel_close_dialog(&mut self, ctx: &Context) {
+        if self.show_close_dialog {
+            self.show_close_dialog = false;
+            self.set_status(ctx, "已取消退出，未保存修改仍在");
+        }
+    }
+
+    /// 退出确认中点击“保存并退出”：只有保存成功才允许关闭窗口（T15）。
+    ///
+    /// 保存失败（路径不可写、另存为取消、保存风险待确认等）时保留确认窗口与脏状态。
+    pub(crate) fn close_after_save(&mut self, ctx: &Context) -> bool {
+        if !self.save_document(ctx) {
+            return false;
+        }
+        self.allow_close = true;
+        self.show_close_dialog = false;
+        true
+    }
+
     fn handle_close_request(&mut self, ctx: &Context) {
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.dirty {
             self.show_close_dialog = true;
@@ -1880,6 +5163,95 @@ impl eframe::App for FreemindApp {
         if let Some(path) = self.initial_path.take() {
             self.open_path_with_backup(&path, ctx);
         }
+        // 截图验证辅助：指定草稿目录并触发启动扫描（仅 screenshot feature 构建）
+        #[cfg(feature = "screenshot")]
+        if let Some(dir) = std::env::var_os("FREEMIND_SCREENSHOT_DRAFTS_DIR") {
+            if self.backup_root.is_none() {
+                self.backup_root = Some(PathBuf::from(dir));
+            }
+        }
+        // T13：启动时扫描一次备份目录，列出可恢复草稿
+        self.check_startup_drafts();
+        // 截图验证辅助：保存冲突窗口
+        #[cfg(feature = "screenshot")]
+        if std::env::var_os("FREEMIND_SCREENSHOT_CONFLICT").is_some()
+            && self.pending_conflict.is_none()
+        {
+            let path = self
+                .file_path
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("外部修改.mm"));
+            self.pending_conflict = Some(PendingConflict {
+                path,
+                changed: true,
+                deleted: false,
+                other_instance: true,
+            });
+        }
+        // 截图验证辅助：历史版本窗口（T14）。先记录加载状态，再制造一处修改/新增，
+        // 打开窗口并选中首个可恢复变更，便于核对版本列表、ID 对比与恢复按钮状态。
+        #[cfg(feature = "screenshot")]
+        if std::env::var_os("FREEMIND_SCREENSHOT_HISTORY").is_some()
+            && self.history_view.is_none()
+            && self.file_path.is_some()
+        {
+            if self.backup_root.is_none() {
+                self.backup_root = std::env::current_dir()
+                    .ok()
+                    .map(|dir| dir.join("target").join("history-shot-backup"));
+            }
+            let _ = self.capture_history_version();
+            let root = self.map.root.id;
+            if let Some(first) = self.map.root.children.first().map(|child| child.id) {
+                if let Some(node) = self.map.find_mut(first) {
+                    node.text.push_str("（截图改动）");
+                }
+            }
+            let _ = self.map.add_child(root, "截图新增节点", None);
+            self.touch();
+            self.open_history_view(ctx);
+            if let Some(view) = self.history_view.as_mut() {
+                view.selected_change = view.changes.iter().position(|change| change.restorable);
+            }
+        }
+        // 截图验证辅助：删除但保留孩子的引用确认窗口（T18）。在复杂样本中选择
+        // 有入边箭头且带孩子的“右侧分支 A”，弹出确认但不执行删除。
+        #[cfg(feature = "screenshot")]
+        if std::env::var_os("FREEMIND_SCREENSHOT_KEEP_DELETE").is_some()
+            && self.pending_keep_delete.is_none()
+        {
+            let mut target = None;
+            self.map.for_each(|node| {
+                if target.is_none() && node.file_id.as_deref() == Some("ID_a") {
+                    target = Some(node.id);
+                }
+            });
+            if let Some(id) = target {
+                self.select_only(id);
+                self.delete_selected_keep_children(ctx);
+            }
+        }
+        // 截图验证辅助：多选高亮（选根节点下前两个子节点并展开大纲；T08）
+        #[cfg(feature = "screenshot")]
+        if std::env::var_os("FREEMIND_SCREENSHOT_MULTISELECT").is_some()
+            && self.selected_ids().len() <= 1
+        {
+            let ids: Vec<NodeId> = self
+                .map
+                .root
+                .children
+                .iter()
+                .take(2)
+                .map(|c| c.id)
+                .collect();
+            if let Some(first) = ids.first().copied() {
+                self.select_only(first);
+                for id in ids.iter().skip(1) {
+                    self.toggle_select_node(*id);
+                }
+                self.prefs.show_outline = true;
+            }
+        }
         // 截图验证辅助：仅 `screenshot` feature 构建，打开选中富文本节点的编辑框
         #[cfg(feature = "screenshot")]
         if std::env::var_os("FREEMIND_SCREENSHOT_RICH_EDITOR").is_some()
@@ -1896,6 +5268,72 @@ impl eframe::App for FreemindApp {
                 }
             }
         }
+        // 截图验证辅助：保存风险弹窗
+        #[cfg(feature = "screenshot")]
+        if std::env::var_os("FREEMIND_SCREENSHOT_PENDING_SAVE").is_some()
+            && self.pending_save.is_none()
+            && self.file_path.is_some()
+        {
+            let _ = self.save_document(ctx);
+        }
+        // 截图验证辅助：富文本备注降级确认提示
+        #[cfg(feature = "screenshot")]
+        if std::env::var_os("FREEMIND_SCREENSHOT_NOTE_CONFIRM").is_some()
+            && self.note_editor.is_none()
+        {
+            let mut target = None;
+            self.map.for_each(|n| {
+                if target.is_none()
+                    && n.note_html
+                        .as_deref()
+                        .map(crate::rich::html_body_has_formatting)
+                        .unwrap_or(false)
+                {
+                    target = Some(n.id);
+                }
+            });
+            if let Some(id) = target {
+                self.select_only(id);
+                self.open_note_editor(ctx);
+                if let Some(e) = self.note_editor.as_mut() {
+                    e.buf.push_str("（修改）");
+                    e.confirm_lossy = true;
+                }
+            }
+        }
+        // 截图验证辅助：合并相邻同级节点的备注冲突预览（T17）。仅在 screenshot 构建生效；
+        // 取根节点下前两个子节点并确保它们都带备注，随后触发预览窗口而不执行合并。
+        #[cfg(feature = "screenshot")]
+        if std::env::var_os("FREEMIND_SCREENSHOT_MERGE_PREVIEW").is_some()
+            && self.pending_merge.is_none()
+            && self.editing.is_none()
+        {
+            let ids: Vec<NodeId> = self
+                .map
+                .root
+                .children
+                .iter()
+                .take(2)
+                .map(|child| child.id)
+                .collect();
+            if ids.len() == 2 {
+                for (index, id) in ids.iter().enumerate() {
+                    if let Some(node) = self.map.find_mut(*id) {
+                        if node
+                            .note
+                            .as_deref()
+                            .map(|s| s.trim().is_empty())
+                            .unwrap_or(true)
+                        {
+                            node.note = Some(format!("合并备注 {}", index + 1));
+                        }
+                    }
+                }
+                self.select_only(ids[0]);
+                self.toggle_select_node(ids[1]);
+                self.merge_selected_siblings(ctx);
+            }
+        }
         // 把 .mm / .opml / .md 文件拖进窗口即可打开（覆盖前自动备份）
         if let Some(path) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone())) {
             if path.is_file() {
@@ -1903,6 +5341,7 @@ impl eframe::App for FreemindApp {
             }
         }
         self.tick_autosave(ctx);
+        self.tick_history(ctx);
         self.handle_screenshot_events(ctx);
         self.handle_close_request(ctx);
         self.update_title(ctx);
@@ -1921,8 +5360,127 @@ impl eframe::App for FreemindApp {
         if self.search.open && !self.png_need_frame {
             self.search_bar(ctx);
         }
+        self.refresh_history_diff_if_stale();
         self.show_windows(ctx);
     }
+}
+
+/// 单字段替换计划：只有实际变化时才保存新文本（T06）。
+#[derive(Default)]
+struct ReplaceFieldPlan {
+    title: Option<String>,
+    note: Option<String>,
+    title_lossy: bool,
+    note_lossy: bool,
+    occurrences: usize,
+}
+
+/// 全部替换计划及富文本降级计数（T06）。
+#[derive(Default)]
+struct ReplaceAllPlan {
+    changes: Vec<(NodeId, ReplaceFieldPlan)>,
+    occurrences: usize,
+    lossy_titles: usize,
+    lossy_notes: usize,
+}
+
+/// 查找 `needle` 的不区分大小写字面量出现区间（非重叠，原串字节下标）。
+///
+/// 使用逐字符小写映射保留原串下标，避免 Unicode 小写展开（例如 `İ`）时
+/// 用 `to_lowercase()` 结果直接替换造成下标错位（T06）。
+fn ci_match_ranges(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let needle_lower = needle.to_lowercase();
+    if needle_lower.is_empty() {
+        return Vec::new();
+    }
+    let mut lower = String::with_capacity(haystack.len());
+    let mut map: Vec<(usize, usize)> = Vec::with_capacity(haystack.len());
+    for (orig_start, ch) in haystack.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
+        let low = ch.to_lowercase().to_string();
+        lower.push_str(&low);
+        for _ in 0..low.len() {
+            map.push((orig_start, orig_end));
+        }
+    }
+    let mut ranges = Vec::new();
+    let mut from = 0usize;
+    while from < lower.len() {
+        let Some(rel) = lower[from..].find(&needle_lower) else {
+            break;
+        };
+        let ls = from + rel;
+        let le = ls + needle_lower.len();
+        let (orig_start, _) = map[ls];
+        let (_, orig_end) = map[le - 1];
+        if let Some(&(_, prev_end)) = ranges.last() {
+            if orig_start < prev_end {
+                from = le;
+                continue;
+            }
+        }
+        ranges.push((orig_start, orig_end));
+        from = le;
+    }
+    ranges
+}
+
+/// 不区分大小写地将 `haystack` 中的 `needle` 字面量替换为 `replacement`。
+/// `limit` 为 `Some(n)` 时最多替换 n 处；返回新文本与实际替换处数（T06）。
+fn replace_ci_literal(
+    haystack: &str,
+    needle: &str,
+    replacement: &str,
+    limit: Option<usize>,
+) -> (String, usize) {
+    let ranges = ci_match_ranges(haystack, needle);
+    if ranges.is_empty() {
+        return (haystack.to_string(), 0);
+    }
+    let mut out = String::with_capacity(haystack.len());
+    let mut last = 0usize;
+    let mut count = 0usize;
+    let max = limit.unwrap_or(usize::MAX);
+    for (start, end) in ranges.into_iter().take(max) {
+        out.push_str(&haystack[last..start]);
+        out.push_str(replacement);
+        last = end;
+        count += 1;
+    }
+    out.push_str(&haystack[last..]);
+    (out, count)
+}
+
+/// 将标题纯文本写回节点：有富文本原文时保留其 `<head>`/外框，正文按纯文本
+/// 重建（T02/T06）；调用方已就格式降级取得确认。
+fn apply_title_replacement(node: &mut Node, new_title: String) {
+    node.text = new_title.clone();
+    if let Some(raw) = node.rich_html.take() {
+        node.rich_html = Some(crate::rich::rebuild_html(
+            Some(&raw),
+            &crate::rich::plain_to_note_body(&new_title),
+        ));
+    }
+}
+
+/// 将备注纯文本写回节点：备注清空时移除 NOTE；有原文时保留外框并重建正文。
+/// 标题的 `rich_html` 不会被触碰（T02/T06）。
+fn apply_note_replacement(node: &mut Node, new_note: String) {
+    if new_note.trim().is_empty() {
+        node.note = None;
+        node.note_html = None;
+        return;
+    }
+    if let Some(raw) = node.note_html.take() {
+        node.note_html = Some(crate::rich::rebuild_html(
+            Some(&raw),
+            &crate::rich::plain_to_note_body(&new_note),
+        ));
+    }
+    node.note = Some(new_note);
 }
 
 /// 应用主题视觉设置。
@@ -1957,27 +5515,634 @@ pub(crate) fn is_safe_link(url: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
 }
 
-/// 原子写文件：先写入同目录临时文件，再替换目标，避免异常中断损坏原文件。
-pub(crate) fn write_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+/// 原子写临时文件路径：与目标同目录、点号开头并带 `.tmp-<pid>-<纳秒>` 后缀，便于识别与清理。
+fn atomic_temp_path(path: &Path) -> PathBuf {
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp = path.with_file_name(format!(
+    path.with_file_name(format!(
         ".{}.tmp-{}-{}",
         path.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("mindmap"),
         std::process::id(),
         ts
-    ));
-    std::fs::write(&tmp, data)?;
-    if std::fs::rename(&tmp, path).is_ok() {
-        return Ok(());
+    ))
+}
+
+/// 原子写文件：先写入同目录临时文件，再用一次 rename 替换目标，避免异常中断损坏原文件。
+///
+/// 临时文件命名见 [`atomic_temp_path`]；任何失败都会清理临时文件，
+/// 且**不会**退化为直接覆盖目标文件——替换失败时原文件保持原样，调用方可以稍后重试。
+pub(crate) fn write_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let tmp = atomic_temp_path(path);
+    if let Err(e) = std::fs::write(&tmp, data) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    let res = std::fs::write(path, data);
-    let _ = std::fs::remove_file(&tmp);
-    res
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// 64 位 FNV-1a：用于内容指纹与锁文件键（T12）。
+fn content_hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// 路径比较：先原始比较，再尝试规范路径比较（T12）。
+fn paths_same(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// 当前文件的跨实例锁文件键：规范路径的 FNV 指纹（T12）。
+fn lock_key(path: &Path) -> u64 {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    content_hash(canonical.to_string_lossy().as_bytes())
+}
+
+/// 备份元数据路径：与备份文件同目录的 `<备份名>.meta`（T13）。
+fn backup_meta_path(backup: &Path) -> PathBuf {
+    let mut s = backup.as_os_str().to_os_string();
+    s.push(".meta");
+    PathBuf::from(s)
+}
+
+/// 写入草稿来源元数据；失败不影响备份本身，扫描时按“来源未知（旧备份）”处理。
+fn write_backup_meta(backup: &Path, source: &DraftSource) {
+    let (kind, source_path) = match source {
+        DraftSource::Named(p) => ("named", Some(p)),
+        DraftSource::Unnamed => ("unnamed", None),
+        DraftSource::Unknown => ("unknown", None),
+    };
+    let mut content = format!("version=1\nkind={kind}\n");
+    if let Some(p) = source_path {
+        content.push_str(&format!("source={}\n", p.to_string_lossy()));
+    }
+    let _ = write_file_atomic(&backup_meta_path(backup), content.as_bytes());
+}
+
+/// 读取草稿来源元数据；缺失或格式不识别时返回 `DraftSource::Unknown`。
+fn read_backup_source(backup: &Path) -> DraftSource {
+    let Ok(text) = std::fs::read_to_string(backup_meta_path(backup)) else {
+        return DraftSource::Unknown;
+    };
+    let mut kind = "";
+    let mut source: Option<&str> = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("kind=") {
+            kind = v.trim();
+        } else if let Some(v) = line.strip_prefix("source=") {
+            source = Some(v);
+        }
+    }
+    match kind {
+        "named" => match source {
+            Some(p) if !p.is_empty() => DraftSource::Named(PathBuf::from(p)),
+            _ => DraftSource::Unknown,
+        },
+        "unnamed" => DraftSource::Unnamed,
+        _ => DraftSource::Unknown,
+    }
+}
+
+/// 从 egui 事件中提取直接键入与 IME 活动（T16）。
+///
+/// 返回（是否有 IME 事件、文本）。IME 活跃时仅取 Commit 文本，忽略普通 Text 事件，
+/// 避免同一次候选确认被重复写入；Ctrl/Alt 组合不当作直接键入。
+fn typing_events(events: &[egui::Event], command: bool, alt: bool) -> (bool, String) {
+    let ime_active = events
+        .iter()
+        .any(|event| matches!(event, egui::Event::Ime(_)));
+    let mut text = String::new();
+    if ime_active {
+        for event in events {
+            if let egui::Event::Ime(egui::ImeEvent::Commit(commit)) = event {
+                text.push_str(commit);
+            }
+        }
+    } else if !command && !alt {
+        for event in events {
+            if let egui::Event::Text(t) = event {
+                text.push_str(t);
+            }
+        }
+    }
+    (ime_active, text)
+}
+
+/// 判断字符是否应粘在前一个字符后（组合记号、变体选择符、emoji 修饰符、标签、ZWJ 等；T17）。
+fn is_grapheme_extension(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200D}'
+            | '\u{FE0E}'
+            | '\u{FE0F}'
+            | '\u{20E3}'
+            | '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+            | '\u{1F3FB}'..='\u{1F3FF}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
+fn is_regional_indicator(c: char) -> bool {
+    ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
+}
+
+/// 第 `k` 个字符前是否为安全的字符簇边界（T17：不截断组合字符/常见 emoji 序列）。
+fn safe_split_boundary(chars: &[char], k: usize) -> bool {
+    if k == 0 || k >= chars.len() {
+        return true;
+    }
+    let prev = chars[k - 1];
+    let next = chars[k];
+    if prev == '\r' && next == '\n' {
+        return false;
+    }
+    if is_grapheme_extension(next) || prev == '\u{200D}' {
+        return false;
+    }
+    if is_regional_indicator(prev) && is_regional_indicator(next) {
+        let mut run = 0usize;
+        let mut i = k;
+        while i > 0 && is_regional_indicator(chars[i - 1]) {
+            run += 1;
+            i -= 1;
+        }
+        if run % 2 == 1 {
+            return false;
+        }
+    }
+    true
+}
+
+/// 将按字符计的光标位置对齐到不截断组合字符/emoji 的安全边界；
+/// 优先向后找，找不到再向前找；返回的位置必须位于文字内部（两侧非空）。
+fn grapheme_safe_split_index(text: &str, intended: usize) -> Option<usize> {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    if len < 2 || intended == 0 || intended >= len {
+        return None;
+    }
+    (intended..len)
+        .find(|&k| safe_split_boundary(&chars, k))
+        .or_else(|| {
+            (1..intended)
+                .rev()
+                .find(|&k| safe_split_boundary(&chars, k))
+        })
+}
+
+/// 合并相邻节点文字：跳过空文字，相邻非空文字之间插入一个换行，避免内容粘连（T17）。
+fn merge_combined_text(nodes: &[&Node]) -> String {
+    let mut out = String::new();
+    for node in nodes {
+        let text = node.text.as_str();
+        if text.is_empty() {
+            continue;
+        }
+        if !out.is_empty() && !out.ends_with('\n') && !text.starts_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(text);
+    }
+    out
+}
+
+/// 合并后把仍存活节点上指向被合并节点的箭头与 `LINK="#ID"` 重映射到保留节点（T17）。
+fn remap_merge_references(
+    node: &mut Node,
+    survivor: NodeId,
+    removed_runtime: &HashSet<NodeId>,
+    survivor_id: Option<&str>,
+    removed_ids: &[String],
+) {
+    for arrow in &mut node.arrowlinks {
+        if let Some(target) = arrow.target {
+            if removed_runtime.contains(&target) {
+                arrow.target = Some(survivor);
+                if let Some(id) = survivor_id {
+                    arrow.destination = id.to_string();
+                }
+            } else if target == survivor {
+                if let Some(id) = survivor_id {
+                    arrow.destination = id.to_string();
+                }
+            }
+        } else if let Some(id) = survivor_id {
+            if arrow.destination == id || removed_ids.iter().any(|rid| rid == &arrow.destination) {
+                arrow.target = Some(survivor);
+                arrow.destination = id.to_string();
+            }
+        }
+    }
+    if let Some(id) = survivor_id {
+        if let Some(link) = node.link.clone() {
+            if let Some(rest) = link.strip_prefix('#') {
+                if removed_ids.iter().any(|rid| rid == rest) {
+                    node.link = Some(format!("#{id}"));
+                }
+            }
+        }
+    }
+    for child in &mut node.children {
+        remap_merge_references(child, survivor, removed_runtime, survivor_id, removed_ids);
+    }
+}
+
+/// 将文件时间格式化为 UTC `YYYY-MM-DD HH:MM:SS UTC`（不引入额外时间依赖）。
+fn format_system_time_utc(time: SystemTime) -> String {
+    let secs = time
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        sod / 3_600,
+        (sod % 3_600) / 60,
+        sod % 60
+    )
+}
+
+/// 写入历史版本侧车元数据（`kind=history` + 来源路径）；失败返回 false（T14）。
+fn write_history_meta(snapshot: &Path, source: &Path) -> bool {
+    let content = format!(
+        "version=1\nkind=history\nsource={}\n",
+        source.to_string_lossy()
+    );
+    write_file_atomic(&backup_meta_path(snapshot), content.as_bytes()).is_ok()
+}
+
+/// 仅当侧车元数据的 `kind=history` 时返回来源路径（T14）。
+/// 草稿备份（`kind=named/unnamed`）、无元数据或其它应用生成的文件不会被当成历史版本，
+/// 也不会进入历史清理流程。
+fn read_history_source(snapshot: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(backup_meta_path(snapshot)).ok()?;
+    let mut kind = "";
+    let mut source: Option<&str> = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("kind=") {
+            kind = v.trim();
+        } else if let Some(v) = line.strip_prefix("source=") {
+            source = Some(v);
+        }
+    }
+    if kind != "history" {
+        return None;
+    }
+    source.filter(|s| !s.trim().is_empty()).map(PathBuf::from)
+}
+
+/// 历史对比使用的节点摘要（按稳定 ID 标识；T14）。
+#[derive(Clone)]
+struct HistoryNodeInfo {
+    id: String,
+    parent: Option<String>,
+    text: String,
+    hash: u64,
+}
+
+/// 节点内容指纹：排除运行期 id、父子结构、折叠状态、保存风险与分支侧等
+/// 非内容信息，仅用于判断“修改”（T14）。
+fn history_node_content_hash(node: &Node) -> u64 {
+    let mut buf = String::new();
+    buf.push_str(&format!("text={:?}\n", node.text));
+    buf.push_str(&format!("link={:?}\n", node.link));
+    buf.push_str(&format!("style={:?}\n", node.style));
+    buf.push_str(&format!("color={:?}\n", node.color));
+    buf.push_str(&format!("background={:?}\n", node.background));
+    buf.push_str(&format!("font={:?}\n", node.font));
+    buf.push_str(&format!("icons={:?}\n", node.icons));
+    buf.push_str(&format!("cloud={:?}\n", node.cloud));
+    buf.push_str(&format!("edge={:?}\n", node.edge));
+    buf.push_str(&format!("note={:?}\n", node.note));
+    buf.push_str(&format!("note_html={:?}\n", node.note_html));
+    buf.push_str(&format!("rich_html={:?}\n", node.rich_html));
+    buf.push_str(&format!("attributes={:?}\n", node.attributes));
+    buf.push_str(&format!("extra_attrs={:?}\n", node.extra_attrs));
+    buf.push_str(&format!("extra_xml={:?}\n", node.extra_xml));
+    for a in &node.arrowlinks {
+        buf.push_str(&format!(
+            "arrow={:?}|{:?}|{:?}|{:?}\n",
+            a.destination, a.start_arrow, a.end_arrow, a.color
+        ));
+    }
+    content_hash(buf.as_bytes())
+}
+
+/// 按前序遍历收集节点摘要；父节点与根节点使用稳定 ID（T14）。
+fn collect_history_nodes(map: &MindMap, ids: &HashMap<NodeId, String>) -> Vec<HistoryNodeInfo> {
+    fn rec(
+        node: &Node,
+        parent: Option<&str>,
+        ids: &HashMap<NodeId, String>,
+        out: &mut Vec<HistoryNodeInfo>,
+    ) {
+        let id = ids.get(&node.id).cloned().unwrap_or_default();
+        out.push(HistoryNodeInfo {
+            id: id.clone(),
+            parent: parent.map(str::to_string),
+            text: node.text.clone(),
+            hash: history_node_content_hash(node),
+        });
+        for child in &node.children {
+            rec(child, Some(&id), ids, out);
+        }
+    }
+    let mut out = Vec::new();
+    rec(&map.root, None, ids, &mut out);
+    out
+}
+
+/// 每个父节点下的直接子节点 ID 顺序（用于判断同父相对顺序是否变化；T14）。
+fn history_children_map(infos: &[HistoryNodeInfo]) -> HashMap<String, Vec<String>> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for node in infos {
+        if let Some(parent) = &node.parent {
+            map.entry(parent.clone()).or_default().push(node.id.clone());
+        }
+    }
+    map
+}
+
+fn history_parent_label(
+    parent: &Option<String>,
+    infos: &HashMap<&str, &HistoryNodeInfo>,
+) -> String {
+    match parent {
+        None => "（根）".to_string(),
+        Some(id) => infos
+            .get(id.as_str())
+            .map(|node| node.text.clone())
+            .unwrap_or_else(|| id.clone()),
+    }
+}
+
+/// 按稳定 ID 比较旧版本与当前文档，输出新增/删除/修改/移动（T14）。
+fn diff_history_changes(
+    old: &[HistoryNodeInfo],
+    new: &[HistoryNodeInfo],
+    old_root_id: &str,
+    new_root_id: &str,
+) -> Vec<HistoryChange> {
+    let old_by: HashMap<&str, &HistoryNodeInfo> = old.iter().map(|n| (n.id.as_str(), n)).collect();
+    let new_by: HashMap<&str, &HistoryNodeInfo> = new.iter().map(|n| (n.id.as_str(), n)).collect();
+    let old_children = history_children_map(old);
+    let new_children = history_children_map(new);
+    let mut changes = Vec::new();
+
+    for n in new {
+        let Some(o) = old_by.get(n.id.as_str()).copied() else {
+            changes.push(HistoryChange {
+                kind: HistoryKind::Added,
+                id: n.id.clone(),
+                text: n.text.clone(),
+                detail: "当前文档新增；旧版本中不存在，无法从历史恢复".to_string(),
+                restorable: false,
+            });
+            continue;
+        };
+        let restorable = n.id != new_root_id && n.id != old_root_id;
+        if n.hash != o.hash {
+            changes.push(HistoryChange {
+                kind: HistoryKind::Modified,
+                id: n.id.clone(),
+                text: n.text.clone(),
+                detail: "节点内容或属性发生变化".to_string(),
+                restorable,
+            });
+        }
+        // 移动：父节点变化，或同父节点下在“两边都存在的兄弟”中的相对顺序变化。
+        // 仅删除/新增兄弟导致的下标平移不算移动，避免产生噪声。
+        let moved = match (n.parent.as_deref(), o.parent.as_deref()) {
+            (None, None) => false,
+            (Some(new_parent), Some(old_parent)) if new_parent == old_parent => {
+                let old_rank = old_children.get(old_parent).and_then(|children| {
+                    children
+                        .iter()
+                        .filter(|id| {
+                            new_by
+                                .get(id.as_str())
+                                .map(|info| info.parent.as_deref() == Some(new_parent))
+                                .unwrap_or(false)
+                        })
+                        .position(|id| id == &n.id)
+                });
+                let new_rank = new_children.get(new_parent).and_then(|children| {
+                    children
+                        .iter()
+                        .filter(|id| {
+                            old_by
+                                .get(id.as_str())
+                                .map(|info| info.parent.as_deref() == Some(old_parent))
+                                .unwrap_or(false)
+                        })
+                        .position(|id| id == &n.id)
+                });
+                matches!((old_rank, new_rank), (Some(a), Some(b)) if a != b)
+            }
+            _ => true,
+        };
+        if moved {
+            let detail = if n.parent == o.parent {
+                "同父节点下相对顺序变化".to_string()
+            } else {
+                format!(
+                    "父节点：{} → {}",
+                    history_parent_label(&o.parent, &old_by),
+                    history_parent_label(&n.parent, &new_by)
+                )
+            };
+            changes.push(HistoryChange {
+                kind: HistoryKind::Moved,
+                id: n.id.clone(),
+                text: n.text.clone(),
+                detail,
+                restorable,
+            });
+        }
+    }
+    for o in old {
+        if new_by.contains_key(o.id.as_str()) {
+            continue;
+        }
+        changes.push(HistoryChange {
+            kind: HistoryKind::Deleted,
+            id: o.id.clone(),
+            text: o.text.clone(),
+            detail: "旧版本中的节点，当前文档已删除".to_string(),
+            restorable: o.id != old_root_id && o.id != new_root_id,
+        });
+    }
+    changes
+}
+
+/// 收集以 `node` 为根的运行期 ID（含自身）。
+fn collect_subtree_ids(node: &Node) -> Vec<NodeId> {
+    let mut out = vec![node.id];
+    for child in &node.children {
+        out.extend(collect_subtree_ids(child));
+    }
+    out
+}
+
+fn reverse_node_ids(ids: &HashMap<NodeId, String>) -> HashMap<String, NodeId> {
+    ids.iter()
+        .map(|(runtime, file)| (file.clone(), *runtime))
+        .collect()
+}
+
+/// 以全新的运行期 ID 克隆历史子树，保留文件内 ID、内容与旧位置（T14）。
+fn clone_history_subtree(
+    map: &mut MindMap,
+    old: &Node,
+    old_to_new: &mut HashMap<NodeId, NodeId>,
+) -> Node {
+    let new_id = map.alloc_id();
+    let mut node = old.clone();
+    node.id = new_id;
+    node.children.clear();
+    old_to_new.insert(old.id, new_id);
+    for child in &old.children {
+        node.children
+            .push(clone_history_subtree(map, child, old_to_new));
+    }
+    node
+}
+
+/// 重映射“恢复出来的子树”内部箭头：内部目标按旧→新运行期 ID，外部目标按稳定 ID
+/// 在当前地图中重新绑定；找不到目标时仅清空运行期 target，保留 destination 供后续解析（T14）。
+fn remap_restored_arrowlinks(
+    node: &mut Node,
+    old_to_new: &HashMap<NodeId, NodeId>,
+    old_ids: &HashMap<NodeId, String>,
+    post_runtime_by_id: &HashMap<String, NodeId>,
+) {
+    for arrow in &mut node.arrowlinks {
+        if let Some(old_target) = arrow.target {
+            if let Some(new_target) = old_to_new.get(&old_target).copied() {
+                arrow.target = Some(new_target);
+                if let Some(id) = old_ids.get(&old_target) {
+                    arrow.destination = id.clone();
+                }
+            } else if let Some(stable) = old_ids.get(&old_target) {
+                match post_runtime_by_id.get(stable).copied() {
+                    Some(runtime) => {
+                        arrow.target = Some(runtime);
+                        arrow.destination = stable.clone();
+                    }
+                    None => arrow.target = None,
+                }
+            } else {
+                arrow.target = None;
+            }
+        }
+    }
+    for child in &mut node.children {
+        remap_restored_arrowlinks(child, old_to_new, old_ids, post_runtime_by_id);
+    }
+}
+
+/// 重映射恢复后位于子树之外的箭头：原指向被替换子树的链接按被替换前的稳定 ID
+/// 改指向恢复后的同 ID 节点，找不到则清空 target（T14）。
+fn remap_outside_arrowlinks(
+    node: &mut Node,
+    skip_root: NodeId,
+    removed: &HashSet<NodeId>,
+    current_before_ids: &HashMap<NodeId, String>,
+    post_runtime_by_id: &HashMap<String, NodeId>,
+) {
+    if node.id == skip_root {
+        return;
+    }
+    for arrow in &mut node.arrowlinks {
+        if let Some(target) = arrow.target {
+            if removed.contains(&target) {
+                match current_before_ids
+                    .get(&target)
+                    .and_then(|stable| post_runtime_by_id.get(stable).map(|rt| (stable, *rt)))
+                {
+                    Some((stable, runtime)) => {
+                        arrow.target = Some(runtime);
+                        arrow.destination = stable.clone();
+                    }
+                    None => arrow.target = None,
+                }
+            }
+        }
+    }
+    for child in &mut node.children {
+        remap_outside_arrowlinks(
+            child,
+            skip_root,
+            removed,
+            current_before_ids,
+            post_runtime_by_id,
+        );
+    }
+}
+
+/// 1970-01-01 起的天数 → (公历年, 月, 日)，用于无需第三方库的 UTC 时间显示。
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    // Howard Hinnant 的 civil_from_days 算法（以 1970-01-01 为第 0 天）。
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m as u32, d as u32)
+}
+
+/// 生成草稿预览：根节点起前 4 个非空节点文字，限制 60 字符（T13）。
+fn draft_preview(map: &MindMap) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    map.for_each(|n| {
+        if parts.len() >= 4 {
+            return;
+        }
+        let text = n.text.replace(['\n', '\r'], " ");
+        let text = text.trim();
+        if !text.is_empty() {
+            parts.push(text.to_string());
+        }
+    });
+    let mut s = if parts.is_empty() {
+        "（空）".to_string()
+    } else {
+        parts.join(" / ")
+    };
+    const MAX_CHARS: usize = 60;
+    if s.chars().count() > MAX_CHARS {
+        s = s.chars().take(MAX_CHARS).collect::<String>();
+        s.push('…');
+    }
+    s
 }
 
 #[cfg(test)]
@@ -2000,11 +6165,14 @@ mod tests {
                 zoom: 1.0,
             },
             selected: Some(1),
+            multi_selected: vec![1],
+            selection_anchor: Some(1),
             editing: None,
             drag: None,
+            marquee: None,
             drop_target: None,
             linking_from: None,
-            clipboard: None,
+            clipboard: Vec::new(),
             clipboard_text: None,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -2020,6 +6188,17 @@ mod tests {
             png_need_frame: false,
             note_editor: None,
             rich_editor: None,
+            pending_save: None,
+            backup_root: None,
+            draft_recovery: None,
+            history_view: None,
+            drafts_scanned: false,
+            disk_state: None,
+            doc_lock: None,
+            other_instance: false,
+            pending_conflict: None,
+            pending_keep_delete: None,
+            pending_merge: None,
             search: SearchState::default(),
             prefs: AppPrefs::default(),
             canvas: Rect::NOTHING,
@@ -2032,6 +6211,8 @@ mod tests {
             cached_visible_nodes: visible,
             last_autosave_time: 0.0,
             last_autosave_rev: 1,
+            last_history_time: 0.0,
+            last_history_rev: 1,
             initial_path: None,
         }
     }
@@ -2091,6 +6272,126 @@ mod tests {
         assert_eq!(rel2, "images/photo-1.png");
         assert!(map_dir.join("images/photo-1.png").exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn t02_备注编辑需确认且不覆盖标题富文本() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let id = app.map.root.id;
+        app.map.root.text = "标题".into();
+        app.map.root.rich_html = Some(
+            "<html><head><style>p { color: red; }</style></head><body class=\"b\"><p><b>标题</b></p></body></html>"
+                .into(),
+        );
+        app.map.root.note = Some("第一条".into());
+        app.map.root.note_html = Some(
+            "<html><head><style>p{color:red}</style></head><body><ul><li>第一条</li></ul></body></html>"
+                .into(),
+        );
+        assert!(app.note_edit_loses_formatting(id, "改后的备注"));
+        assert!(!app.note_edit_loses_formatting(id, "第一条"));
+        // 未确认：不修改任何内容，也不产生撤销记录
+        assert!(!app.apply_note_edit(id, "改后的备注", "https://example.com", false, &ctx));
+        assert_eq!(app.map.root.note.as_deref(), Some("第一条"));
+        assert!(app.map.root.note_html.as_deref().unwrap().contains("<ul>"));
+        assert!(app
+            .map
+            .root
+            .rich_html
+            .as_deref()
+            .unwrap()
+            .contains("<b>标题</b>"));
+        assert_eq!(app.undo.len(), 0);
+        // 确认后：备注更新，保留 head，正文重新生成；标题富文本不受影响
+        assert!(app.apply_note_edit(id, "改后的备注", "https://example.com", true, &ctx));
+        let n = app.map.find(id).unwrap();
+        assert_eq!(n.note.as_deref(), Some("改后的备注"));
+        let note_html = n.note_html.as_deref().unwrap();
+        assert!(note_html.contains("<style>p{color:red}</style>"));
+        assert!(note_html.contains("<p>改后的备注</p>"));
+        assert!(!note_html.contains("<ul>"));
+        assert_eq!(n.link.as_deref(), Some("https://example.com"));
+        assert!(n.rich_html.as_deref().unwrap().contains("<b>标题</b>"));
+        assert_eq!(app.undo.len(), 1);
+        // 改标题富文本：保留 head，不动备注
+        app.apply_rich_edit(id, "<p><i>新标题</i></p>", &ctx);
+        let n = app.map.find(id).unwrap();
+        let node_html = n.rich_html.as_deref().unwrap();
+        assert!(node_html.contains("<style>p { color: red; }</style>"));
+        assert!(node_html.contains("<body class=\"b\">"));
+        assert!(node_html.contains("<i>新标题</i>"));
+        assert_eq!(n.note.as_deref(), Some("改后的备注"));
+        assert!(n
+            .note_html
+            .as_deref()
+            .unwrap()
+            .contains("<p>改后的备注</p>"));
+    }
+
+    #[test]
+    fn t04_有损保存默认拦截且可取消或另存副本() {
+        let ctx = Context::default();
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("save-risk-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("demo.mm");
+        let risky_xml = r####"<map version="1.0.1"><node TEXT="根"><font COLOR="#ff0000"/><arrowlink DESTINATION="ID_missing"/></node></map>"####;
+        let mut app = test_app();
+        app.map = mm::parse(risky_xml.as_bytes()).unwrap();
+        app.selected = Some(app.map.root.id);
+        app.file_path = Some(path.clone());
+        std::fs::write(&path, b"ORIGINAL").unwrap();
+        app.dirty = true;
+
+        // 有风险：进入待确认，不写文件，脏状态不变
+        assert!(!app.save_document(&ctx));
+        assert!(app.pending_save.is_some());
+        assert_eq!(app.pending_save.as_ref().unwrap().risks.len(), 2);
+        assert_eq!(std::fs::read(&path).unwrap(), b"ORIGINAL");
+        assert!(app.dirty);
+        // 取消：原文件字节不变，脏状态保留
+        app.cancel_pending_save(&ctx);
+        assert!(app.pending_save.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), b"ORIGINAL");
+        assert!(app.dirty);
+        // 另存副本：原文件不动，当前文档切换到副本
+        assert!(!app.save_document(&ctx));
+        let copy = dir.join("copy.mm");
+        // 不允许把“副本”写回同一路径（应保留待确认状态）
+        assert!(!app.confirm_pending_save_as(&path, &ctx));
+        assert!(app.pending_save.is_some());
+        assert!(app.confirm_pending_save_as(&copy, &ctx));
+        assert_eq!(std::fs::read(&path).unwrap(), b"ORIGINAL");
+        let copy_text = std::fs::read_to_string(&copy).unwrap();
+        assert!(copy_text.contains("TEXT=\"根\""));
+        assert!(copy_text.contains("<arrowlink DESTINATION=\"ID_missing\""));
+        assert_eq!(app.file_path.as_deref(), Some(copy.as_path()));
+        assert!(!app.dirty);
+        // 无法解析的箭头仍会提示；解析阶段的 font 未知属性风险已随写入清除
+        let risks = app.map.save_risks();
+        assert!(!risks.iter().any(|r| r.what.contains("font 的未知属性")));
+        assert!(risks
+            .iter()
+            .any(|r| r.what.contains("无法解析目标的 arrowlink")));
+        // 明确确认覆盖：写入副本路径
+        assert!(!app.save_document(&ctx));
+        assert!(app.pending_save.is_some());
+        assert!(app.confirm_pending_save(&ctx));
+        assert!(app.pending_save.is_none());
+        // 无风险文件照常直接保存
+        let clean_xml = r#"<map version="1.0.1"><node TEXT="干净"/></map>"#;
+        app.map = mm::parse(clean_xml.as_bytes()).unwrap();
+        app.file_path = Some(path.clone());
+        app.dirty = true;
+        std::fs::write(&path, b"OLD").unwrap();
+        assert!(app.save_document(&ctx));
+        assert!(app.pending_save.is_none());
+        assert!(std::fs::read_to_string(&path).unwrap().contains("干净"));
+        assert!(!app.dirty);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2192,5 +6493,2928 @@ mod tests {
         let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
         assert_eq!(entries.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t07_层级命令产生单次撤销且无效操作不产生撤销() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let b1 = app.map.add_child(b, "B1", None).unwrap();
+        app.map.find_mut(b).unwrap().file_id = Some("ID_b".into());
+        let before = mm::to_xml(&app.map).unwrap();
+
+        // 根节点上的三个层级命令都无效，不产生撤销
+        app.selected = Some(root);
+        app.promote_selected(&ctx);
+        app.demote_selected(&ctx);
+        app.insert_parent_node(&ctx);
+        assert!(app.undo.is_empty());
+        assert!(app.editing.is_none());
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+
+        // 根的直接子节点不能升一级
+        app.selected = Some(a);
+        app.promote_selected(&ctx);
+        assert!(app.undo.is_empty());
+
+        // 降一级：B 挂到 A 下；一次撤销恢复
+        app.selected = Some(b);
+        app.demote_selected(&ctx);
+        assert_eq!(app.undo.len(), 1);
+        assert_eq!(app.map.root.children.len(), 1);
+        assert_eq!(app.map.root.children[0].children.len(), 1);
+        assert_eq!(app.map.find(b).unwrap().file_id.as_deref(), Some("ID_b"));
+        app.do_undo(&ctx);
+        assert!(app.undo.is_empty());
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+
+        // 升一级：B1 成为根的兄弟（排在父节点 B 之后）
+        app.selected = Some(b1);
+        app.promote_selected(&ctx);
+        assert_eq!(app.undo.len(), 1);
+        assert!(app.map.find(b).unwrap().children.is_empty());
+        assert_eq!(app.map.parent_of(b1), Some(root));
+        app.do_undo(&ctx);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+
+        // 插入父节点：提交编辑后只占一条撤销；节点 ID 保留
+        app.selected = Some(b);
+        app.undo.clear();
+        app.redo.clear();
+        app.dirty = false;
+        app.insert_parent_node(&ctx);
+        assert_eq!(app.undo.len(), 1);
+        assert!(app.editing.is_some());
+        let wrapper_id = app.editing.as_ref().unwrap().id;
+        assert_eq!(app.map.parent_of(b), Some(wrapper_id));
+        assert_eq!(app.map.find(wrapper_id).unwrap().text, "");
+        app.editing.as_mut().unwrap().buf = "新父".into();
+        app.commit_edit(&ctx);
+        assert!(app.editing.is_none());
+        assert_eq!(app.map.find(wrapper_id).unwrap().text, "新父");
+        assert_eq!(app.map.find(b).unwrap().file_id.as_deref(), Some("ID_b"));
+        assert_eq!(app.undo.len(), 1);
+        app.do_undo(&ctx);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+    }
+
+    #[test]
+    fn t07_插入父节点取消编辑回滚且不污染状态() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let before = mm::to_xml(&app.map).unwrap();
+        let dirty_before = app.dirty;
+        app.selected = Some(a);
+        app.insert_parent_node(&ctx);
+        assert!(app.editing.is_some());
+        assert_eq!(app.undo.len(), 1);
+        assert!(app.dirty);
+        app.cancel_edit(&ctx);
+        assert!(app.editing.is_none());
+        assert!(app.undo.is_empty());
+        assert_eq!(app.dirty, dirty_before);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+        assert_eq!(app.selected, Some(root));
+        assert_eq!(app.map.root.children.len(), 1);
+        assert_eq!(app.map.root.children[0].id, a);
+    }
+
+    /// 测试辅助：给节点设置显式文件内 ID（历史对比/复制/保序测试共用）。
+    fn set_file_id(app: &mut FreemindApp, id: crate::model::NodeId, file_id: &str) {
+        app.map.find_mut(id).unwrap().file_id = Some(file_id.to_string());
+    }
+
+    /// 测试辅助：构造单键按下事件（T16 快捷键测试）。
+    fn key_event(key: eframe::egui::Key) -> eframe::egui::Event {
+        eframe::egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: eframe::egui::Modifiers::default(),
+        }
+    }
+
+    /// 测试辅助：注入一帧输入事件并调用全局快捷键处理（T16）。
+    fn run_shortcuts(
+        app: &mut FreemindApp,
+        ctx: &Context,
+        events: Vec<eframe::egui::Event>,
+        modifiers: eframe::egui::Modifiers,
+    ) {
+        let raw = eframe::egui::RawInput {
+            events,
+            modifiers,
+            focused: true,
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| app.handle_shortcuts(ctx));
+    }
+
+    fn t15_dir(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("t15-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 列出测试备份目录下的 .mm 文件（忽略 locks 子目录与 .meta 元数据）。
+    fn backup_mm_files(dir: &std::path::Path) -> Vec<PathBuf> {
+        let Ok(rd) = std::fs::read_dir(dir.join("backups")) else {
+            return Vec::new();
+        };
+        let mut files: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("mm"))
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn t15_替换失败保留旧内容并清理临时文件() {
+        let dir = t15_dir("replace-fail");
+        let target = dir.join("demo.mm");
+        // 目标位置被目录占据时 rename 一定失败，用来模拟“替换失败”。
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("keep.txt"), b"old-content").unwrap();
+        assert!(write_file_atomic(&target, b"NEW").is_err());
+        assert!(target.is_dir());
+        assert_eq!(
+            std::fs::read(target.join("keep.txt")).unwrap(),
+            b"old-content"
+        );
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            1,
+            "失败后应清理临时文件"
+        );
+        std::fs::remove_dir_all(&target).unwrap();
+        write_file_atomic(&target, b"NEW").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"NEW");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn t15_替换权限被占用时旧文件不被直接覆盖且可重试() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_WRITE: u32 = 0x2;
+        let dir = t15_dir("replace-locked");
+        let target = dir.join("demo.mm");
+        write_file_atomic(&target, b"OLD").unwrap();
+        // 打开的句柄允许读写但不允许删除/改名，使 rename 替换失败。
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&target)
+            .unwrap();
+        let res = write_file_atomic(&target, b"NEW");
+        assert!(res.is_err(), "目标被占用时替换应失败");
+        drop(held);
+        assert_eq!(std::fs::read(&target).unwrap(), b"OLD");
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            1,
+            "失败后应清理临时文件"
+        );
+        write_file_atomic(&target, b"NEW").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"NEW");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[allow(clippy::permissions_set_readonly_false)] // Windows 测试中用于恢复只读属性，不涉及 Unix 权限放宽
+    #[test]
+    fn t15_只读目标失败后保持原文件且可重试() {
+        let dir = t15_dir("readonly");
+        let target = dir.join("demo.mm");
+        write_file_atomic(&target, b"OLD").unwrap();
+        let mut perms = std::fs::metadata(&target).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&target, perms).unwrap();
+        let res = write_file_atomic(&target, b"NEW");
+        assert!(res.is_err(), "只读目标应替换失败");
+        assert_eq!(std::fs::read(&target).unwrap(), b"OLD");
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            1,
+            "失败后应清理临时文件"
+        );
+        let mut perms = std::fs::metadata(&target).unwrap().permissions();
+        perms.set_readonly(false);
+        std::fs::set_permissions(&target, perms).unwrap();
+        write_file_atomic(&target, b"NEW").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"NEW");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t15_写入失败保持脏状态并可重试() {
+        let ctx = Context::default();
+        let dir = t15_dir("save-fail");
+        let mut app = test_app();
+        let missing = dir.join("不存在的目录").join("demo.mm");
+        app.file_path = Some(missing.clone());
+        app.map.root.text = "待保存内容".into();
+        app.dirty = true;
+        assert!(!app.save_document(&ctx));
+        assert!(app.dirty, "写入失败后必须保持未保存状态");
+        assert!(app.pending_save.is_none());
+        assert!(app.status.contains("写入失败"));
+        assert!(!missing.exists());
+        let ok_path = dir.join("demo.mm");
+        app.file_path = Some(ok_path.clone());
+        assert!(app.save_document(&ctx));
+        assert!(!app.dirty);
+        assert!(app.status.contains("已保存"));
+        let saved = std::fs::read_to_string(&ok_path).unwrap();
+        assert!(saved.contains("待保存内容"));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t15_切换文件保留旧文件并加载新文件() {
+        let ctx = Context::default();
+        let dir = t15_dir("switch");
+        let a = dir.join("a.mm");
+        let b = dir.join("b.mm");
+        let a_xml = r#"<map version="1.0.1"><node TEXT="旧文件"/></map>"#;
+        let b_xml = r#"<map version="1.0.1"><node TEXT="新文件"/></map>"#;
+        write_file_atomic(&a, a_xml.as_bytes()).unwrap();
+        write_file_atomic(&b, b_xml.as_bytes()).unwrap();
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.file_path = Some(a.clone());
+        app.map.root.text = "未保存修改".into();
+        app.dirty = true;
+        app.open_path_with_backup(&b, &ctx);
+        // 切换文件不修改两个磁盘文件；新文件加载成功
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), a_xml);
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), b_xml);
+        assert_eq!(app.file_path.as_deref(), Some(b.as_path()));
+        assert_eq!(app.map.root.text, "新文件");
+        assert!(!app.dirty);
+        // 切换前备份未保存内容；备份目录通过 backup_root 指向可写测试目录
+        let marker = "旧内容备份到 ";
+        let start = app.status.find(marker).expect("切换时应提示旧内容备份路径") + marker.len();
+        let backup_path = PathBuf::from(app.status[start..].trim_end_matches('）'));
+        assert!(backup_path.starts_with(dir.join("backups")));
+        let backup_xml = std::fs::read_to_string(&backup_path).expect("备份文件应可读");
+        assert!(backup_xml.contains("未保存修改"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t15_临时文件名可识别() {
+        let dir = t15_dir("temp-name");
+        let target = dir.join("demo.mm");
+        let tmp = atomic_temp_path(&target);
+        let name = tmp
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        assert_eq!(tmp.parent(), Some(dir.as_path()));
+        assert!(
+            name.starts_with(".demo.mm.tmp-"),
+            "临时文件名应可识别：{name}"
+        );
+        assert!(
+            name.contains(&format!("-{}-", std::process::id())),
+            "临时文件名应带进程号：{name}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t15_关闭取消与保存失败都不会关闭窗口() {
+        let ctx = Context::default();
+        let dir = t15_dir("close-cancel");
+        let path = dir.join("demo.mm");
+        let original = r#"<map version="1.0.1"><node TEXT="磁盘原内容"/></map>"#;
+        write_file_atomic(&path, original.as_bytes()).unwrap();
+        let mut app = test_app();
+        app.file_path = Some(path.clone());
+        app.map.root.text = "未保存修改".into();
+        app.dirty = true;
+
+        // 取消退出：窗口保持打开，脏状态与磁盘文件不变
+        app.show_close_dialog = true;
+        app.cancel_close_dialog(&ctx);
+        assert!(!app.show_close_dialog);
+        assert!(!app.allow_close);
+        assert!(app.dirty);
+        assert_eq!(app.status, "已取消退出，未保存修改仍在");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        // 保存并退出但写入失败：窗口不关闭，仍保持脏状态
+        app.file_path = Some(dir.join("不存在的目录").join("demo.mm"));
+        app.show_close_dialog = true;
+        assert!(!app.close_after_save(&ctx));
+        assert!(!app.allow_close);
+        assert!(app.show_close_dialog);
+        assert!(app.dirty);
+        assert!(app.status.contains("写入失败"));
+
+        // 改到有效路径后保存并退出成功
+        app.file_path = Some(path.clone());
+        assert!(app.close_after_save(&ctx));
+        assert!(app.allow_close);
+        assert!(!app.show_close_dialog);
+        assert!(!app.dirty);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("未保存修改"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t13_时间格式化为utc() {
+        let at = |secs: u64| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        assert_eq!(format_system_time_utc(at(0)), "1970-01-01 00:00:00 UTC");
+        assert_eq!(
+            format_system_time_utc(at(1_700_000_000)),
+            "2023-11-14 22:13:20 UTC"
+        );
+        assert_eq!(
+            format_system_time_utc(at(1_709_164_800)),
+            "2024-02-29 00:00:00 UTC"
+        );
+    }
+
+    #[test]
+    fn t13_草稿扫描区分已命名未命名与旧备份() {
+        let ctx = Context::default();
+        let dir = t15_dir("draft-sources");
+        let backups = dir.join("backups");
+        let named_path = dir.join("named.mm");
+        let mut writer = test_app();
+        writer.backup_root = Some(backups.clone());
+        writer.file_path = Some(named_path.clone());
+        writer.map.root.text = "命名草稿根".into();
+        writer.dirty = true;
+        let named_backup = writer.backup_current(&ctx).unwrap();
+
+        let mut unnamed = test_app();
+        unnamed.backup_root = Some(backups.clone());
+        unnamed.map.root.text = "未命名草稿根".into();
+        unnamed.dirty = true;
+        let unnamed_backup = unnamed.backup_current(&ctx).unwrap();
+        assert_ne!(named_backup, unnamed_backup);
+
+        // 旧版备份没有元数据，仍应被列出，来源标记为未知
+        let legacy = backups.join("autosave.mm");
+        std::fs::write(
+            &legacy,
+            r#"<map version="1.0.1"><node TEXT="旧备份根"/></map>"#,
+        )
+        .unwrap();
+
+        let entries = writer.scan_drafts();
+        assert_eq!(entries.len(), 3);
+        let named_entry = entries
+            .iter()
+            .find(|e| e.path == named_backup)
+            .expect("应列出已命名文档草稿");
+        assert_eq!(named_entry.source, DraftSource::Named(named_path.clone()));
+        assert_eq!(named_entry.source.short_label(), "named.mm");
+        assert!(named_entry.source_label().contains("named.mm"));
+        assert!(named_entry.preview.contains("命名草稿根"));
+        assert!(named_entry.valid);
+        assert_eq!(named_entry.nodes, 1);
+        assert!(named_entry.modified_label.ends_with("UTC"));
+        let unnamed_entry = entries
+            .iter()
+            .find(|e| e.path == unnamed_backup)
+            .expect("应列出未命名文档草稿");
+        assert_eq!(unnamed_entry.source, DraftSource::Unnamed);
+        assert_eq!(unnamed_entry.source.short_label(), "未命名文档");
+        assert!(unnamed_entry.preview.contains("未命名草稿根"));
+        let legacy_entry = entries
+            .iter()
+            .find(|e| e.path == legacy)
+            .expect("应列出旧备份");
+        assert_eq!(legacy_entry.source, DraftSource::Unknown);
+        assert!(legacy_entry.source.detail_label().contains("旧备份"));
+        assert!(legacy_entry.preview.contains("旧备份根"));
+        // 元数据文件本身不会作为草稿被列出
+        assert!(backup_meta_path(&named_backup).exists());
+        assert_eq!(entries.iter().filter(|e| e.valid).count(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t13_启动列出草稿并按副本恢复不覆盖原文件() {
+        let ctx = Context::default();
+        let dir = t15_dir("draft-restore");
+        let backups = dir.join("backups");
+        let original = dir.join("original.mm");
+        let original_xml = r#"<map version="1.0.1"><node TEXT="原文件内容" ID="ID_root"/></map>"#;
+        write_file_atomic(&original, original_xml.as_bytes()).unwrap();
+
+        let mut writer = test_app();
+        writer.backup_root = Some(backups.clone());
+        writer.file_path = Some(original.clone());
+        writer.map.root.text = "未保存草稿根".into();
+        writer.dirty = true;
+        let draft = writer.backup_current(&ctx).unwrap();
+        let draft_before = std::fs::read(&draft).unwrap();
+        let original_before = std::fs::read(&original).unwrap();
+
+        // 模拟重启：新实例启动时扫描备份目录并列出草稿
+        let mut app = test_app();
+        app.backup_root = Some(backups.clone());
+        assert!(app.draft_recovery.is_none());
+        app.check_startup_drafts();
+        {
+            let rec = app.draft_recovery.as_ref().expect("启动时应发现草稿");
+            assert_eq!(rec.entries.len(), 1);
+            assert_eq!(rec.selected, 0);
+            let entry = &rec.entries[0];
+            assert_eq!(entry.path, draft);
+            assert_eq!(entry.source, DraftSource::Named(original.clone()));
+            assert!(entry.valid);
+            assert!(entry.preview.contains("未保存草稿根"));
+            assert!(entry.modified_label.ends_with("UTC"));
+            assert_eq!(entry.nodes, 1);
+        }
+        assert!(app.restore_draft(0, &ctx));
+        assert!(app.draft_recovery.is_none());
+        assert!(app.dirty, "恢复副本应为未保存状态");
+        assert!(app.file_path.is_none(), "恢复副本不应绑定原文件路径");
+        assert_eq!(app.map.root.text, "未保存草稿根");
+        assert_eq!(app.selected, Some(app.map.root.id));
+        assert!(app.status.contains("按副本恢复"));
+        // 原文件与草稿文件均未被修改
+        assert_eq!(std::fs::read(&original).unwrap(), original_before);
+        assert_eq!(std::fs::read(&draft).unwrap(), draft_before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t13_损坏草稿拒绝恢复且不删除备份() {
+        let ctx = Context::default();
+        let dir = t15_dir("draft-corrupt");
+        let backups = dir.join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        let bad = backups.join("backup-bad.mm");
+        std::fs::write(&bad, b"<map version=\"1.0.1\"><node TEXT=\"broken").unwrap();
+        let mut app = test_app();
+        app.backup_root = Some(backups.clone());
+        let before_map = mm::to_xml(&app.map).unwrap();
+        app.check_startup_drafts();
+        {
+            let rec = app.draft_recovery.as_ref().expect("损坏备份也应列出");
+            assert_eq!(rec.entries.len(), 1);
+            assert!(!rec.entries[0].valid);
+            assert!(rec.entries[0].preview.contains("无法解析"));
+        }
+        assert!(!app.restore_draft(0, &ctx));
+        assert!(app.draft_recovery.is_some(), "失败后恢复窗口应保留");
+        assert!(app.status.contains("备份文件保留"));
+        assert!(bad.exists(), "拒绝恢复不得删除备份文件");
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before_map);
+        app.dismiss_draft_recovery();
+        assert!(app.draft_recovery.is_none());
+        assert!(bad.exists(), "稍后处理不得删除备份文件");
+        // 本进程内已扫描过，关闭窗口后不会再次弹出
+        app.check_startup_drafts();
+        assert!(app.draft_recovery.is_none());
+        // 用户可手动从“文件 → 恢复草稿…”重新打开恢复窗口
+        assert!(app.reopen_draft_recovery());
+        assert!(app.draft_recovery.is_some());
+        app.dismiss_draft_recovery();
+        assert!(bad.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t13_恢复前备份当前未保存修改() {
+        let ctx = Context::default();
+        let dir = t15_dir("draft-safety");
+        let backups = dir.join("backups");
+        let mut writer = test_app();
+        writer.backup_root = Some(backups.clone());
+        writer.map.root.text = "草稿内容".into();
+        writer.dirty = true;
+        let draft = writer.backup_current(&ctx).unwrap();
+        let draft_before = std::fs::read(&draft).unwrap();
+
+        let mut app = test_app();
+        app.backup_root = Some(backups.clone());
+        let current = dir.join("current.mm");
+        app.file_path = Some(current.clone());
+        app.map.root.text = "当前未保存修改".into();
+        app.dirty = true;
+        app.check_startup_drafts();
+        assert!(app.draft_recovery.is_some());
+        let mm_count_before = std::fs::read_dir(&backups)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("mm"))
+            .count();
+        assert!(app.restore_draft(0, &ctx));
+        let mm_files: Vec<_> = std::fs::read_dir(&backups)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("mm"))
+            .collect();
+        assert_eq!(mm_files.len(), mm_count_before + 1);
+        let safety = mm_files
+            .iter()
+            .find(|p| **p != draft)
+            .expect("应生成恢复前的安全备份");
+        let safety_xml = std::fs::read_to_string(safety).unwrap();
+        assert!(safety_xml.contains("当前未保存修改"));
+        assert!(app.status.contains("恢复前的未保存修改已备份到"));
+        assert_eq!(app.map.root.text, "草稿内容");
+        assert!(!current.exists(), "安全备份不应写入原文档路径");
+        assert_eq!(std::fs::read(&draft).unwrap(), draft_before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t12_外部改写时保存被拦截并可重新加载() {
+        let ctx = Context::default();
+        let dir = t15_dir("t12-changed");
+        let path = dir.join("demo.mm");
+        let original = r#"<map version="1.0.1"><node TEXT="原始内容" ID="ID_root"/></map>"#;
+        write_file_atomic(&path, original.as_bytes()).unwrap();
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        assert!(app.load_file(&path, &ctx));
+        assert!(!app.dirty);
+        assert!(app.disk_state.is_some());
+        assert!(app.doc_lock.is_some());
+        assert!(!app.other_instance);
+
+        // 当前文档有未保存修改；同时外部把文件改写成新内容
+        app.map.root.text = "我的未保存修改".into();
+        app.dirty = true;
+        let external = r#"<map version="1.0.1"><node TEXT="外部新内容" ID="ID_root"/></map>"#;
+        write_file_atomic(&path, external.as_bytes()).unwrap();
+
+        // 保存被拦截，外部文件不被覆盖
+        assert!(!app.save_document(&ctx));
+        assert!(app.pending_save.is_none());
+        {
+            let conflict = app.pending_conflict.as_ref().expect("应进入保存冲突状态");
+            assert!(conflict.changed, "应检测到内容变化");
+            assert!(!conflict.deleted);
+            assert!(!conflict.other_instance);
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
+        assert!(app.dirty);
+
+        // 取消：不写入、脏状态保留
+        app.cancel_conflict(&ctx);
+        assert!(app.pending_conflict.is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
+        assert!(app.dirty);
+
+        // 再次保存仍被拦截；选择重新加载：先备份未保存修改，再载入外部内容
+        assert!(!app.save_document(&ctx));
+        assert!(app.pending_conflict.is_some());
+        let backups_before = backup_mm_files(&dir).len();
+        assert!(app.reload_conflicted_file(&ctx));
+        let backups_after = backup_mm_files(&dir);
+        assert_eq!(backups_after.len(), backups_before + 1);
+        assert!(app.pending_conflict.is_none());
+        assert!(!app.dirty);
+        assert_eq!(app.map.root.text, "外部新内容");
+        assert!(app.status.contains("重载前的未保存修改已备份到"));
+        let backup = backups_after.last().unwrap();
+        assert!(std::fs::read_to_string(backup)
+            .unwrap()
+            .contains("我的未保存修改"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
+
+        // 重载后基线更新，再次编辑保存成功
+        app.map.root.text = "重载后修改".into();
+        app.dirty = true;
+        assert!(app.save_document(&ctx));
+        assert!(!app.dirty);
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("重载后修改"));
+        app.reset_transient_state();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t12_外部删除时保存被拦截且不重建() {
+        let ctx = Context::default();
+        let dir = t15_dir("t12-deleted");
+        let path = dir.join("demo.mm");
+        let original = r#"<map version="1.0.1"><node TEXT="原始内容"/></map>"#;
+        write_file_atomic(&path, original.as_bytes()).unwrap();
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        assert!(app.load_file(&path, &ctx));
+        app.map.root.text = "未保存修改".into();
+        app.dirty = true;
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(!app.save_document(&ctx));
+        {
+            let conflict = app.pending_conflict.as_ref().expect("应进入保存冲突状态");
+            assert!(conflict.deleted);
+            assert!(!conflict.changed);
+            assert!(!conflict.other_instance);
+        }
+        assert!(!path.exists(), "确认前不得重建原文件");
+        assert!(app.dirty);
+
+        // 删除场景不能重新加载，冲突窗口与当前文档保留
+        assert!(!app.reload_conflicted_file(&ctx));
+        assert!(app.pending_conflict.is_some());
+        assert!(!path.exists());
+        app.cancel_conflict(&ctx);
+        assert!(!path.exists());
+
+        // 模拟冲突窗口“另存为…”选中新路径后的写入：新文件成功，原路径保持删除
+        let copy = dir.join("copy.mm");
+        assert!(app.save_as_path(&copy, &ctx));
+        assert!(std::fs::read_to_string(&copy)
+            .unwrap()
+            .contains("未保存修改"));
+        assert!(!path.exists());
+        assert_eq!(app.file_path.as_deref(), Some(copy.as_path()));
+        assert!(!app.dirty);
+        app.reset_transient_state();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t12_第二实例编辑时拦截且释放锁后可保存() {
+        let ctx = Context::default();
+        let dir = t15_dir("t12-lock");
+        let backup_root = dir.join("backups");
+        let path = dir.join("demo.mm");
+        let xml = r#"<map version="1.0.1"><node TEXT="原始内容"/></map>"#;
+        write_file_atomic(&path, xml.as_bytes()).unwrap();
+
+        let mut first = test_app();
+        first.backup_root = Some(backup_root.clone());
+        assert!(first.load_file(&path, &ctx));
+        assert!(first.doc_lock.is_some());
+        assert!(!first.other_instance);
+
+        let mut second = test_app();
+        second.backup_root = Some(backup_root.clone());
+        assert!(second.load_file(&path, &ctx));
+        assert!(second.other_instance, "第二实例应检测到文件被占用");
+        assert!(second.doc_lock.is_none());
+        assert!(second.status.contains("另一实例正在编辑"));
+
+        second.map.root.text = "第二实例修改".into();
+        second.dirty = true;
+        assert!(!second.save_document(&ctx));
+        {
+            let conflict = second
+                .pending_conflict
+                .as_ref()
+                .expect("应进入保存冲突状态");
+            assert!(conflict.other_instance);
+            assert!(!conflict.changed);
+            assert!(!conflict.deleted);
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), xml);
+        assert!(second.dirty);
+        second.cancel_conflict(&ctx);
+
+        // 第一实例仍持有锁 → 再次保存仍被拦截
+        assert!(!second.save_document(&ctx));
+        assert!(second.pending_conflict.is_some());
+        second.cancel_conflict(&ctx);
+
+        // 第一实例退出释放锁：第二实例重新获取锁并成功保存
+        first.reset_transient_state();
+        assert!(second.save_document(&ctx));
+        assert!(second.doc_lock.is_some());
+        assert!(!second.other_instance);
+        assert!(!second.dirty);
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("第二实例修改"));
+        second.reset_transient_state();
+        drop(first);
+        drop(second);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t12_同路径再次打开沿用当前文档() {
+        let ctx = Context::default();
+        let dir = t15_dir("t12-reuse");
+        let path = dir.join("demo.mm");
+        let xml = r#"<map version="1.0.1"><node TEXT="磁盘内容"/></map>"#;
+        write_file_atomic(&path, xml.as_bytes()).unwrap();
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        assert!(app.load_file(&path, &ctx));
+        app.map.root.text = "我的修改".into();
+        app.dirty = true;
+        let before = backup_mm_files(&dir).len();
+        app.open_path_with_backup(&path, &ctx);
+        assert_eq!(app.map.root.text, "我的修改", "同路径打开应沿用当前文档");
+        assert!(app.dirty);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), xml);
+        assert_eq!(backup_mm_files(&dir).len(), before);
+        assert!(app.status.contains("沿用当前文档"));
+        app.reset_transient_state();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t08_ctrl点选与shift同父连续选择及单选恢复() {
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let c = app.map.add_child(root, "C", None).unwrap();
+        let d = app.map.add_child(root, "D", None).unwrap();
+        let a1 = app.map.add_child(a, "A1", None).unwrap();
+
+        app.select_only(b);
+        assert_eq!(app.selected_ids(), vec![b]);
+
+        // Ctrl 增加/移除；新增节点成为主选区
+        app.toggle_select_node(d);
+        let ids = app.selected_ids();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&b) && ids.contains(&d));
+        assert_eq!(app.selected, Some(d));
+        app.toggle_select_node(b);
+        assert_eq!(app.selected_ids(), vec![d]);
+
+        // Ctrl 移除主选区后，剩余选区节点成为主选区
+        app.toggle_select_node(a);
+        assert_eq!(app.selected, Some(a));
+        app.toggle_select_node(a);
+        assert_eq!(app.selected_ids(), vec![d]);
+        assert_eq!(app.selected, Some(d));
+
+        // Ctrl 取消最后一个节点后选区为空
+        app.toggle_select_node(d);
+        assert!(app.selected_ids().is_empty());
+        assert!(app.selected.is_none());
+
+        // Shift 选择同父连续节点
+        app.select_only(b);
+        app.select_range_to(d);
+        let ids = app.selected_ids();
+        assert_eq!(app.selected, Some(d));
+        assert_eq!(ids.len(), 3);
+        assert!(ids.contains(&b) && ids.contains(&c) && ids.contains(&d));
+
+        // 同一锚点继续 Shift，范围收缩为 A..B
+        app.select_range_to(a);
+        let ids = app.selected_ids();
+        assert_eq!(app.selected, Some(a));
+        assert!(ids.contains(&a) && ids.contains(&b) && !ids.contains(&d));
+        assert_eq!(ids.len(), 2);
+
+        // Shift 跨父节点退化为单选
+        app.select_only(b);
+        app.select_range_to(a1);
+        assert_eq!(app.selected_ids(), vec![a1]);
+
+        // 根节点没有同父兄弟，Shift 到根也退化为单选
+        app.select_only(root);
+        app.select_range_to(b);
+        assert_eq!(app.selected_ids(), vec![b]);
+    }
+
+    #[test]
+    fn t08_多选时普通编辑仍作用于主选区() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        app.select_only(a);
+        app.toggle_select_node(b); // 多选，主选区 B
+        assert_eq!(app.selected_ids().len(), 2);
+        app.edit_node(b, &ctx);
+        assert_eq!(app.editing.as_ref().map(|e| e.id), Some(b));
+        assert_eq!(app.selected, Some(b));
+        assert_eq!(app.selected_ids().len(), 2, "编辑主节点不应破坏多选");
+        app.cancel_edit(&ctx);
+        assert_eq!(app.selected_ids().len(), 2);
+        assert_eq!(app.selected, Some(b));
+
+        // Tab 新建子节点仍作用于主选区，并自然转到新节点单选
+        app.add_child_node(&ctx);
+        let new_id = app.editing.as_ref().expect("应进入新节点编辑").id;
+        assert_eq!(app.map.parent_of(new_id), Some(b));
+        app.editing.as_mut().unwrap().buf = "新子".into();
+        app.commit_edit(&ctx);
+        assert_eq!(app.map.find(new_id).unwrap().text, "新子");
+        assert_eq!(app.selected_ids(), vec![new_id]);
+    }
+
+    #[test]
+    fn t09_批量删除只删最上层且只产生一次撤销() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let a1 = app.map.add_child(a, "A1", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let _b1 = app.map.add_child(b, "B1", None).unwrap();
+        let c = app.map.add_child(root, "C", None).unwrap();
+        let d = app.map.add_child(root, "D", None).unwrap();
+
+        // 只选根节点时无删除、无撤销
+        app.select_only(root);
+        app.delete_selected(&ctx);
+        assert!(app.undo.is_empty());
+        assert!(app.map.find(root).is_some());
+        assert!(app.status.contains("根节点不能删除"));
+
+        // 根 + A + A1 + B + C：根忽略，A1 被祖先 A 覆盖，只删除 A/B/C
+        app.select_only(a);
+        app.toggle_select_node(a1);
+        app.toggle_select_node(b);
+        app.toggle_select_node(c);
+        app.toggle_select_node(root);
+        app.delete_selected(&ctx);
+        assert_eq!(app.undo.len(), 1, "批量删除只应产生一次撤销记录");
+        assert!(app.map.find(root).is_some(), "根节点不能被删除");
+        assert_eq!(app.map.root.children.len(), 1);
+        assert_eq!(app.map.root.children[0].id, d);
+        assert!(app.map.find(a).is_none());
+        assert!(app.map.find(a1).is_none());
+        assert!(app.map.find(b).is_none());
+        assert!(app.map.find(c).is_none());
+        assert!(app.status.contains("已删除 3 个节点"));
+
+        // 一次撤销恢复整棵树
+        app.do_undo(&ctx);
+        assert!(app.undo.is_empty());
+        assert_eq!(app.map.root.children.len(), 4);
+        assert!(app.map.find(a1).is_some());
+        assert!(app.map.find(b).is_some());
+    }
+
+    #[test]
+    fn t09_批量改色只产生一次撤销并保留其他节点() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let c = app.map.add_child(root, "C", None).unwrap();
+        app.map.find_mut(c).unwrap().background = Some("#123456".into());
+        app.select_only(a);
+        app.toggle_select_node(b);
+        app.set_selected_background(Some("#ffcc00"), &ctx);
+        assert_eq!(
+            app.map.find(a).unwrap().background.as_deref(),
+            Some("#ffcc00")
+        );
+        assert_eq!(
+            app.map.find(b).unwrap().background.as_deref(),
+            Some("#ffcc00")
+        );
+        assert_eq!(
+            app.map.find(c).unwrap().background.as_deref(),
+            Some("#123456")
+        );
+        assert_eq!(app.undo.len(), 1);
+        assert_eq!(app.selected_ids().len(), 2, "批量改色应保留多选");
+        app.do_undo(&ctx);
+        assert_eq!(app.map.find(a).unwrap().background, None);
+        assert_eq!(app.map.find(b).unwrap().background, None);
+        assert_eq!(
+            app.map.find(c).unwrap().background.as_deref(),
+            Some("#123456")
+        );
+        assert!(app.undo.is_empty());
+    }
+
+    #[test]
+    fn t21_多选剪切按文档顺序批量移除并可撤销() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let c = app.map.add_child(root, "C", None).unwrap();
+        app.select_only(a);
+        app.toggle_select_node(b); // 多选 A、B，主选区 B
+        app.cut_selected(&ctx);
+        assert!(app.map.find(a).is_none());
+        assert!(app.map.find(b).is_none());
+        assert!(app.map.find(c).is_some());
+        assert_eq!(
+            app.clipboard
+                .iter()
+                .map(|n| n.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["A", "B"],
+            "批量剪切应按文档顺序保存顶层子树"
+        );
+        assert_eq!(app.selected, Some(root));
+        assert_eq!(app.undo.len(), 1);
+        app.do_undo(&ctx);
+        assert!(app.map.find(a).is_some());
+        assert!(app.map.find(b).is_some());
+    }
+
+    #[test]
+    fn t14_历史配置偏好序列化往返与钳制() {
+        let mut prefs = AppPrefs::default();
+        assert_eq!(prefs.history_interval_secs, 300);
+        assert_eq!(prefs.history_limit, 30);
+        prefs.history_interval_secs = 45;
+        prefs.history_limit = 7;
+        prefs.show_outline = true;
+        let text = prefs.to_text();
+        let back = AppPrefs::from_text(&text);
+        assert_eq!(back.history_interval_secs, 45);
+        assert_eq!(back.history_limit, 7);
+        assert!(back.show_outline);
+        let clamped = AppPrefs::from_text("history_interval_secs=0\nhistory_limit=9999\n");
+        assert_eq!(clamped.history_interval_secs, 1);
+        assert_eq!(clamped.history_limit, 200);
+        let invalid = AppPrefs::from_text("history_interval_secs=abc\nhistory_limit=-3\n");
+        assert_eq!(invalid.history_interval_secs, 300);
+        assert_eq!(invalid.history_limit, 30);
+    }
+
+    #[test]
+    fn t14_历史快照按来源保留且不清理非本应用文件() {
+        let dir = t15_dir("t14-capture");
+        let backup = dir.join("backups");
+        let file = dir.join("doc.mm");
+        let mut app = test_app();
+        app.backup_root = Some(backup.clone());
+        app.file_path = Some(file.clone());
+        app.prefs.history_limit = 2;
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        assert!(app.capture_history_version().is_some());
+        assert!(
+            app.capture_history_version().is_none(),
+            "内容未变不应新增历史版本"
+        );
+        assert_eq!(app.list_history_versions(&file).len(), 1);
+        app.map.find_mut(a).unwrap().text = "A2".into();
+        assert!(app.capture_history_version().is_some());
+        app.map.find_mut(a).unwrap().text = "A3".into();
+        assert!(app.capture_history_version().is_some());
+        let versions = app.list_history_versions(&file);
+        assert_eq!(versions.len(), 2, "保留上限应为 2");
+        assert!(versions.iter().all(|v| v.valid));
+
+        // 外来无元数据文件、其它来源历史版本与草稿备份都不能被当前来源清理误删
+        let history_dir = backup.join("history");
+        let foreign = history_dir.join("foreign.mm");
+        std::fs::write(&foreign, b"foreign").unwrap();
+        let other_source = dir.join("other.mm");
+        let other_snapshot = history_dir.join("other-source.mm");
+        let other_map = MindMap::with_root_text("外部来源");
+        std::fs::write(&other_snapshot, mm::to_xml(&other_map).unwrap()).unwrap();
+        std::fs::write(
+            backup_meta_path(&other_snapshot),
+            format!(
+                "version=1\nkind=history\nsource={}\n",
+                other_source.display()
+            ),
+        )
+        .unwrap();
+        let draft = backup.join("draft.mm");
+        std::fs::write(&draft, b"draft").unwrap();
+        write_backup_meta(&draft, &DraftSource::Named(file.clone()));
+        assert_eq!(app.list_history_versions(&other_source).len(), 1);
+
+        app.prefs.history_limit = 1;
+        app.prune_current_history();
+        assert_eq!(app.list_history_versions(&file).len(), 1);
+        assert!(foreign.exists(), "无历史元数据的文件不能被清理");
+        assert!(
+            other_snapshot.exists(),
+            "其它来源的历史版本不能被当前来源清理"
+        );
+        assert!(draft.exists(), "草稿备份不能被历史清理");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t14_按id对比新增删除修改移动并刷新窗口() {
+        let ctx = Context::default();
+        let dir = t15_dir("t14-diff");
+        let file = dir.join("doc.mm");
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.file_path = Some(file.clone());
+        let root = app.map.root.id;
+        set_file_id(&mut app, root, "ID_ROOT");
+        let a = app.map.add_child(root, "A", None).unwrap();
+        set_file_id(&mut app, a, "ID_A");
+        let b = app.map.add_child(root, "B", None).unwrap();
+        set_file_id(&mut app, b, "ID_B");
+        let c = app.map.add_child(root, "C", None).unwrap();
+        set_file_id(&mut app, c, "ID_C");
+        let d = app.map.add_child(root, "D", None).unwrap();
+        set_file_id(&mut app, d, "ID_D");
+        assert!(app.capture_history_version().is_some());
+        app.open_history_view(&ctx);
+        let view = app.history_view.as_ref().expect("历史窗口应打开");
+        assert_eq!(view.source, Some(file.clone()));
+        assert_eq!(view.versions.len(), 1);
+        assert!(view.versions[0].valid);
+        assert!(view.changes.is_empty());
+        let version_path = view.versions[0].path.clone();
+
+        app.map.find_mut(b).unwrap().text = "B 新".into();
+        app.map.move_node(c, b, 0);
+        app.map.remove_node(d);
+        let e = app.map.add_child(root, "E", None).unwrap();
+        set_file_id(&mut app, e, "ID_E");
+        app.touch();
+        app.refresh_history_diff_if_stale();
+
+        let changes = app
+            .history_view
+            .as_ref()
+            .expect("历史窗口应仍打开")
+            .changes
+            .clone();
+        assert_eq!(
+            changes.len(),
+            4,
+            "应恰好为修改/移动/删除/新增各一项：{:?}",
+            changes
+        );
+        let has =
+            |kind: HistoryKind, id: &str| changes.iter().any(|c| c.kind == kind && c.id == id);
+        assert!(has(HistoryKind::Modified, "ID_B"));
+        assert!(has(HistoryKind::Moved, "ID_C"));
+        assert!(has(HistoryKind::Deleted, "ID_D"));
+        assert!(has(HistoryKind::Added, "ID_E"));
+        assert!(!changes.iter().find(|c| c.id == "ID_E").unwrap().restorable);
+        assert!(changes.iter().find(|c| c.id == "ID_D").unwrap().restorable);
+        assert!(changes.iter().find(|c| c.id == "ID_C").unwrap().restorable);
+        // 新增节点不可从旧版本恢复；根节点不支持按分支恢复
+        let nodes_before = app.map.total_nodes();
+        assert!(app
+            .restore_history_branch(&version_path, "ID_E", &ctx)
+            .is_err());
+        assert!(app
+            .restore_history_branch(&version_path, "ID_ROOT", &ctx)
+            .is_err());
+        assert!(app.undo.is_empty());
+        assert_eq!(app.map.total_nodes(), nodes_before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t14_恢复单分支恢复内容位置并可撤销() {
+        let ctx = Context::default();
+        let dir = t15_dir("t14-restore");
+        let file = dir.join("doc.mm");
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.file_path = Some(file.clone());
+        let root = app.map.root.id;
+        set_file_id(&mut app, root, "ID_ROOT");
+        let a = app.map.add_child(root, "A", None).unwrap();
+        set_file_id(&mut app, a, "ID_A");
+        let a1 = app.map.add_child(a, "A1", None).unwrap();
+        set_file_id(&mut app, a1, "ID_A1");
+        let b = app.map.add_child(root, "B", None).unwrap();
+        set_file_id(&mut app, b, "ID_B");
+        let b1 = app.map.add_child(b, "B1", None).unwrap();
+        set_file_id(&mut app, b1, "ID_B1");
+        assert!(app.capture_history_version().is_some());
+        let version = app.list_history_versions(&file)[0].path.clone();
+
+        // 当前文档：修改 A/A1，删除 B 分支
+        app.map.find_mut(a).unwrap().text = "A 新".into();
+        app.map.find_mut(a1).unwrap().text = "A1 新".into();
+        app.map.remove_node(b);
+        assert!(app.map.find(b).is_none());
+
+        // 恢复 A 分支（当前存在目标）：子树内容回旧版，B 保持删除
+        app.restore_history_branch(&version, "ID_A", &ctx).unwrap();
+        assert_eq!(app.undo.len(), 1);
+        let ids = mm::all_ids(&app.map);
+        let new_a = *ids
+            .iter()
+            .find_map(|(rt, fid)| (fid == "ID_A").then_some(rt))
+            .expect("恢复后应存在 ID_A");
+        assert_ne!(new_a, a, "恢复应分配新的运行期 ID");
+        let restored_a = app.map.find(new_a).unwrap();
+        assert_eq!(restored_a.text, "A");
+        assert_eq!(restored_a.children[0].text, "A1");
+        assert!(app.map.find(b).is_none(), "恢复 A 不应恢复其它分支");
+        assert_eq!(app.selected, Some(new_a));
+
+        // 一次撤销回到恢复前状态
+        app.do_undo(&ctx);
+        assert!(app.undo.is_empty());
+        assert_eq!(app.map.find(a).unwrap().text, "A 新");
+        assert!(app.map.find(b).is_none());
+
+        // 恢复已删除的 B 分支：按旧位置插回根下第 2 个位置，A 保持当前内容
+        app.restore_history_branch(&version, "ID_B", &ctx).unwrap();
+        assert_eq!(app.undo.len(), 1);
+        let ids2 = mm::all_ids(&app.map);
+        let new_b = *ids2
+            .iter()
+            .find_map(|(rt, fid)| (fid == "ID_B").then_some(rt))
+            .expect("恢复后应存在 ID_B");
+        assert_eq!(app.map.find(new_b).unwrap().text, "B");
+        assert_eq!(app.map.find(new_b).unwrap().children[0].text, "B1");
+        assert_eq!(app.map.parent_of(new_b), Some(root));
+        assert_eq!(app.map.index_of(root, new_b), Some(1));
+        assert_eq!(app.map.find(a).unwrap().text, "A 新");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t14_恢复分支时稳定id冲突被拒绝() {
+        let ctx = Context::default();
+        let dir = t15_dir("t14-conflict");
+        let file = dir.join("doc.mm");
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.file_path = Some(file.clone());
+        let root = app.map.root.id;
+        set_file_id(&mut app, root, "ID_ROOT");
+        let a = app.map.add_child(root, "A", None).unwrap();
+        set_file_id(&mut app, a, "ID_A");
+        let x = app.map.add_child(a, "X", None).unwrap();
+        set_file_id(&mut app, x, "ID_X");
+        let b = app.map.add_child(root, "B", None).unwrap();
+        set_file_id(&mut app, b, "ID_B");
+        assert!(app.capture_history_version().is_some());
+        let version = app.list_history_versions(&file)[0].path.clone();
+        // 当前：X 被移到根下（不再属于 A 子树），A 文本也被修改
+        app.map.move_node(x, root, 2);
+        app.map.find_mut(a).unwrap().text = "A 改".into();
+        assert_eq!(app.map.parent_of(x), Some(root));
+        let err = app
+            .restore_history_branch(&version, "ID_A", &ctx)
+            .unwrap_err();
+        assert!(err.contains("恢复冲突"), "应为 ID 冲突：{err}");
+        assert!(err.contains("ID_X"), "应指出冲突 ID：{err}");
+        assert!(app.undo.is_empty(), "拒绝恢复不应产生撤销记录");
+        assert_eq!(app.map.find(a).unwrap().text, "A 改");
+        assert_eq!(app.map.parent_of(x), Some(root));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t14_恢复分支重映射外部箭头与撤销() {
+        let ctx = Context::default();
+        let dir = t15_dir("t14-arrows");
+        let file = dir.join("doc.mm");
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.file_path = Some(file.clone());
+        let root = app.map.root.id;
+        set_file_id(&mut app, root, "ID_ROOT");
+        let s = app.map.add_child(root, "S", None).unwrap();
+        set_file_id(&mut app, s, "ID_S");
+        let t = app.map.add_child(root, "T", None).unwrap();
+        set_file_id(&mut app, t, "ID_T");
+        let u = app.map.add_child(t, "U", None).unwrap();
+        set_file_id(&mut app, u, "ID_U");
+        app.map.find_mut(s).unwrap().arrowlinks.push(ArrowLink {
+            destination: "ID_T".into(),
+            target: Some(t),
+            start_arrow: None,
+            end_arrow: None,
+            color: None,
+        });
+        app.map.find_mut(t).unwrap().arrowlinks.push(ArrowLink {
+            destination: "ID_U".into(),
+            target: Some(u),
+            start_arrow: None,
+            end_arrow: None,
+            color: None,
+        });
+        assert!(app.capture_history_version().is_some());
+        let version = app.list_history_versions(&file)[0].path.clone();
+        app.map.find_mut(t).unwrap().text = "T 新".into();
+        app.restore_history_branch(&version, "ID_T", &ctx).unwrap();
+        let ids = mm::all_ids(&app.map);
+        let new_t = *ids
+            .iter()
+            .find_map(|(rt, fid)| (fid == "ID_T").then_some(rt))
+            .unwrap();
+        let new_u = *ids
+            .iter()
+            .find_map(|(rt, fid)| (fid == "ID_U").then_some(rt))
+            .unwrap();
+        assert_ne!(new_t, t);
+        assert_ne!(new_u, u);
+        assert_eq!(app.map.find(new_t).unwrap().text, "T");
+        assert_eq!(app.map.find(new_u).unwrap().text, "U");
+        assert_eq!(app.map.parent_of(new_u), Some(new_t));
+        let restored_t_arrows = &app.map.find(new_t).unwrap().arrowlinks;
+        assert_eq!(restored_t_arrows.len(), 1);
+        assert_eq!(restored_t_arrows[0].target, Some(new_u));
+        assert_eq!(restored_t_arrows[0].destination, "ID_U");
+        let arrows = &app.map.find(s).unwrap().arrowlinks;
+        assert_eq!(arrows.len(), 1);
+        assert_eq!(arrows[0].target, Some(new_t));
+        assert_eq!(arrows[0].destination, "ID_T");
+        // 一次撤销把内外部箭头都恢复指向原运行期目标
+        app.do_undo(&ctx);
+        assert_eq!(app.map.find(t).unwrap().text, "T 新");
+        assert_eq!(app.map.find(s).unwrap().arrowlinks[0].target, Some(t));
+        assert_eq!(app.map.find(t).unwrap().arrowlinks[0].target, Some(u));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t14_同父相对顺序变化判定为移动() {
+        let dir = t15_dir("t14-reorder");
+        let file = dir.join("doc.mm");
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.file_path = Some(file.clone());
+        let root = app.map.root.id;
+        set_file_id(&mut app, root, "ID_ROOT");
+        let a = app.map.add_child(root, "A", None).unwrap();
+        set_file_id(&mut app, a, "ID_A");
+        let b = app.map.add_child(root, "B", None).unwrap();
+        set_file_id(&mut app, b, "ID_B");
+        let c = app.map.add_child(root, "C", None).unwrap();
+        set_file_id(&mut app, c, "ID_C");
+        assert!(app.capture_history_version().is_some());
+        let version = app.list_history_versions(&file)[0].path.clone();
+        app.map.move_node(b, root, 0); // 根子节点顺序 A,B,C → B,A,C
+        let changes = app.diff_history_version(&version).unwrap();
+        assert_eq!(
+            changes.len(),
+            2,
+            "应只将相对顺序变化的 A/B 判为移动：{:?}",
+            changes
+        );
+        assert!(changes.iter().all(|c| c.kind == HistoryKind::Moved));
+        assert!(changes.iter().any(|c| c.id == "ID_A"));
+        assert!(changes.iter().any(|c| c.id == "ID_B"));
+        assert!(!changes.iter().any(|c| c.id == "ID_C"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t14_定时历史快照遵循间隔配置() {
+        let ctx = Context::default();
+        let dir = t15_dir("t14-tick");
+        let file = dir.join("doc.mm");
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.file_path = Some(file.clone());
+        app.prefs.history_interval_secs = 10;
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        app.dirty = true;
+        app.map_rev = 2;
+        app.last_history_rev = 0;
+        let now = ctx.input(|i| i.time);
+        app.last_history_time = now - 100.0;
+        app.tick_history(&ctx);
+        assert_eq!(app.list_history_versions(&file).len(), 1);
+        // 间隔未到：即使内容已变也不记录
+        app.map.find_mut(a).unwrap().text = "A2".into();
+        app.map_rev = 3;
+        app.tick_history(&ctx);
+        assert_eq!(app.list_history_versions(&file).len(), 1);
+        // 模拟间隔到达后再记录一版
+        app.last_history_time = now - 100.0;
+        app.tick_history(&ctx);
+        assert_eq!(app.list_history_versions(&file).len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t18_删除但保留孩子重要引用先确认并可撤销() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        set_file_id(&mut app, root, "ID_ROOT");
+        let p = app.map.add_child(root, "P", None).unwrap();
+        set_file_id(&mut app, p, "ID_P");
+        let p1 = app.map.add_child(p, "P1", None).unwrap();
+        set_file_id(&mut app, p1, "ID_P1");
+        let p2 = app.map.add_child(p, "P2", None).unwrap();
+        set_file_id(&mut app, p2, "ID_P2");
+        let q = app.map.add_child(root, "Q", None).unwrap();
+        set_file_id(&mut app, q, "ID_Q");
+        app.map.find_mut(p).unwrap().arrowlinks.push(ArrowLink {
+            destination: "ID_Q".into(),
+            target: Some(q),
+            ..Default::default()
+        });
+        app.map.find_mut(q).unwrap().arrowlinks.push(ArrowLink {
+            destination: "ID_P".into(),
+            target: Some(p),
+            ..Default::default()
+        });
+        app.map.find_mut(q).unwrap().link = Some("#ID_P".into());
+
+        app.select_only(p);
+        app.delete_selected_keep_children(&ctx);
+        let pending = app.pending_keep_delete.as_ref().expect("有引用时应先确认");
+        assert_eq!(pending.incoming_arrows, 1);
+        assert_eq!(pending.outgoing_arrows, 1);
+        assert_eq!(pending.link_refs, 1);
+        assert!(app.undo.is_empty(), "确认前不应修改地图");
+        app.cancel_keep_delete(&ctx);
+        assert!(app.pending_keep_delete.is_none());
+        assert!(app.map.find(p).is_some());
+        assert!(app.status.contains("取消"));
+
+        app.select_only(p);
+        app.delete_selected_keep_children(&ctx);
+        app.confirm_keep_delete(&ctx);
+        assert!(app.pending_keep_delete.is_none());
+        assert!(app.map.find(p).is_none());
+        assert_eq!(app.map.parent_of(p1), Some(root));
+        assert_eq!(app.map.parent_of(p2), Some(root));
+        assert_eq!(app.map.index_of(root, p1), Some(0));
+        assert_eq!(app.map.index_of(root, p2), Some(1));
+        assert_eq!(app.map.parent_of(q), Some(root));
+        assert!(app.map.find(q).unwrap().arrowlinks.is_empty());
+        assert_eq!(app.map.find(q).unwrap().link.as_deref(), Some("#ID_P"));
+        assert_eq!(app.undo.len(), 1);
+        assert_eq!(app.selected, Some(p1));
+        assert!(app.status.contains("保留 2 个孩子"));
+
+        app.do_undo(&ctx);
+        assert!(app.map.find(p).is_some());
+        assert_eq!(app.map.parent_of(p1), Some(p));
+        assert_eq!(app.map.parent_of(p2), Some(p));
+        assert_eq!(app.map.find(q).unwrap().arrowlinks.len(), 1);
+        assert_eq!(app.map.find(p).unwrap().arrowlinks.len(), 1);
+        assert_eq!(
+            app.map
+                .root
+                .children
+                .iter()
+                .map(|n| n.id)
+                .collect::<Vec<_>>(),
+            vec![p, q]
+        );
+    }
+
+    #[test]
+    fn t18_无引用直接删除保留孩子且根节点禁用() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let p = app.map.add_child(root, "P", None).unwrap();
+        let p1 = app.map.add_child(p, "P1", None).unwrap();
+        let p2 = app.map.add_child(p, "P2", None).unwrap();
+        let q = app.map.add_child(root, "Q", None).unwrap();
+
+        app.select_only(root);
+        app.delete_selected_keep_children(&ctx);
+        assert!(app.pending_keep_delete.is_none());
+        assert!(app.undo.is_empty());
+        assert!(app.status.contains("根节点不能删除"));
+        assert!(app.map.find(root).is_some());
+
+        app.select_only(p);
+        app.delete_selected_keep_children(&ctx);
+        assert!(app.pending_keep_delete.is_none(), "无引用不应弹出确认");
+        assert!(app.map.find(p).is_none());
+        assert_eq!(
+            app.map
+                .root
+                .children
+                .iter()
+                .map(|n| n.id)
+                .collect::<Vec<_>>(),
+            vec![p1, p2, q]
+        );
+        assert_eq!(app.undo.len(), 1);
+        assert_eq!(app.selected, Some(p1));
+        assert!(app.status.contains("保留 2 个孩子"));
+        app.do_undo(&ctx);
+        assert!(app.map.find(p).is_some());
+        assert_eq!(app.map.parent_of(p1), Some(p));
+        assert_eq!(app.map.parent_of(p2), Some(p));
+    }
+
+    #[test]
+    fn t19_快速复制与ctrl拖动复制保持id唯一可撤销() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        set_file_id(&mut app, root, "ID_ROOT");
+        let a = app.map.add_child(root, "A", None).unwrap();
+        set_file_id(&mut app, a, "ID_A");
+        let a1 = app.map.add_child(a, "A1", None).unwrap();
+        set_file_id(&mut app, a1, "ID_A1");
+        let b = app.map.add_child(root, "B", None).unwrap();
+        set_file_id(&mut app, b, "ID_B");
+
+        app.select_only(a);
+        app.duplicate_selected_branch(&ctx);
+        assert_eq!(app.undo.len(), 1);
+        let copy_id = app.map.root.children[1].id;
+        assert_ne!(copy_id, a);
+        assert_eq!(
+            app.map
+                .root
+                .children
+                .iter()
+                .map(|n| n.id)
+                .collect::<Vec<_>>(),
+            vec![a, copy_id, b]
+        );
+        assert_eq!(app.map.find(copy_id).unwrap().text, "A");
+        assert_eq!(app.map.find(copy_id).unwrap().children[0].text, "A1");
+        let copy_child = app.map.find(copy_id).unwrap().children[0].id;
+        assert_ne!(copy_child, a1);
+        assert!(app.map.find(copy_id).unwrap().file_id.is_none());
+        assert!(app.map.find(copy_child).unwrap().file_id.is_none());
+        let xml = mm::to_xml(&app.map).unwrap();
+        assert_eq!(xml.matches("ID=\"ID_A\"").count(), 1, "复制不得产生重复 ID");
+        assert_eq!(xml.matches("ID=\"ID_A1\"").count(), 1);
+        assert_eq!(app.selected, Some(copy_id));
+        assert_eq!(mm::all_ids(&app.map).len(), app.map.total_nodes());
+        app.do_undo(&ctx);
+        assert_eq!(
+            app.map
+                .root
+                .children
+                .iter()
+                .map(|n| n.id)
+                .collect::<Vec<_>>(),
+            vec![a, b]
+        );
+
+        // Ctrl 拖动到 B 之后：插入副本而非移动，父与孩子都获得新 ID
+        app.drag = Some(Dragging {
+            id: a,
+            pointer: Pos2::ZERO,
+            copy: true,
+        });
+        app.drop_target = Some(DropTarget {
+            node_id: b,
+            zone: DropZone::After,
+        });
+        app.finish_drag(&ctx);
+        assert_eq!(app.undo.len(), 1);
+        assert_eq!(app.map.root.children.len(), 3);
+        assert_eq!(app.map.root.children[0].id, a, "原分支应保留");
+        assert_eq!(app.map.root.children[1].id, b);
+        let dragged_copy = app.map.root.children[2].id;
+        assert_ne!(dragged_copy, a);
+        assert_eq!(app.map.find(dragged_copy).unwrap().text, "A");
+        assert_eq!(app.map.find(dragged_copy).unwrap().children[0].text, "A1");
+        assert_ne!(app.map.find(dragged_copy).unwrap().children[0].id, a1);
+        assert!(app.map.find(dragged_copy).unwrap().file_id.is_none());
+        assert_eq!(app.selected, Some(dragged_copy));
+        assert!(app.status.contains("Ctrl 拖动"));
+        app.do_undo(&ctx);
+        assert_eq!(
+            app.map
+                .root
+                .children
+                .iter()
+                .map(|n| n.id)
+                .collect::<Vec<_>>(),
+            vec![a, b]
+        );
+    }
+
+    #[test]
+    fn t19_复制纯文字替换剪贴板且不改文档() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "节点文字", None).unwrap();
+        app.clipboard = vec![Node::new(1, "旧内部子树")];
+        app.clipboard_text = Some("旧内部子树".into());
+        app.select_only(a);
+        app.copy_selected_text(&ctx);
+        assert!(app.clipboard.is_empty(), "纯文字复制应替换内部子树剪贴板");
+        assert_eq!(app.clipboard_text.as_deref(), Some("节点文字"));
+        assert!(app.undo.is_empty());
+        assert!(!app.dirty);
+        assert!(app.status.contains("纯文字"));
+        // 即使外部文本与上次复制文本相同，也不能误用已清掉的旧内部子树
+        app.paste_into_selected(&ctx, Some("节点文字"));
+        let pasted = app.map.find(a).unwrap().children.last().unwrap().clone();
+        assert_eq!(pasted.text, "节点文字");
+        let mut has_old_clipboard = false;
+        app.map.for_each(|n| {
+            if n.text == "旧内部子树" {
+                has_old_clipboard = true;
+            }
+        });
+        assert!(!has_old_clipboard);
+    }
+
+    #[test]
+    fn t19_同级与子节点排序一次撤销并保持选择() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a10 = app.map.add_child(root, "A10", None).unwrap();
+        let a2 = app.map.add_child(root, "A2", None).unwrap();
+        let a1 = app.map.add_child(root, "A1", None).unwrap();
+        app.select_only(a10);
+        app.sort_siblings(ChildSort::Natural, &ctx);
+        assert_eq!(
+            app.map
+                .root
+                .children
+                .iter()
+                .map(|n| n.id)
+                .collect::<Vec<_>>(),
+            vec![a1, a2, a10]
+        );
+        assert_eq!(app.selected, Some(a10));
+        assert_eq!(app.undo.len(), 1);
+        assert!(app.status.contains("自然数"));
+        app.do_undo(&ctx);
+        assert_eq!(
+            app.map
+                .root
+                .children
+                .iter()
+                .map(|n| n.id)
+                .collect::<Vec<_>>(),
+            vec![a10, a2, a1]
+        );
+
+        let parent = app.map.add_child(root, "日期父节点", None).unwrap();
+        let may2 = app.map.add_child(parent, "项目 2024-05-02", None).unwrap();
+        let missing = app.map.add_child(parent, "无日期", None).unwrap();
+        let apr30 = app
+            .map
+            .add_child(parent, "会议 2024年4月30日", None)
+            .unwrap();
+        app.select_only(parent);
+        app.sort_selected_children(ChildSort::Date, &ctx);
+        assert_eq!(
+            app.map
+                .find(parent)
+                .unwrap()
+                .children
+                .iter()
+                .map(|n| n.id)
+                .collect::<Vec<_>>(),
+            vec![apr30, may2, missing]
+        );
+        assert_eq!(app.selected, Some(parent));
+        assert_eq!(app.undo.len(), 1);
+        // 已排序再排不留下额外撤销记录
+        app.sort_selected_children(ChildSort::Date, &ctx);
+        assert_eq!(app.undo.len(), 1);
+        app.do_undo(&ctx);
+        assert_eq!(
+            app.map
+                .find(parent)
+                .unwrap()
+                .children
+                .iter()
+                .map(|n| n.id)
+                .collect::<Vec<_>>(),
+            vec![may2, missing, apr30]
+        );
+    }
+
+    #[test]
+    fn t16_上方兄弟insert加子与中文候选不创建节点() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let shift = eframe::egui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        app.select_only(b);
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::Enter)],
+            shift,
+        );
+        assert!(app.editing.as_ref().map(|e| e.is_new).unwrap_or(false));
+        let inserted = app.editing.as_ref().unwrap().id;
+        assert_eq!(
+            app.map
+                .root
+                .children
+                .iter()
+                .map(|n| n.id)
+                .collect::<Vec<_>>(),
+            vec![a, inserted, b]
+        );
+        app.cancel_edit(&ctx);
+        assert_eq!(
+            app.map
+                .root
+                .children
+                .iter()
+                .map(|n| n.id)
+                .collect::<Vec<_>>(),
+            vec![a, b]
+        );
+        assert!(app.undo.is_empty(), "Esc/取消不应留下空节点或撤销");
+
+        // Insert 加子
+        app.select_only(a);
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::Insert)],
+            eframe::egui::Modifiers::default(),
+        );
+        let child = app.editing.as_ref().unwrap().id;
+        assert_eq!(app.map.parent_of(child), Some(a));
+        app.cancel_edit(&ctx);
+        assert!(app.map.find(child).is_none());
+
+        // IME 候选组合期间按 Enter：不得被全局快捷键当成“添加兄弟/子节点”
+        app.select_only(b);
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![
+                eframe::egui::Event::Ime(eframe::egui::ImeEvent::Preedit("hou".into())),
+                key_event(eframe::egui::Key::Enter),
+            ],
+            eframe::egui::Modifiers::default(),
+        );
+        assert!(app.editing.is_none());
+        assert_eq!(
+            app.map
+                .root
+                .children
+                .iter()
+                .map(|n| n.id)
+                .collect::<Vec<_>>(),
+            vec![a, b]
+        );
+        assert!(app.undo.is_empty());
+
+        // IME 提交文本：直接进入编辑并把提交文本追加到主选节点
+        app.select_only(a);
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![eframe::egui::Event::Ime(eframe::egui::ImeEvent::Commit(
+                "中文".into(),
+            ))],
+            eframe::egui::Modifiers::default(),
+        );
+        assert_eq!(app.editing.as_ref().unwrap().id, a);
+        assert_eq!(app.editing.as_ref().unwrap().buf, "A中文");
+        app.cancel_edit(&ctx);
+        assert_eq!(app.map.find(a).unwrap().text, "A");
+    }
+
+    #[test]
+    fn t16_直接键入编辑与esc取消及插入时间() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "旧", None).unwrap();
+        app.select_only(a);
+        // “f” 不再触发适应窗口，而是直接编辑
+        app.fit_pending = false;
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![eframe::egui::Event::Text("f".into())],
+            eframe::egui::Modifiers::default(),
+        );
+        assert!(app.editing.is_some());
+        assert!(!app.fit_pending);
+        assert_eq!(app.editing.as_ref().unwrap().buf, "旧f");
+        app.cancel_edit(&ctx);
+        assert_eq!(app.map.find(a).unwrap().text, "旧");
+
+        // 直接键入“新”并提交，一次撤销
+        app.select_only(a);
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![eframe::egui::Event::Text("新".into())],
+            eframe::egui::Modifiers::default(),
+        );
+        assert_eq!(app.editing.as_ref().unwrap().buf, "旧新");
+        app.commit_edit(&ctx);
+        assert_eq!(app.map.find(a).unwrap().text, "旧新");
+        assert_eq!(app.undo.len(), 1);
+        app.do_undo(&ctx);
+        assert_eq!(app.map.find(a).unwrap().text, "旧");
+
+        // 适应窗口改由 Ctrl+Shift+F；Ctrl+F 搜索不受影响
+        let search_mods = eframe::egui::Modifiers {
+            command: true,
+            ..Default::default()
+        };
+        app.search.open = false;
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::F)],
+            search_mods,
+        );
+        assert!(app.search.open, "Ctrl+F 仍应打开搜索");
+        let fit_mods = eframe::egui::Modifiers {
+            command: true,
+            shift: true,
+            ..Default::default()
+        };
+        app.fit_pending = false;
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::F)],
+            fit_mods,
+        );
+        assert!(app.fit_pending);
+
+        // 插入当前 UTC 时间（非编辑）并一次撤销
+        app.select_only(a);
+        app.insert_current_time(&ctx);
+        let stamped = app.map.find(a).unwrap().text.clone();
+        assert!(stamped.starts_with("旧 "));
+        assert!(stamped.contains(" UTC"));
+        assert_eq!(app.undo.len(), 1);
+        app.do_undo(&ctx);
+        assert_eq!(app.map.find(a).unwrap().text, "旧");
+        // 编辑中插入时间只改缓冲区，Esc/取消不写入
+        app.select_only(a);
+        let prev_dirty = app.dirty;
+        app.start_edit(a, false, prev_dirty);
+        app.insert_current_time(&ctx);
+        let buf = app.editing.as_ref().unwrap().buf.clone();
+        assert!(buf.starts_with("旧 "));
+        assert!(buf.contains(" UTC"));
+        app.cancel_edit(&ctx);
+        assert_eq!(app.map.find(a).unwrap().text, "旧");
+        // 新的空节点取消后不留空节点
+        app.select_only(root);
+        app.add_child_node(&ctx);
+        let new_child = app.editing.as_ref().unwrap().id;
+        app.cancel_edit(&ctx);
+        assert!(app.map.find(new_child).is_none());
+    }
+
+    #[test]
+    fn t17_按光标拆分保留子树样式与emoji边界() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let n = app.map.add_child(root, "旧文字", None).unwrap();
+        let n1 = app.map.add_child(n, "子1", None).unwrap();
+        let n2 = app.map.add_child(n, "子2", None).unwrap();
+        let after = app.map.add_child(root, "后", None).unwrap();
+        set_file_id(&mut app, n, "ID_N");
+        {
+            let node = app.map.find_mut(n).unwrap();
+            node.position = Some("left".into());
+            node.color = Some("#112233".into());
+            node.style = Some("bubble".into());
+            node.icons = vec!["idea".into()];
+            node.note = Some("原备注".into());
+            node.link = Some("#ID_N".into());
+        }
+        let prev_dirty = app.dirty;
+        app.start_edit(n, false, prev_dirty);
+        app.editing.as_mut().unwrap().buf = "中文😀尾巴".into();
+        assert!(app.split_editing_at(3, &ctx));
+        assert!(app.editing.is_none());
+        let new_id = app.selected.expect("拆分后应选中新节点");
+        assert_ne!(new_id, n);
+        assert_eq!(
+            app.map
+                .root
+                .children
+                .iter()
+                .map(|c| c.id)
+                .collect::<Vec<_>>(),
+            vec![n, new_id, after]
+        );
+        {
+            let original = app.map.find(n).unwrap();
+            assert_eq!(original.text, "中文😀");
+            assert_eq!(
+                original.children.iter().map(|c| c.id).collect::<Vec<_>>(),
+                vec![n1, n2]
+            );
+            assert_eq!(original.note.as_deref(), Some("原备注"));
+            assert_eq!(original.file_id.as_deref(), Some("ID_N"));
+            assert_eq!(original.link.as_deref(), Some("#ID_N"));
+            let split = app.map.find(new_id).unwrap();
+            assert_eq!(split.text, "尾巴");
+            assert!(split.children.is_empty());
+            assert_eq!(split.position.as_deref(), Some("left"));
+            assert_eq!(split.color.as_deref(), Some("#112233"));
+            assert_eq!(split.style.as_deref(), Some("bubble"));
+            assert_eq!(split.icons, vec!["idea".to_string()]);
+            assert_eq!(split.file_id, None);
+            assert_eq!(split.note, None);
+            assert_eq!(split.link, None);
+        }
+        assert_eq!(app.undo.len(), 1);
+        app.do_undo(&ctx);
+        assert_eq!(
+            app.map
+                .root
+                .children
+                .iter()
+                .map(|c| c.id)
+                .collect::<Vec<_>>(),
+            vec![n, after]
+        );
+        assert_eq!(app.map.find(n).unwrap().text, "旧文字");
+        assert_eq!(app.map.find(n).unwrap().children.len(), 2);
+
+        // 光标在文字边界时拒绝拆分，仍留在编辑状态。
+        let prev_dirty = app.dirty;
+        app.start_edit(n, false, prev_dirty);
+        app.editing.as_mut().unwrap().buf = "AB".into();
+        assert!(!app.split_editing_at(0, &ctx));
+        assert!(!app.split_editing_at(2, &ctx));
+        assert!(app.editing.is_some());
+        app.cancel_edit(&ctx);
+
+        // ZWJ 家庭 emoji 内部的光标位置应向前对齐到完整序列之后，不截断序列。
+        let z = app.map.add_child(root, "A👨‍👩‍👧B", None).unwrap();
+        let prev_dirty = app.dirty;
+        app.start_edit(z, false, prev_dirty);
+        assert!(app.split_editing_at(2, &ctx));
+        let z2 = app.selected.expect("拆分后应选中新节点");
+        let first = app.map.find(z).unwrap().text.clone();
+        let second = app.map.find(z2).unwrap().text.clone();
+        assert_eq!(first, "A👨‍👩‍👧");
+        assert_eq!(second, "B");
+        assert_eq!(format!("{first}{second}"), "A👨‍👩‍👧B");
+
+        // 根节点不支持拆分。
+        let prev_dirty = app.dirty;
+        app.start_edit(root, false, prev_dirty);
+        app.editing.as_mut().unwrap().buf = "AB".into();
+        assert!(!app.split_editing_at(1, &ctx));
+        assert!(app.editing.is_some());
+        app.cancel_edit(&ctx);
+    }
+
+    #[test]
+    fn t17_合并备注冲突先预览并重映射引用() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let a1 = app.map.add_child(a, "A1", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let b1 = app.map.add_child(b, "B1", None).unwrap();
+        let c = app.map.add_child(root, "C", None).unwrap();
+        set_file_id(&mut app, a, "ID_A");
+        set_file_id(&mut app, b, "ID_B");
+        set_file_id(&mut app, c, "ID_C");
+        {
+            let node = app.map.find_mut(a).unwrap();
+            node.note = Some("备注 A".into());
+            node.note_html = Some(
+                "<html><head><style>p{color:red}</style></head><body><p><b>备注 A</b></p></body></html>"
+                    .into(),
+            );
+            node.icons = vec!["idea".into()];
+        }
+        {
+            let node = app.map.find_mut(b).unwrap();
+            node.note = Some("备注 B".into());
+            node.note_html = Some(
+                "<html><head><style>p{color:red}</style></head><body><p><i>备注 B</i></p></body></html>"
+                    .into(),
+            );
+            node.icons = vec!["idea".into(), "star".into()];
+            node.arrowlinks.push(ArrowLink {
+                destination: "ID_C".into(),
+                target: Some(c),
+                start_arrow: None,
+                end_arrow: None,
+                color: None,
+            });
+        }
+        {
+            let node = app.map.find_mut(c).unwrap();
+            node.link = Some("#ID_B".into());
+            node.arrowlinks.push(ArrowLink {
+                destination: "ID_B".into(),
+                target: Some(b),
+                start_arrow: None,
+                end_arrow: None,
+                color: None,
+            });
+        }
+        app.select_only(a);
+        app.toggle_select_node(b);
+        app.merge_selected_siblings(&ctx);
+        let pending = app.pending_merge.as_ref().expect("两个备注应先预览");
+        assert_eq!(pending.run, vec![a, b]);
+        assert_eq!(pending.text, "A\nB");
+        assert_eq!(pending.note.as_deref(), Some("备注 A\n\n备注 B"));
+        assert_eq!(pending.note_sources, 2);
+        assert!(pending.note_formatting_lost);
+        assert_eq!(pending.children_added, 1);
+        // 预览期间树与撤销栈不变。
+        assert_eq!(app.map.root.children.len(), 3);
+        assert_eq!(app.map.find(a).unwrap().text, "A");
+        assert!(app.map.find(b).is_some());
+        assert!(app.undo.is_empty());
+        app.cancel_merge(&ctx);
+        assert!(app.pending_merge.is_none());
+        assert_eq!(app.map.root.children.len(), 3);
+
+        app.merge_selected_siblings(&ctx);
+        assert!(app.pending_merge.is_some());
+        app.confirm_merge(&ctx);
+        assert!(app.pending_merge.is_none());
+        {
+            let merged = app.map.find(a).expect("保留第一个节点");
+            assert_eq!(merged.text, "A\nB");
+            assert_eq!(merged.note.as_deref(), Some("备注 A\n\n备注 B"));
+            assert_eq!(merged.note_html, None);
+            assert_eq!(merged.file_id.as_deref(), Some("ID_A"));
+            assert_eq!(merged.icons, vec!["idea".to_string(), "star".to_string()]);
+            assert_eq!(
+                merged.children.iter().map(|n| n.id).collect::<Vec<_>>(),
+                vec![a1, b1]
+            );
+            assert_eq!(merged.arrowlinks.len(), 1);
+            assert_eq!(merged.arrowlinks[0].target, Some(c));
+        }
+        assert!(app.map.find(b).is_none());
+        assert!(app.map.find(b1).is_some());
+        assert_eq!(app.map.parent_of(a1), Some(a));
+        assert_eq!(app.map.parent_of(b1), Some(a));
+        {
+            let node = app.map.find(c).unwrap();
+            assert_eq!(node.link.as_deref(), Some("#ID_A"));
+            assert_eq!(node.arrowlinks[0].target, Some(a));
+            assert_eq!(node.arrowlinks[0].destination, "ID_A");
+        }
+        assert_eq!(app.selected, Some(a));
+        assert_eq!(app.undo.len(), 1);
+        app.do_undo(&ctx);
+        assert_eq!(app.map.find(a).unwrap().text, "A");
+        assert_eq!(app.map.find(a).unwrap().children.len(), 1);
+        assert_eq!(app.map.find(b).unwrap().children[0].id, b1);
+        assert_eq!(app.map.find(c).unwrap().arrowlinks[0].target, Some(b));
+        assert_eq!(app.map.find(c).unwrap().link.as_deref(), Some("#ID_B"));
+    }
+
+    #[test]
+    fn t17_合并无备注直接执行_采纳id并拒绝非相邻() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let b1 = app.map.add_child(b, "B1", None).unwrap();
+        let c = app.map.add_child(root, "C", None).unwrap();
+        set_file_id(&mut app, b, "ID_B");
+        set_file_id(&mut app, c, "ID_C");
+        {
+            let node = app.map.find_mut(c).unwrap();
+            node.link = Some("#ID_B".into());
+            node.arrowlinks.push(ArrowLink {
+                destination: "ID_B".into(),
+                target: Some(b),
+                start_arrow: None,
+                end_arrow: None,
+                color: None,
+            });
+        }
+        // 单选与下一个同级合并；两个节点都没有备注，不需要预览。
+        app.select_only(a);
+        app.merge_selected_siblings(&ctx);
+        assert!(app.pending_merge.is_none());
+        {
+            let merged = app.map.find(a).unwrap();
+            assert_eq!(merged.text, "A\nB");
+            assert_eq!(merged.file_id.as_deref(), Some("ID_B"));
+            assert_eq!(
+                merged.children.iter().map(|n| n.id).collect::<Vec<_>>(),
+                vec![b1]
+            );
+            assert!(app.map.find(b).is_none());
+            assert_eq!(
+                app.map
+                    .root
+                    .children
+                    .iter()
+                    .map(|n| n.id)
+                    .collect::<Vec<_>>(),
+                vec![a, c]
+            );
+        }
+        {
+            let node = app.map.find(c).unwrap();
+            assert_eq!(node.link.as_deref(), Some("#ID_B"));
+            assert_eq!(node.arrowlinks[0].target, Some(a));
+            assert_eq!(node.arrowlinks[0].destination, "ID_B");
+        }
+        assert_eq!(app.undo.len(), 1);
+        app.do_undo(&ctx);
+        assert!(app.map.find(b).is_some());
+        assert_eq!(app.map.find(b).unwrap().children[0].id, b1);
+
+        // 多选非相邻的同级节点：拒绝且不改变树。
+        app.select_only(a);
+        app.toggle_select_node(c);
+        app.merge_selected_siblings(&ctx);
+        assert!(app.pending_merge.is_none());
+        assert_eq!(app.map.root.children.len(), 3);
+        assert_eq!(app.map.find(a).unwrap().text, "A");
+        assert!(app.undo.is_empty());
+
+        // 多个不同 LINK 无法无损保留：拒绝。
+        app.map.find_mut(a).unwrap().link = Some("https://a.example".into());
+        app.map.find_mut(b).unwrap().link = Some("https://b.example".into());
+        app.select_only(a);
+        app.merge_selected_siblings(&ctx);
+        assert!(app.pending_merge.is_none());
+        assert_eq!(app.map.root.children.len(), 3);
+        assert_eq!(app.map.find(a).unwrap().text, "A");
+        assert!(app.undo.is_empty());
+    }
+
+    #[test]
+    fn t20_范围命令明确区分全选同级孩子与整分支() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let a1 = app.map.add_child(a, "A1", None).unwrap();
+        let a2 = app.map.add_child(a, "A2", None).unwrap();
+        let a1a = app.map.add_child(a1, "A1a", None).unwrap();
+        let b1 = app.map.add_child(b, "B1", None).unwrap();
+
+        app.select_only(a);
+        app.select_siblings(&ctx);
+        assert_eq!(app.selected, Some(a));
+        assert_eq!(app.selected_ids(), vec![a, b]);
+        assert!(!app.selected_ids().contains(&root));
+
+        app.select_only(a);
+        app.select_direct_children(&ctx);
+        assert_eq!(app.selected, Some(a1));
+        assert_eq!(app.selected_ids(), vec![a1, a2]);
+        assert!(!app.selected_ids().contains(&a1a));
+        assert!(!app.selected_ids().contains(&a));
+
+        app.select_only(a);
+        app.select_branch(&ctx);
+        assert_eq!(app.selected, Some(a));
+        assert_eq!(app.selected_ids(), vec![a, a1, a1a, a2]);
+        assert!(!app.selected_ids().contains(&b));
+
+        app.select_only(b1);
+        app.select_all_nodes(&ctx);
+        assert_eq!(app.selected, Some(b1));
+        let all = app.selected_ids();
+        assert_eq!(all.len(), app.map.total_nodes());
+        for id in [root, a, b, a1, a2, a1a, b1] {
+            assert!(all.contains(&id), "全选应包含 {id}");
+        }
+
+        app.select_only(root);
+        app.select_siblings(&ctx);
+        assert_eq!(app.selected, Some(root));
+        assert_eq!(app.selected_ids(), vec![root]);
+        app.select_only(a1a);
+        app.select_direct_children(&ctx);
+        assert_eq!(app.selected, Some(a1a));
+        assert_eq!(app.selected_ids(), vec![a1a]);
+        assert!(app.undo.is_empty(), "范围选择不应产生撤销记录");
+    }
+
+    #[test]
+    fn t20_框选按屏幕矩形命中且缩放平移后仍准确() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let a1 = app.map.add_child(a, "A1", None).unwrap();
+        let a1a = app.map.add_child(a1, "A1a", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let b1 = app.map.add_child(b, "B1", None).unwrap();
+        let canvas = Rect::from_min_size(
+            eframe::egui::pos2(0.0, 0.0),
+            eframe::egui::vec2(2000.0, 1500.0),
+        );
+        app.canvas = canvas;
+        app.layout = layout::layout(&app.map, &app.style, |n, f| {
+            eframe::egui::vec2(n.text.chars().count() as f32 * f * 0.6, f * 1.2)
+        });
+        let leaf = a1a;
+        let screen = |app: &FreemindApp, id: NodeId| {
+            app.view
+                .rect_to_screen(app.canvas, app.layout.boxes.get(&id).unwrap().rect)
+        };
+
+        // 初始缩放/平移。
+        app.view.zoom = 1.0;
+        app.view.pan = Vec2::ZERO;
+        let leaf_screen = screen(&app, leaf);
+        app.marquee = Some(Marquee {
+            start: leaf_screen.min,
+            current: leaf_screen.max,
+        });
+        app.finish_marquee(&ctx, canvas);
+        assert!(app.marquee.is_none());
+        assert_eq!(app.selected, Some(leaf));
+        assert_eq!(app.selected_ids(), vec![leaf]);
+
+        // 改变缩放与平移后，以新屏幕坐标框选同一节点仍然准确。
+        app.clear_selection();
+        app.view.zoom = 1.75;
+        app.view.pan = Vec2::new(140.0, -85.0);
+        let leaf_screen = screen(&app, leaf);
+        app.marquee = Some(Marquee {
+            start: eframe::egui::pos2(leaf_screen.max.x, leaf_screen.max.y),
+            current: eframe::egui::pos2(leaf_screen.min.x, leaf_screen.min.y),
+        });
+        app.finish_marquee(&ctx, canvas);
+        assert_eq!(app.selected, Some(leaf));
+        assert_eq!(app.selected_ids(), vec![leaf]);
+
+        let b1_screen = screen(&app, b1);
+        app.marquee = Some(Marquee {
+            start: b1_screen.min,
+            current: b1_screen.max,
+        });
+        app.finish_marquee(&ctx, canvas);
+        assert_eq!(app.selected, Some(b1));
+        assert_eq!(app.selected_ids(), vec![b1]);
+
+        // Ctrl/Cmd + 框选追加到原选区，主选保持不变。
+        app.select_only(root);
+        let leaf_screen = screen(&app, leaf);
+        let mut raw = eframe::egui::RawInput::default();
+        raw.modifiers.command = true;
+        raw.focused = true;
+        let _ = ctx.run(raw, |ctx| {
+            app.marquee = Some(Marquee {
+                start: leaf_screen.min,
+                current: leaf_screen.max,
+            });
+            app.finish_marquee(ctx, canvas);
+        });
+        assert_eq!(app.selected, Some(root));
+        let ids = app.selected_ids();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&root) && ids.contains(&leaf));
+    }
+
+    #[test]
+    fn t21_批量复制去重祖先并按文档顺序粘贴() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let c = app.map.add_child(root, "C", None).unwrap();
+        let a1 = app.map.add_child(a, "A1", None).unwrap();
+        let _a2 = app.map.add_child(a, "A2", None).unwrap();
+        let b1 = app.map.add_child(b, "B1", None).unwrap();
+        set_file_id(&mut app, a, "ID_A");
+        set_file_id(&mut app, a1, "ID_A1");
+
+        app.select_only(c);
+        app.toggle_select_node(b1);
+        app.toggle_select_node(a1);
+        app.toggle_select_node(a);
+        app.copy_selected(&ctx);
+        assert_eq!(
+            app.clipboard
+                .iter()
+                .map(|n| n.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["A", "B1", "C"],
+            "批量复制应去重祖先（A1 被 A 覆盖）并按文档顺序保存"
+        );
+        assert_eq!(
+            app.clipboard[0]
+                .children
+                .iter()
+                .map(|n| n.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["A1", "A2"]
+        );
+        assert!(app.undo.is_empty());
+        assert!(app.status.contains("3 个顶层节点"));
+
+        app.select_only(b);
+        app.paste_into_selected(&ctx, None);
+        let b_children = app.map.find(b).unwrap().children.clone();
+        assert_eq!(
+            b_children
+                .iter()
+                .map(|n| n.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["B1", "A", "B1", "C"]
+        );
+        let new_ids: Vec<NodeId> = b_children[1..].iter().map(|n| n.id).collect();
+        assert_eq!(app.selected_ids(), new_ids);
+        assert_eq!(app.undo.len(), 1);
+        assert!(app.status.contains("3 个顶层子树"));
+        let new_a = app.map.find(new_ids[0]).unwrap();
+        assert!(new_a.file_id.is_none());
+        assert!(new_a.children[0].file_id.is_none());
+        assert_ne!(new_a.children[0].id, a1);
+        assert_eq!(mm::all_ids(&app.map).len(), app.map.total_nodes());
+        app.do_undo(&ctx);
+        assert_eq!(
+            app.map
+                .find(b)
+                .unwrap()
+                .children
+                .iter()
+                .map(|n| n.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["B1"]
+        );
+
+        // 根节点参与多选时不复制根；其后代仍按祖先去重。
+        app.select_only(root);
+        app.toggle_select_node(a);
+        app.toggle_select_node(a1);
+        app.copy_selected(&ctx);
+        assert_eq!(
+            app.clipboard
+                .iter()
+                .map(|n| n.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["A"]
+        );
+    }
+
+    #[test]
+    fn t21_批量剪切忽略根去重祖先并一次撤销() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let c = app.map.add_child(root, "C", None).unwrap();
+        let a1 = app.map.add_child(a, "A1", None).unwrap();
+        let _b1 = app.map.add_child(b, "B1", None).unwrap();
+
+        app.select_only(root);
+        app.toggle_select_node(a);
+        app.toggle_select_node(a1);
+        app.toggle_select_node(b);
+        app.cut_selected(&ctx);
+        assert!(app.map.find(a).is_none());
+        assert!(app.map.find(a1).is_none());
+        assert!(app.map.find(b).is_none());
+        assert!(app.map.find(root).is_some());
+        assert!(app.map.find(c).is_some());
+        assert_eq!(
+            app.clipboard
+                .iter()
+                .map(|n| n.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["A", "B"]
+        );
+        assert_eq!(
+            app.clipboard[0]
+                .children
+                .iter()
+                .map(|n| n.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["A1"]
+        );
+        assert_eq!(app.selected, Some(root));
+        assert_eq!(app.undo.len(), 1);
+        assert!(app.status.contains("2 个顶层节点"));
+        app.do_undo(&ctx);
+        assert!(app.map.find(a).is_some());
+        assert!(app.map.find(a1).is_some());
+        assert!(app.map.find(b).is_some());
+
+        // 只选根：拒绝且不产生撤销/不改文档。
+        app.select_only(root);
+        let before = mm::to_xml(&app.map).unwrap();
+        app.cut_selected(&ctx);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+        assert!(app.undo.is_empty());
+        assert!(app.status.contains("根节点不能剪切"));
+    }
+
+    #[test]
+    fn t21_批量插入共同父节点按位置归组并可取消() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let c = app.map.add_child(root, "C", None).unwrap();
+        let a1 = app.map.add_child(a, "A1", None).unwrap();
+        let _a2 = app.map.add_child(a, "A2", None).unwrap();
+        let b1 = app.map.add_child(b, "B1", None).unwrap();
+        app.map.find_mut(a).unwrap().position = Some("left".into());
+        app.map.find_mut(b).unwrap().position = Some("right".into());
+        set_file_id(&mut app, a, "ID_A");
+
+        app.select_only(a);
+        app.toggle_select_node(a1);
+        app.toggle_select_node(b1);
+        assert_eq!(app.batch_top_level_selected(), vec![a, b1]);
+        let total_before = app.map.total_nodes();
+        app.insert_parent_node(&ctx);
+        let new_id = app.editing.as_ref().expect("应进入共同父节点编辑").id;
+        assert!(app.editing.as_ref().unwrap().is_new);
+        assert_eq!(app.selected, Some(new_id));
+        assert_eq!(app.undo.len(), 1);
+        assert_eq!(app.map.total_nodes(), total_before + 1);
+        let root_children: Vec<NodeId> = app
+            .map
+            .find(root)
+            .unwrap()
+            .children
+            .iter()
+            .map(|n| n.id)
+            .collect();
+        assert_eq!(root_children, vec![new_id, b, c]);
+        let parent = app.map.find(new_id).unwrap();
+        assert_eq!(
+            parent
+                .children
+                .iter()
+                .map(|n| n.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["A", "B1"]
+        );
+        assert_eq!(parent.position.as_deref(), Some("left"));
+        assert_eq!(
+            app.map
+                .find(a)
+                .unwrap()
+                .children
+                .iter()
+                .map(|n| n.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["A1", "A2"]
+        );
+        assert!(app.map.find(b).unwrap().children.is_empty());
+        assert_eq!(app.map.find(a).unwrap().position, None);
+        assert_eq!(app.map.find(b1).unwrap().position, None);
+        assert_eq!(app.map.find(a).unwrap().file_id.as_deref(), Some("ID_A"));
+        assert!(app.status.contains("共同父节点"));
+
+        app.cancel_edit(&ctx);
+        assert!(app.editing.is_none());
+        assert!(app.map.find(new_id).is_none());
+        assert_eq!(app.map.total_nodes(), total_before);
+        let root_children: Vec<NodeId> = app
+            .map
+            .find(root)
+            .unwrap()
+            .children
+            .iter()
+            .map(|n| n.id)
+            .collect();
+        assert_eq!(root_children, vec![a, b, c]);
+        assert_eq!(app.map.find(b).unwrap().children[0].id, b1);
+        assert_eq!(app.map.find(a).unwrap().position.as_deref(), Some("left"));
+        assert!(app.undo.is_empty());
+        assert!(!app.dirty);
+
+        app.select_only(root);
+        let before = mm::to_xml(&app.map).unwrap();
+        app.insert_parent_node(&ctx);
+        assert!(app.editing.is_none());
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+        assert!(app.undo.is_empty());
+        assert!(app.status.contains("根节点不能插入父节点"));
+    }
+
+    #[test]
+    fn t21_多选拖拽按文档顺序移动去重祖先并阻止循环() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let c = app.map.add_child(root, "C", None).unwrap();
+        let a1 = app.map.add_child(a, "A1", None).unwrap();
+        let _a2 = app.map.add_child(a, "A2", None).unwrap();
+        let b1 = app.map.add_child(b, "B1", None).unwrap();
+        let _c1 = app.map.add_child(c, "C1", None).unwrap();
+
+        // 选中 A、A1（后代应去重）、B，主选是 B；拖到 C 之后。
+        app.select_only(a);
+        app.toggle_select_node(a1);
+        app.toggle_select_node(b);
+        assert_eq!(app.drag_group_for(b), vec![a, b]);
+        app.drag = Some(Dragging {
+            id: b,
+            pointer: Pos2::ZERO,
+            copy: false,
+        });
+        app.drop_target = Some(DropTarget {
+            node_id: c,
+            zone: DropZone::After,
+        });
+        app.finish_drag(&ctx);
+        assert_eq!(
+            app.map
+                .find(root)
+                .unwrap()
+                .children
+                .iter()
+                .map(|n| n.id)
+                .collect::<Vec<_>>(),
+            vec![c, a, b],
+            "整组按文档顺序插入，A1 不应被单独移动"
+        );
+        assert_eq!(app.selected, Some(b));
+        assert_eq!(app.selected_ids(), vec![b, a]);
+        assert_eq!(app.undo.len(), 1);
+        assert!(app.status.contains("已移动 2 个节点"));
+        assert_eq!(
+            app.map
+                .find(a)
+                .unwrap()
+                .children
+                .iter()
+                .map(|n| n.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["A1", "A2"]
+        );
+        assert_eq!(app.map.find(b).unwrap().children[0].id, b1);
+        app.do_undo(&ctx);
+        assert_eq!(
+            app.map
+                .find(root)
+                .unwrap()
+                .children
+                .iter()
+                .map(|n| n.id)
+                .collect::<Vec<_>>(),
+            vec![a, b, c]
+        );
+
+        // 失败路径：把 A、B 拖进 A 的后代 A1，必须整组拒绝、无撤销/无文档变化。
+        app.select_only(a);
+        app.toggle_select_node(b);
+        let before = mm::to_xml(&app.map).unwrap();
+        let redo_before = app.redo.len();
+        app.drag = Some(Dragging {
+            id: b,
+            pointer: Pos2::ZERO,
+            copy: false,
+        });
+        app.drop_target = Some(DropTarget {
+            node_id: a1,
+            zone: DropZone::Into,
+        });
+        app.finish_drag(&ctx);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+        assert!(app.undo.is_empty());
+        assert_eq!(app.redo.len(), redo_before, "失败操作不得丢失重做栈");
+        assert!(app.status.contains("不能把选中的节点移动"));
+        assert_eq!(app.selected_ids(), vec![b, a]);
+        assert!(app.drag.is_none() && app.drop_target.is_none());
+    }
+
+    #[test]
+    fn t21_多选拖拽复制保持源节点并按文档顺序插入() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let c = app.map.add_child(root, "C", None).unwrap();
+        let _a1 = app.map.add_child(a, "A1", None).unwrap();
+        let b1 = app.map.add_child(b, "B1", None).unwrap();
+        let c1 = app.map.add_child(c, "C1", None).unwrap();
+        set_file_id(&mut app, a, "ID_A");
+        set_file_id(&mut app, b1, "ID_B1");
+
+        app.select_only(a);
+        app.toggle_select_node(b1);
+        assert_eq!(app.drag_group_for(b1), vec![a, b1]);
+        app.drag = Some(Dragging {
+            id: b1,
+            pointer: Pos2::ZERO,
+            copy: true,
+        });
+        app.drop_target = Some(DropTarget {
+            node_id: c,
+            zone: DropZone::Into,
+        });
+        app.finish_drag(&ctx);
+        assert_eq!(
+            app.map
+                .find(root)
+                .unwrap()
+                .children
+                .iter()
+                .map(|n| n.id)
+                .collect::<Vec<_>>(),
+            vec![a, b, c],
+            "复制不得删除源节点"
+        );
+        assert!(app.map.find(b).unwrap().children.iter().any(|n| n.id == b1));
+        let c_children = app.map.find(c).unwrap().children.clone();
+        assert_eq!(
+            c_children
+                .iter()
+                .map(|n| n.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["C1", "A", "B1"]
+        );
+        let new_ids: Vec<NodeId> = c_children[1..].iter().map(|n| n.id).collect();
+        assert_ne!(new_ids[0], a);
+        assert_ne!(new_ids[1], b1);
+        assert_eq!(c_children[0].id, c1);
+        assert_eq!(app.selected, Some(new_ids[1]));
+        assert_eq!(app.selected_ids(), vec![new_ids[1], new_ids[0]]);
+        assert!(app.status.contains("已复制 2 个节点（Ctrl 拖动）"));
+        assert_eq!(app.undo.len(), 1);
+        assert!(app.map.find(new_ids[0]).unwrap().file_id.is_none());
+        assert!(app.map.find(new_ids[1]).unwrap().file_id.is_none());
+        assert_eq!(mm::all_ids(&app.map).len(), app.map.total_nodes());
+        app.do_undo(&ctx);
+        assert_eq!(
+            app.map
+                .find(c)
+                .unwrap()
+                .children
+                .iter()
+                .map(|n| n.id)
+                .collect::<Vec<_>>(),
+            vec![c1]
+        );
+    }
+
+    #[test]
+    fn t21_批量剪贴板换行差异仍按内部子树粘贴() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let a1 = app.map.add_child(a, "A1", None).unwrap();
+        let b1 = app.map.add_child(b, "B1", None).unwrap();
+        app.map.find_mut(a).unwrap().note = Some("备注保留".into());
+        app.select_only(a);
+        app.toggle_select_node(b1);
+        app.copy_selected(&ctx);
+        let saved = app.clipboard_text.clone().unwrap();
+        let crlf = saved.replace('\n', "\r\n");
+        app.select_only(b);
+        app.paste_into_selected(&ctx, Some(&crlf));
+        let children = app.map.find(b).unwrap().children.clone();
+        assert_eq!(children.len(), 3);
+        let pasted_a = &children[1];
+        assert_eq!(pasted_a.text, "A");
+        assert_eq!(
+            pasted_a.note.as_deref(),
+            Some("备注保留"),
+            "CRLF 不应让内部批量剪贴板退化为纯文本解析"
+        );
+        assert_eq!(pasted_a.children[0].text, "A1");
+        assert_ne!(pasted_a.id, a);
+        assert_ne!(pasted_a.children[0].id, a1);
+        assert_eq!(app.undo.len(), 1);
+    }
+
+    #[test]
+    fn t06_搜索范围与命中计数() {
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "Alpha 标题", None).unwrap();
+        app.map.find_mut(a).unwrap().note = Some("alpha 备注".into());
+        let b = app.map.add_child(root, "beta", None).unwrap();
+        app.map.find_mut(b).unwrap().note = Some("ALPHA 备注".into());
+        let _c = app.map.add_child(root, "gamma", None).unwrap();
+        let d = app.map.add_child(root, "旧文本", None).unwrap();
+        app.map.find_mut(d).unwrap().rich_html = Some(
+            "<html><head><style>p{margin:0}</style></head><body><p><b>Alpha</b></p></body></html>"
+                .into(),
+        );
+
+        app.search.open = true;
+        app.search.query = "alpha".into();
+        app.search.scope = SearchScope::Title;
+        app.refresh_search(false);
+        assert_eq!(app.search.matches, vec![a, d]);
+        assert_eq!(app.search.occurrences, 2);
+        assert_eq!(
+            app.map.search("alpha").len(),
+            3,
+            "默认 search 保持标题+备注兼容"
+        );
+
+        app.search.scope = SearchScope::Note;
+        app.refresh_search(false);
+        assert_eq!(app.search.matches, vec![a, b]);
+        assert_eq!(app.search.occurrences, 2);
+
+        app.search.scope = SearchScope::Both;
+        app.refresh_search(false);
+        assert_eq!(app.search.matches, vec![a, b, d]);
+        assert_eq!(app.search.occurrences, 4);
+
+        app.search.query = "ALPHA".into();
+        app.search.scope = SearchScope::Title;
+        app.refresh_search(false);
+        assert_eq!(app.search.matches, vec![a, d], "匹配不区分大小写");
+        assert_eq!(app.search.occurrences, 2);
+
+        app.search.query = "   ".into();
+        app.refresh_search(false);
+        assert!(app.search.matches.is_empty());
+        assert_eq!(app.search.occurrences, 0);
+    }
+
+    #[test]
+    fn t06_单个替换按标题优先且每次只替换一处() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "Alpha alpha", None).unwrap();
+        app.map.find_mut(a).unwrap().note = Some("alpha note".into());
+        let b = app.map.add_child(root, "ALPHA", None).unwrap();
+        let _c = app.map.add_child(root, "gamma", None).unwrap();
+
+        app.search.open = true;
+        app.search.query = "alpha".into();
+        app.search.replace = "X".into();
+        app.search.scope = SearchScope::Both;
+        app.refresh_search(false);
+        assert_eq!(app.search.matches, vec![a, b]);
+        assert_eq!(app.search.occurrences, 4);
+
+        app.replace_current(&ctx, false);
+        assert_eq!(app.map.find(a).unwrap().text, "X alpha");
+        assert_eq!(app.map.find(a).unwrap().note.as_deref(), Some("alpha note"));
+        assert_eq!(app.map.find(b).unwrap().text, "ALPHA");
+        assert_eq!(app.undo.len(), 1);
+        assert_eq!(app.search.matches, vec![a, b]);
+        assert_eq!(app.search.occurrences, 3);
+        assert_eq!(app.selected, Some(a), "单个替换后定位到当前命中");
+        assert!(app.status.contains("剩余 3 处"));
+
+        app.replace_current(&ctx, false);
+        assert_eq!(app.map.find(a).unwrap().text, "X X");
+        assert_eq!(app.search.occurrences, 2);
+        assert_eq!(app.undo.len(), 2);
+
+        app.replace_current(&ctx, false);
+        assert_eq!(app.map.find(a).unwrap().note.as_deref(), Some("X note"));
+        assert_eq!(app.map.find(b).unwrap().text, "ALPHA");
+        assert_eq!(app.search.matches, vec![b]);
+        assert_eq!(app.search.occurrences, 1);
+        assert_eq!(app.selected, Some(b), "当前节点替换完后跳到下一命中");
+        assert_eq!(app.undo.len(), 3);
+
+        app.replace_current(&ctx, false);
+        assert_eq!(app.map.find(b).unwrap().text, "X");
+        assert!(app.search.matches.is_empty());
+        assert_eq!(app.search.occurrences, 0);
+        assert_eq!(app.undo.len(), 4);
+    }
+
+    #[test]
+    fn t06_全部替换不区分大小写并一次撤销() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "Alpha alpha", None).unwrap();
+        app.map.find_mut(a).unwrap().note = Some("alpha note".into());
+        let b = app.map.add_child(root, "ALPHA title", None).unwrap();
+        app.map.find_mut(b).unwrap().note = Some("Alpha note".into());
+        let c = app.map.add_child(root, "gamma", None).unwrap();
+
+        app.search.open = true;
+        app.search.query = "alpha".into();
+        app.search.replace = "X".into();
+        app.search.scope = SearchScope::Both;
+        app.refresh_search(false);
+        assert_eq!(app.search.matches, vec![a, b]);
+        assert_eq!(app.search.occurrences, 5);
+        let before = mm::to_xml(&app.map).unwrap();
+
+        app.replace_all(&ctx, false);
+        assert_eq!(app.map.find(a).unwrap().text, "X X");
+        assert_eq!(app.map.find(a).unwrap().note.as_deref(), Some("X note"));
+        assert_eq!(app.map.find(b).unwrap().text, "X title");
+        assert_eq!(app.map.find(b).unwrap().note.as_deref(), Some("X note"));
+        assert_eq!(app.map.find(c).unwrap().text, "gamma");
+        assert_eq!(app.undo.len(), 1);
+        assert!(app.search.matches.is_empty());
+        assert_eq!(app.search.occurrences, 0);
+        assert!(app.status.contains("已替换 5 处（2 个节点）"));
+
+        app.do_undo(&ctx);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+    }
+
+    #[test]
+    fn t06_替换范围与空查询安全() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "alpha title", None).unwrap();
+        app.map.find_mut(a).unwrap().note = Some("alpha note".into());
+        let b = app.map.add_child(root, "beta", None).unwrap();
+        app.map.find_mut(b).unwrap().note = Some("alpha note".into());
+
+        app.search.open = true;
+        app.search.query = "alpha".into();
+        app.search.replace = "Z".into();
+        app.search.scope = SearchScope::Title;
+        app.refresh_search(false);
+        app.replace_all(&ctx, false);
+        assert_eq!(app.map.find(a).unwrap().text, "Z title");
+        assert_eq!(app.map.find(a).unwrap().note.as_deref(), Some("alpha note"));
+        assert_eq!(app.map.find(b).unwrap().text, "beta");
+        assert_eq!(app.undo.len(), 1);
+        app.do_undo(&ctx);
+
+        app.search.scope = SearchScope::Note;
+        app.refresh_search(false);
+        app.replace_all(&ctx, false);
+        assert_eq!(app.map.find(a).unwrap().text, "alpha title");
+        assert_eq!(app.map.find(a).unwrap().note.as_deref(), Some("Z note"));
+        assert_eq!(app.map.find(b).unwrap().text, "beta");
+        assert_eq!(app.map.find(b).unwrap().note.as_deref(), Some("Z note"));
+        assert_eq!(app.undo.len(), 1);
+        app.do_undo(&ctx);
+
+        // 空查询：单个与全部替换都不修改文档、不产生撤销。
+        app.search.query.clear();
+        app.search.scope = SearchScope::Both;
+        app.refresh_search(false);
+        let before = mm::to_xml(&app.map).unwrap();
+        app.replace_current(&ctx, false);
+        app.replace_all(&ctx, false);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+        assert!(app.undo.is_empty());
+        assert!(app.search.matches.is_empty());
+        assert_eq!(app.search.occurrences, 0);
+        assert!(app.status.contains("空"));
+
+        // 替换文本与原文相同：不修改文档、不产生撤销。
+        app.search.query = "alpha".into();
+        app.search.replace = "alpha".into();
+        app.refresh_search(false);
+        let before = mm::to_xml(&app.map).unwrap();
+        app.replace_all(&ctx, false);
+        app.replace_current(&ctx, false);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+        assert!(app.undo.is_empty());
+        assert!(app.status.contains("未修改"));
+
+        // 活动节点编辑中禁止替换，避免覆盖尚未提交的编辑缓冲。
+        app.search.query = "alpha".into();
+        app.search.replace = "X".into();
+        app.search.scope = SearchScope::Title;
+        app.refresh_search(false);
+        let before = mm::to_xml(&app.map).unwrap();
+        let prev_dirty = app.dirty;
+        app.start_edit(a, false, prev_dirty);
+        app.replace_all(&ctx, false);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+        assert!(app.undo.is_empty());
+        assert!(app.status.contains("请先完成当前编辑"));
+        app.cancel_edit(&ctx);
+    }
+
+    #[test]
+    fn t06_ctrl_h打开替换与ctrl_f切换查找() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let mods = eframe::egui::Modifiers {
+            command: true,
+            ..Default::default()
+        };
+
+        run_shortcuts(&mut app, &ctx, vec![key_event(eframe::egui::Key::H)], mods);
+        assert!(app.search.open);
+        assert!(app.search.replace_open);
+        assert!(app.search.focus_input);
+
+        run_shortcuts(&mut app, &ctx, vec![key_event(eframe::egui::Key::F)], mods);
+        assert!(app.search.open);
+        assert!(!app.search.replace_open, "Ctrl+F 切回仅查找");
+        assert!(app.undo.is_empty());
+    }
+
+    #[test]
+    fn t06_富文本替换需确认且不越界覆盖另一字段() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let r = app.map.add_child(root, "占位", None).unwrap();
+        let title_html =
+            "<html><head><style>p { color: red; }</style></head><body><p><b>Alpha</b> 标题</p></body></html>";
+        let note_html =
+            "<html><head><style>ul { color: blue; }</style></head><body><ul><li><b>Alpha</b> 备注</li></ul></body></html>";
+        {
+            let node = app.map.find_mut(r).unwrap();
+            node.text = "Alpha 标题".into();
+            node.rich_html = Some(title_html.into());
+            node.note = Some("Alpha 备注".into());
+            node.note_html = Some(note_html.into());
+        }
+
+        app.search.open = true;
+        app.search.query = "Alpha".into();
+        app.search.replace = "Beta".into();
+        app.search.scope = SearchScope::Title;
+        app.refresh_search(false);
+        assert_eq!(app.search.matches, vec![r]);
+        let before = mm::to_xml(&app.map).unwrap();
+
+        // 单个替换与全部替换在未确认时都不得写入或产生撤销。
+        app.replace_current(&ctx, false);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+        assert!(app.undo.is_empty());
+        assert!(app.search.confirm_lossy);
+        assert!(app.status.contains("富文本"));
+
+        app.replace_all(&ctx, false);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+        assert!(app.undo.is_empty());
+        assert!(app.search.confirm_lossy);
+
+        app.replace_all(&ctx, true);
+        assert_eq!(app.undo.len(), 1);
+        assert!(!app.search.confirm_lossy);
+        let node = app.map.find(r).unwrap();
+        assert_eq!(node.text, "Beta 标题");
+        let title_now = node.rich_html.as_deref().unwrap();
+        assert!(title_now.contains("<style>p { color: red; }</style>"));
+        assert!(title_now.contains("Beta 标题"));
+        assert!(!title_now.contains("<b>"), "确认后标题格式降级为纯文本正文");
+        assert_eq!(node.note.as_deref(), Some("Alpha 备注"));
+        assert_eq!(node.note_html.as_deref(), Some(note_html));
+        assert!(app.search.matches.is_empty());
+        assert_eq!(app.search.occurrences, 0);
+
+        // 撤销恢复标题富文本，再对带格式备注做替换：同样先确认。
+        app.do_undo(&ctx);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+        app.search.scope = SearchScope::Note;
+        app.refresh_search(false);
+        assert_eq!(app.search.matches, vec![r]);
+        assert_eq!(app.search.occurrences, 1);
+        app.replace_all(&ctx, false);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+        assert!(app.undo.is_empty());
+        assert!(app.search.confirm_lossy);
+
+        app.replace_all(&ctx, true);
+        assert_eq!(app.undo.len(), 1);
+        let node = app.map.find(r).unwrap();
+        assert_eq!(node.note.as_deref(), Some("Beta 备注"));
+        let note_now = node.note_html.as_deref().unwrap();
+        assert!(note_now.contains("<style>ul { color: blue; }</style>"));
+        assert!(note_now.contains("Beta 备注"));
+        assert!(!note_now.contains("<ul>"), "确认后备注格式降级为纯文本正文");
+        assert_eq!(
+            node.rich_html.as_deref(),
+            Some(title_html),
+            "替换备注不得覆盖标题富文本"
+        );
+        assert_eq!(node.text, "Alpha 标题");
+
+        app.do_undo(&ctx);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
     }
 }

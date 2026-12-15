@@ -7,6 +7,8 @@ description = "FreeMind (.mm) 兼容的思维导图编辑器（Rust + egui）"
 [features]
 # 无头截图验证：设置 EFRAME_SCREENSHOT_TO=路径.png 运行，第二帧后截图退出（eframe 内部特性）
 screenshot = ["eframe/__screenshot"]
+# T68 性能基线工具：启用 `--perf` / `--perf-gui` 子命令；不进入默认发布二进制
+perf = []
 
 [dependencies]
 eframe = "0.31"

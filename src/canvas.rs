@@ -1,9 +1,9 @@
 //! 画布绘制、命中测试、三区拖拽、右键菜单、内联编辑、箭头连线拾取与缩略图（Minimap）。
 
-use crate::app::{Dragging, DropTarget, DropZone, FreemindApp};
+use crate::app::{Dragging, DropTarget, DropZone, FreemindApp, Marquee};
 use crate::icons;
 use crate::layout::{self, NodeBox, Side};
-use crate::model::{Node, NodeId};
+use crate::model::{ChildSort, Node, NodeId};
 use crate::text;
 use crate::theme;
 use eframe::egui::{
@@ -99,9 +99,39 @@ impl FreemindApp {
             if self.linking_from.take().is_some() {
                 self.set_status(ctx, "已取消创建箭头链接");
             }
-            self.selected = None;
+            self.clear_selection();
         }
-        if bg.dragged() && !pointer_in_minimap {
+        // T20：Shift + 空白拖动框选；不按 Shift 的空白拖动仍平移，不抢占原有平移。
+        let shift_held = ctx.input(|i| i.modifiers.shift);
+        if bg.drag_started()
+            && shift_held
+            && !pointer_in_minimap
+            && self.marquee.is_none()
+            && self.drag.is_none()
+        {
+            if let Some(origin) = ctx.input(|i| i.pointer.press_origin()) {
+                // 指针落点必须在空白处；从节点上开始的 Shift 拖动仍是节点拖拽/范围点选。
+                let origin_on_node = self
+                    .layout
+                    .boxes
+                    .values()
+                    .any(|nb| self.view.rect_to_screen(rect, nb.rect).contains(origin));
+                if !origin_on_node {
+                    self.marquee = Some(Marquee {
+                        start: origin,
+                        current: origin,
+                    });
+                }
+            }
+        }
+        if let Some(marquee) = self.marquee.as_mut() {
+            if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                marquee.current = pos;
+            }
+        }
+        if self.marquee.is_some() && !ctx.input(|i| i.pointer.primary_down()) {
+            self.finish_marquee(ctx, rect);
+        } else if self.marquee.is_none() && bg.dragged() && !pointer_in_minimap && !shift_held {
             self.view.pan += bg.drag_delta();
         }
         // 中键拖动平移（在画布内）
@@ -130,6 +160,9 @@ impl FreemindApp {
         let mut hovered_node = None;
         let mut context_action: Option<ContextAction> = None;
         let is_linking = self.linking_from.is_some();
+        // T08/T09：选区在帧开始时取一次，供节点右键菜单的批量入口使用
+        let selection_ids = self.selected_ids();
+        let selection_count = selection_ids.len();
 
         {
             let view = self.view;
@@ -181,13 +214,48 @@ impl FreemindApp {
                     .find(nid)
                     .map(|n| n.rich_html.is_some())
                     .unwrap_or(false);
+                let node_can_promote = self.map.can_promote(nid);
+                let node_can_demote = self.map.can_demote(nid);
+                let node_in_selection = selection_ids.contains(&nid);
+                let batch_context = node_in_selection && selection_count > 1;
                 resp.context_menu(|ui| {
-                    if ui.button("＋ 添加子节点 (Tab)").clicked() {
+                    if ui.button("＋ 添加子节点 (Tab / Insert)").clicked() {
                         context_action = Some(ContextAction::AddChild(nid));
                         ui.close_menu();
                     }
                     if !is_root && ui.button("＋ 添加兄弟节点 (Enter)").clicked() {
                         context_action = Some(ContextAction::AddSibling(nid));
+                        ui.close_menu();
+                    }
+                    if !is_root && ui.button("＋ 在上方插入兄弟节点 (Shift+Enter)").clicked()
+                    {
+                        context_action = Some(ContextAction::AddSiblingBefore(nid));
+                        ui.close_menu();
+                    }
+                    let insert_parent_label = if batch_context {
+                        format!("插入共同父节点（{selection_count} 个选中）")
+                    } else {
+                        "插入父节点".to_string()
+                    };
+                    if ui
+                        .add_enabled(!is_root, egui::Button::new(insert_parent_label))
+                        .clicked()
+                    {
+                        context_action = Some(ContextAction::InsertParent(nid));
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(node_can_promote, egui::Button::new("升一级 (Alt+←)"))
+                        .clicked()
+                    {
+                        context_action = Some(ContextAction::Promote(nid));
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(node_can_demote, egui::Button::new("降一级 (Alt+→)"))
+                        .clicked()
+                    {
+                        context_action = Some(ContextAction::Demote(nid));
                         ui.close_menu();
                     }
                     if ui.button("重命名 (F2)").clicked() {
@@ -198,16 +266,38 @@ impl FreemindApp {
                         context_action = Some(ContextAction::EditRich(nid));
                         ui.close_menu();
                     }
+                    if ui.button("插入当前时间 (UTC) (F5)").clicked() {
+                        context_action = Some(ContextAction::InsertTime(nid));
+                        ui.close_menu();
+                    }
                     if node_has_rich && ui.button("转为纯文本").clicked() {
                         context_action = Some(ContextAction::ConvertPlain(nid));
                         ui.close_menu();
                     }
                     ui.separator();
-                    if ui.button("复制子树 (Ctrl+C)").clicked() {
+                    let copy_label = if batch_context {
+                        format!("复制选中节点（{selection_count} 个） (Ctrl+C)")
+                    } else {
+                        "复制子树 (Ctrl+C)".to_string()
+                    };
+                    if ui.button(copy_label).clicked() {
                         context_action = Some(ContextAction::Copy(nid));
                         ui.close_menu();
                     }
-                    if !is_root && ui.button("剪切子树 (Ctrl+X)").clicked() {
+                    if ui.button("复制节点纯文字 (Ctrl+Shift+C)").clicked() {
+                        context_action = Some(ContextAction::CopyPlainText(nid));
+                        ui.close_menu();
+                    }
+                    if !is_root && ui.button("快速复制分支 (Ctrl+D)").clicked() {
+                        context_action = Some(ContextAction::Duplicate(nid));
+                        ui.close_menu();
+                    }
+                    let cut_label = if batch_context {
+                        format!("剪切选中节点（{selection_count} 个） (Ctrl+X)")
+                    } else {
+                        "剪切子树 (Ctrl+X)".to_string()
+                    };
+                    if !is_root && ui.button(cut_label).clicked() {
                         context_action = Some(ContextAction::Cut(nid));
                         ui.close_menu();
                     }
@@ -225,7 +315,27 @@ impl FreemindApp {
                             context_action = Some(ContextAction::MoveDown(nid));
                             ui.close_menu();
                         }
+                        if ui.button("合并相邻同级节点").clicked() {
+                            context_action = Some(ContextAction::MergeSiblings(nid));
+                            ui.close_menu();
+                        }
+                        ui.menu_button("排序同级节点", |ui| {
+                            for mode in [ChildSort::Text, ChildSort::Natural, ChildSort::Date] {
+                                if ui.button(mode.label()).clicked() {
+                                    context_action = Some(ContextAction::SortSiblings(nid, mode));
+                                    ui.close_menu();
+                                }
+                            }
+                        });
                     }
+                    ui.menu_button("排序子节点", |ui| {
+                        for mode in [ChildSort::Text, ChildSort::Natural, ChildSort::Date] {
+                            if ui.button(mode.label()).clicked() {
+                                context_action = Some(ContextAction::SortChildren(nid, mode));
+                                ui.close_menu();
+                            }
+                        }
+                    });
                     if is_l1 {
                         ui.separator();
                         if ui.button("移到左侧分支").clicked() {
@@ -250,7 +360,12 @@ impl FreemindApp {
                         context_action = Some(ContextAction::StartArrowLink(nid));
                         ui.close_menu();
                     }
-                    ui.menu_button("快速配色", |ui| {
+                    let color_label = if node_in_selection && selection_count > 1 {
+                        format!("批量改色（{} 个选中）", selection_count)
+                    } else {
+                        "快速配色".to_string()
+                    };
+                    ui.menu_button(color_label, |ui| {
                         for (label, hex) in theme::PRESET_COLORS {
                             if ui.button(*label).clicked() {
                                 context_action = Some(ContextAction::SetBg(nid, Some(*hex)));
@@ -297,12 +412,27 @@ impl FreemindApp {
                         context_action = Some(ContextAction::OpenInspector(nid));
                         ui.close_menu();
                     }
-                    if !is_root {
+                    let batch_delete = node_in_selection && selection_count > 1;
+                    if !is_root || batch_delete {
                         ui.separator();
-                        if ui.button("删除节点 (Delete)").clicked() {
+                        let delete_label = if batch_delete {
+                            format!("删除选中节点（{} 个） (Delete)", selection_count)
+                        } else {
+                            "删除节点 (Delete)".to_string()
+                        };
+                        if ui.button(delete_label).clicked() {
                             context_action = Some(ContextAction::Delete(nid));
                             ui.close_menu();
                         }
+                    }
+                    if !is_root
+                        && ui
+                            .button("删除节点但保留孩子 (Shift+Delete)")
+                            .on_hover_text("直接把孩子按原顺序提升到该节点位置；根节点不可用")
+                            .clicked()
+                    {
+                        context_action = Some(ContextAction::DeleteKeepChildren(nid));
+                        ui.close_menu();
                     }
                 });
 
@@ -335,28 +465,47 @@ impl FreemindApp {
             if self.editing.is_some() {
                 self.commit_edit(ctx);
             }
+            let was_linking = self.linking_from.is_some();
             if let Some(from) = self.linking_from.take() {
                 self.add_arrowlink(from, id, ctx);
             }
-            self.selected = Some(id);
+            let mods = ctx.input(|i| i.modifiers);
+            if was_linking {
+                self.select_only(id);
+            } else if mods.command {
+                self.toggle_select_node(id);
+            } else if mods.shift {
+                self.select_range_to(id);
+            } else {
+                self.select_only(id);
+            }
         }
         if let Some(id) = dbl_node {
             if self.editing.is_some() {
                 self.commit_edit(ctx);
             }
-            self.selected = Some(id);
+            self.select_only(id);
             self.edit_node(id, ctx);
         }
         if let Some(id) = fold_toggle {
             if self.editing.is_some() {
                 self.commit_edit(ctx);
             }
-            self.selected = Some(id);
+            self.select_only(id);
             self.toggle_fold(ctx);
         }
         if let Some((id, p)) = drag_start {
-            self.drag = Some(Dragging { id, pointer: p });
-            self.selected = Some(id);
+            // T21：拖动多选中的某个节点时保留多选，由 finish_drag 移动/复制整组；
+            // 拖动未选中的节点时恢复单选。
+            let keep_multi = self.selected_ids().len() > 1 && self.is_multi_selected(id);
+            self.drag = Some(Dragging {
+                id,
+                pointer: p,
+                copy: ctx.input(|i| i.modifiers.command),
+            });
+            if !keep_multi {
+                self.select_only(id);
+            }
         }
         if self.drag.is_some() {
             if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
@@ -374,6 +523,16 @@ impl FreemindApp {
         self.paint_edges(&painter, rect);
         self.paint_nodes_rec(&painter, &self.map.root, rect, editing_id);
         self.paint_arrowlinks(&painter, rect);
+        if let Some(marquee) = self.marquee {
+            let r = Rect::from_two_pos(marquee.start, marquee.current);
+            painter.rect_filled(r, 2.0, theme::with_alpha(theme::SELECTION, 28));
+            painter.rect_stroke(
+                r,
+                2.0,
+                Stroke::new(1.0, theme::SELECTION),
+                StrokeKind::Inside,
+            );
+        }
         if let Some(drop) = self.drop_target {
             self.paint_drop_indicator(&painter, rect, drop);
         }
@@ -440,10 +599,12 @@ impl FreemindApp {
     /// 命中检测拖拽的三区落点（根节点区分左/右，普通节点区分上插入/子节点/下插入）。
     fn drop_target_at(&self, canvas: Rect, pos: Pos2) -> Option<DropTarget> {
         let drag_id = self.drag.as_ref()?.id;
+        let drag_group = self.drag_group_for(drag_id);
         let root_id = self.map.root.id;
         let mut best: Option<(f32, NodeId, Rect)> = None;
         for (id, nb) in &self.layout.boxes {
-            if *id == drag_id {
+            // 拖拽节点及同一批量组内的节点都不能作为落点（T21）。
+            if *id == drag_id || drag_group.contains(id) {
                 continue;
             }
             let scr = self.view.rect_to_screen(canvas, nb.rect);
@@ -480,62 +641,118 @@ impl FreemindApp {
     fn apply_context_action(&mut self, action: ContextAction, ctx: &Context) {
         match action {
             ContextAction::AddChild(id) => {
-                self.selected = Some(id);
+                self.select_only(id);
                 self.add_child_node(ctx);
             }
             ContextAction::AddSibling(id) => {
-                self.selected = Some(id);
+                self.select_only(id);
                 self.add_sibling_node(ctx);
+            }
+            ContextAction::AddSiblingBefore(id) => {
+                self.select_only(id);
+                self.add_sibling_before_node(ctx);
+            }
+            ContextAction::InsertParent(id) => {
+                let selected = self.selected_ids();
+                if !(selected.len() > 1 && self.is_multi_selected(id)) {
+                    self.select_only(id);
+                }
+                self.insert_parent_node(ctx);
+            }
+            ContextAction::Promote(id) => {
+                self.select_only(id);
+                self.promote_selected(ctx);
+            }
+            ContextAction::Demote(id) => {
+                self.select_only(id);
+                self.demote_selected(ctx);
             }
             ContextAction::Rename(id) => {
                 self.edit_node(id, ctx);
             }
             ContextAction::Copy(id) => {
-                self.selected = Some(id);
+                let selected = self.selected_ids();
+                if !(selected.len() > 1 && self.is_multi_selected(id)) {
+                    self.select_only(id);
+                }
                 self.copy_selected(ctx);
             }
+            ContextAction::CopyPlainText(id) => {
+                self.select_only(id);
+                self.copy_selected_text(ctx);
+            }
+            ContextAction::Duplicate(id) => {
+                self.select_only(id);
+                self.duplicate_selected_branch(ctx);
+            }
             ContextAction::Cut(id) => {
-                self.selected = Some(id);
+                let selected = self.selected_ids();
+                if !(selected.len() > 1 && self.is_multi_selected(id)) {
+                    self.select_only(id);
+                }
                 self.cut_selected(ctx);
             }
             ContextAction::Paste(id) => {
-                self.selected = Some(id);
+                self.select_only(id);
                 self.paste_into_selected(ctx, None);
             }
             ContextAction::MoveUp(id) => {
-                self.selected = Some(id);
+                self.select_only(id);
                 self.move_selected_sibling(ctx, -1);
             }
             ContextAction::MoveDown(id) => {
-                self.selected = Some(id);
+                self.select_only(id);
                 self.move_selected_sibling(ctx, 1);
+            }
+            ContextAction::MergeSiblings(id) => {
+                let selected = self.selected_ids();
+                if !(selected.len() > 1 && self.is_multi_selected(id)) {
+                    self.select_only(id);
+                }
+                self.merge_selected_siblings(ctx);
+            }
+            ContextAction::SortSiblings(id, mode) => {
+                self.select_only(id);
+                self.sort_siblings(mode, ctx);
+            }
+            ContextAction::SortChildren(id, mode) => {
+                self.select_only(id);
+                self.sort_selected_children(mode, ctx);
             }
             ContextAction::SetSide(id, side) => {
                 self.set_branch_side(id, side, ctx);
             }
             ContextAction::EditNote(id) => {
-                self.selected = Some(id);
+                self.select_only(id);
                 self.open_note_editor(ctx);
             }
             ContextAction::EditRich(id) => {
-                self.selected = Some(id);
+                self.select_only(id);
                 self.open_rich_editor(id, ctx);
             }
+            ContextAction::InsertTime(id) => {
+                self.select_only(id);
+                self.insert_current_time(ctx);
+            }
             ContextAction::ConvertPlain(id) => {
-                self.selected = Some(id);
+                self.select_only(id);
                 self.convert_rich_to_plain(id, ctx);
             }
             ContextAction::OpenLink(id) => {
-                self.selected = Some(id);
+                self.select_only(id);
                 self.open_link(ctx);
             }
             ContextAction::StartArrowLink(id) => {
-                self.selected = Some(id);
+                self.select_only(id);
                 self.linking_from = Some(id);
                 self.set_status(ctx, "请点击目标节点创建箭头链接（Esc 取消）");
             }
             ContextAction::SetBg(id, hex) => {
-                self.set_node_background(id, hex, ctx);
+                if self.selected_ids().len() > 1 && self.is_multi_selected(id) {
+                    self.set_selected_background(hex, ctx);
+                } else {
+                    self.set_node_background(id, hex, ctx);
+                }
             }
             ContextAction::ToggleIcon(id, icon) => {
                 self.toggle_node_icon(id, icon, ctx);
@@ -549,13 +766,21 @@ impl FreemindApp {
                 self.set_node_cloud(id, next, ctx);
             }
             ContextAction::OpenInspector(id) => {
-                self.selected = Some(id);
+                self.select_only(id);
                 self.prefs.show_inspector = true;
                 self.prefs.save();
             }
             ContextAction::Delete(id) => {
-                self.selected = Some(id);
-                self.delete_selected(ctx);
+                if self.selected_ids().len() > 1 && self.is_multi_selected(id) {
+                    self.delete_selected(ctx);
+                } else {
+                    self.select_only(id);
+                    self.delete_selected(ctx);
+                }
+            }
+            ContextAction::DeleteKeepChildren(id) => {
+                self.select_only(id);
+                self.delete_selected_keep_children(ctx);
             }
         }
     }
@@ -780,7 +1005,7 @@ impl FreemindApp {
         }
 
         // 选中高亮
-        if self.selected == Some(node.id) && !editing {
+        if self.is_multi_selected(node.id) && !editing {
             painter.rect_stroke(
                 rect.expand(2.0),
                 8.0,
@@ -947,9 +1172,11 @@ impl FreemindApp {
         let min_h = (lines as f32 * font_size * 1.4 + 6.0).max(rect.height());
         let edit_rect =
             Rect::from_center_size(rect.center(), vec2((rect.width() - 8.0).max(80.0), min_h));
+        let edit_id = Id::new(("inline_node_editor", id));
         let resp = ui.put(
             edit_rect,
             egui::TextEdit::multiline(&mut buf)
+                .id(edit_id)
                 .frame(false)
                 .desired_width(edit_rect.width())
                 .desired_rows(lines)
@@ -963,6 +1190,22 @@ impl FreemindApp {
             if let Some(e) = self.editing.as_mut() {
                 e.buf = buf;
                 e.just_opened = false;
+            }
+            return;
+        }
+
+        // T17：编辑中 Ctrl+Shift+K 按光标拆分；先读取 TextEdit 在本帧更新后的光标位置。
+        if ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::K)) {
+            let cursor = egui::text_edit::TextEditState::load(ctx, edit_id)
+                .and_then(|state| state.cursor.char_range())
+                .map(|range| range.primary.index);
+            if let Some(e) = self.editing.as_mut() {
+                e.buf = buf.clone();
+            }
+            if let Some(index) = cursor {
+                self.split_editing_at(index, ctx);
+            } else {
+                self.set_status(ctx, "无法读取光标位置，拆分已取消");
             }
             return;
         }
@@ -1100,15 +1343,25 @@ impl FreemindApp {
 enum ContextAction {
     AddChild(NodeId),
     AddSibling(NodeId),
+    AddSiblingBefore(NodeId),
+    InsertParent(NodeId),
+    Promote(NodeId),
+    Demote(NodeId),
     Rename(NodeId),
     Copy(NodeId),
+    CopyPlainText(NodeId),
+    Duplicate(NodeId),
     Cut(NodeId),
     Paste(NodeId),
     MoveUp(NodeId),
     MoveDown(NodeId),
+    MergeSiblings(NodeId),
+    SortSiblings(NodeId, ChildSort),
+    SortChildren(NodeId, ChildSort),
     SetSide(NodeId, &'static str),
     EditNote(NodeId),
     EditRich(NodeId),
+    InsertTime(NodeId),
     ConvertPlain(NodeId),
     OpenLink(NodeId),
     StartArrowLink(NodeId),
@@ -1118,6 +1371,7 @@ enum ContextAction {
     ToggleCloud(NodeId),
     OpenInspector(NodeId),
     Delete(NodeId),
+    DeleteKeepChildren(NodeId),
 }
 
 /// 字体大小量化到 0.5，减少字体图集条目。

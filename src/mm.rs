@@ -10,7 +10,7 @@
 //! 序列化统一输出 UTF-8，并保留 `map` 的版本号，尽量让 FreeMind/Freeplane 直接打开。
 
 use crate::export::esc_xml;
-use crate::model::{ArrowLink, EdgeStyle, MindMap, Node, NodeFont, NodeId};
+use crate::model::{ArrowLink, EdgeStyle, ExtraXml, MindMap, Node, NodeFont, NodeId};
 use anyhow::{bail, Context, Result};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
@@ -32,6 +32,15 @@ const KNOWN_NODE_ATTRS: &[&str] = &[
     "STYLE",
 ];
 
+/// 已知子元素上已映射到模型字段的属性；其余属性会记入保存风险。
+const KNOWN_FONT_ATTRS: &[&str] = &["NAME", "SIZE", "BOLD", "ITALIC"];
+const KNOWN_ICON_ATTRS: &[&str] = &["BUILTIN"];
+const KNOWN_CLOUD_ATTRS: &[&str] = &["COLOR"];
+const KNOWN_EDGE_ATTRS: &[&str] = &["COLOR", "STYLE", "WIDTH"];
+const KNOWN_ATTRIBUTE_ATTRS: &[&str] = &["NAME", "VALUE"];
+const KNOWN_ARROWLINK_ATTRS: &[&str] = &["DESTINATION", "STARTARROW", "ENDARROW", "COLOR"];
+const KNOWN_RICHCONTENT_ATTRS: &[&str] = &["TYPE"];
+
 // ---------------------------------------------------------------------------
 // 解析
 // ---------------------------------------------------------------------------
@@ -46,6 +55,9 @@ pub fn parse(bytes: &[u8]) -> Result<MindMap> {
     let mut version: Option<String> = None;
     let mut root: Option<Node> = None;
     let mut in_map = false;
+    let mut map_extra_attrs: Vec<(String, String)> = Vec::new();
+    let mut map_extra_before: Vec<String> = Vec::new();
+    let mut map_extra_after: Vec<String> = Vec::new();
 
     loop {
         let ev = reader
@@ -57,14 +69,31 @@ pub fn parse(bytes: &[u8]) -> Result<MindMap> {
                 match name.as_str() {
                     "map" => {
                         in_map = true;
-                        if let Some(v) = attr_of(&e, "VERSION") {
-                            version = Some(v);
+                        for (k, v) in raw_attrs(&e) {
+                            if k.eq_ignore_ascii_case("version") {
+                                version = Some(v);
+                            } else {
+                                map_extra_attrs.push((k, v));
+                            }
                         }
                     }
                     "node" if in_map => {
-                        let node = parse_node_inner(&mut reader, &mut counter, 0, Some(e))?;
                         if root.is_none() {
+                            let node = parse_node_inner(&mut reader, &mut counter, 0, Some(e))?;
                             root = Some(node);
+                        } else {
+                            // 根节点之外出现的额外 node：作为 map 级未知元素原样保留
+                            let raw = read_element_raw(&mut reader, e)?;
+                            map_extra_after.push(raw);
+                        }
+                    }
+                    _ if in_map => {
+                        // map 级未知元素（含 Freeplane 扩展）：原样保留，不执行
+                        let raw = read_element_raw(&mut reader, e)?;
+                        if root.is_none() {
+                            map_extra_before.push(raw);
+                        } else {
+                            map_extra_after.push(raw);
                         }
                     }
                     _ => skip_element(&mut reader)?,
@@ -75,8 +104,12 @@ pub fn parse(bytes: &[u8]) -> Result<MindMap> {
                 match name.as_str() {
                     "map" => {
                         in_map = true;
-                        if let Some(v) = attr_of(&e, "VERSION") {
-                            version = Some(v);
+                        for (k, v) in raw_attrs(&e) {
+                            if k.eq_ignore_ascii_case("version") {
+                                version = Some(v);
+                            } else {
+                                map_extra_attrs.push((k, v));
+                            }
                         }
                     }
                     "node" if in_map && root.is_none() => {
@@ -86,7 +119,20 @@ pub fn parse(bytes: &[u8]) -> Result<MindMap> {
                         counter += 1;
                         root = Some(node_from_attrs(&raw, id));
                     }
+                    _ if in_map => {
+                        let raw = raw_empty(e)?;
+                        if root.is_none() {
+                            map_extra_before.push(raw);
+                        } else {
+                            map_extra_after.push(raw);
+                        }
+                    }
                     _ => {}
+                }
+            }
+            Event::End(e) => {
+                if local_name(e.name().as_ref()) == "map" {
+                    in_map = false;
                 }
             }
             Event::Text(_)
@@ -96,7 +142,6 @@ pub fn parse(bytes: &[u8]) -> Result<MindMap> {
             | Event::DocType(_)
             | Event::PI(_) => {}
             Event::Eof => break,
-            _ => {}
         }
     }
 
@@ -106,8 +151,10 @@ pub fn parse(bytes: &[u8]) -> Result<MindMap> {
     };
 
     let mut map = MindMap::from_root(root, version.unwrap_or_else(|| DEFAULT_VERSION.to_string()));
+    map.extra_attrs = map_extra_attrs;
+    map.extra_xml_before = map_extra_before;
+    map.extra_xml_after = map_extra_after;
     map.resolve_arrowlinks();
-    map.serialize_ids = map_has_arrowlinks(&map);
     Ok(map)
 }
 
@@ -368,6 +415,85 @@ fn read_richcontent(reader: &mut Reader<&[u8]>) -> Result<String> {
     Ok(lines.join("\n"))
 }
 
+/// 从 NOTE 的原始 HTML 片段重新计算纯文本显示（复用旧版段落/列表提取规则）。
+fn note_plain_from_raw(raw: &str) -> String {
+    let wrapped = format!("<richcontent>{raw}</richcontent>");
+    let mut reader = Reader::from_str(&wrapped);
+    reader.config_mut().trim_text(false);
+    if reader.read_event().is_err() {
+        return String::new();
+    }
+    read_richcontent(&mut reader).unwrap_or_default()
+}
+
+/// 读取一个未知元素（含开始标签与完整子树）的原始 XML。
+fn read_element_raw(reader: &mut Reader<&[u8]>, start: BytesStart<'_>) -> Result<String> {
+    let mut writer = quick_xml::Writer::new(Vec::new());
+    writer
+        .write_event(Event::Start(start))
+        .context("写回未知元素开始标签失败")?;
+    let mut depth = 1usize;
+    loop {
+        match reader.read_event().context("读取未知元素失败")? {
+            Event::Start(e) => {
+                depth += 1;
+                writer.write_event(Event::Start(e))?;
+            }
+            Event::End(e) => {
+                depth -= 1;
+                writer.write_event(Event::End(e))?;
+                if depth == 0 {
+                    break;
+                }
+            }
+            Event::Empty(e) => {
+                writer.write_event(Event::Empty(e))?;
+            }
+            Event::Text(t) => {
+                writer.write_event(Event::Text(t))?;
+            }
+            Event::CData(t) => {
+                writer.write_event(Event::CData(t))?;
+            }
+            Event::Comment(t) => {
+                writer.write_event(Event::Comment(t))?;
+            }
+            Event::PI(t) => {
+                writer.write_event(Event::PI(t))?;
+            }
+            Event::Decl(t) => {
+                writer.write_event(Event::Decl(t))?;
+            }
+            Event::DocType(t) => {
+                writer.write_event(Event::DocType(t))?;
+            }
+            Event::Eof => bail!("未知元素未正确闭合"),
+        }
+    }
+    String::from_utf8(writer.into_inner()).context("未知元素不是合法 UTF-8")
+}
+
+/// 写回一个未知的自闭合元素。
+fn raw_empty(start: BytesStart<'_>) -> Result<String> {
+    let mut writer = quick_xml::Writer::new(Vec::new());
+    writer.write_event(Event::Empty(start))?;
+    String::from_utf8(writer.into_inner()).context("未知元素不是合法 UTF-8")
+}
+
+/// 记录已知子元素上未映射的属性，供 T04 保存风险提示。
+fn record_unknown_child_attrs(
+    node: &mut Node,
+    element: &str,
+    attrs: &[(String, String)],
+    known: &[&str],
+) {
+    for (k, _) in attrs {
+        if !known.iter().any(|x| x.eq_ignore_ascii_case(k)) {
+            node.add_save_risk(format!("{element} 的未知属性 {k}"), 1);
+        }
+    }
+}
+
 /// 根据原始属性列表构造节点（`<node>` 的开始标签与自闭合标签共用）。
 fn node_from_attrs(raw: &[(String, String)], id: NodeId) -> Node {
     let mut upper: HashMap<String, String> = HashMap::with_capacity(raw.len());
@@ -432,55 +558,122 @@ fn parse_node_inner(
                         node.children.push(child);
                     }
                     "font" => {
+                        let attrs = raw_attrs(&e);
+                        record_unknown_child_attrs(&mut node, "font", &attrs, KNOWN_FONT_ATTRS);
                         apply_font(&mut node, &attr_map(&e));
                         skip_element(reader)?;
                     }
                     "icon" => {
+                        let attrs = raw_attrs(&e);
+                        record_unknown_child_attrs(&mut node, "icon", &attrs, KNOWN_ICON_ATTRS);
                         if let Some(b) = attr_of(&e, "BUILTIN") {
                             node.icons.push(b);
+                        } else {
+                            node.add_save_risk("icon 缺少 BUILTIN（未保留）", 1);
                         }
                         skip_element(reader)?;
                     }
                     "cloud" => {
+                        let attrs = raw_attrs(&e);
+                        record_unknown_child_attrs(&mut node, "cloud", &attrs, KNOWN_CLOUD_ATTRS);
+                        if node.cloud.is_some() {
+                            node.add_save_risk("重复的 cloud 元素（仅保留最后一个）", 1);
+                        }
                         // 无 COLOR 属性的 <cloud/> 也需保留（空字符串代表默认云框颜色）
                         node.cloud = Some(attr_of(&e, "COLOR").unwrap_or_default());
                         skip_element(reader)?;
                     }
                     "edge" => {
+                        let attrs = raw_attrs(&e);
+                        record_unknown_child_attrs(&mut node, "edge", &attrs, KNOWN_EDGE_ATTRS);
+                        if node.edge.is_some() {
+                            node.add_save_risk("重复的 edge 元素（仅保留最后一个）", 1);
+                        }
                         node.edge = Some(parse_edge(&attr_map(&e)));
                         skip_element(reader)?;
                     }
                     "attribute" => {
+                        let attrs = raw_attrs(&e);
+                        record_unknown_child_attrs(
+                            &mut node,
+                            "attribute",
+                            &attrs,
+                            KNOWN_ATTRIBUTE_ATTRS,
+                        );
                         if let (Some(n), Some(v)) = (attr_of(&e, "NAME"), attr_of(&e, "VALUE")) {
                             node.attributes.push((n, v));
+                        } else {
+                            node.add_save_risk("缺少 NAME 或 VALUE 的 attribute（未保留）", 1);
                         }
                         skip_element(reader)?;
                     }
                     "arrowlink" => {
+                        let attrs = raw_attrs(&e);
+                        record_unknown_child_attrs(
+                            &mut node,
+                            "arrowlink",
+                            &attrs,
+                            KNOWN_ARROWLINK_ATTRS,
+                        );
                         if let Some(a) = parse_arrowlink(&attr_map(&e)) {
                             node.arrowlinks.push(a);
+                        } else {
+                            node.add_save_risk("缺少 DESTINATION 的 arrowlink（未保留）", 1);
                         }
                         skip_element(reader)?;
                     }
                     "richcontent" => {
                         let ty = attr_of(&e, "TYPE").unwrap_or_default().to_uppercase();
-                        if ty == "NODE" {
-                            // 富文本节点：保留原始 HTML（含样式与图片），同时维护纯文本回退
-                            let html = read_richcontent_raw(reader)?;
-                            if !html.trim().is_empty() {
-                                node.rich_html = Some(html.clone());
-                                if node.text.trim().is_empty() {
-                                    node.text = crate::rich::html_to_plain(&html);
-                                }
-                            }
+                        if ty != "NODE" && ty != "NOTE" {
+                            // 未知或缺失 TYPE 的 richcontent：作为扩展元素原样保留
+                            let raw = read_element_raw(reader, e)?;
+                            node.extra_xml.push(ExtraXml {
+                                after_children: node.children.len(),
+                                raw,
+                            });
                         } else {
-                            let content = read_richcontent(reader)?;
-                            if !content.trim().is_empty() && ty == "NOTE" {
-                                node.note = Some(content);
+                            let attrs = raw_attrs(&e);
+                            record_unknown_child_attrs(
+                                &mut node,
+                                "richcontent",
+                                &attrs,
+                                KNOWN_RICHCONTENT_ATTRS,
+                            );
+                            let raw = read_richcontent_raw(reader)?;
+                            if ty == "NODE" {
+                                if !raw.trim().is_empty() {
+                                    if node.rich_html.is_some() {
+                                        node.add_save_risk(
+                                            "重复的富文本 NODE 内容（仅保留最后一个）",
+                                            1,
+                                        );
+                                    }
+                                    node.rich_html = Some(raw.clone());
+                                    if node.text.trim().is_empty() {
+                                        node.text = crate::rich::html_to_plain(&raw);
+                                    }
+                                }
+                            } else if !raw.trim().is_empty() {
+                                if node.note_html.is_some() || node.note.is_some() {
+                                    node.add_save_risk("重复的 NOTE 备注（仅保留最后一个）", 1);
+                                }
+                                let plain = note_plain_from_raw(&raw);
+                                node.note_html = Some(raw);
+                                node.note = if plain.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(plain)
+                                };
                             }
                         }
                     }
-                    _ => skip_element(reader)?,
+                    _ => {
+                        let raw = read_element_raw(reader, e)?;
+                        node.extra_xml.push(ExtraXml {
+                            after_children: node.children.len(),
+                            raw,
+                        });
+                    }
                 }
             }
             Event::Empty(e) => {
@@ -493,25 +686,81 @@ fn parse_node_inner(
                         *counter += 1;
                         node.children.push(child);
                     }
-                    "font" => apply_font(&mut node, &attr_map(&e)),
+                    "font" => {
+                        let attrs = raw_attrs(&e);
+                        record_unknown_child_attrs(&mut node, "font", &attrs, KNOWN_FONT_ATTRS);
+                        apply_font(&mut node, &attr_map(&e));
+                    }
                     "icon" => {
+                        let attrs = raw_attrs(&e);
+                        record_unknown_child_attrs(&mut node, "icon", &attrs, KNOWN_ICON_ATTRS);
                         if let Some(b) = attr_of(&e, "BUILTIN") {
                             node.icons.push(b);
+                        } else {
+                            node.add_save_risk("icon 缺少 BUILTIN（未保留）", 1);
                         }
                     }
-                    "cloud" => node.cloud = Some(attr_of(&e, "COLOR").unwrap_or_default()),
-                    "edge" => node.edge = Some(parse_edge(&attr_map(&e))),
+                    "cloud" => {
+                        let attrs = raw_attrs(&e);
+                        record_unknown_child_attrs(&mut node, "cloud", &attrs, KNOWN_CLOUD_ATTRS);
+                        if node.cloud.is_some() {
+                            node.add_save_risk("重复的 cloud 元素（仅保留最后一个）", 1);
+                        }
+                        node.cloud = Some(attr_of(&e, "COLOR").unwrap_or_default());
+                    }
+                    "edge" => {
+                        let attrs = raw_attrs(&e);
+                        record_unknown_child_attrs(&mut node, "edge", &attrs, KNOWN_EDGE_ATTRS);
+                        if node.edge.is_some() {
+                            node.add_save_risk("重复的 edge 元素（仅保留最后一个）", 1);
+                        }
+                        node.edge = Some(parse_edge(&attr_map(&e)));
+                    }
                     "attribute" => {
+                        let attrs = raw_attrs(&e);
+                        record_unknown_child_attrs(
+                            &mut node,
+                            "attribute",
+                            &attrs,
+                            KNOWN_ATTRIBUTE_ATTRS,
+                        );
                         if let (Some(n), Some(v)) = (attr_of(&e, "NAME"), attr_of(&e, "VALUE")) {
                             node.attributes.push((n, v));
+                        } else {
+                            node.add_save_risk("缺少 NAME 或 VALUE 的 attribute（未保留）", 1);
                         }
                     }
                     "arrowlink" => {
+                        let attrs = raw_attrs(&e);
+                        record_unknown_child_attrs(
+                            &mut node,
+                            "arrowlink",
+                            &attrs,
+                            KNOWN_ARROWLINK_ATTRS,
+                        );
                         if let Some(a) = parse_arrowlink(&attr_map(&e)) {
                             node.arrowlinks.push(a);
+                        } else {
+                            node.add_save_risk("缺少 DESTINATION 的 arrowlink（未保留）", 1);
                         }
                     }
-                    _ => {}
+                    "richcontent" => {
+                        let ty = attr_of(&e, "TYPE").unwrap_or_default().to_uppercase();
+                        if ty != "NODE" && ty != "NOTE" {
+                            let raw = raw_empty(e)?;
+                            node.extra_xml.push(ExtraXml {
+                                after_children: node.children.len(),
+                                raw,
+                            });
+                        }
+                    }
+                    _ => {
+                        let raw = raw_empty(e)?;
+                        node.extra_xml.push(ExtraXml {
+                            after_children: node.children.len(),
+                            raw,
+                        });
+                    }
                 }
             }
             Event::End(e) => {
@@ -562,38 +811,24 @@ fn parse_arrowlink(a: &HashMap<String, String>) -> Option<ArrowLink> {
     })
 }
 
-/// 地图中是否存在箭头链接（决定是否需要写出节点 ID）。
-fn map_has_arrowlinks(map: &MindMap) -> bool {
-    let mut found = false;
-    map.for_each(|n| {
-        if !n.arrowlinks.is_empty() {
-            found = true;
-        }
-    });
-    found
-}
-
 // ---------------------------------------------------------------------------
 // 序列化
 // ---------------------------------------------------------------------------
 
 /// 把思维导图序列化为 FreeMind `.mm` 文本。
 pub fn to_xml(map: &MindMap) -> Result<String> {
-    // 收集"运行期 id → 文件内 ID"的映射（只在需要时生成，避免污染普通文件）
-    let mut ids: HashMap<NodeId, String> = HashMap::new();
-    if map.serialize_ids || map_has_arrowlinks(map) {
-        let mut used: HashSet<String> = HashSet::new();
-        map.for_each(|n| {
-            let base = n.file_id.clone().unwrap_or_else(|| format!("ID_{}", n.id));
-            let mut candidate = base.clone();
-            let mut i = 1;
-            while !used.insert(candidate.clone()) {
-                candidate = format!("{base}_{i}");
-                i += 1;
-            }
-            ids.insert(n.id, candidate);
-        });
-    }
+    to_xml_with_ids(map, false)
+}
+
+/// 把思维导图序列化为内部历史快照：为**所有**节点写出 `ID`（T14）。
+///
+/// 普通保存仍使用 [`to_xml`]，只给已有 ID 或被 arrowlink 引用的节点补 ID（T01）。
+pub fn to_xml_with_all_ids(map: &MindMap) -> Result<String> {
+    to_xml_with_ids(map, true)
+}
+
+fn to_xml_with_ids(map: &MindMap, all_ids: bool) -> Result<String> {
+    let ids = emitted_ids(map, all_ids);
 
     let mut out = String::with_capacity(4096);
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -603,10 +838,106 @@ pub fn to_xml(map: &MindMap) -> Result<String> {
     } else {
         map.version.trim()
     };
-    out.push_str(&format!("<map version=\"{}\">\n", esc_xml(version)));
+    out.push_str(&format!("<map version=\"{}\"", esc_xml(version)));
+    for (k, v) in &map.extra_attrs {
+        if is_valid_xml_name(k) && !k.eq_ignore_ascii_case("version") {
+            out.push_str(&format!(" {}=\"{}\"", k, esc_xml(v)));
+        }
+    }
+    out.push_str(">\n");
+    for raw in &map.extra_xml_before {
+        push_raw_xml(&mut out, raw, "  ");
+    }
     write_node(&mut out, &map.root, 1, &ids, true)?;
+    for raw in &map.extra_xml_after {
+        push_raw_xml(&mut out, raw, "  ");
+    }
     out.push_str("</map>\n");
     Ok(out)
+}
+
+/// 计算本次写出的“运行期 id → 文件内 ID”映射。
+///
+/// 只给已有 `ID` 的节点，以及被 arrowlink 引用的目标节点分配 ID；
+/// 不会为无 ID 且未被引用的节点批量补 ID（T01）。`all_ids` 为真时用于
+/// T14 历史快照，会按遍历顺序为所有节点分配稳定 ID。
+fn emitted_ids(map: &MindMap, all_ids: bool) -> HashMap<NodeId, String> {
+    let mut referenced: HashSet<NodeId> = HashSet::new();
+    map.for_each(|n| {
+        for a in &n.arrowlinks {
+            if let Some(t) = a.target {
+                referenced.insert(t);
+            }
+        }
+    });
+    let mut used: HashSet<String> = HashSet::new();
+    let mut ids: HashMap<NodeId, String> = HashMap::new();
+    map.for_each(|n| {
+        let needs = all_ids || n.file_id.is_some() || referenced.contains(&n.id);
+        if !needs {
+            return;
+        }
+        let base = n
+            .file_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("ID_{}", n.id));
+        let mut candidate = base.clone();
+        let mut i = 1;
+        while !used.insert(candidate.clone()) {
+            candidate = format!("{base}_{i}");
+            i += 1;
+        }
+        ids.insert(n.id, candidate);
+    });
+    ids
+}
+
+/// 返回所有节点的“运行期 id → 文件内 ID”映射，不修改地图（T14 对比/恢复用）。
+pub fn all_ids(map: &MindMap) -> HashMap<NodeId, String> {
+    emitted_ids(map, true)
+}
+
+/// 原样写出一段未知元素 XML（仅补行首缩进与结尾换行）。
+fn push_raw_xml(out: &mut String, raw: &str, indent: &str) {
+    out.push_str(indent);
+    out.push_str(raw.trim());
+    out.push('\n');
+}
+
+/// 生成普通备注的 HTML（不带格式）。
+fn build_note_html(note: &str) -> String {
+    let mut html = String::new();
+    html.push_str("<html><head></head><body>");
+    for line in note.lines() {
+        if line.trim().is_empty() {
+            html.push_str("<p></p>");
+        } else {
+            html.push_str(&format!("<p>{}</p>", esc_html(line)));
+        }
+    }
+    html.push_str("</body></html>");
+    html
+}
+
+/// 计算备注写回内容：原始备注 HTML 仍对应显示文本时原样保留，否则从纯文本重建。
+fn note_output_html(n: &Node) -> Option<String> {
+    if let Some(raw) = &n.note_html {
+        match &n.note {
+            None => return Some(raw.clone()),
+            Some(note) => {
+                if note_plain_from_raw(raw).as_str() == note.as_str() {
+                    return Some(raw.clone());
+                }
+            }
+        }
+    }
+    let note = n.note.as_deref()?;
+    if note.trim().is_empty() {
+        None
+    } else {
+        Some(build_note_html(note))
+    }
 }
 
 /// 递归写出节点。
@@ -713,11 +1044,21 @@ fn write_node(
         out.push_str(&s);
     }
 
-    // 箭头链接（只写目标仍存在的）
+    // 箭头链接：目标可解析时使用目标当前 ID；无法解析时保留原始 DESTINATION（保存前由 T04 风险提示）
     for a in &n.arrowlinks {
-        let dest = match a.target.and_then(|t| ids.get(&t)) {
-            Some(d) => d.clone(),
-            None => continue,
+        let dest = match a.target {
+            Some(t) => ids.get(&t).cloned(),
+            None => None,
+        }
+        .or_else(|| {
+            if a.destination.trim().is_empty() {
+                None
+            } else {
+                Some(a.destination.clone())
+            }
+        });
+        let Some(dest) = dest else {
+            continue;
         };
         let mut s = String::from(&indent);
         s.push_str(&format!("  <arrowlink DESTINATION=\"{}\"", esc_xml(&dest)));
@@ -744,19 +1085,9 @@ fn write_node(
         ));
     }
 
-    // 备注
-    if let Some(note) = &n.note {
-        if !note.trim().is_empty() {
-            let mut html = String::new();
-            html.push_str("<html><head></head><body>");
-            for line in note.lines() {
-                if line.trim().is_empty() {
-                    html.push_str("<p></p>");
-                } else {
-                    html.push_str(&format!("<p>{}</p>", esc_html(line)));
-                }
-            }
-            html.push_str("</body></html>");
+    // 备注（保留原始富文本；编辑过时按纯文本重建）
+    if let Some(html) = note_output_html(n) {
+        if !html.trim().is_empty() {
             out.push_str(&format!(
                 "{}  <richcontent TYPE=\"NOTE\">{}</richcontent>\n",
                 indent, html
@@ -774,14 +1105,34 @@ fn write_node(
         }
     }
 
+    // 未知子元素：按其在原始文件中相对子节点的位置写出（T03）
+    let extra_indent = format!("{indent}  ");
+    write_extra_xml(out, n, 0, &extra_indent, false);
     // 子节点
-    for c in &n.children {
+    for (i, c) in n.children.iter().enumerate() {
         write_node(out, c, depth + 1, ids, false)?;
+        write_extra_xml(out, n, i + 1, &extra_indent, false);
     }
+    // 子节点被删除后可能留下 after_children 索引超出当前数量的未知元素，统一放到末尾
+    write_extra_xml(out, n, n.children.len(), &extra_indent, true);
 
     out.push_str(&indent);
     out.push_str("</node>\n");
     Ok(())
+}
+
+/// 写出位于指定子节点数量之后的未知子元素；`rest` 为 true 时写出所有更靠后的元素。
+fn write_extra_xml(out: &mut String, n: &Node, after_children: usize, indent: &str, rest: bool) {
+    for extra in &n.extra_xml {
+        let emit = if rest {
+            extra.after_children > after_children
+        } else {
+            extra.after_children == after_children
+        };
+        if emit {
+            push_raw_xml(out, &extra.raw, indent);
+        }
+    }
 }
 
 /// 备注里的 HTML 文本转义（不转义引号，保持可读）。
@@ -991,5 +1342,324 @@ mod tests {
         let xml2 = to_xml(&map1).unwrap();
         let map2 = parse(xml2.as_bytes()).unwrap();
         assert_eq!(map2.root.note, map1.root.note);
+    }
+
+    #[test]
+    fn t01_已有id不依赖箭头且保存保持内部链接() {
+        let xml = r##"<map version="1.0.1"><node TEXT="根"><node ID="ID_A" TEXT="目标"/><node TEXT="引用" LINK="#ID_A"/><node TEXT="旁支"/></node></map>"##;
+        let mut map = parse(xml.as_bytes()).unwrap();
+        let side = map.root.children[2].id;
+        map.find_mut(side).unwrap().text = "旁支2".to_string();
+        let out = to_xml(&map).unwrap();
+        assert!(out.contains("ID=\"ID_A\""));
+        assert_eq!(out.matches(" ID=\"").count(), 1);
+        let again = parse(out.as_bytes()).unwrap();
+        assert_eq!(again.root.children[0].file_id.as_deref(), Some("ID_A"));
+        assert_eq!(again.root.children[1].link.as_deref(), Some("#ID_A"));
+        assert_eq!(again.root.children[2].text, "旁支2");
+        assert!(again.root.children[1].file_id.is_none());
+        assert!(again.root.children[2].file_id.is_none());
+        // 第二次保存保持稳定
+        let out2 = to_xml(&again).unwrap();
+        let again2 = parse(out2.as_bytes()).unwrap();
+        assert_eq!(again2.root.children[0].file_id.as_deref(), Some("ID_A"));
+        assert_eq!(
+            out.matches(" ID=\"").count(),
+            out2.matches(" ID=\"").count()
+        );
+    }
+
+    #[test]
+    fn t01_箭头目标自动获得id而其他节点不补() {
+        let xml = r#"<map version="1.0.1"><node TEXT="根"><node TEXT="目标"/><node TEXT="源"/></node></map>"#;
+        let mut map = parse(xml.as_bytes()).unwrap();
+        let target = map.root.children[0].id;
+        let source = map.root.children[1].id;
+        map.find_mut(source).unwrap().arrowlinks.push(ArrowLink {
+            destination: "ID_placeholder".into(),
+            target: Some(target),
+            start_arrow: None,
+            end_arrow: Some("Default".into()),
+            color: None,
+        });
+        let out = to_xml(&map).unwrap();
+        assert_eq!(out.matches(" ID=\"").count(), 1);
+        let again = parse(out.as_bytes()).unwrap();
+        assert_eq!(
+            again.root.children[1].arrowlinks[0].target,
+            Some(again.root.children[0].id)
+        );
+        assert!(again.root.children[0].file_id.is_some());
+        assert!(again.root.children[1].file_id.is_none());
+        assert!(again.root.file_id.is_none());
+    }
+
+    #[test]
+    fn t01_复制子树不产生重复id() {
+        let xml = r#"<map version="1.0.1"><node TEXT="根"><node ID="ID_A" TEXT="目标"><node ID="ID_B" TEXT="子"/></node></node></map>"#;
+        let mut map = parse(xml.as_bytes()).unwrap();
+        let copy = map.root.children[0].clone();
+        let parent = map.root.id;
+        map.insert_subtree(parent, copy, None).unwrap();
+        let out = to_xml(&map).unwrap();
+        assert_eq!(out.matches("ID=\"ID_A\"").count(), 1);
+        assert_eq!(out.matches("ID=\"ID_B\"").count(), 1);
+        let again = parse(out.as_bytes()).unwrap();
+        assert!(again.root.children[1].file_id.is_none());
+        assert!(again.root.children[1].children[0].file_id.is_none());
+    }
+
+    #[test]
+    fn t02_富文本与备注原文保留且互不覆盖() {
+        let xml = r##"<map version="1.0.1"><node TEXT="根">
+          <node ID="ID_rich" TEXT="富文本标题">
+            <richcontent TYPE="NODE"><html><head><style>p { color: red; }</style></head><body><p><b>加粗</b> <a href="https://example.com/x">链接</a> <img src="pic.png"/></p></body></html></richcontent>
+            <richcontent TYPE="NOTE"><html><head></head><body><ul><li><b>列表项</b></li><li><a href="https://example.com/y">备注链接</a></li></ul></body></html></richcontent>
+          </node>
+          <node TEXT="旁支"/>
+        </node></map>"##;
+        let mut map = parse(xml.as_bytes()).unwrap();
+        let rich_id = map.root.children[0].id;
+        let side = map.root.children[1].id;
+        let node_html = map.find(rich_id).unwrap().rich_html.clone().unwrap();
+        let note_html = map.find(rich_id).unwrap().note_html.clone().unwrap();
+        assert!(node_html.contains("<b>加粗</b>"));
+        assert!(node_html.contains("<img src=\"pic.png\"/>"));
+        assert!(note_html.contains("<ul><li>"));
+        assert!(note_html.contains("备注链接"));
+        assert!(map
+            .find(rich_id)
+            .unwrap()
+            .note
+            .as_deref()
+            .unwrap()
+            .contains("列表项"));
+        // 只改旁支：NODE/NOTE 原始 HTML 都原样保留
+        map.find_mut(side).unwrap().text = "旁支2".into();
+        let out = to_xml(&map).unwrap();
+        let again = parse(out.as_bytes()).unwrap();
+        assert_eq!(
+            again.root.children[0].rich_html.as_deref(),
+            Some(node_html.as_str())
+        );
+        assert_eq!(
+            again.root.children[0].note_html.as_deref(),
+            Some(note_html.as_str())
+        );
+        // 只改备注显示文本：标题富文本不变
+        let mut note_only = parse(xml.as_bytes()).unwrap();
+        let rid = note_only.root.children[0].id;
+        note_only.find_mut(rid).unwrap().note = Some("修改后的备注".into());
+        let out = to_xml(&note_only).unwrap();
+        let again = parse(out.as_bytes()).unwrap();
+        assert!(again.root.children[0]
+            .rich_html
+            .as_deref()
+            .unwrap()
+            .contains("<b>加粗</b>"));
+        assert_eq!(again.root.children[0].note.as_deref(), Some("修改后的备注"));
+        // 只改标题富文本：备注原文与列表保留
+        let mut rich_only = parse(xml.as_bytes()).unwrap();
+        let rid = rich_only.root.children[0].id;
+        rich_only.find_mut(rid).unwrap().rich_html =
+            Some("<html><head></head><body><p><i>新标题</i></p></body></html>".into());
+        let out = to_xml(&rich_only).unwrap();
+        let again = parse(out.as_bytes()).unwrap();
+        assert!(again.root.children[0]
+            .note_html
+            .as_deref()
+            .unwrap()
+            .contains("<li>"));
+        assert!(again.root.children[0]
+            .note
+            .as_deref()
+            .unwrap()
+            .contains("备注链接"));
+        assert!(again.root.children[0]
+            .rich_html
+            .as_deref()
+            .unwrap()
+            .contains("<i>新标题</i>"));
+    }
+
+    #[test]
+    fn t03_未知xml与属性往返且幂等() {
+        let xml = r##"<map version="1.0.1" customMap="m1">
+          <mapPre/>
+          <node TEXT="根" customNode="n1" VSHIFT="12">
+            <unknownSelf/>
+            <hook NAME="x" FLAGS="1"><nested a="1"><deep/>text</nested></hook>
+            <node TEXT="子一" customChild="c1"/>
+            <unknownAfter/>
+            <icon BUILTIN="idea"/>
+            <node TEXT="子二"/>
+          </node>
+          <mapHook foo="bar"/>
+        </map>"##;
+        let map = parse(xml.as_bytes()).unwrap();
+        assert!(map.extra_attrs.contains(&("customMap".into(), "m1".into())));
+        assert_eq!(map.extra_xml_before.len(), 1);
+        assert!(map.extra_xml_before[0].contains("<mapPre"));
+        assert_eq!(map.extra_xml_after.len(), 1);
+        assert!(map.extra_xml_after[0].contains("<mapHook"));
+        assert!(map
+            .root
+            .extra_attrs
+            .iter()
+            .any(|(k, v)| k == "customNode" && v == "n1"));
+        assert!(map.root.extra_attrs.iter().any(|(k, _)| k == "VSHIFT"));
+        let out = to_xml(&map).unwrap();
+        assert!(out.contains("customMap=\"m1\""));
+        assert!(out.contains("customNode=\"n1\""));
+        assert!(out.contains("customChild=\"c1\""));
+        // 未知元素保持父子关系与相对顺序
+        let p_self = out.find("<unknownSelf").unwrap();
+        let p_hook = out.find("<hook NAME=\"x\"").unwrap();
+        let p_child1 = out.find("TEXT=\"子一\"").unwrap();
+        let p_after = out.find("<unknownAfter").unwrap();
+        let p_child2 = out.find("TEXT=\"子二\"").unwrap();
+        assert!(p_self < p_hook && p_hook < p_child1 && p_child1 < p_after && p_after < p_child2);
+        assert!(out.contains("<nested a=\"1\"><deep/>text</nested>"));
+        let pre = out.find("<mapPre").unwrap();
+        let root_pos = out.find("<node TEXT=\"根\"").unwrap();
+        let hook_pos = out.find("<mapHook").unwrap();
+        assert!(pre < root_pos && root_pos < hook_pos);
+        // 连续保存两次不重复
+        let again = parse(out.as_bytes()).unwrap();
+        let out2 = to_xml(&again).unwrap();
+        let again2 = parse(out2.as_bytes()).unwrap();
+        for marker in [
+            "<unknownSelf",
+            "<hook",
+            "<unknownAfter",
+            "<mapPre",
+            "<mapHook",
+            "customMap=",
+            "customNode=",
+        ] {
+            assert_eq!(out2.matches(marker).count(), 1, "marker {marker}");
+        }
+        assert_eq!(again2.total_nodes(), 3);
+    }
+
+    #[test]
+    fn t04_保存风险统计与悬空箭头保留() {
+        let xml = r##"<map version="1.0.1"><node TEXT="根">
+          <font NAME="SansSerif" COLOR="#ff0000"/>
+          <node TEXT="子">
+            <arrowlink DESTINATION="ID_missing"/>
+          </node>
+          <node TEXT="无目标箭头"><arrowlink STARTARROW="None"/></node>
+          <icon/>
+        </node></map>"##;
+        let map = parse(xml.as_bytes()).unwrap();
+        let risks = map.save_risks();
+        let find = |needle: &str| {
+            risks
+                .iter()
+                .find(|r| r.what.contains(needle))
+                .map(|r| r.count)
+                .unwrap_or(0)
+        };
+        assert_eq!(find("font 的未知属性 COLOR"), 1);
+        assert_eq!(find("icon 缺少 BUILTIN"), 1);
+        assert_eq!(find("缺少 DESTINATION 的 arrowlink"), 1);
+        assert_eq!(find("无法解析目标的 arrowlink"), 1);
+        let out = to_xml(&map).unwrap();
+        assert!(out.contains("<arrowlink DESTINATION=\"ID_missing\""));
+        // 无风险地图不产生提示
+        let clean = parse(r#"<map version="1.0.1"><node TEXT="干净"/></map>"#.as_bytes()).unwrap();
+        assert!(clean.save_risks().is_empty());
+    }
+
+    #[test]
+    fn 样本库全部可解析并往返稳定() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("samples");
+        let mut files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("mm"))
+            .collect();
+        files.sort();
+        assert!(files.len() >= 6, "样本库应至少包含 6 个 .mm 文件");
+        for file in files {
+            let bytes = std::fs::read(&file).unwrap();
+            let map =
+                parse(&bytes).unwrap_or_else(|e| panic!("解析样本失败 {}：{e}", file.display()));
+            let out = to_xml(&map).unwrap();
+            let again = parse(out.as_bytes())
+                .unwrap_or_else(|e| panic!("样本写回后再解析失败 {}：{e}", file.display()));
+            assert_eq!(
+                again.total_nodes(),
+                map.total_nodes(),
+                "节点数量变化：{}",
+                file.display()
+            );
+            assert_eq!(again.version, map.version, "版本号变化：{}", file.display());
+            let out2 = to_xml(&again).unwrap();
+            let again2 = parse(out2.as_bytes())
+                .unwrap_or_else(|e| panic!("样本第二次写回解析失败 {}：{e}", file.display()));
+            assert_eq!(
+                again2.total_nodes(),
+                map.total_nodes(),
+                "二次往返节点数量变化：{}",
+                file.display()
+            );
+            assert!(
+                again2.save_risks().is_empty(),
+                "样本 {} 被检测出风险 {:?}",
+                file.display(),
+                again2.save_risks()
+            );
+        }
+    }
+
+    #[test]
+    fn t14_全量id历史快照不改普通保存规则() {
+        let mut map = MindMap::with_root_text("根");
+        let a = map.add_child(map.root.id, "A", None).unwrap();
+        let _a1 = map.add_child(a, "A1", None).unwrap();
+        let _b = map.add_child(map.root.id, "B", None).unwrap();
+        let normal = to_xml(&map).unwrap();
+        assert_eq!(normal.matches(" ID=\"").count(), 0, "普通保存不应批量补 ID");
+        let snapshot = to_xml_with_all_ids(&map).unwrap();
+        assert_eq!(snapshot.matches(" ID=\"").count(), 4);
+        let parsed = parse(snapshot.as_bytes()).unwrap();
+        assert_eq!(parsed.total_nodes(), 4);
+        let mut count = 0;
+        parsed.for_each(|n| {
+            assert!(n.file_id.is_some(), "快照解析后每个节点都应有 ID");
+            count += 1;
+        });
+        assert_eq!(count, 4);
+        assert_eq!(all_ids(&parsed).len(), 4);
+        assert_eq!(to_xml_with_all_ids(&parsed).unwrap(), snapshot);
+        // 已有 ID 仍由普通保存保留；无 ID 且未被引用的节点仍不补 ID
+        map.find_mut(a).unwrap().file_id = Some("ID_KEEP".into());
+        let normal2 = to_xml(&map).unwrap();
+        assert_eq!(normal2.matches(" ID=\"").count(), 1);
+        assert!(normal2.contains("ID=\"ID_KEEP\""));
+    }
+
+    /// T78：UTF-8 BOM 应被剥离；非法 UTF-8 回退 GB18030 时，四字节字符也可解码。
+    #[test]
+    fn t78_utf8_bom与gb18030四字节() {
+        let mut bom_xml = Vec::new();
+        bom_xml.extend_from_slice(b"\xEF\xBB\xBF");
+        bom_xml.extend_from_slice(
+            "<map version=\"1.0.1\"><node TEXT=\"BOM 根\"><node TEXT=\"子\"/></node></map>"
+                .as_bytes(),
+        );
+        let bom_map = parse(&bom_xml).expect("带 BOM 的 UTF-8 应可解析");
+        assert_eq!(bom_map.root.text, "BOM 根");
+        assert_eq!(bom_map.root.children[0].text, "子");
+
+        let xml = "<map version=\"1.0.1\"><node TEXT=\"根𠀀\"><node TEXT=\"子 😀\"/></node></map>";
+        let (encoded, _, had_errors) = encoding_rs::GB18030.encode(xml);
+        assert!(!had_errors, "GB18030 应能编码四字节字符测试样例");
+        let map = parse(&encoded).expect("GB18030 编码应回退解析");
+        assert_eq!(map.root.text, "根𠀀");
+        assert_eq!(map.root.children[0].text, "子 😀");
     }
 }

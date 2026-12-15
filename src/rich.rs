@@ -769,6 +769,137 @@ pub fn markup_from_plain(text: &str) -> String {
     escape_html(text).replace('\n', "<br/>")
 }
 
+/// 查找标签结束的 `>`（跳过引号中的 `>`）。
+fn tag_end(s: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    for (i, ch) in s.char_indices() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == '>' => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 用新的 `<body>` 内部标记重建 HTML。
+///
+/// 尽量保留原文档的 `<html>` 开始标签、`<head>`（含样式）与 `<body>` 属性，
+/// 编辑正文时不会丢掉 `<head>` 中的内容（T02）。
+pub fn rebuild_html(original: Option<&str>, new_body_inner: &str) -> String {
+    if let Some(orig) = original {
+        let lower = orig.to_ascii_lowercase();
+        if let Some(body_start) = lower.find("<body") {
+            if let Some(rel) = tag_end(&lower[body_start..]) {
+                let open_end = body_start + rel + 1;
+                if let Some(close_rel) = lower[open_end..].find("</body") {
+                    let close_start = open_end + close_rel;
+                    let mut out = String::with_capacity(orig.len() + new_body_inner.len());
+                    out.push_str(&orig[..open_end]);
+                    out.push_str(new_body_inner);
+                    out.push_str(&orig[close_start..]);
+                    return out;
+                }
+                return format!("{}{}</body></html>", &orig[..open_end], new_body_inner);
+            }
+        }
+        // 没有完整 body 时：保留 html 开始标签与 head
+        let html_open = if let Some(hs) = lower.find("<html") {
+            tag_end(&lower[hs..])
+                .map(|rel| orig[hs..hs + rel + 1].to_string())
+                .unwrap_or_else(|| "<html>".to_string())
+        } else {
+            "<html>".to_string()
+        };
+        if let Some(head_start) = lower.find("<head") {
+            if let Some(rel) = tag_end(&lower[head_start..]) {
+                let head_open_end = head_start + rel + 1;
+                if let Some(close_rel) = lower[head_open_end..].find("</head") {
+                    let close_start = head_open_end + close_rel;
+                    if let Some(rel2) = tag_end(&lower[close_start..]) {
+                        let head_end = close_start + rel2 + 1;
+                        return format!(
+                            "{html_open}{}<body>{new_body_inner}</body></html>",
+                            &orig[head_start..head_end]
+                        );
+                    }
+                }
+            }
+        }
+        return format!("{html_open}<head></head><body>{new_body_inner}</body></html>");
+    }
+    format!("<html><head></head><body>{new_body_inner}</body></html>")
+}
+
+/// 判断备注正文是否包含无法在纯文本编辑中保留的格式。
+///
+/// 只有 `<p>` / `<br>` 且不带属性的备注可在普通编辑器中安全改写；
+/// 其他标签、属性、列表、链接、图片、表格都会判定为“有格式”，编辑保存前需用户确认。
+pub fn html_body_has_formatting(html: &str) -> bool {
+    let body = body_inner(html);
+    let lower = body.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(open_rel) = lower[i..].find('<') else {
+            break;
+        };
+        let open = i + open_rel;
+        let rest = &lower[open..];
+        if rest.starts_with("<!--") {
+            i = rest
+                .find("-->")
+                .map(|p| open + p + 3)
+                .unwrap_or(bytes.len());
+            continue;
+        }
+        if rest.starts_with("<!") || rest.starts_with("<?") {
+            i = tag_end(rest).map(|p| open + p + 1).unwrap_or(bytes.len());
+            continue;
+        }
+        let mut j = open + 1;
+        if j < bytes.len() && bytes[j] == b'/' {
+            j += 1;
+        }
+        if j >= bytes.len() || !bytes[j].is_ascii_alphabetic() {
+            i = open + 1;
+            continue;
+        }
+        let name_start = j;
+        while j < bytes.len()
+            && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'-' | b':' | b'_'))
+        {
+            j += 1;
+        }
+        let name = &lower[name_start..j];
+        let Some(close_rel) = tag_end(rest) else {
+            i = open + 1;
+            continue;
+        };
+        let close = open + close_rel;
+        let attrs = lower[j..close].trim().trim_end_matches('/').trim();
+        if (name != "p" && name != "br") || !attrs.is_empty() {
+            return true;
+        }
+        i = close + 1;
+    }
+    false
+}
+
+/// 把纯文本备注转换成 `<p>` 段落正文（空行为 `<p></p>`），与旧版备注写出保持一致。
+pub fn plain_to_note_body(note: &str) -> String {
+    let mut body = String::new();
+    for line in note.lines() {
+        if line.trim().is_empty() {
+            body.push_str("<p></p>");
+        } else {
+            body.push_str(&format!("<p>{}</p>", escape_html(line)));
+        }
+    }
+    body
+}
+
 fn escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for c in s.chars() {
@@ -1836,5 +1967,50 @@ mod tests {
         assert!(svg.contains("<tspan"));
         assert!(svg.contains("font-weight=\"bold\""));
         assert!(svg.contains("第二行"));
+    }
+
+    #[test]
+    fn 重建富文本保留head与body属性() {
+        let original = r##"<html lang="zh"><head><style>p { color: red; }</style></head><body class="x" bgcolor="#fff"><p>旧</p></body></html>"##;
+        let out = rebuild_html(Some(original), "<p><b>新</b></p>");
+        assert!(out.contains("<head><style>p { color: red; }</style></head>"));
+        assert!(out.contains("<body class=\"x\" bgcolor=\"#fff\">"));
+        assert!(out.contains("<p><b>新</b></p>"));
+        assert!(!out.contains("旧"));
+        assert!(out.ends_with("</body></html>"));
+        assert_eq!(
+            rebuild_html(None, "<p>x</p>"),
+            "<html><head></head><body><p>x</p></body></html>"
+        );
+        // 缺少 </body> 时也能重建
+        let out = rebuild_html(Some("<html><body class=\"x\"><p>旧"), "<p>新</p>");
+        assert!(out.contains("<body class=\"x\">"));
+        assert!(out.ends_with("</body></html>"));
+    }
+
+    #[test]
+    fn 备注格式检测与段落生成() {
+        assert!(!html_body_has_formatting(
+            "<html><head><style>x</style></head><body><p>第一行</p><p></p><p>第二行</p></body></html>"
+        ));
+        assert!(html_body_has_formatting(
+            "<html><body><ul><li>项</li></ul></body></html>"
+        ));
+        assert!(html_body_has_formatting(
+            "<html><body><p style=\"color:red\">红</p></body></html>"
+        ));
+        assert!(html_body_has_formatting(
+            "<html><body><table><tr><td>x</td></tr></table></body></html>"
+        ));
+        assert!(html_body_has_formatting(
+            "<html><body><img src=\"a.png\"/></body></html>"
+        ));
+        assert!(!html_body_has_formatting(
+            "<html><body><p>1 &lt; 2</p></body></html>"
+        ));
+        assert_eq!(
+            plain_to_note_body("第一段\n\n第二段"),
+            "<p>第一段</p><p></p><p>第二段</p>"
+        );
     }
 }

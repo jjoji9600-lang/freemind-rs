@@ -18,10 +18,47 @@
 //!
 //! 节点 `id` 仅用于运行期的选中、布局与拖拽引用，不依赖文件里的 `ID_xxx`。
 
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 
 /// 运行期节点唯一 id（自增分配）。
 pub type NodeId = u64;
+
+/// 同级子节点排序方式（T19）：文字、自然数、日期。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildSort {
+    Text,
+    Natural,
+    Date,
+}
+
+impl ChildSort {
+    pub fn label(self) -> &'static str {
+        match self {
+            ChildSort::Text => "文字",
+            ChildSort::Natural => "自然数",
+            ChildSort::Date => "日期",
+        }
+    }
+}
+
+/// 搜索与替换范围（T06）：仅标题、仅备注，或两者。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SearchScope {
+    Title,
+    Note,
+    #[default]
+    Both,
+}
+
+/// 节点标题的显示纯文本：富文本节点以 `rich_html` 的显示内容为准（T02），
+/// 普通节点使用 `text`；搜索、命中统计与替换共用这一个来源（T06）。
+pub fn node_title_plain(node: &Node) -> String {
+    node.rich_html
+        .as_deref()
+        .map(crate::rich::html_to_plain)
+        .unwrap_or_else(|| node.text.clone())
+}
 
 /// 节点字体样式（对应 `<font>` 元素）。
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -57,6 +94,25 @@ pub struct ArrowLink {
     pub color: Option<String>,
 }
 
+/// 保存风险：解析时未能保留的内容，或无法解析目标的箭头链接。
+/// 仅用于保存前提示用户，不代表当前文档内容本身。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveRisk {
+    /// 风险说明（同类风险按说明合并计数）
+    pub what: String,
+    /// 发生次数
+    pub count: usize,
+}
+
+/// 节点上保留的未知子元素原文及其相对子节点顺序。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExtraXml {
+    /// 解析到该元素时，之前已经出现的子节点数量；写回时放在对应子节点之后
+    pub after_children: usize,
+    /// 未知元素的原始 XML 片段
+    pub raw: String,
+}
+
 /// 思维导图节点。
 #[derive(Clone, Debug)]
 pub struct Node {
@@ -88,6 +144,8 @@ pub struct Node {
     pub edge: Option<EdgeStyle>,
     /// 备注（`<richcontent TYPE="NOTE">` 中的纯文本）
     pub note: Option<String>,
+    /// 备注的原始富文本 HTML（`<richcontent TYPE="NOTE">`）；未修改时原样写回
+    pub note_html: Option<String>,
     /// 富文本节点内容（`<richcontent TYPE="NODE">` 中的 HTML 片段）
     pub rich_html: Option<String>,
     /// Freeplane 自定义属性 `<attribute NAME VALUE>`
@@ -98,6 +156,10 @@ pub struct Node {
     pub file_id: Option<String>,
     /// 不认识的属性原样保留，保证往返不丢信息
     pub extra_attrs: Vec<(String, String)>,
+    /// 不认识的子元素原始 XML，按相对子节点的位置保留
+    pub extra_xml: Vec<ExtraXml>,
+    /// 解析时未能保留的内容风险（会随节点删除而消失）
+    pub save_risks: Vec<SaveRisk>,
 }
 
 impl Node {
@@ -117,11 +179,27 @@ impl Node {
             cloud: None,
             edge: None,
             note: None,
+            note_html: None,
             rich_html: None,
             attributes: Vec::new(),
             arrowlinks: Vec::new(),
             file_id: None,
             extra_attrs: Vec::new(),
+            extra_xml: Vec::new(),
+            save_risks: Vec::new(),
+        }
+    }
+
+    /// 记录一条内容风险；已有的同类风险只累加次数。
+    pub fn add_save_risk(&mut self, what: impl Into<String>, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let what = what.into();
+        if let Some(risk) = self.save_risks.iter_mut().find(|r| r.what == what) {
+            risk.count += count;
+        } else {
+            self.save_risks.push(SaveRisk { what, count });
         }
     }
 }
@@ -133,8 +211,12 @@ pub struct MindMap {
     pub root: Node,
     /// FreeMind 文件版本号，如 `1.0.1` 或 `freeplane 1.9.0`
     pub version: String,
-    /// 是否在保存时写出节点 `ID`（存在 arrowlink 时必须写）
-    pub serialize_ids: bool,
+    /// `<map>` 上的未知属性（保持原始名称与顺序）
+    pub extra_attrs: Vec<(String, String)>,
+    /// 根节点之前的未知 map 级子元素原文
+    pub extra_xml_before: Vec<String>,
+    /// 根节点之后的未知 map 级子元素原文
+    pub extra_xml_after: Vec<String>,
     next_id: NodeId,
 }
 
@@ -150,7 +232,9 @@ impl MindMap {
         let mut map = Self {
             root: Node::new(1, "中心主题"),
             version: "1.0.1".to_string(),
-            serialize_ids: false,
+            extra_attrs: Vec::new(),
+            extra_xml_before: Vec::new(),
+            extra_xml_after: Vec::new(),
             next_id: 2,
         };
         // 给一个可直接上手的初始结构，用户可随时删改
@@ -166,7 +250,9 @@ impl MindMap {
         Self {
             root: Node::new(1, text),
             version: "1.0.1".to_string(),
-            serialize_ids: false,
+            extra_attrs: Vec::new(),
+            extra_xml_before: Vec::new(),
+            extra_xml_after: Vec::new(),
             next_id: 2,
         }
     }
@@ -176,11 +262,58 @@ impl MindMap {
         let mut map = Self {
             root,
             version: version.into(),
-            serialize_ids: false,
+            extra_attrs: Vec::new(),
+            extra_xml_before: Vec::new(),
+            extra_xml_after: Vec::new(),
             next_id: 1,
         };
         map.refresh_next_id();
         map
+    }
+
+    /// 汇总保存风险：解析时未保留的内容（按节点保留）加上当前无法解析目标的箭头链接。
+    pub fn save_risks(&self) -> Vec<SaveRisk> {
+        let mut ids: HashSet<NodeId> = HashSet::new();
+        self.for_each(|n| {
+            ids.insert(n.id);
+        });
+        let mut merged: HashMap<String, usize> = HashMap::new();
+        self.for_each(|n| {
+            for r in &n.save_risks {
+                *merged.entry(r.what.clone()).or_insert(0) += r.count;
+            }
+            for a in &n.arrowlinks {
+                let unresolved = match a.target {
+                    Some(t) => !ids.contains(&t),
+                    None => true,
+                };
+                if unresolved {
+                    let key = if a.destination.trim().is_empty() {
+                        "缺少 DESTINATION 的 arrowlink".to_string()
+                    } else {
+                        "无法解析目标的 arrowlink（原样保留 DESTINATION）".to_string()
+                    };
+                    *merged.entry(key).or_insert(0) += 1;
+                }
+            }
+        });
+        let mut list: Vec<SaveRisk> = merged
+            .into_iter()
+            .map(|(what, count)| SaveRisk { what, count })
+            .collect();
+        list.sort_by(|a, b| a.what.cmp(&b.what));
+        list
+    }
+
+    /// 成功保存后清空“解析时未保留内容”的提示；无法解析的箭头仍会在下次保存前继续提示。
+    pub fn clear_save_risks(&mut self) {
+        fn clear(n: &mut Node) {
+            n.save_risks.clear();
+            for c in &mut n.children {
+                clear(c);
+            }
+        }
+        clear(&mut self.root);
     }
 
     /// 分配一个运行期 id。
@@ -325,6 +458,127 @@ impl MindMap {
         self.add_child(parent, text, Some(pos))
     }
 
+    /// 是否可在 `id` 之上插入父节点（根节点不可）。
+    pub fn can_insert_parent(&self, id: NodeId) -> bool {
+        !self.is_root(id) && self.parent_of(id).is_some()
+    }
+
+    /// 是否可升一级（需要父节点存在且父节点不是根）。
+    pub fn can_promote(&self, id: NodeId) -> bool {
+        match self.parent_of(id) {
+            Some(parent) => self.parent_of(parent).is_some(),
+            None => false,
+        }
+    }
+
+    /// 是否可降一级（需要存在前一个同级节点）。
+    pub fn can_demote(&self, id: NodeId) -> bool {
+        match self.parent_of(id) {
+            Some(parent) => self.index_of(parent, id).map(|i| i > 0).unwrap_or(false),
+            None => false,
+        }
+    }
+
+    /// 在 `id` 与其父节点之间插入一个新父节点，返回新节点 id。
+    ///
+    /// 新父节点占据原节点在同级中的位置并接管其子树；原节点的内容、`file_id`、
+    /// 箭头链接与子树保持不变。根节点或节点不存在时返回 `None`。
+    /// 当原节点是根的直接子节点时，其 `POSITION`（左右分支）移交给新父节点，
+    /// 保持分支所在侧不变。
+    pub fn insert_parent(&mut self, id: NodeId, text: impl Into<String>) -> Option<NodeId> {
+        if self.is_root(id) {
+            return None;
+        }
+        let parent = self.parent_of(id)?;
+        let idx = self.index_of(parent, id)?;
+        let root_id = self.root.id;
+        let new_id = self.alloc_id();
+        let mut wrapper = Node::new(new_id, text);
+        let mut child = {
+            let p = self.find_mut(parent)?;
+            p.children.remove(idx)
+        };
+        if parent == root_id {
+            wrapper.position = child.position.take();
+        }
+        wrapper.children.push(child);
+        let p = self.find_mut(parent)?;
+        p.children.insert(idx.min(p.children.len()), wrapper);
+        Some(new_id)
+    }
+
+    /// 将节点升一级：成为其父节点的兄弟，并排在其父节点之后。
+    ///
+    /// 根节点、根的直接子节点或节点不存在时返回 `false`。
+    /// 子节点、顺序、`file_id` 与箭头链接均保持不变；升到根的直接子节点时
+    /// 继承原父节点的 `POSITION`，保持分支所在侧不变。
+    pub fn promote_node(&mut self, id: NodeId) -> bool {
+        if self.is_root(id) {
+            return false;
+        }
+        let Some(parent) = self.parent_of(id) else {
+            return false;
+        };
+        let Some(grandparent) = self.parent_of(parent) else {
+            return false;
+        };
+        let Some(parent_idx) = self.index_of(grandparent, parent) else {
+            return false;
+        };
+        let root_id = self.root.id;
+        let inherited_position = if grandparent == root_id {
+            self.find(parent).and_then(|p| p.position.clone())
+        } else {
+            None
+        };
+        if !self.move_node(id, grandparent, parent_idx + 1) {
+            return false;
+        }
+        if grandparent == root_id {
+            if let Some(n) = self.find_mut(id) {
+                n.position = inherited_position;
+            }
+        }
+        true
+    }
+
+    /// 将节点降一级：成为前一个同级节点的最后一个子节点。
+    ///
+    /// 根节点、第一个同级节点或节点不存在时返回 `false`。子节点与顺序保持不变；
+    /// 从根的直接子节点降为更深层时清除仅对根级分支有意义的 `POSITION`。
+    pub fn demote_node(&mut self, id: NodeId) -> bool {
+        if self.is_root(id) {
+            return false;
+        }
+        let Some(parent) = self.parent_of(id) else {
+            return false;
+        };
+        let Some(idx) = self.index_of(parent, id) else {
+            return false;
+        };
+        if idx == 0 {
+            return false;
+        }
+        let Some(prev_id) = self
+            .find(parent)
+            .and_then(|p| p.children.get(idx - 1))
+            .map(|n| n.id)
+        else {
+            return false;
+        };
+        let target_index = self.find(prev_id).map(|n| n.children.len()).unwrap_or(0);
+        let old_parent_is_root = parent == self.root.id;
+        if !self.move_node(id, prev_id, target_index) {
+            return false;
+        }
+        if old_parent_is_root {
+            if let Some(n) = self.find_mut(id) {
+                n.position = None;
+            }
+        }
+        true
+    }
+
     /// 删除节点及其子树，返回被删除的节点。根节点不可删除。
     pub fn remove_node(&mut self, id: NodeId) -> Option<Node> {
         if self.is_root(id) {
@@ -345,6 +599,59 @@ impl MindMap {
         }
         clean(&mut self.root, &ids);
         Some(removed)
+    }
+
+    /// 删除 `id` 但保留其直接孩子：孩子按原顺序提升到该节点的位置（T18）。
+    ///
+    /// 根节点不可删除；返回被提升孩子的运行期 ID（原顺序，叶子返回空列表）。
+    /// 被删节点自身的箭头链接随节点移除；其它节点指向它的箭头链接（运行期 target，
+    /// 或未解析但 DESTINATION 等于其文件内 ID）会被清理。`LINK="#..."` 不在此方法中改写。
+    /// 当 `id` 是根的直接子节点时，其直接孩子继承它的 `POSITION`，保持分支所在侧不变。
+    pub fn remove_node_keep_children(&mut self, id: NodeId) -> Option<Vec<NodeId>> {
+        if self.is_root(id) {
+            return None;
+        }
+        let parent = self.parent_of(id)?;
+        let idx = self.index_of(parent, id)?;
+        let removed = {
+            let p = self.find_mut(parent)?;
+            p.children.remove(idx)
+        };
+        let parent_is_root = parent == self.root.id;
+        let removed_position = removed.position.clone();
+        let removed_file_id = removed.file_id.clone();
+        let children = removed.children;
+        let promoted_ids: Vec<NodeId> = children.iter().map(|c| c.id).collect();
+        {
+            let p = self.find_mut(parent)?;
+            for (offset, mut child) in children.into_iter().enumerate() {
+                if parent_is_root {
+                    child.position = removed_position.clone();
+                }
+                p.children.insert(idx + offset, child);
+            }
+        }
+        // 清理所有剩余节点（含被提升的孩子）指向被删节点的箭头链接。
+        fn clean_incoming(n: &mut Node, removed_id: NodeId, removed_file: Option<&str>) {
+            n.arrowlinks.retain(|a| {
+                if a.target == Some(removed_id) {
+                    return false;
+                }
+                if a.target.is_none() {
+                    if let Some(file_id) = removed_file {
+                        if !file_id.is_empty() && a.destination == file_id {
+                            return false;
+                        }
+                    }
+                }
+                true
+            });
+            for c in &mut n.children {
+                clean_incoming(c, removed_id, removed_file);
+            }
+        }
+        clean_incoming(&mut self.root, id, removed_file_id.as_deref());
+        Some(promoted_ids)
     }
 
     /// 展开从根到 `id` 路径上的所有祖先节点（搜索/大纲跳转时保证目标可见）。
@@ -429,6 +736,8 @@ impl MindMap {
             *next += 1;
             n.file_id = None;
             n.arrowlinks.clear();
+            // 复制出的节点不应再提示原件解析时丢弃的内容
+            n.save_risks.clear();
             for c in &mut n.children {
                 reassign(c, next);
             }
@@ -495,30 +804,61 @@ impl MindMap {
         true
     }
 
+    /// 稳定排序 `parent` 的直接孩子（T19）：文字、自然数或日期。
+    ///
+    /// 仅重排同级节点，不改变节点 ID、子树、`POSITION` 或折叠状态；键相等时保留
+    /// 原相对顺序。日期模式从节点文字中查找 `YYYY-MM-DD` / `YYYY/MM/DD` /
+    /// `YYYY.MM.DD` / `YYYY年M月D日` 形式的日期；缺日期的节点排在末尾。
+    /// 返回顺序是否真的发生变化。
+    pub fn sort_children(&mut self, parent: NodeId, mode: ChildSort) -> bool {
+        let Some(p) = self.find_mut(parent) else {
+            return false;
+        };
+        let before: Vec<NodeId> = p.children.iter().map(|c| c.id).collect();
+        p.children.sort_by(|a, b| match mode {
+            ChildSort::Text => a
+                .text
+                .trim()
+                .to_lowercase()
+                .cmp(&b.text.trim().to_lowercase()),
+            ChildSort::Natural => natural_cmp(a.text.trim(), b.text.trim()),
+            ChildSort::Date => match (node_date_key(&a.text), node_date_key(&b.text)) {
+                (Some(x), Some(y)) => x.cmp(&y),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            },
+        });
+        let after: Vec<NodeId> = p.children.iter().map(|c| c.id).collect();
+        before != after
+    }
+
     /// 按关键词搜索节点（匹配文字与备注，大小写不敏感），返回深度优先顺序的节点 id 列表。
-    pub fn search(&self, query: &str) -> Vec<NodeId> {
+    /// 按范围搜索，忽略大小写的字面量包含；富文本标题以显示纯文本匹配（T06）。
+    pub fn search_in_scope(&self, query: &str, scope: SearchScope) -> Vec<NodeId> {
         let q = query.trim().to_lowercase();
         if q.is_empty() {
             return Vec::new();
         }
         let mut hits = Vec::new();
         self.for_each(|n| {
-            let text_hit = n.text.to_lowercase().contains(&q);
-            let rich_hit = n
-                .rich_html
-                .as_deref()
-                .map(|h| crate::rich::html_to_plain(h).to_lowercase().contains(&q))
-                .unwrap_or(false);
-            let note_hit = n
-                .note
-                .as_deref()
-                .map(|s| s.to_lowercase().contains(&q))
-                .unwrap_or(false);
-            if text_hit || rich_hit || note_hit {
+            let title_hit = matches!(scope, SearchScope::Title | SearchScope::Both)
+                && node_title_plain(n).to_lowercase().contains(&q);
+            let note_hit = matches!(scope, SearchScope::Note | SearchScope::Both)
+                && n.note
+                    .as_deref()
+                    .map(|s| s.to_lowercase().contains(&q))
+                    .unwrap_or(false);
+            if title_hit || note_hit {
                 hits.push(n.id);
             }
         });
         hits
+    }
+
+    /// 保持既有调用兼容：默认在标题与备注中搜索。
+    pub fn search(&self, query: &str) -> Vec<NodeId> {
+        self.search_in_scope(query, SearchScope::Both)
     }
 
     /// 把单个节点及其子树格式化为缩进大纲文本（用于同步写入系统剪贴板）。
@@ -598,6 +938,114 @@ fn descend_ids(n: &Node) -> Vec<NodeId> {
     v
 }
 
+/// 自然数排序：大小写不敏感，数字段按数值比较；相等时保持稳定排序的原顺序（T19）。
+fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < a_chars.len() && j < b_chars.len() {
+        if a_chars[i].is_ascii_digit() && b_chars[j].is_ascii_digit() {
+            let a_start = i;
+            while i < a_chars.len() && a_chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            let b_start = j;
+            while j < b_chars.len() && b_chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            let a_digits: String = a_chars[a_start..i].iter().collect();
+            let b_digits: String = b_chars[b_start..j].iter().collect();
+            let a_num = a_digits.trim_start_matches('0');
+            let b_num = b_digits.trim_start_matches('0');
+            let ord = a_num.len().cmp(&b_num.len()).then_with(|| a_num.cmp(b_num));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        } else {
+            let ca = a_chars[i].to_lowercase().next().unwrap_or(a_chars[i]);
+            let cb = b_chars[j].to_lowercase().next().unwrap_or(b_chars[j]);
+            if ca != cb {
+                return ca.cmp(&cb);
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    (a_chars.len() - i).cmp(&(b_chars.len() - j))
+}
+
+/// 从节点文字中查找日期：`YYYY-MM-DD` / `YYYY/MM/DD` / `YYYY.MM.DD` / `YYYY年M月D日`（T19）。
+fn node_date_key(text: &str) -> Option<(i32, u32, u32)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    while i + 8 <= chars.len() {
+        if !chars[i..i + 4].iter().all(|c| c.is_ascii_digit()) {
+            i += 1;
+            continue;
+        }
+        let year = chars[i..i + 4]
+            .iter()
+            .fold(0i32, |acc, c| acc * 10 + (*c as u32 - '0' as u32) as i32);
+        if !matches!(chars[i + 4], '-' | '/' | '.' | '年') {
+            i += 1;
+            continue;
+        }
+        let mut p = i + 5;
+        let mut month = 0u32;
+        let mut month_digits = 0usize;
+        while p < chars.len() && chars[p].is_ascii_digit() && month_digits < 2 {
+            month = month * 10 + (chars[p] as u32 - '0' as u32);
+            p += 1;
+            month_digits += 1;
+        }
+        if month_digits == 0 || p >= chars.len() {
+            i += 1;
+            continue;
+        }
+        if !matches!(chars[p], '-' | '/' | '.' | '月') {
+            i += 1;
+            continue;
+        }
+        p += 1;
+        let mut day = 0u32;
+        let mut day_digits = 0usize;
+        while p < chars.len() && chars[p].is_ascii_digit() && day_digits < 2 {
+            day = day * 10 + (chars[p] as u32 - '0' as u32);
+            p += 1;
+            day_digits += 1;
+        }
+        if day_digits == 0 {
+            i += 1;
+            continue;
+        }
+        if p < chars.len() && chars[p].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        if (1..=12).contains(&month) && day >= 1 && day <= days_in_month(year, month) {
+            return Some((year, month, day));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,5 +1098,445 @@ mod tests {
         m.find_mut(a).unwrap().folded = true;
         assert_eq!(m.total_nodes(), 4);
         assert_eq!(m.visible_nodes(), 2);
+    }
+
+    #[test]
+    fn t07_插入父节点保持顺序分支侧与引用() {
+        let xml = r##"<map version="1.0.1"><node TEXT="根" ID="ID_root"><node TEXT="右" POSITION="right" ID="ID_r"><node TEXT="右子" ID="ID_r1"/></node><node TEXT="左" POSITION="left" ID="ID_l"><node TEXT="左子" ID="ID_l1"/></node><node TEXT="左二" POSITION="left" ID="ID_l2"><node TEXT="引用者" LINK="#ID_l"/></node></node></map>"##;
+        let mut map = crate::mm::parse(xml.as_bytes()).unwrap();
+        let root = map.root.id;
+        assert!(!map.can_insert_parent(root));
+        assert!(map.insert_parent(root, "新父").is_none());
+        let right = map.root.children[0].id;
+        let left = map.root.children[1].id;
+        let left_child = map.root.children[1].children[0].id;
+        let left2 = map.root.children[2].id;
+        let total = map.total_nodes();
+        assert!(map.can_insert_parent(left));
+        let wrapper = map.insert_parent(left, "新父").unwrap();
+        assert_eq!(map.total_nodes(), total + 1);
+        assert_eq!(
+            map.root
+                .children
+                .iter()
+                .map(|n| n.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["右", "新父", "左二"]
+        );
+        let w = map.find(wrapper).unwrap();
+        assert_eq!(w.position.as_deref(), Some("left"));
+        assert!(w.file_id.is_none());
+        assert_eq!(w.children.len(), 1);
+        assert_eq!(w.children[0].id, left);
+        let l = map.find(left).unwrap();
+        assert!(l.position.is_none());
+        assert_eq!(l.file_id.as_deref(), Some("ID_l"));
+        assert_eq!(l.children[0].id, left_child);
+        assert_eq!(map.root.children[0].id, right);
+        assert_eq!(map.root.children[2].id, left2);
+        // 写回并重开：顺序、ID、分支侧与内部链接仍保持
+        let out = crate::mm::to_xml(&map).unwrap();
+        let again = crate::mm::parse(out.as_bytes()).unwrap();
+        assert_eq!(
+            again
+                .root
+                .children
+                .iter()
+                .map(|n| n.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["右", "新父", "左二"]
+        );
+        let w2 = &again.root.children[1];
+        assert_eq!(w2.position.as_deref(), Some("left"));
+        assert_eq!(w2.children[0].text, "左");
+        assert_eq!(w2.children[0].file_id.as_deref(), Some("ID_l"));
+        assert_eq!(w2.children[0].children[0].file_id.as_deref(), Some("ID_l1"));
+        assert_eq!(
+            again.root.children[2].children[0].link.as_deref(),
+            Some("#ID_l")
+        );
+    }
+
+    #[test]
+    fn t07_升一级保留子树顺序id与引用() {
+        let xml = r##"<map version="1.0.1"><node TEXT="根" ID="ID_root"><node TEXT="P" POSITION="left" ID="ID_p"><node TEXT="X" ID="ID_x"><node TEXT="X1" ID="ID_x1"/><arrowlink DESTINATION="ID_z"/></node><node TEXT="Y" ID="ID_y"/></node><node TEXT="Z" POSITION="left" ID="ID_z" LINK="#ID_x"/></node></map>"##;
+        let mut map = crate::mm::parse(xml.as_bytes()).unwrap();
+        let root = map.root.id;
+        let p = map.root.children[0].id;
+        let x = map.root.children[0].children[0].id;
+        let y = map.root.children[0].children[1].id;
+        let x1 = map.root.children[0].children[0].children[0].id;
+        let z = map.root.children[1].id;
+        assert!(!map.can_promote(root));
+        assert!(!map.can_promote(p));
+        assert!(map.can_promote(x));
+        let total = map.total_nodes();
+        assert!(map.promote_node(x));
+        assert_eq!(map.total_nodes(), total);
+        assert_eq!(
+            map.root
+                .children
+                .iter()
+                .map(|n| n.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["P", "X", "Z"]
+        );
+        let p_node = map.find(p).unwrap();
+        assert_eq!(
+            p_node.children.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![y]
+        );
+        let x_node = map.find(x).unwrap();
+        assert_eq!(x_node.position.as_deref(), Some("left"));
+        assert_eq!(x_node.file_id.as_deref(), Some("ID_x"));
+        assert_eq!(
+            x_node.children.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![x1]
+        );
+        assert_eq!(x_node.arrowlinks[0].target, Some(z));
+        assert!(!map.can_promote(x));
+        assert!(!map.promote_node(x));
+        // 写回再解析：引用仍指向对应节点
+        let out = crate::mm::to_xml(&map).unwrap();
+        let again = crate::mm::parse(out.as_bytes()).unwrap();
+        assert_eq!(
+            again
+                .root
+                .children
+                .iter()
+                .map(|n| n.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["P", "X", "Z"]
+        );
+        let x2 = &again.root.children[1];
+        assert_eq!(x2.file_id.as_deref(), Some("ID_x"));
+        assert_eq!(x2.position.as_deref(), Some("left"));
+        assert_eq!(x2.children[0].file_id.as_deref(), Some("ID_x1"));
+        assert_eq!(x2.arrowlinks[0].target, Some(again.root.children[2].id));
+        assert_eq!(again.root.children[2].link.as_deref(), Some("#ID_x"));
+        assert_eq!(again.root.children[0].children.len(), 1);
+        assert_eq!(again.root.children[0].children[0].text, "Y");
+    }
+
+    #[test]
+    fn t07_降一级挂到前一个同级并保持引用() {
+        let xml = r##"<map version="1.0.1"><node TEXT="根" ID="ID_root"><node TEXT="A" POSITION="right" ID="ID_a"><node TEXT="A1" ID="ID_a1"/></node><node TEXT="B" POSITION="left" ID="ID_b"><node TEXT="B1" ID="ID_b1"/><arrowlink DESTINATION="ID_a"/></node><node TEXT="C" POSITION="left" ID="ID_c" LINK="#ID_b"/></node></map>"##;
+        let mut map = crate::mm::parse(xml.as_bytes()).unwrap();
+        let root = map.root.id;
+        let a = map.root.children[0].id;
+        let b = map.root.children[1].id;
+        let c = map.root.children[2].id;
+        let a1 = map.root.children[0].children[0].id;
+        let b1 = map.root.children[1].children[0].id;
+        assert!(!map.can_demote(root));
+        assert!(!map.can_demote(a));
+        assert!(map.can_demote(b));
+        let total = map.total_nodes();
+        assert!(map.demote_node(b));
+        assert_eq!(map.total_nodes(), total);
+        assert_eq!(
+            map.root
+                .children
+                .iter()
+                .map(|n| n.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["A", "C"]
+        );
+        let a_node = map.find(a).unwrap();
+        assert_eq!(
+            a_node.children.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![a1, b]
+        );
+        let b_node = map.find(b).unwrap();
+        assert!(b_node.position.is_none());
+        assert_eq!(b_node.file_id.as_deref(), Some("ID_b"));
+        assert_eq!(
+            b_node.children.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![b1]
+        );
+        assert_eq!(b_node.arrowlinks[0].target, Some(a));
+        assert_eq!(map.find(c).unwrap().link.as_deref(), Some("#ID_b"));
+        assert!(!map.demote_node(a)); // A 仍是第一个根分支
+        assert!(!map.demote_node(root));
+        // 写回再解析
+        let out = crate::mm::to_xml(&map).unwrap();
+        let again = crate::mm::parse(out.as_bytes()).unwrap();
+        assert_eq!(
+            again
+                .root
+                .children
+                .iter()
+                .map(|n| n.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["A", "C"]
+        );
+        let a2 = &again.root.children[0];
+        assert_eq!(
+            a2.children
+                .iter()
+                .map(|n| n.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["A1", "B"]
+        );
+        let b2 = &a2.children[1];
+        assert_eq!(b2.file_id.as_deref(), Some("ID_b"));
+        assert_eq!(b2.arrowlinks[0].target, Some(again.root.children[0].id));
+        assert_eq!(b2.children[0].file_id.as_deref(), Some("ID_b1"));
+        assert_eq!(again.root.children[1].link.as_deref(), Some("#ID_b"));
+        assert!(b2.position.is_none());
+    }
+
+    #[test]
+    fn t18_删除但保留孩子保持顺序位置与引用清理() {
+        let xml = r##"<map version="1.0.1"><node TEXT="根" ID="ID_root"><node TEXT="P" POSITION="left" ID="ID_p"><arrowlink DESTINATION="ID_z"/><node TEXT="P1" ID="ID_p1"><arrowlink DESTINATION="ID_p"/><node TEXT="P11" ID="ID_p11"/></node><node TEXT="P2" ID="ID_p2"/></node><node TEXT="Q" ID="ID_q"><arrowlink DESTINATION="ID_p"/><arrowlink DESTINATION="ID_p1"/></node><node TEXT="R" ID="ID_r" LINK="#ID_p"><arrowlink DESTINATION="ID_p"/></node><node TEXT="S" ID="ID_s"><arrowlink DESTINATION="ID_p"/></node></node></map>"##;
+        let mut map = crate::mm::parse(xml.as_bytes()).unwrap();
+        let root = map.root.id;
+        let p = map.root.children[0].id;
+        let p1 = map.root.children[0].children[0].id;
+        let p11 = map.root.children[0].children[0].children[0].id;
+        let p2 = map.root.children[0].children[1].id;
+        let q = map.root.children[1].id;
+        let r = map.root.children[2].id;
+        let s = map.root.children[3].id;
+        // 追加两条解析失败的箭头：一条指向被删节点、一条指向被保留孩子
+        {
+            let q_node = map.find_mut(q).unwrap();
+            q_node.arrowlinks.push(ArrowLink {
+                destination: "ID_p".into(),
+                target: None,
+                ..Default::default()
+            });
+            q_node.arrowlinks.push(ArrowLink {
+                destination: "ID_p1".into(),
+                target: None,
+                ..Default::default()
+            });
+        }
+        assert!(map.remove_node_keep_children(root).is_none(), "根节点禁用");
+        let promoted = map.remove_node_keep_children(p).unwrap();
+        assert_eq!(promoted, vec![p1, p2]);
+        assert!(map.find(p).is_none());
+        assert_eq!(
+            map.root.children.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![p1, p2, q, r, s]
+        );
+        assert_eq!(map.total_nodes(), 7, "原 8 个节点只移除 P");
+        assert_eq!(
+            map.find(p1).unwrap().position.as_deref(),
+            Some("left"),
+            "根级孩子继承被删节点的 POSITION"
+        );
+        assert_eq!(map.find(p2).unwrap().position.as_deref(), Some("left"));
+        assert_eq!(map.find(p1).unwrap().children[0].id, p11);
+        // P1 指向被删节点 P 的箭头被清理
+        assert!(map.find(p1).unwrap().arrowlinks.is_empty());
+        // Q 指向 P 的已解析/未解析箭头都清理；指向 P1 的保留
+        let q_arrows = &map.find(q).unwrap().arrowlinks;
+        assert_eq!(q_arrows.len(), 2);
+        assert!(q_arrows.iter().all(|a| a.destination == "ID_p1"));
+        assert_eq!(q_arrows[0].target, Some(p1));
+        assert_eq!(q_arrows[1].target, None);
+        // R/S 指向 P 的箭头清理；R 的本地 LINK 不自动改写
+        assert!(map.find(r).unwrap().arrowlinks.is_empty());
+        assert!(map.find(s).unwrap().arrowlinks.is_empty());
+        assert_eq!(map.find(r).unwrap().link.as_deref(), Some("#ID_p"));
+        // 叶子保留孩子等于普通删除，返回空列表
+        assert_eq!(map.remove_node_keep_children(s), Some(vec![]));
+        assert!(map.find(s).is_none());
+    }
+
+    #[test]
+    fn t19_同级排序文字自然数与日期稳定() {
+        // 文字：大小写不敏感，键相等保持原顺序
+        let mut map = MindMap::with_root_text("根");
+        let root = map.root.id;
+        let b = map.add_child(root, "b", None).unwrap();
+        let cap_a = map.add_child(root, "A", None).unwrap();
+        let lower_a = map.add_child(root, "a", None).unwrap();
+        let cap_b = map.add_child(root, "B", None).unwrap();
+        let child = map.add_child(cap_a, "A-child", None).unwrap();
+        assert!(map.sort_children(root, ChildSort::Text));
+        assert_eq!(
+            map.root.children.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![cap_a, lower_a, b, cap_b]
+        );
+        assert_eq!(map.find(cap_a).unwrap().children[0].id, child);
+        assert!(
+            !map.sort_children(root, ChildSort::Text),
+            "已排序再排应无变化"
+        );
+
+        // 自然数：A1 < A2/A02 < A10，A2 与 A02 数值相等时保持原顺序
+        let mut map = MindMap::with_root_text("根");
+        let root = map.root.id;
+        let a10 = map.add_child(root, "A10", None).unwrap();
+        let a2 = map.add_child(root, "A2", None).unwrap();
+        let a02 = map.add_child(root, "A02", None).unwrap();
+        let a1 = map.add_child(root, "A1", None).unwrap();
+        assert!(map.sort_children(root, ChildSort::Natural));
+        assert_eq!(
+            map.root.children.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![a1, a2, a02, a10]
+        );
+
+        // 日期：支持 ISO 与中文日期，同日保持原顺序，缺日期排末尾
+        let mut map = MindMap::with_root_text("根");
+        let root = map.root.id;
+        let may2 = map.add_child(root, "项目 2024-05-02", None).unwrap();
+        let missing = map.add_child(root, "无日期", None).unwrap();
+        let apr30 = map.add_child(root, "会议 2024年4月30日", None).unwrap();
+        let may1 = map.add_child(root, "2024/05/01 里程碑", None).unwrap();
+        let may2b = map.add_child(root, "截止 2024.05.02", None).unwrap();
+        assert!(map.sort_children(root, ChildSort::Date));
+        assert_eq!(
+            map.root.children.iter().map(|n| n.id).collect::<Vec<_>>(),
+            vec![apr30, may1, may2, may2b, missing]
+        );
+        assert!(
+            !map.sort_children(root, ChildSort::Date),
+            "日期已排序无变化"
+        );
+    }
+
+    fn collect_subtree_ids(node: &Node, out: &mut Vec<NodeId>) {
+        out.push(node.id);
+        for child in &node.children {
+            collect_subtree_ids(child, out);
+        }
+    }
+
+    /// T78：树结构不变量：ID 唯一、父子关系与索引一致、find 命中同一节点、节点计数一致。
+    fn assert_tree_invariants(map: &MindMap) {
+        fn walk(
+            map: &MindMap,
+            node: &Node,
+            parent: Option<NodeId>,
+            seen: &mut std::collections::HashSet<NodeId>,
+            count: &mut usize,
+        ) {
+            assert!(seen.insert(node.id), "重复节点 ID：{}", node.id);
+            *count += 1;
+            assert_eq!(map.parent_of(node.id), parent, "父节点关系不一致");
+            assert!(
+                std::ptr::eq(map.find(node.id).expect("find 应命中"), node),
+                "同 ID 节点不是同一对象"
+            );
+            for (index, child) in node.children.iter().enumerate() {
+                assert_eq!(map.index_of(node.id, child.id), Some(index));
+                walk(map, child, Some(node.id), seen, count);
+            }
+        }
+        assert_eq!(map.root.id, 1);
+        assert_eq!(map.parent_of(map.root.id), None);
+        let mut seen = std::collections::HashSet::new();
+        let mut count = 0;
+        walk(map, &map.root, None, &mut seen, &mut count);
+        assert_eq!(count, map.total_nodes());
+        assert_eq!(seen.len(), count);
+    }
+
+    fn outline_texts(map: &MindMap) -> Vec<String> {
+        fn walk(node: &Node, depth: usize, out: &mut Vec<String>) {
+            out.push(format!("{depth}:{}", node.text));
+            for child in &node.children {
+                walk(child, depth + 1, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(&map.root, 0, &mut out);
+        out
+    }
+
+    /// T78：固定种子的随机操作序列后，树不变量与两次写回解析结果保持一致。
+    #[test]
+    fn t78_树操作不变量与往返稳定() {
+        let mut map = MindMap::with_root_text("根");
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for step in 0..180 {
+            let mut ids = Vec::new();
+            collect_subtree_ids(&map.root, &mut ids);
+            assert!(!ids.is_empty());
+            let root = map.root.id;
+            let r = next();
+            let id = ids[(r as usize) % ids.len()];
+            let pick = |value: u64, ids: &[NodeId]| ids[(value as usize) % ids.len()];
+            match (step + (r as usize % 8)) % 12 {
+                0 if map.total_nodes() < 160 => {
+                    let _ = map.add_child(id, format!("新{step}"), None);
+                }
+                1 if map.total_nodes() < 160 => {
+                    let _ = map.add_sibling(id, format!("兄弟{step}"), step % 2 == 0);
+                }
+                2 => {
+                    if map.can_insert_parent(id) {
+                        let _ = map.insert_parent(id, format!("父{step}"));
+                    }
+                }
+                3 => {
+                    if map.can_promote(id) {
+                        let _ = map.promote_node(id);
+                    }
+                }
+                4 => {
+                    if map.can_demote(id) {
+                        let _ = map.demote_node(id);
+                    }
+                }
+                5 => {
+                    let _ = map.move_sibling(id, if step % 2 == 0 { 1 } else { -1 });
+                }
+                6 if id != root => {
+                    let target = pick(next(), &ids);
+                    let len = map.find(target).map(|n| n.children.len()).unwrap_or(0);
+                    let index = (next() as usize) % (len + 1);
+                    let _ = map.move_node(id, target, index);
+                }
+                7 if id != root => {
+                    let _ = map.remove_node(id);
+                }
+                8 if id != root => {
+                    let _ = map.remove_node_keep_children(id);
+                }
+                9 => {
+                    let mode = [ChildSort::Text, ChildSort::Natural, ChildSort::Date][step % 3];
+                    let _ = map.sort_children(id, mode);
+                }
+                10 if map.total_nodes() < 140 => {
+                    let parent = pick(next(), &ids);
+                    if let Some(subtree) = map.find(id).cloned() {
+                        let _ = map.insert_subtree(parent, subtree, Some(next() as usize));
+                    }
+                }
+                11 if id != root => {
+                    let _ = map.remove_node(id);
+                }
+                _ => {
+                    let _ = map.expand_ancestors(id);
+                }
+            }
+            assert_tree_invariants(&map);
+            let xml = crate::mm::to_xml(&map).expect("序列化应成功");
+            let again = crate::mm::parse(xml.as_bytes()).expect("序列化结果应可解析");
+            assert_eq!(
+                outline_texts(&again),
+                outline_texts(&map),
+                "步骤 {step} 写回后文字或层级变化"
+            );
+            assert!(
+                again.save_risks().is_empty(),
+                "步骤 {step} 产生保存风险：{:?}",
+                again.save_risks()
+            );
+            let xml2 = crate::mm::to_xml(&again).expect("二次序列化应成功");
+            let again2 = crate::mm::parse(xml2.as_bytes()).expect("二次结果应可解析");
+            assert_eq!(outline_texts(&again2), outline_texts(&map));
+        }
+        assert_tree_invariants(&map);
     }
 }

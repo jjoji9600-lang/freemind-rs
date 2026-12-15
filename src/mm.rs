@@ -195,7 +195,54 @@ fn skip_element(reader: &mut Reader<&[u8]>) -> Result<()> {
     }
 }
 
-/// 读取 `<richcontent>` 内的文本（NOTE 备注或 NODE 富文本降级），保留段落换行，跳过 `<head>`/`<style>`。
+/// 读取 `<richcontent>` 内的原始 XML/HTML（用于 TYPE="NODE" 富文本节点）。
+///
+/// 用 Writer 原样重放事件，保留标签、属性、样式与 `<img>`，不做降级。
+fn read_richcontent_raw(reader: &mut Reader<&[u8]>) -> Result<String> {
+    let mut writer = quick_xml::Writer::new(Vec::new());
+    let mut depth = 1usize;
+    loop {
+        match reader.read_event().context("解析富文本内容失败")? {
+            Event::Start(e) => {
+                depth += 1;
+                writer
+                    .write_event(Event::Start(e))
+                    .context("写回富文本标签失败")?;
+            }
+            Event::End(e) => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+                writer
+                    .write_event(Event::End(e))
+                    .context("写回富文本结束标签失败")?;
+            }
+            Event::Empty(e) => {
+                writer
+                    .write_event(Event::Empty(e))
+                    .context("写回富文本空标签失败")?;
+            }
+            Event::Text(t) => {
+                writer.write_event(Event::Text(t))?;
+            }
+            Event::CData(t) => {
+                writer.write_event(Event::CData(t))?;
+            }
+            Event::Comment(t) => {
+                writer.write_event(Event::Comment(t))?;
+            }
+            Event::PI(t) => {
+                writer.write_event(Event::PI(t))?;
+            }
+            Event::Eof => bail!("富文本内容未正确闭合"),
+            _ => {}
+        }
+    }
+    String::from_utf8(writer.into_inner()).context("富文本内容不是合法 UTF-8")
+}
+
+/// 读取 `<richcontent>` 内的文本（NOTE 备注），保留段落换行，跳过 `<head>`/`<style>`。
 fn read_richcontent(reader: &mut Reader<&[u8]>) -> Result<String> {
     let mut depth = 1usize;
     let mut skip_head_depth: Option<usize> = None;
@@ -417,13 +464,19 @@ fn parse_node_inner(
                     }
                     "richcontent" => {
                         let ty = attr_of(&e, "TYPE").unwrap_or_default().to_uppercase();
-                        let content = read_richcontent(reader)?;
-                        if !content.trim().is_empty() {
-                            if ty == "NOTE" {
+                        if ty == "NODE" {
+                            // 富文本节点：保留原始 HTML（含样式与图片），同时维护纯文本回退
+                            let html = read_richcontent_raw(reader)?;
+                            if !html.trim().is_empty() {
+                                node.rich_html = Some(html.clone());
+                                if node.text.trim().is_empty() {
+                                    node.text = crate::rich::html_to_plain(&html);
+                                }
+                            }
+                        } else {
+                            let content = read_richcontent(reader)?;
+                            if !content.trim().is_empty() && ty == "NOTE" {
                                 node.note = Some(content);
-                            } else if ty == "NODE" && node.text.trim().is_empty() {
-                                // 富文本节点降级为纯文本
-                                node.text = content;
                             }
                         }
                     }
@@ -711,6 +764,16 @@ fn write_node(
         }
     }
 
+    // 富文本节点（FreeMind <richcontent TYPE="NODE">）
+    if let Some(html) = &n.rich_html {
+        if !html.trim().is_empty() {
+            out.push_str(&format!(
+                "{}  <richcontent TYPE=\"NODE\">{}</richcontent>\n",
+                indent, html
+            ));
+        }
+    }
+
     // 子节点
     for c in &n.children {
         write_node(out, c, depth + 1, ids, false)?;
@@ -879,17 +942,31 @@ mod tests {
     }
 
     #[test]
-    fn 富文本节点降级且跳过样式头() {
+    fn 富文本节点保留原始html与纯文本回退() {
         let xml = r#"<map version="1.0.1">
           <node>
             <richcontent TYPE="NODE"><html><head><style>p { margin: 0; }</style></head><body>
-              <p>富文本第一行</p>
+              <p>富文本<b>第一行</b></p>
               <p>第二行</p>
             </body></html></richcontent>
           </node>
         </map>"#;
         let map = parse(xml.as_bytes()).unwrap();
         assert_eq!(map.root.text, "富文本第一行\n第二行");
+        let html = map.root.rich_html.as_deref().unwrap();
+        assert!(html.contains("<b>第一行</b>"));
+        assert!(html.contains("<style>p { margin: 0; }</style>"));
+
+        // 写回后再解析，富文本内容仍保留
+        let out = to_xml(&map).unwrap();
+        assert!(out.contains("<richcontent TYPE=\"NODE\">"));
+        let again = parse(out.as_bytes()).unwrap();
+        assert!(again
+            .root
+            .rich_html
+            .as_deref()
+            .unwrap()
+            .contains("<b>第一行</b>"));
     }
 
     #[test]

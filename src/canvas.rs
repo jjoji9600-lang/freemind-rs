@@ -27,6 +27,11 @@ impl FreemindApp {
             .unwrap_or(1);
         if self.layout_rev != self.map_rev || self.layout_editing != editing_id {
             let max_w = self.style.max_text_w;
+            let base_dir = self
+                .file_path
+                .as_ref()
+                .and_then(|p| p.parent())
+                .map(|p| p.to_path_buf());
             let l = layout::layout(&self.map, &self.style, |n, font| {
                 if Some(n.id) == editing_id {
                     let measured = text::measure_text(ctx, &n.text, font, max_w);
@@ -34,6 +39,14 @@ impl FreemindApp {
                         measured.x.max(140.0),
                         measured.y.max(font * 1.25 * editing_lines as f32),
                     )
+                } else if n.rich_html.is_some() {
+                    // 富文本节点：按渲染结果测量（含图片），拿不到内容时回退纯文本
+                    let m = crate::rich::measure_node(ctx, n, font, max_w, base_dir.as_deref());
+                    if m.y > 0.0 {
+                        m
+                    } else {
+                        text::measure_text(ctx, &n.text, font, max_w)
+                    }
                 } else {
                     text::measure_text(ctx, &n.text, font, max_w)
                 }
@@ -163,6 +176,11 @@ impl FreemindApp {
                     .find(nid)
                     .map(|n| n.icons.clone())
                     .unwrap_or_default();
+                let node_has_rich = self
+                    .map
+                    .find(nid)
+                    .map(|n| n.rich_html.is_some())
+                    .unwrap_or(false);
                 resp.context_menu(|ui| {
                     if ui.button("＋ 添加子节点 (Tab)").clicked() {
                         context_action = Some(ContextAction::AddChild(nid));
@@ -174,6 +192,14 @@ impl FreemindApp {
                     }
                     if ui.button("重命名 (F2)").clicked() {
                         context_action = Some(ContextAction::Rename(nid));
+                        ui.close_menu();
+                    }
+                    if ui.button("编辑富文本…").clicked() {
+                        context_action = Some(ContextAction::EditRich(nid));
+                        ui.close_menu();
+                    }
+                    if node_has_rich && ui.button("转为纯文本").clicked() {
+                        context_action = Some(ContextAction::ConvertPlain(nid));
                         ui.close_menu();
                     }
                     ui.separator();
@@ -319,8 +345,7 @@ impl FreemindApp {
                 self.commit_edit(ctx);
             }
             self.selected = Some(id);
-            let d = self.dirty;
-            self.start_edit(id, false, d);
+            self.edit_node(id, ctx);
         }
         if let Some(id) = fold_toggle {
             if self.editing.is_some() {
@@ -463,8 +488,7 @@ impl FreemindApp {
                 self.add_sibling_node(ctx);
             }
             ContextAction::Rename(id) => {
-                let d = self.dirty;
-                self.start_edit(id, false, d);
+                self.edit_node(id, ctx);
             }
             ContextAction::Copy(id) => {
                 self.selected = Some(id);
@@ -492,6 +516,14 @@ impl FreemindApp {
             ContextAction::EditNote(id) => {
                 self.selected = Some(id);
                 self.open_note_editor(ctx);
+            }
+            ContextAction::EditRich(id) => {
+                self.selected = Some(id);
+                self.open_rich_editor(id, ctx);
+            }
+            ContextAction::ConvertPlain(id) => {
+                self.selected = Some(id);
+                self.convert_rich_to_plain(id, ctx);
             }
             ContextAction::OpenLink(id) => {
                 self.selected = Some(id);
@@ -804,21 +836,46 @@ impl FreemindApp {
         // 文字（支持自动折行；统一位于图标右侧，避免左侧分支重叠）
         if !editing {
             let font_size = quantize(self.style.node_font_size(node, nb.depth) * z);
-            let font = FontId::proportional(font_size);
             let wrap_w = self
                 .style
                 .max_text_w
                 .map(|w| (w * z).max(24.0))
                 .unwrap_or(f32::INFINITY);
-            let galley = painter.layout(node.text.clone(), font, vis.text, wrap_w);
             let icon_gap = if node.icons.is_empty() { 0.0 } else { 3.0 * z };
             let icons_w = self.style.icons_width(node.icons.len()) * z + icon_gap;
             let pad = self.style.pad_x * z;
-            let pos = pos2(
-                rect.left() + pad + icons_w,
-                rect.center().y - galley.size().y / 2.0,
-            );
-            painter.galley(pos, galley, vis.text);
+            let left = rect.left() + pad + icons_w;
+            if let Some(html) = node.rich_html.as_deref() {
+                if !html.trim().is_empty() {
+                    let ctx = painter.ctx();
+                    let doc = crate::rich::parse_html(html);
+                    let base_dir = self.file_path.as_ref().and_then(|p| p.parent());
+                    let wrap_width = if wrap_w.is_finite() {
+                        Some(wrap_w)
+                    } else {
+                        None
+                    };
+                    let h =
+                        crate::rich::measure_doc(ctx, &doc, font_size, wrap_width, base_dir, z).y;
+                    let top = rect.center().y - h / 2.0;
+                    crate::rich::paint_doc(
+                        ctx,
+                        painter,
+                        &doc,
+                        pos2(left, top),
+                        font_size,
+                        wrap_width,
+                        vis.text,
+                        base_dir,
+                        z,
+                    );
+                }
+            } else {
+                let font = FontId::proportional(font_size);
+                let galley = painter.layout(node.text.clone(), font, vis.text, wrap_w);
+                let pos = pos2(left, rect.center().y - galley.size().y / 2.0);
+                painter.galley(pos, galley, vis.text);
+            }
         }
 
         // 右侧备注 / 链接状态徽标
@@ -1051,6 +1108,8 @@ enum ContextAction {
     MoveDown(NodeId),
     SetSide(NodeId, &'static str),
     EditNote(NodeId),
+    EditRich(NodeId),
+    ConvertPlain(NodeId),
     OpenLink(NodeId),
     StartArrowLink(NodeId),
     SetBg(NodeId, Option<&'static str>),

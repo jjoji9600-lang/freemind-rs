@@ -88,6 +88,8 @@ pub struct Node {
     pub edge: Option<EdgeStyle>,
     /// 备注（`<richcontent TYPE="NOTE">` 中的纯文本）
     pub note: Option<String>,
+    /// 富文本节点内容（`<richcontent TYPE="NODE">` 中的 HTML 片段）
+    pub rich_html: Option<String>,
     /// Freeplane 自定义属性 `<attribute NAME VALUE>`
     pub attributes: Vec<(String, String)>,
     /// 箭头链接
@@ -115,6 +117,7 @@ impl Node {
             cloud: None,
             edge: None,
             note: None,
+            rich_html: None,
             attributes: Vec::new(),
             arrowlinks: Vec::new(),
             file_id: None,
@@ -501,12 +504,17 @@ impl MindMap {
         let mut hits = Vec::new();
         self.for_each(|n| {
             let text_hit = n.text.to_lowercase().contains(&q);
+            let rich_hit = n
+                .rich_html
+                .as_deref()
+                .map(|h| crate::rich::html_to_plain(h).to_lowercase().contains(&q))
+                .unwrap_or(false);
             let note_hit = n
                 .note
                 .as_deref()
                 .map(|s| s.to_lowercase().contains(&q))
                 .unwrap_or(false);
-            if text_hit || note_hit {
+            if text_hit || rich_hit || note_hit {
                 hits.push(n.id);
             }
         });

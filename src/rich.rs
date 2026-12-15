@@ -1,0 +1,1840 @@
+//! FreeMind 富文本节点（`<richcontent TYPE="NODE">`）的解析、渲染与图片支持。
+//!
+//! 支持 HTML 的一个常用子集：`<b>/<strong>`、`<i>/<em>`、`<u>`、`<s>/<strike>`、
+//! `<font color size>`、`<span style="...">`、`<a href>`、`<p>/<div>/<br>`、
+//! `<ul>/<ol>/<li>`、`<h1>..<h6>`、`<img src width height>`。
+//! 生成的 HTML 仍写回 FreeMind 的 `<richcontent TYPE="NODE">`，FreeMind 可正常打开。
+//!
+//! 图片支持：
+//! - 相对路径（相对 .mm 文件所在目录）、绝对路径、`file://`、`data:` URI
+//! - 远程 `http(s)` 图片在界面中显示占位符，不发起网络请求
+//! - 画布与 SVG 导出共用同一套解析结果；SVG 会把本地图片内嵌为 data URI
+
+use crate::model::Node;
+use crate::theme;
+use base64::Engine as _;
+use egui::{
+    pos2, vec2, Align, Align2, Color32, Context, FontId, Painter, Pos2, Rect, Stroke, StrokeKind,
+    TextFormat, TextureHandle, TextureOptions,
+};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// 图片在自动折行关闭时的最大显示宽度
+const MAX_IMAGE_WIDTH: f32 = 320.0;
+/// 相邻富文本块之间的间距
+const BLOCK_GAP: f32 = 2.0;
+
+// ---------------------------------------------------------------------------
+// 富文本数据模型
+// ---------------------------------------------------------------------------
+
+/// 一段文字的样式（HTML 子集）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct RichStyle {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+    pub color: Option<Color32>,
+    /// 相对基础字号的比例（`font size="1..7"`、`em`、`%`）
+    pub size_scale: f32,
+    /// 绝对像素字号（`font-size: 14px`）
+    pub size_px: Option<f32>,
+    /// 超链接（`<a href>`）
+    pub link: Option<String>,
+}
+
+impl Default for RichStyle {
+    fn default() -> Self {
+        Self {
+            bold: false,
+            italic: false,
+            underline: false,
+            strike: false,
+            color: None,
+            size_scale: 1.0,
+            size_px: None,
+            link: None,
+        }
+    }
+}
+
+/// 一段连续文字。
+#[derive(Clone, Debug)]
+pub struct RichRun {
+    pub text: String,
+    pub style: RichStyle,
+}
+
+/// 富文本块。
+#[derive(Clone, Debug)]
+pub enum RichBlock {
+    /// 一个段落/一行文字（可包含混合样式）
+    Text {
+        runs: Vec<RichRun>,
+        bullet: bool,
+        indent: usize,
+    },
+    /// 独占一行的图片
+    Image {
+        src: String,
+        width: Option<f32>,
+        height: Option<f32>,
+    },
+}
+
+/// 解析后的富文本文档。
+#[derive(Clone, Debug, Default)]
+pub struct RichDoc {
+    pub blocks: Vec<RichBlock>,
+}
+
+// ---------------------------------------------------------------------------
+// HTML 解析
+// ---------------------------------------------------------------------------
+
+/// 解析富文本 HTML。
+pub fn parse_html(html: &str) -> RichDoc {
+    let mut p = Parser::new(html);
+    p.run();
+    p.finish()
+}
+
+struct Parser {
+    chars: Vec<char>,
+    pos: usize,
+    doc: RichDoc,
+    runs: Vec<RichRun>,
+    bullet: bool,
+    indent: usize,
+    style: RichStyle,
+    stack: Vec<(String, RichStyle)>,
+    list_depth: usize,
+    skip: Option<String>,
+}
+
+impl Parser {
+    fn new(html: &str) -> Self {
+        Self {
+            chars: html.chars().collect(),
+            pos: 0,
+            doc: RichDoc::default(),
+            runs: Vec::new(),
+            bullet: false,
+            indent: 0,
+            style: RichStyle::default(),
+            stack: Vec::new(),
+            list_depth: 0,
+            skip: None,
+        }
+    }
+
+    fn run(&mut self) {
+        let n = self.chars.len();
+        while self.pos < n {
+            if self.chars[self.pos] == '<' {
+                if self.starts_with("<!--") {
+                    self.skip_until("-->");
+                    continue;
+                }
+                if self.starts_with("<!") || self.starts_with("<?") {
+                    self.skip_past('>');
+                    continue;
+                }
+                match self.read_tag() {
+                    Some(raw) => self.handle_tag(&raw),
+                    None => break,
+                }
+            } else {
+                let start = self.pos;
+                while self.pos < n && self.chars[self.pos] != '<' {
+                    self.pos += 1;
+                }
+                let text: String = self.chars[start..self.pos].iter().collect();
+                self.handle_text(&text);
+            }
+        }
+    }
+
+    fn starts_with(&self, pat: &str) -> bool {
+        for (i, ch) in pat.chars().enumerate() {
+            let idx = self.pos + i;
+            if idx >= self.chars.len() || self.chars[idx] != ch {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn skip_until(&mut self, pat: &str) {
+        let mut idx = self.pos;
+        while idx < self.chars.len() {
+            let mut k = idx;
+            let mut ok = true;
+            for ch in pat.chars() {
+                if k >= self.chars.len() || self.chars[k] != ch {
+                    ok = false;
+                    break;
+                }
+                k += 1;
+            }
+            if ok {
+                self.pos = k;
+                return;
+            }
+            idx += 1;
+        }
+        self.pos = self.chars.len();
+    }
+
+    fn skip_past(&mut self, ch: char) {
+        while self.pos < self.chars.len() {
+            let c = self.chars[self.pos];
+            self.pos += 1;
+            if c == ch {
+                break;
+            }
+        }
+    }
+
+    fn read_tag(&mut self) -> Option<String> {
+        self.pos += 1; // '<'
+        let start = self.pos;
+        let mut quote: Option<char> = None;
+        while self.pos < self.chars.len() {
+            let c = self.chars[self.pos];
+            if let Some(q) = quote {
+                if c == q {
+                    quote = None;
+                }
+            } else if c == '"' || c == '\'' {
+                quote = Some(c);
+            } else if c == '>' {
+                let raw: String = self.chars[start..self.pos].iter().collect();
+                self.pos += 1;
+                return Some(raw);
+            }
+            self.pos += 1;
+        }
+        None
+    }
+
+    fn handle_text(&mut self, text: &str) {
+        if self.skip.is_some() {
+            return;
+        }
+        let decoded = decode_entities(text);
+        let ws = normalize_space(&decoded);
+        if ws.is_empty() {
+            return;
+        }
+        if self.runs.is_empty() && ws.trim().is_empty() {
+            return;
+        }
+        let style = self.style.clone();
+        if let Some(last) = self.runs.last_mut() {
+            if last.style == style {
+                last.text.push_str(&ws);
+                return;
+            }
+        }
+        self.runs.push(RichRun { text: ws, style });
+    }
+
+    fn handle_tag(&mut self, raw: &str) {
+        let mut s = raw.trim();
+        if s.is_empty() {
+            return;
+        }
+        let closing = s.starts_with('/');
+        if closing {
+            s = &s[1..];
+        }
+        let trimmed_end = s.trim_end();
+        let self_close = trimmed_end.ends_with('/') && !closing;
+        let s_no_slash = if self_close {
+            &trimmed_end[..trimmed_end.len() - 1]
+        } else {
+            trimmed_end
+        };
+        let (name, rest) = split_name(s_no_slash);
+        let name = name.to_ascii_lowercase();
+        if name.is_empty() {
+            return;
+        }
+
+        if let Some(skip_tag) = self.skip.clone() {
+            if closing && name == skip_tag {
+                self.skip = None;
+            }
+            return;
+        }
+        if !closing && matches!(name.as_str(), "head" | "style" | "script" | "title") {
+            self.flush();
+            if !self_close {
+                self.skip = Some(name);
+            }
+            return;
+        }
+        if closing {
+            match name.as_str() {
+                "p" | "div" | "li" | "tr" | "td" | "th" => self.flush(),
+                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                    self.flush();
+                    self.pop_style(&name);
+                }
+                "ul" | "ol" => self.list_depth = self.list_depth.saturating_sub(1),
+                "b" | "strong" | "i" | "em" | "u" | "s" | "strike" | "del" | "font" | "span"
+                | "a" => self.pop_style(&name),
+                _ => {}
+            }
+            return;
+        }
+
+        match name.as_str() {
+            "br" => self.flush(),
+            "img" => {
+                self.flush();
+                let attrs = parse_attrs(rest);
+                let get = |key: &str| attrs.iter().find(|(n, _)| n == key).map(|(_, v)| v.clone());
+                if let Some(src) = get("src") {
+                    let src = src.trim().to_string();
+                    if !src.is_empty() {
+                        let width = get("width").and_then(|v| parse_dimension(&v));
+                        let height = get("height").and_then(|v| parse_dimension(&v));
+                        self.doc
+                            .blocks
+                            .push(RichBlock::Image { src, width, height });
+                    }
+                }
+            }
+            "p" | "div" | "tr" | "td" | "th" => self.flush(),
+            "li" => {
+                self.flush();
+                self.bullet = true;
+                self.indent = self.list_depth.saturating_sub(1);
+            }
+            "ul" | "ol" => self.list_depth += 1,
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                self.flush();
+                self.push_style(&name);
+                self.style.bold = true;
+                self.style.size_scale = match name.as_str() {
+                    "h1" => 1.6,
+                    "h2" => 1.45,
+                    "h3" => 1.3,
+                    "h4" => 1.2,
+                    "h5" => 1.1,
+                    _ => 1.0,
+                };
+            }
+            "b" | "strong" => {
+                self.push_style(&name);
+                self.style.bold = true;
+            }
+            "i" | "em" => {
+                self.push_style(&name);
+                self.style.italic = true;
+            }
+            "u" => {
+                self.push_style(&name);
+                self.style.underline = true;
+            }
+            "s" | "strike" | "del" => {
+                self.push_style(&name);
+                self.style.strike = true;
+            }
+            "font" => {
+                self.push_style(&name);
+                for (k, v) in parse_attrs(rest) {
+                    match k.as_str() {
+                        "color" => {
+                            if let Some(c) = parse_color(&v) {
+                                self.style.color = Some(c);
+                            }
+                        }
+                        "size" => apply_font_size(&mut self.style, &v),
+                        _ => {}
+                    }
+                }
+            }
+            "span" => {
+                self.push_style(&name);
+                for (k, v) in parse_attrs(rest) {
+                    if k == "style" {
+                        apply_css(&mut self.style, &v);
+                    }
+                }
+            }
+            "a" => {
+                self.push_style(&name);
+                for (k, v) in parse_attrs(rest) {
+                    if k == "href" {
+                        self.style.link = Some(v);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn push_style(&mut self, name: &str) {
+        self.stack.push((name.to_string(), self.style.clone()));
+    }
+
+    fn pop_style(&mut self, name: &str) {
+        if let Some(idx) = self.stack.iter().rposition(|(n, _)| n == name) {
+            let (_, prev) = self.stack.remove(idx);
+            self.stack.truncate(idx);
+            self.style = prev;
+        }
+    }
+
+    fn flush(&mut self) {
+        loop {
+            if self.runs.is_empty() {
+                break;
+            }
+            let t = self.runs[0].text.trim_start().to_string();
+            if t.is_empty() {
+                self.runs.remove(0);
+            } else {
+                self.runs[0].text = t;
+                break;
+            }
+        }
+        loop {
+            if self.runs.is_empty() {
+                break;
+            }
+            let idx = self.runs.len() - 1;
+            let t = self.runs[idx].text.trim_end().to_string();
+            if t.is_empty() {
+                self.runs.pop();
+            } else {
+                self.runs[idx].text = t;
+                break;
+            }
+        }
+        let bullet = self.bullet;
+        let indent = self.indent;
+        self.bullet = false;
+        if self.runs.is_empty() {
+            return;
+        }
+        let runs = std::mem::take(&mut self.runs);
+        self.doc.blocks.push(RichBlock::Text {
+            runs,
+            bullet,
+            indent,
+        });
+    }
+
+    fn finish(mut self) -> RichDoc {
+        self.flush();
+        self.doc
+    }
+}
+
+fn split_name(s: &str) -> (&str, &str) {
+    match s.find(char::is_whitespace) {
+        Some(i) => (&s[..i], &s[i..]),
+        None => (s, ""),
+    }
+}
+
+fn parse_attrs(rest: &str) -> Vec<(String, String)> {
+    let chars: Vec<char> = rest.chars().collect();
+    let len = chars.len();
+    let mut i = 0;
+    let mut attrs = Vec::new();
+    while i < len {
+        while i < len && (chars[i].is_whitespace() || chars[i] == '/') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let start = i;
+        while i < len && !chars[i].is_whitespace() && chars[i] != '=' {
+            i += 1;
+        }
+        let name: String = chars[start..i]
+            .iter()
+            .collect::<String>()
+            .to_ascii_lowercase();
+        while i < len && chars[i].is_whitespace() {
+            i += 1;
+        }
+        let mut value = String::new();
+        if i < len && chars[i] == '=' {
+            i += 1;
+            while i < len && chars[i].is_whitespace() {
+                i += 1;
+            }
+            if i < len && (chars[i] == '"' || chars[i] == '\'') {
+                let q = chars[i];
+                i += 1;
+                let vs = i;
+                while i < len && chars[i] != q {
+                    i += 1;
+                }
+                value = chars[vs..i].iter().collect();
+                if i < len {
+                    i += 1;
+                }
+            } else {
+                let vs = i;
+                while i < len && !chars[i].is_whitespace() {
+                    i += 1;
+                }
+                value = chars[vs..i].iter().collect();
+            }
+        }
+        if !name.is_empty() {
+            attrs.push((name, decode_entities(&value)));
+        }
+    }
+    attrs
+}
+
+fn normalize_space(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut last_space = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+        } else {
+            out.push(ch);
+            last_space = false;
+        }
+    }
+    out
+}
+
+fn decode_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if let Some(end) = s[i..].find(';').map(|p| i + p) {
+                let entity = &s[i + 1..end];
+                let replacement = match entity {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "nbsp" => Some('\u{00a0}'),
+                    _ => entity
+                        .strip_prefix("#x")
+                        .or_else(|| entity.strip_prefix("#X"))
+                        .and_then(|h| u32::from_str_radix(h, 16).ok())
+                        .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse::<u32>().ok()))
+                        .and_then(char::from_u32),
+                };
+                if let Some(c) = replacement {
+                    out.push(c);
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        if let Some(c) = s[i..].chars().next() {
+            out.push(c);
+            i += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn parse_color(raw: &str) -> Option<Color32> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if s.starts_with('#') {
+        return theme::parse_hex(&s);
+    }
+    if let Some(inner) = s.strip_prefix("rgb(").and_then(|v| v.strip_suffix(')')) {
+        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+        if parts.len() == 3 {
+            let r = parts[0].parse::<u8>().ok()?;
+            let g = parts[1].parse::<u8>().ok()?;
+            let b = parts[2].parse::<u8>().ok()?;
+            return Some(Color32::from_rgb(r, g, b));
+        }
+    }
+    let c = match s.as_str() {
+        "black" => Color32::from_rgb(0, 0, 0),
+        "white" => Color32::WHITE,
+        "red" => Color32::from_rgb(0xff, 0x00, 0x00),
+        "green" => Color32::from_rgb(0x00, 0x80, 0x00),
+        "lime" => Color32::from_rgb(0x00, 0xff, 0x00),
+        "blue" => Color32::from_rgb(0x00, 0x00, 0xff),
+        "yellow" => Color32::from_rgb(0xff, 0xff, 0x00),
+        "orange" => Color32::from_rgb(0xff, 0xa5, 0x00),
+        "purple" => Color32::from_rgb(0x80, 0x00, 0x80),
+        "gray" | "grey" => Color32::from_rgb(0x80, 0x80, 0x80),
+        "silver" => Color32::from_rgb(0xc0, 0xc0, 0xc0),
+        "maroon" => Color32::from_rgb(0x80, 0x00, 0x00),
+        "navy" => Color32::from_rgb(0x00, 0x00, 0x80),
+        "teal" => Color32::from_rgb(0x00, 0x80, 0x80),
+        "aqua" => Color32::from_rgb(0x00, 0xff, 0xff),
+        "fuchsia" | "magenta" => Color32::from_rgb(0xff, 0x00, 0xff),
+        "olive" => Color32::from_rgb(0x80, 0x80, 0x00),
+        _ => return None,
+    };
+    Some(c)
+}
+
+/// 解析 `font size` 属性 / CSS `font-size`。
+fn apply_font_size(style: &mut RichStyle, raw: &str) {
+    let v = raw.trim().to_ascii_lowercase();
+    if let Some(px) = v.strip_suffix("px") {
+        if let Ok(n) = px.trim().parse::<f32>() {
+            style.size_px = Some(n.max(6.0));
+            style.size_scale = 1.0;
+            return;
+        }
+    }
+    if let Some(p) = v.strip_suffix('%') {
+        if let Ok(n) = p.trim().parse::<f32>() {
+            style.size_scale = (n / 100.0).clamp(0.5, 4.0);
+            style.size_px = None;
+            return;
+        }
+    }
+    if let Some(e) = v.strip_suffix("em").or_else(|| v.strip_suffix("rem")) {
+        if let Ok(n) = e.trim().parse::<f32>() {
+            style.size_scale = n.clamp(0.5, 4.0);
+            style.size_px = None;
+            return;
+        }
+    }
+    if let Ok(n) = v.parse::<f32>() {
+        if n >= 6.0 {
+            style.size_px = Some(n);
+            style.size_scale = 1.0;
+        } else if (1.0..=7.0).contains(&n) {
+            // HTML 的 1..7 号字
+            let factors = [0.67, 0.83, 1.0, 1.17, 1.33, 1.5, 1.67];
+            let idx = (n.round() as usize).clamp(1, 7) - 1;
+            style.size_scale = factors[idx];
+            style.size_px = None;
+        }
+    }
+}
+
+fn apply_css(style: &mut RichStyle, css: &str) {
+    for decl in css.split(';') {
+        let Some((k, v)) = decl.split_once(':') else {
+            continue;
+        };
+        let k = k.trim().to_ascii_lowercase();
+        let v = v.trim();
+        match k.as_str() {
+            "color" => {
+                if let Some(c) = parse_color(v) {
+                    style.color = Some(c);
+                }
+            }
+            "font-weight" => {
+                let low = v.to_ascii_lowercase();
+                if low == "bold" || low == "bolder" {
+                    style.bold = true;
+                } else if low == "normal" || low == "lighter" {
+                    style.bold = false;
+                } else if let Ok(n) = low.parse::<u32>() {
+                    style.bold = n >= 600;
+                }
+            }
+            "font-style" => {
+                style.italic =
+                    v.eq_ignore_ascii_case("italic") || v.eq_ignore_ascii_case("oblique");
+            }
+            "text-decoration" | "text-decoration-line" => {
+                let low = v.to_ascii_lowercase();
+                if low.contains("underline") {
+                    style.underline = true;
+                }
+                if low.contains("line-through") {
+                    style.strike = true;
+                }
+                if low == "none" {
+                    style.underline = false;
+                    style.strike = false;
+                }
+            }
+            "font-size" => apply_font_size(style, v),
+            _ => {}
+        }
+    }
+}
+
+fn parse_dimension(v: &str) -> Option<f32> {
+    let s = v.trim().to_ascii_lowercase();
+    let s = s.strip_suffix("px").unwrap_or(&s).trim();
+    s.parse::<f32>().ok().filter(|n| n.is_finite() && *n > 0.0)
+}
+
+// ---------------------------------------------------------------------------
+// 纯文本 / 编辑器辅助
+// ---------------------------------------------------------------------------
+
+/// 提取纯文本（用于 `TEXT` 回退属性、搜索与编辑器的“转为纯文本”）。
+pub fn html_to_plain(html: &str) -> String {
+    let doc = parse_html(html);
+    let mut out = String::new();
+    for (i, block) in doc.blocks.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        if let RichBlock::Text {
+            runs,
+            bullet,
+            indent,
+        } = block
+        {
+            if *bullet {
+                out.push_str(&"  ".repeat((*indent).min(6)));
+                out.push_str("• ");
+            }
+            for r in runs {
+                out.push_str(&r.text);
+            }
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// 提取 `<body>` 内部内容（用于富文本编辑器显示）。
+pub fn body_inner(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    if let Some(body_idx) = lower.find("<body") {
+        if let Some(gt) = lower[body_idx..].find('>') {
+            let start = body_idx + gt + 1;
+            if let Some(end_rel) = lower[start..].find("</body") {
+                return html[start..start + end_rel].trim().to_string();
+            }
+            return html[start..].trim().to_string();
+        }
+    }
+    let mut out = html.to_string();
+    // 去掉 <head>...</head>
+    if let Some(start) = out.to_ascii_lowercase().find("<head") {
+        if let Some(rel_end) = out[start..].to_ascii_lowercase().find("</head>") {
+            let end = start + rel_end + "</head>".len();
+            out.replace_range(start..end, "");
+        }
+    }
+    let mut trimmed = out.trim().to_string();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("<html") {
+        if let Some(gt) = trimmed.find('>') {
+            trimmed = trimmed[gt + 1..].to_string();
+        }
+    }
+    let lower_trimmed = trimmed.to_ascii_lowercase();
+    if lower_trimmed.ends_with("</html>") {
+        let cut = trimmed.len() - "</html>".len();
+        trimmed.truncate(cut);
+    }
+    trimmed.trim().to_string()
+}
+
+/// 文档是否包含真正的格式（样式/列表/图片）。没有时可以直接存成纯文本。
+pub fn has_formatting(doc: &RichDoc) -> bool {
+    doc.blocks.iter().any(|b| match b {
+        RichBlock::Image { .. } => true,
+        RichBlock::Text { runs, bullet, .. } => {
+            *bullet || runs.iter().any(|r| r.style != RichStyle::default())
+        }
+    })
+}
+
+/// 把纯文本转成 HTML 片段（用于编辑器预填与“转为纯文本”）。
+pub fn markup_from_plain(text: &str) -> String {
+    escape_html(text).replace('\n', "<br/>")
+}
+
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// 生成 `<img>` 标记（`src` 中的特殊字符会转义）。
+pub fn image_markup(src: &str) -> String {
+    format!("<img src=\"{}\"/>", escape_html(src))
+}
+
+/// 在标记文本的字符选区 `[start, end)` 外包裹 `open`/`close`。
+///
+/// 返回新文本以及应用后对应的字符选区（便于编辑器把光标放回内容处）。
+pub fn insert_markup(
+    markup: &str,
+    start: usize,
+    end: usize,
+    open: &str,
+    close: &str,
+) -> (String, usize, usize) {
+    let total = markup.chars().count();
+    let mut s = start.min(total);
+    let mut e = end.min(total);
+    if s > e {
+        std::mem::swap(&mut s, &mut e);
+    }
+    let byte = |idx: usize| -> usize {
+        markup
+            .char_indices()
+            .nth(idx)
+            .map(|(b, _)| b)
+            .unwrap_or(markup.len())
+    };
+    let (bs, be) = (byte(s), byte(e));
+    let mut out = String::with_capacity(markup.len() + open.len() + close.len());
+    out.push_str(&markup[..bs]);
+    out.push_str(open);
+    out.push_str(&markup[bs..be]);
+    out.push_str(close);
+    out.push_str(&markup[be..]);
+    let open_chars = open.chars().count();
+    let sel_start = s + open_chars;
+    let sel_end = e + open_chars;
+    (out, sel_start, sel_end)
+}
+
+/// 用 `replacement` 替换字符选区（用于插入图片等非包裹场景）。
+pub fn replace_selection(
+    markup: &str,
+    start: usize,
+    end: usize,
+    replacement: &str,
+) -> (String, usize, usize) {
+    let total = markup.chars().count();
+    let mut s = start.min(total);
+    let mut e = end.min(total);
+    if s > e {
+        std::mem::swap(&mut s, &mut e);
+    }
+    let byte = |idx: usize| -> usize {
+        markup
+            .char_indices()
+            .nth(idx)
+            .map(|(b, _)| b)
+            .unwrap_or(markup.len())
+    };
+    let (bs, be) = (byte(s), byte(e));
+    let mut out = String::with_capacity(markup.len() + replacement.len());
+    out.push_str(&markup[..bs]);
+    out.push_str(replacement);
+    out.push_str(&markup[be..]);
+    let pos = s + replacement.chars().count();
+    (out, pos, pos)
+}
+
+// ---------------------------------------------------------------------------
+// 图片加载与缓存
+// ---------------------------------------------------------------------------
+
+pub struct LoadedImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub original: Vec<u8>,
+    pub mime: String,
+}
+
+type ImageCache = HashMap<String, Result<Arc<LoadedImage>, String>>;
+
+static IMAGE_CACHE: OnceLock<Mutex<ImageCache>> = OnceLock::new();
+
+fn image_cache() -> &'static Mutex<ImageCache> {
+    IMAGE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn fnv1a(data: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in data {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = &s[i + 1..i + 3];
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn mime_from_path(path: &Path) -> String {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "png" => "image/png",
+        _ => "image/png",
+    }
+    .to_string()
+}
+
+fn decode_data_uri(uri: &str) -> Result<(Vec<u8>, String), String> {
+    let rest = uri
+        .strip_prefix("data:")
+        .or_else(|| {
+            if uri.len() > 5 && uri[..5].eq_ignore_ascii_case("data:") {
+                Some(&uri[5..])
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| "data URI 格式错误".to_string())?;
+    let comma = rest
+        .find(',')
+        .ok_or_else(|| "data URI 缺少逗号".to_string())?;
+    let meta = &rest[..comma];
+    let data = &rest[comma + 1..];
+    let mime = meta
+        .split(';')
+        .next()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("image/png")
+        .to_string();
+    let is_base64 = meta.to_ascii_lowercase().contains(";base64");
+    if is_base64 {
+        let cleaned: String = data.chars().filter(|c| !c.is_whitespace()).collect();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(cleaned.as_bytes())
+            .map_err(|e| format!("图片 base64 解码失败：{e}"))?;
+        Ok((bytes, mime))
+    } else {
+        Ok((percent_decode(data).into_bytes(), mime))
+    }
+}
+
+/// 把图片引用解析成（缓存键，原始字节，MIME）。
+fn resolved_source(
+    src: &str,
+    base_dir: Option<&Path>,
+) -> Result<(String, Vec<u8>, String), String> {
+    let s = src.trim();
+    if s.is_empty() {
+        return Err("图片地址为空".to_string());
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("data:") {
+        let (bytes, mime) = decode_data_uri(s)?;
+        let key = format!("data:{:016x}:{}", fnv1a(s.as_bytes()), s.len());
+        return Ok((key, bytes, mime));
+    }
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Err(format!("远程图片未加载：{s}"));
+    }
+    let path_str = if lower.starts_with("file://") {
+        let mut p = percent_decode(&s[7..]);
+        // file:///C:/x 与 file://localhost/C:/x
+        if let Some(rest) = p.strip_prefix("localhost") {
+            p = rest.to_string();
+        }
+        if cfg!(windows)
+            && p.len() >= 3
+            && p.starts_with('/')
+            && p.as_bytes()[1].is_ascii_alphabetic()
+            && p.as_bytes()[2] == b':'
+        {
+            p = p[1..].to_string();
+        }
+        p
+    } else {
+        percent_decode(s)
+    };
+    let raw = PathBuf::from(&path_str);
+    let path = if raw.is_absolute() {
+        raw
+    } else if let Some(dir) = base_dir {
+        dir.join(raw)
+    } else {
+        return Err(format!("相对路径缺少基准目录：{s}"));
+    };
+    let meta =
+        std::fs::metadata(&path).map_err(|e| format!("图片读取失败 {}：{e}", path.display()))?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let key = format!("{}|{}|{}", path.display(), meta.len(), mtime);
+    let bytes =
+        std::fs::read(&path).map_err(|e| format!("图片读取失败 {}：{e}", path.display()))?;
+    let mime = mime_from_path(&path);
+    Ok((key, bytes, mime))
+}
+
+fn load_image(src: &str, base_dir: Option<&Path>) -> Result<(String, Arc<LoadedImage>), String> {
+    let (key, bytes, mime) = resolved_source(src, base_dir)?;
+    {
+        let cache = image_cache().lock().unwrap();
+        if let Some(entry) = cache.get(&key) {
+            return entry.clone().map(|img| (key, img));
+        }
+    }
+    let decoded = image::load_from_memory(&bytes).map_err(|e| format!("图片解码失败：{e}"))?;
+    let rgba = decoded.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    let img = Arc::new(LoadedImage {
+        width,
+        height,
+        rgba: rgba.into_raw(),
+        original: bytes,
+        mime,
+    });
+    let mut cache = image_cache().lock().unwrap();
+    cache.insert(key.clone(), Ok(img.clone()));
+    Ok((key, img))
+}
+
+fn fit_width(max_width: Option<f32>, scale: f32) -> f32 {
+    max_width
+        .unwrap_or(MAX_IMAGE_WIDTH * scale)
+        .max(8.0 * scale)
+}
+
+/// 图片显示尺寸（`max_width` 与返回值使用同一套坐标；`scale` 用于把原图像素换算到目标坐标）。
+pub fn image_display_size(
+    src: &str,
+    base_dir: Option<&Path>,
+    width_attr: Option<f32>,
+    height_attr: Option<f32>,
+    max_width: Option<f32>,
+    scale: f32,
+) -> (f32, f32) {
+    let avail = fit_width(max_width, scale);
+    match load_image(src, base_dir) {
+        Ok((_, img)) => {
+            let nw = img.width.max(1) as f32 * scale;
+            let nh = img.height.max(1) as f32 * scale;
+            let (mut w, mut h) = match (width_attr, height_attr) {
+                (Some(w), Some(h)) => (w * scale, h * scale),
+                (Some(w), None) => {
+                    let w = w * scale;
+                    (w, w * nh / nw)
+                }
+                (None, Some(h)) => {
+                    let h = h * scale;
+                    (h * nw / nh, h)
+                }
+                (None, None) => (nw, nh),
+            };
+            if w > avail && w > 0.0 {
+                let k = avail / w;
+                w = avail;
+                h *= k;
+            }
+            (w.max(1.0), h.max(1.0))
+        }
+        Err(_) => {
+            let w = (160.0 * scale).min(avail).max(40.0 * scale.min(1.0));
+            (w, 30.0 * scale)
+        }
+    }
+}
+
+/// 读取图片并返回 data URI（用于 SVG 内嵌）。
+pub fn image_data_uri(src: &str, base_dir: Option<&Path>) -> Option<String> {
+    let (_, img) = load_image(src, base_dir).ok()?;
+    Some(format!(
+        "data:{};base64,{}",
+        img.mime,
+        base64::engine::general_purpose::STANDARD.encode(&img.original)
+    ))
+}
+
+#[derive(Clone)]
+struct CachedTex {
+    handle: TextureHandle,
+    #[allow(dead_code)]
+    w: u32,
+    #[allow(dead_code)]
+    h: u32,
+}
+
+type TexMap = HashMap<String, CachedTex>;
+
+fn texture_for(ctx: &Context, src: &str, base_dir: Option<&Path>) -> Option<CachedTex> {
+    let (key, img) = load_image(src, base_dir).ok()?;
+    let id = egui::Id::new("rich_image_textures");
+    let existing: Option<CachedTex> = ctx.data_mut(|d| {
+        d.get_temp_mut_or_insert_with::<TexMap>(id, TexMap::default)
+            .get(&key)
+            .cloned()
+    });
+    if let Some(t) = existing {
+        return Some(t);
+    }
+    let color_image = egui::ColorImage::from_rgba_unmultiplied(
+        [img.width as usize, img.height as usize],
+        &img.rgba,
+    );
+    let handle = ctx.load_texture(key.clone(), color_image, TextureOptions::LINEAR);
+    let tex = CachedTex {
+        handle,
+        w: img.width,
+        h: img.height,
+    };
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_insert_with::<TexMap>(id, TexMap::default)
+            .insert(key, tex.clone());
+    });
+    Some(tex)
+}
+
+// ---------------------------------------------------------------------------
+// 富文本排版与绘制
+// ---------------------------------------------------------------------------
+
+fn bullet_prefix(bullet: bool, indent: usize) -> String {
+    if !bullet {
+        return String::new();
+    }
+    let mut s = "  ".repeat(indent.min(6));
+    s.push_str("• ");
+    s
+}
+
+fn build_text_job(
+    runs: &[RichRun],
+    bullet: bool,
+    indent: usize,
+    base_font: f32,
+    max_width: Option<f32>,
+    default_color: Color32,
+    scale: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = max_width.unwrap_or(f32::INFINITY);
+    job.halign = Align::LEFT;
+    let base = base_font.max(1.0);
+    if bullet {
+        let prefix = bullet_prefix(true, indent);
+        job.append(
+            &prefix,
+            0.0,
+            TextFormat {
+                font_id: FontId::proportional(base),
+                color: default_color,
+                ..Default::default()
+            },
+        );
+    }
+    for run in runs {
+        if run.text.is_empty() {
+            continue;
+        }
+        let style = &run.style;
+        let size = style
+            .size_px
+            .map(|px| px * scale)
+            .unwrap_or(base * style.size_scale)
+            .max(4.0);
+        let color = style.color.unwrap_or(default_color);
+        let font = if style.bold {
+            FontId::new(size, crate::text::bold_family())
+        } else {
+            FontId::proportional(size)
+        };
+        let underline = if style.underline || style.link.is_some() {
+            Stroke::new(1.0, color)
+        } else {
+            Stroke::NONE
+        };
+        let strikethrough = if style.strike {
+            Stroke::new(1.0, color)
+        } else {
+            Stroke::NONE
+        };
+        job.append(
+            &run.text,
+            0.0,
+            TextFormat {
+                font_id: font,
+                color,
+                italics: style.italic,
+                underline,
+                strikethrough,
+                ..Default::default()
+            },
+        );
+    }
+    job
+}
+
+/// 测量整篇富文本文档（`base_font`/`max_width` 与 `scale` 使用同一套坐标）。
+pub fn measure_doc(
+    ctx: &Context,
+    doc: &RichDoc,
+    base_font: f32,
+    max_width: Option<f32>,
+    base_dir: Option<&Path>,
+    scale: f32,
+) -> egui::Vec2 {
+    let mut w = 0.0f32;
+    let mut h = 0.0f32;
+    let mut first = true;
+    for block in &doc.blocks {
+        if !first {
+            h += BLOCK_GAP * scale;
+        }
+        first = false;
+        match block {
+            RichBlock::Text {
+                runs,
+                bullet,
+                indent,
+            } => {
+                let job = build_text_job(
+                    runs,
+                    *bullet,
+                    *indent,
+                    base_font,
+                    max_width,
+                    Color32::BLACK,
+                    scale,
+                );
+                let galley = ctx.fonts(|f| f.layout_job(job));
+                w = w.max(galley.size().x);
+                h += galley.size().y;
+            }
+            RichBlock::Image { src, width, height } => {
+                let (iw, ih) = image_display_size(src, base_dir, *width, *height, max_width, scale);
+                w = w.max(iw);
+                h += ih;
+            }
+        }
+    }
+    if h > 0.0 {
+        vec2(w, h)
+    } else {
+        egui::Vec2::ZERO
+    }
+}
+
+/// 测量节点富文本内容的尺寸（布局阶段使用，1:1 世界坐标）。
+pub fn measure_node(
+    ctx: &Context,
+    node: &Node,
+    base_font: f32,
+    max_width: Option<f32>,
+    base_dir: Option<&Path>,
+) -> egui::Vec2 {
+    let Some(html) = node.rich_html.as_deref() else {
+        return egui::Vec2::ZERO;
+    };
+    if html.trim().is_empty() {
+        return egui::Vec2::ZERO;
+    }
+    let doc = parse_html(html);
+    measure_doc(ctx, &doc, base_font, max_width, base_dir, 1.0)
+}
+
+/// 绘制富文本文档（`top_left` 为内容左上角，使用屏幕坐标）。
+#[allow(clippy::too_many_arguments)]
+pub fn paint_doc(
+    ctx: &Context,
+    painter: &Painter,
+    doc: &RichDoc,
+    top_left: Pos2,
+    base_font: f32,
+    max_width: Option<f32>,
+    default_color: Color32,
+    base_dir: Option<&Path>,
+    scale: f32,
+) {
+    let mut y = top_left.y;
+    let mut first = true;
+    for block in &doc.blocks {
+        if !first {
+            y += BLOCK_GAP * scale;
+        }
+        first = false;
+        match block {
+            RichBlock::Text {
+                runs,
+                bullet,
+                indent,
+            } => {
+                let job = build_text_job(
+                    runs,
+                    *bullet,
+                    *indent,
+                    base_font,
+                    max_width,
+                    default_color,
+                    scale,
+                );
+                let galley = ctx.fonts(|f| f.layout_job(job));
+                let size = galley.size();
+                painter.galley(pos2(top_left.x, y), galley, default_color);
+                y += size.y;
+            }
+            RichBlock::Image { src, width, height } => {
+                let (iw, ih) = image_display_size(src, base_dir, *width, *height, max_width, scale);
+                let rect = Rect::from_min_size(pos2(top_left.x, y), vec2(iw, ih));
+                if let Some(tex) = texture_for(ctx, src, base_dir) {
+                    painter.image(
+                        tex.handle.id(),
+                        rect,
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else {
+                    painter.rect_filled(rect, 4.0 * scale, Color32::from_gray(228));
+                    painter.rect_stroke(
+                        rect,
+                        4.0 * scale,
+                        Stroke::new((1.0 * scale).max(0.8), Color32::from_gray(140)),
+                        StrokeKind::Inside,
+                    );
+                    painter.text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        "图片无法加载",
+                        FontId::proportional((12.0 * scale).max(8.0)),
+                        Color32::from_gray(90),
+                    );
+                }
+                y += ih;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SVG 导出
+// ---------------------------------------------------------------------------
+
+fn escape_xml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn approx_char_width(ch: char, size: f32) -> f32 {
+    if ch.is_ascii() {
+        size * 0.56
+    } else {
+        size
+    }
+}
+
+fn approx_width(text: &str, size: f32) -> f32 {
+    text.chars().map(|c| approx_char_width(c, size)).sum()
+}
+
+/// 把一段文字切成可供 SVG 折行的单元：英文单词整体、中文单字、空格。
+fn tokenize_svg(text: &str, style: &RichStyle, size: f32, out: &mut Vec<(String, RichStyle, f32)>) {
+    let is_word = |c: char| {
+        c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                '_' | '-'
+                    | '.'
+                    | '/'
+                    | ':'
+                    | '@'
+                    | '#'
+                    | '+'
+                    | '='
+                    | '&'
+                    | '%'
+                    | '?'
+                    | '!'
+                    | ','
+                    | ';'
+                    | '\''
+                    | '"'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+            )
+    };
+    let mut word = String::new();
+    for ch in text.chars() {
+        if ch == ' ' {
+            if !word.is_empty() {
+                out.push((std::mem::take(&mut word), style.clone(), size));
+            }
+            out.push((" ".to_string(), style.clone(), size));
+        } else if is_word(ch) {
+            word.push(ch);
+        } else {
+            if !word.is_empty() {
+                out.push((std::mem::take(&mut word), style.clone(), size));
+            }
+            out.push((ch.to_string(), style.clone(), size));
+        }
+    }
+    if !word.is_empty() {
+        out.push((word, style.clone(), size));
+    }
+}
+
+struct SvgSeg {
+    text: String,
+    style: RichStyle,
+    size: f32,
+}
+
+struct SvgLine {
+    segs: Vec<SvgSeg>,
+    height: f32,
+}
+
+enum SvgBlock {
+    Text(Vec<SvgLine>),
+    Image { src: String, w: f32, h: f32 },
+}
+
+fn svg_text_blocks(
+    runs: &[RichRun],
+    bullet: bool,
+    indent: usize,
+    base_font: f32,
+    max_width: Option<f32>,
+) -> Vec<SvgLine> {
+    let limit = max_width.unwrap_or(f32::INFINITY);
+    let mut lines: Vec<SvgLine> = Vec::new();
+    let mut cur = SvgLine {
+        segs: Vec::new(),
+        height: base_font * 1.25,
+    };
+    let mut width = 0.0f32;
+    let mut cur_max = base_font;
+
+    // 先把所有文字拆成折行单元（中文按字、英文按词）
+    let mut tokens: Vec<(String, RichStyle, f32)> = Vec::new();
+    if bullet {
+        tokens.push((bullet_prefix(true, indent), RichStyle::default(), base_font));
+    }
+    for run in runs {
+        let size = run
+            .style
+            .size_px
+            .unwrap_or(base_font * run.style.size_scale)
+            .max(4.0);
+        tokenize_svg(&run.text, &run.style, size, &mut tokens);
+    }
+
+    let push_seg = |cur: &mut SvgLine, text: &str, style: &RichStyle, size: f32| {
+        if let Some(last) = cur.segs.last_mut() {
+            if last.style == *style && (last.size - size).abs() < 0.01 {
+                last.text.push_str(text);
+                return;
+            }
+        }
+        cur.segs.push(SvgSeg {
+            text: text.to_string(),
+            style: style.clone(),
+            size,
+        });
+    };
+
+    let flush_line = |lines: &mut Vec<SvgLine>, cur: &mut SvgLine, cur_max: &mut f32| {
+        if cur.segs.is_empty() {
+            return;
+        }
+        cur.height = *cur_max * 1.25;
+        lines.push(std::mem::replace(
+            cur,
+            SvgLine {
+                segs: Vec::new(),
+                height: base_font * 1.25,
+            },
+        ));
+        *cur_max = base_font;
+    };
+
+    for (tok, style, size) in tokens {
+        let tw = approx_width(&tok, size);
+        let is_space = tok.chars().all(char::is_whitespace);
+        if is_space {
+            if cur.segs.is_empty() {
+                // 行首空格忽略
+                continue;
+            }
+            if width + tw > limit {
+                flush_line(&mut lines, &mut cur, &mut cur_max);
+                width = 0.0;
+                continue;
+            }
+            push_seg(&mut cur, &tok, &style, size);
+            width += tw;
+            cur_max = cur_max.max(size);
+            continue;
+        }
+        if !cur.segs.is_empty() && width + tw > limit {
+            flush_line(&mut lines, &mut cur, &mut cur_max);
+            width = 0.0;
+        }
+        if tw > limit {
+            // 单个词本身就超宽：按字符拆开
+            for ch in tok.chars() {
+                let cw = approx_char_width(ch, size);
+                if !cur.segs.is_empty() && width + cw > limit {
+                    flush_line(&mut lines, &mut cur, &mut cur_max);
+                    width = 0.0;
+                }
+                let mut buf = [0u8; 4];
+                let s = ch.encode_utf8(&mut buf);
+                push_seg(&mut cur, s, &style, size);
+                width += cw;
+                cur_max = cur_max.max(size);
+            }
+        } else {
+            push_seg(&mut cur, &tok, &style, size);
+            width += tw;
+            cur_max = cur_max.max(size);
+        }
+    }
+    if !cur.segs.is_empty() || lines.is_empty() {
+        cur.height = cur_max * 1.25;
+        lines.push(cur);
+    }
+    lines
+}
+
+/// 生成富文本的 SVG 片段（从 `(x, center_y)` 纵向居中绘制）。
+pub fn to_svg_doc(
+    doc: &RichDoc,
+    x: f32,
+    center_y: f32,
+    base_font: f32,
+    max_width: Option<f32>,
+    default_color: Color32,
+    base_dir: Option<&Path>,
+) -> String {
+    let mut blocks: Vec<SvgBlock> = Vec::new();
+    for block in &doc.blocks {
+        match block {
+            RichBlock::Text {
+                runs,
+                bullet,
+                indent,
+            } => {
+                let lines = svg_text_blocks(runs, *bullet, *indent, base_font, max_width);
+                blocks.push(SvgBlock::Text(lines));
+            }
+            RichBlock::Image { src, width, height } => {
+                let (w, h) = image_display_size(src, base_dir, *width, *height, max_width, 1.0);
+                blocks.push(SvgBlock::Image {
+                    src: src.clone(),
+                    w,
+                    h,
+                });
+            }
+        }
+    }
+    let mut total = 0.0f32;
+    for (i, block) in blocks.iter().enumerate() {
+        if i > 0 {
+            total += BLOCK_GAP;
+        }
+        total += match block {
+            SvgBlock::Text(lines) => lines.iter().map(|l| l.height).sum::<f32>(),
+            SvgBlock::Image { h, .. } => *h,
+        };
+    }
+    let mut y = center_y - total / 2.0;
+    let mut out = String::new();
+    for (i, block) in blocks.iter().enumerate() {
+        if i > 0 {
+            y += BLOCK_GAP;
+        }
+        match block {
+            SvgBlock::Text(lines) => {
+                for line in lines {
+                    let baseline = y + line.height * 0.8;
+                    out.push_str(&format!(
+                        "<text x=\"{x:.1}\" y=\"{baseline:.1}\" xml:space=\"preserve\" font-family=\"DengXian, Microsoft YaHei, SimHei, Segoe UI, sans-serif\">"
+                    ));
+                    for seg in &line.segs {
+                        let style = &seg.style;
+                        let color = style.color.unwrap_or(default_color);
+                        let mut attrs = format!(
+                            "font-size=\"{:.1}\" fill=\"{}\"",
+                            seg.size,
+                            theme::to_hex(color)
+                        );
+                        if style.bold {
+                            attrs.push_str(" font-weight=\"bold\"");
+                        }
+                        if style.italic {
+                            attrs.push_str(" font-style=\"italic\"");
+                        }
+                        let mut decos: Vec<&str> = Vec::new();
+                        if style.underline || style.link.is_some() {
+                            decos.push("underline");
+                        }
+                        if style.strike {
+                            decos.push("line-through");
+                        }
+                        if !decos.is_empty() {
+                            attrs.push_str(&format!(" text-decoration=\"{}\"", decos.join(" ")));
+                        }
+                        out.push_str(&format!(
+                            "<tspan {}>{}</tspan>",
+                            attrs,
+                            escape_xml(&seg.text)
+                        ));
+                    }
+                    out.push_str("</text>\n");
+                    y += line.height;
+                }
+            }
+            SvgBlock::Image { src, w, h } => {
+                let lower = src.trim().to_ascii_lowercase();
+                let href = if lower.starts_with("http://") || lower.starts_with("https://") {
+                    Some(src.clone())
+                } else {
+                    image_data_uri(src, base_dir)
+                };
+                if let Some(href) = href {
+                    out.push_str(&format!(
+                        "<image x=\"{x:.1}\" y=\"{y:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" preserveAspectRatio=\"xMinYMin meet\" href=\"{}\"/>\n",
+                        escape_xml(&href)
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "<rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" rx=\"4\" fill=\"#e5e7eb\" stroke=\"#94a3b8\"/>\n"
+                    ));
+                    out.push_str(&format!(
+                        "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"12\" fill=\"#475569\" text-anchor=\"middle\">图片无法加载</text>\n",
+                        x + w / 2.0,
+                        y + h / 2.0 + 4.0
+                    ));
+                }
+                y += h;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 解析富文本样式与块() {
+        let doc = parse_html(
+            r##"<html><body><p><b>粗体</b><i>斜体</i><font color="#ff0000">红色</font></p><br/><img src="a.png" width="100"/><ul><li>条目一</li><li>条目二</li></ul></body></html>"##,
+        );
+        assert_eq!(doc.blocks.len(), 4);
+        let RichBlock::Text { runs, .. } = &doc.blocks[0] else {
+            panic!("第一块应为文本");
+        };
+        assert_eq!(runs[0].text, "粗体");
+        assert!(runs[0].style.bold);
+        assert!(runs[1].style.italic);
+        assert_eq!(runs[2].style.color, Some(Color32::from_rgb(255, 0, 0)));
+        let RichBlock::Image { src, width, .. } = &doc.blocks[1] else {
+            panic!("第二块应为图片");
+        };
+        assert_eq!(src, "a.png");
+        assert_eq!(*width, Some(100.0));
+        let RichBlock::Text { runs, bullet, .. } = &doc.blocks[2] else {
+            panic!("第三块应为列表项");
+        };
+        assert!(*bullet);
+        assert_eq!(runs[0].text, "条目一");
+
+        // span 样式、链接与标题
+        let doc = parse_html(
+            r##"<span style="color:#00ff00;font-weight:bold;font-style:italic;text-decoration:underline">样式</span><a href="https://example.com">链接</a><h2>标题</h2>"##,
+        );
+        let RichBlock::Text { runs, .. } = &doc.blocks[0] else {
+            panic!("应为文本块");
+        };
+        assert_eq!(runs[0].style.color, Some(Color32::from_rgb(0, 255, 0)));
+        assert!(runs[0].style.bold);
+        assert!(runs[0].style.italic);
+        assert!(runs[0].style.underline);
+        assert_eq!(runs[1].style.link.as_deref(), Some("https://example.com"));
+        let RichBlock::Text { runs, .. } = &doc.blocks[1] else {
+            panic!("标题应为独立文本块");
+        };
+        assert!(runs[0].style.bold);
+        assert!((runs[0].style.size_scale - 1.45).abs() < 0.01);
+    }
+
+    #[test]
+    fn 跳过样式头并处理实体() {
+        let html = r#"<html><head><style>p { color: red; }</style></head><body><p>第一行 &amp; &lt;标签&gt; &#65;&#x42;</p><p>第二行</p></body></html>"#;
+        assert_eq!(html_to_plain(html), "第一行 & <标签> AB\n第二行");
+    }
+
+    #[test]
+    fn 纯文本与格式判断() {
+        let rich = parse_html(r#"<b>加粗</b>普通"#);
+        assert!(has_formatting(&rich));
+        assert_eq!(
+            html_to_plain(r#"<b>加粗</b>普通<br/>第二行"#),
+            "加粗普通\n第二行"
+        );
+        let plain = parse_html("只有普通文字");
+        assert!(!has_formatting(&plain));
+        assert_eq!(html_to_plain("只有普通文字"), "只有普通文字");
+        assert_eq!(
+            body_inner(r#"<html><head><style>x</style></head><body><p>内容</p></body></html>"#),
+            "<p>内容</p>"
+        );
+        assert_eq!(markup_from_plain("a<b>\n第二行"), "a&lt;b&gt;<br/>第二行");
+    }
+
+    #[test]
+    fn 选区包裹与插入图片() {
+        let (out, s, e) = insert_markup("你好世界", 0, 2, "<b>", "</b>");
+        assert_eq!(out, "<b>你好</b>世界");
+        assert_eq!((s, e), (3, 5));
+        let (out, s, e) = insert_markup("abc", 1, 1, "<i>", "</i>");
+        assert_eq!(out, "a<i></i>bc");
+        assert_eq!((s, e), (4, 4));
+        let (out, _, _) = insert_markup("abc", 1, 2, "<i>", "</i>");
+        assert_eq!(out, "a<i>b</i>c");
+        let (out, _, _) = replace_selection("abc", 1, 2, "<img src=\"x.png\"/>");
+        assert_eq!(out, "a<img src=\"x.png\"/>c");
+        let (out, pos, _) = replace_selection("abc", 1, 1, "<img src=\"x.png\"/>");
+        assert_eq!(out, "a<img src=\"x.png\"/>bc");
+        assert_eq!(pos, 1 + "<img src=\"x.png\"/>".chars().count());
+        assert_eq!(image_markup("a\"b.png"), "<img src=\"a&quot;b.png\"/>");
+    }
+
+    #[test]
+    fn data_uri_解码() {
+        let (bytes, mime) = decode_data_uri("data:image/png;base64,aGVsbG8=").unwrap();
+        assert_eq!(bytes, b"hello");
+        assert_eq!(mime, "image/png");
+        let (bytes, mime) = decode_data_uri("data:text/plain;charset=utf-8,hello%20world").unwrap();
+        assert_eq!(bytes, b"hello world");
+        assert_eq!(mime, "text/plain");
+    }
+
+    #[test]
+    fn 图片加载与缩放() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("rich-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pic.png");
+        let img = image::RgbaImage::from_pixel(20, 10, image::Rgba([255, 0, 0, 255]));
+        img.save(&path).unwrap();
+        let (w, h) = image_display_size("pic.png", Some(&dir), None, None, Some(280.0), 1.0);
+        assert!((w - 20.0).abs() < 0.1);
+        assert!((h - 10.0).abs() < 0.1);
+        // 超过最大宽度时等比缩小
+        let (w, h) = image_display_size("pic.png", Some(&dir), None, None, Some(10.0), 1.0);
+        assert!((w - 10.0).abs() < 0.1);
+        assert!((h - 5.0).abs() < 0.1);
+        // 找不到的图片返回占位尺寸
+        let (w, h) = image_display_size("nope.png", Some(&dir), None, None, Some(280.0), 1.0);
+        assert!(w > 0.0 && h > 0.0);
+        assert!(image_data_uri("pic.png", Some(&dir))
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+        // SVG 内嵌图片
+        let doc = parse_html(r#"<img src="pic.png" width="20"/>"#);
+        let svg = to_svg_doc(
+            &doc,
+            0.0,
+            50.0,
+            14.0,
+            Some(280.0),
+            Color32::BLACK,
+            Some(&dir),
+        );
+        assert!(svg.contains("<image"));
+        assert!(svg.contains("data:image/png;base64,"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn svg_按词折行() {
+        let runs = vec![RichRun {
+            text: "FreeMind richcontent TYPE".to_string(),
+            style: RichStyle::default(),
+        }];
+        let lines = svg_text_blocks(&runs, false, 0, 14.0, Some(110.0));
+        let texts: Vec<String> = lines
+            .iter()
+            .map(|l| {
+                l.segs
+                    .iter()
+                    .map(|s| s.text.as_str())
+                    .collect::<String>()
+                    .trim()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(texts, vec!["FreeMind", "richcontent", "TYPE"]);
+    }
+
+    #[test]
+    fn svg_富文本基本结构() {
+        let doc = parse_html(r#"<b>粗体</b>普通<br/>第二行"#);
+        let svg = to_svg_doc(&doc, 10.0, 50.0, 14.0, Some(280.0), Color32::BLACK, None);
+        assert!(svg.contains("<tspan"));
+        assert!(svg.contains("font-weight=\"bold\""));
+        assert!(svg.contains("第二行"));
+    }
+}

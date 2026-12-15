@@ -290,8 +290,16 @@ impl FreemindApp {
             .clicked()
         {
             if let Some(id) = self.selected {
-                let d = self.dirty;
-                self.start_edit(id, false, d);
+                self.edit_node(id, ctx);
+            }
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(has_sel, egui::Button::new("编辑富文本…"))
+            .clicked()
+        {
+            if let Some(id) = self.selected {
+                self.open_rich_editor(id, ctx);
             }
             ui.close_menu();
         }
@@ -992,7 +1000,9 @@ impl FreemindApp {
                 .resizable(false)
                 .show(ctx, |ui| {
                     ui.strong("节点编辑");
-                    ui.label("双击 / F2：编辑文字（Shift+Enter 换行，Enter 确认）");
+                    ui.label("双击 / F2：编辑文字（Shift+Enter 换行，Enter 确认）；富文本节点会打开富文本编辑器");
+                    ui.label("菜单「编辑 → 编辑富文本…」：加粗、斜体、颜色、列表与图片；双击普通节点重命名");
+                    ui.label("富文本图片：菜单里插入本地图片，地图已保存时复制到 map 同级的 images/ 目录，SVG 导出会内嵌");
                     ui.label("Tab：添加子节点；Enter：添加兄弟节点");
                     ui.label("Delete：删除节点；空格：折叠 / 展开");
                     ui.label("Alt+↑ / Alt+↓：上移 / 下移同级节点顺序");
@@ -1149,7 +1159,248 @@ impl FreemindApp {
                 e.link = link;
             }
         }
+
+        // 富文本编辑对话框：标记编辑 + 工具栏 + 实时预览
+        if self.rich_editor.is_some() {
+            let mut open = true;
+            let mut save = false;
+            let mut cancel = false;
+            let id = match self.rich_editor.as_ref() {
+                Some(e) => e.id,
+                None => return,
+            };
+            let mut html = self
+                .rich_editor
+                .as_ref()
+                .map(|e| e.html.clone())
+                .unwrap_or_default();
+            let mut status = self
+                .rich_editor
+                .as_ref()
+                .map(|e| e.status.clone())
+                .unwrap_or_default();
+            let base_dir = self
+                .file_path
+                .as_ref()
+                .and_then(|p| p.parent())
+                .map(|p| p.to_path_buf());
+            let dark = self.prefs.theme.is_dark();
+            let mut pending_wrap: Option<(String, String)> = None;
+            let mut pending_plain = false;
+            let mut pending_image = false;
+            let mut text_edit_id: Option<egui::Id> = None;
+
+            egui::Window::new("编辑富文本")
+                .open(&mut open)
+                .default_size([640.0, 620.0])
+                .resizable(true)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "支持 HTML 子集：<b> <i> <u> <s>、<font color=\"#…\">、<a href>、<br/>、<ul><li>、<img src=\"…\"/>。先选中文字再点下方按钮也可套用格式。",
+                        )
+                        .color(muted)
+                        .small(),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("粗体").clicked() {
+                            pending_wrap = Some(("<b>".into(), "</b>".into()));
+                        }
+                        if ui.button("斜体").clicked() {
+                            pending_wrap = Some(("<i>".into(), "</i>".into()));
+                        }
+                        if ui.button("下划线").clicked() {
+                            pending_wrap = Some(("<u>".into(), "</u>".into()));
+                        }
+                        if ui.button("删除线").clicked() {
+                            pending_wrap = Some(("<s>".into(), "</s>".into()));
+                        }
+                        for (name, hex, rgb) in [
+                            ("红", "#e53935", (0xe5u8, 0x39u8, 0x35u8)),
+                            ("蓝", "#2563eb", (0x25, 0x63, 0xeb)),
+                            ("绿", "#16a34a", (0x16, 0xa3, 0x4a)),
+                            ("橙", "#ea580c", (0xea, 0x58, 0x0c)),
+                            ("紫", "#7c3aed", (0x7c, 0x3a, 0xed)),
+                        ] {
+                            let btn = egui::Button::new(
+                                egui::RichText::new(name)
+                                    .color(Color32::from_rgb(rgb.0, rgb.1, rgb.2)),
+                            );
+                            if ui.add(btn).clicked() {
+                                pending_wrap = Some((
+                                    format!("<font color=\"{hex}\">"),
+                                    "</font>".to_string(),
+                                ));
+                            }
+                        }
+                        if ui.button("插入图片…").clicked() {
+                            pending_image = true;
+                        }
+                        if ui.button("转为纯文本").clicked() {
+                            pending_plain = true;
+                        }
+                    });
+                    ui.separator();
+                    let resp = ui.add(
+                        egui::TextEdit::multiline(&mut html)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_rows(8)
+                            .desired_width(f32::INFINITY),
+                    );
+                    text_edit_id = Some(resp.id);
+
+                    // 工具栏动作：在文本框之后应用，此时可取得光标/选区
+                    if let Some((open_tag, close_tag)) = pending_wrap.take() {
+                        let range = egui::text_edit::TextEditState::load(ctx, resp.id)
+                            .and_then(|s| s.cursor.char_range());
+                        let (start, end) = char_range_bounds(&html, range);
+                        let (new_html, ns, ne) =
+                            crate::rich::insert_markup(&html, start, end, &open_tag, &close_tag);
+                        html = new_html;
+                        set_text_cursor(ctx, resp.id, ns, ne);
+                        resp.request_focus();
+                        status = "已套用格式".to_string();
+                    }
+                    if pending_plain {
+                        pending_plain = false;
+                        let plain = crate::rich::html_to_plain(&html);
+                        html = crate::rich::markup_from_plain(&plain);
+                        let end = html.chars().count();
+                        set_text_cursor(ctx, resp.id, end, end);
+                        resp.request_focus();
+                        status = "已转为纯文本（保存后生效）".to_string();
+                    }
+
+                    // 实时预览：与画布共用同一套解析与绘制
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("预览").small().color(muted));
+                    let doc = crate::rich::parse_html(&html);
+                    let preview_w = (ui.available_width() - 16.0).max(120.0);
+                    let content_h = crate::rich::measure_doc(
+                        ctx,
+                        &doc,
+                        14.0,
+                        Some(preview_w),
+                        base_dir.as_deref(),
+                        1.0,
+                    )
+                    .y;
+                    let preview_h = (content_h + 16.0).max(48.0);
+                    let (bg, text_color) = if dark {
+                        (
+                            Color32::from_rgb(0x1f, 0x24, 0x30),
+                            Color32::from_rgb(0xdd, 0xe3, 0xec),
+                        )
+                    } else {
+                        (Color32::WHITE, Color32::from_rgb(0x1f, 0x29, 0x37))
+                    };
+                    egui::ScrollArea::vertical()
+                        .id_salt("rich_editor_preview")
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            let (rect, _) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), preview_h),
+                                Sense::hover(),
+                            );
+                            let p = ui.painter_at(rect);
+                            p.rect_filled(rect, 4.0, bg);
+                            p.rect_stroke(
+                                rect,
+                                4.0,
+                                Stroke::new(1.0, ui.visuals().weak_text_color()),
+                                StrokeKind::Inside,
+                            );
+                            let inner = rect.shrink(8.0);
+                            crate::rich::paint_doc(
+                                ctx,
+                                &p,
+                                &doc,
+                                inner.min,
+                                14.0,
+                                Some(inner.width()),
+                                text_color,
+                                base_dir.as_deref(),
+                                1.0,
+                            );
+                        });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("保存").clicked() {
+                            save = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                        if !status.is_empty() {
+                            ui.label(egui::RichText::new(&status).color(muted).small());
+                        }
+                    });
+                });
+
+            // 插入图片：放在窗口外处理文件对话框与地图目录复制
+            if pending_image {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("图片", &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
+                    .pick_file()
+                {
+                    match self.rich_image_src(&path) {
+                        Ok(src) => {
+                            let markup = crate::rich::image_markup(&src);
+                            let range = text_edit_id
+                                .and_then(|tid| egui::text_edit::TextEditState::load(ctx, tid))
+                                .and_then(|s| s.cursor.char_range());
+                            let (start, end) = char_range_bounds(&html, range);
+                            let (new_html, ns, ne) =
+                                crate::rich::replace_selection(&html, start, end, &markup);
+                            html = new_html;
+                            if let Some(tid) = text_edit_id {
+                                set_text_cursor(ctx, tid, ns, ne);
+                            }
+                            status = format!("已插入图片 {src}");
+                        }
+                        Err(e) => status = format!("插入图片失败：{e}"),
+                    }
+                }
+            }
+
+            if !open || cancel {
+                self.rich_editor = None;
+            } else if save {
+                self.apply_rich_edit(id, &html, ctx);
+            } else if let Some(e) = self.rich_editor.as_mut() {
+                e.html = html;
+                e.status = status;
+            }
+        }
     }
+}
+
+/// 取富文本编辑框的字符选区范围；没有光标信息时落在文本末尾。
+fn char_range_bounds(html: &str, range: Option<egui::text::CCursorRange>) -> (usize, usize) {
+    match range {
+        Some(r) => {
+            let a = r.primary.index;
+            let b = r.secondary.index;
+            (a.min(b), a.max(b))
+        }
+        None => {
+            let n = html.chars().count();
+            (n, n)
+        }
+    }
+}
+
+/// 把富文本编辑框的字符选区设置为 `[start, end)`。
+fn set_text_cursor(ctx: &Context, id: egui::Id, start: usize, end: usize) {
+    let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(start),
+            egui::text::CCursor::new(end),
+        )));
+    state.store(ctx, id);
 }
 
 /// 递归绘制左侧大纲树。

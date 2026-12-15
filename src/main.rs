@@ -15,6 +15,7 @@ mod import;
 mod layout;
 mod mm;
 mod model;
+mod rich;
 mod text;
 mod theme;
 mod ui;

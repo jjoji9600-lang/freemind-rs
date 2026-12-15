@@ -83,6 +83,15 @@ pub(crate) struct NoteEditor {
     pub(crate) link: String,
 }
 
+/// 富文本编辑对话框状态（编辑 `<body>` 内部的 HTML 标记）。
+pub(crate) struct RichEditor {
+    pub(crate) id: NodeId,
+    /// 编辑中的 HTML 片段
+    pub(crate) html: String,
+    /// 对话框内的操作提示
+    pub(crate) status: String,
+}
+
 /// 搜索栏状态（`Ctrl+F`）。
 #[derive(Default)]
 pub(crate) struct SearchState {
@@ -279,6 +288,8 @@ pub struct FreemindApp {
     /// 下一帧画布渲染完成后请求截图（同时在该帧隐藏悬浮覆盖层保证画面纯净）
     pub(crate) png_need_frame: bool,
     pub(crate) note_editor: Option<NoteEditor>,
+    /// 富文本编辑器（与备注编辑器互斥使用）
+    pub(crate) rich_editor: Option<RichEditor>,
     pub(crate) search: SearchState,
     pub(crate) prefs: AppPrefs,
     pub(crate) canvas: Rect,
@@ -353,6 +364,7 @@ impl FreemindApp {
             pending_png: None,
             png_need_frame: false,
             note_editor: None,
+            rich_editor: None,
             search: SearchState::default(),
             prefs,
             canvas: Rect::NOTHING,
@@ -407,6 +419,7 @@ impl FreemindApp {
     pub(crate) fn reset_transient_state(&mut self) {
         self.editing = None;
         self.note_editor = None;
+        self.rich_editor = None;
         self.drag = None;
         self.drop_target = None;
         self.linking_from = None;
@@ -758,11 +771,36 @@ impl FreemindApp {
                 ctx.request_repaint();
             }
             _ => {
+                let base_dir = self
+                    .file_path
+                    .as_ref()
+                    .and_then(|p| p.parent())
+                    .map(|p| p.to_path_buf());
                 let l = layout::layout(&self.map, &self.style, |n, font| {
-                    text::measure_text(ctx, &n.text, font, self.style.max_text_w)
+                    if n.rich_html.is_some() {
+                        let m = crate::rich::measure_node(
+                            ctx,
+                            n,
+                            font,
+                            self.style.max_text_w,
+                            base_dir.as_deref(),
+                        );
+                        if m.y > 0.0 {
+                            m
+                        } else {
+                            text::measure_text(ctx, &n.text, font, self.style.max_text_w)
+                        }
+                    } else {
+                        text::measure_text(ctx, &n.text, font, self.style.max_text_w)
+                    }
                 });
                 let content = match kind {
-                    ExportKind::Svg => Ok(export::to_svg(&self.map, &l, &self.style)),
+                    ExportKind::Svg => Ok(export::to_svg_with_base(
+                        &self.map,
+                        &l,
+                        &self.style,
+                        base_dir.as_deref(),
+                    )),
                     ExportKind::Opml => Ok(export::to_opml(&self.map)),
                     ExportKind::Markdown => Ok(export::to_markdown(&self.map)),
                     ExportKind::Png => unreachable!(),
@@ -1278,11 +1316,124 @@ impl FreemindApp {
         let node = self.map.find(id);
         let note = node.and_then(|n| n.note.clone()).unwrap_or_default();
         let link = node.and_then(|n| n.link.clone()).unwrap_or_default();
+        self.rich_editor = None;
         self.note_editor = Some(NoteEditor {
             id,
             buf: note,
             link,
         });
+    }
+
+    /// 重命名 / F2：富文本节点打开富文本对话框，普通节点走内联编辑。
+    pub(crate) fn edit_node(&mut self, id: NodeId, ctx: &Context) {
+        let is_rich = self
+            .map
+            .find(id)
+            .map(|n| n.rich_html.is_some())
+            .unwrap_or(false);
+        if is_rich {
+            self.open_rich_editor(id, ctx);
+        } else {
+            let prev_dirty = self.dirty;
+            self.start_edit(id, false, prev_dirty);
+        }
+    }
+
+    /// 打开富文本编辑对话框。
+    pub(crate) fn open_rich_editor(&mut self, id: NodeId, ctx: &Context) {
+        let Some(node) = self.map.find(id) else {
+            self.set_status(ctx, "节点不存在");
+            return;
+        };
+        if self.rich_editor.as_ref().map(|e| e.id) == Some(id) {
+            return;
+        }
+        // 普通节点预填转义后的纯文本；富文本节点只取 <body> 内部标记
+        let html = match node.rich_html.as_deref() {
+            Some(h) => crate::rich::body_inner(h),
+            None => crate::rich::markup_from_plain(&node.text),
+        };
+        if self.editing.is_some() {
+            self.commit_edit(ctx);
+        }
+        self.selected = Some(id);
+        self.note_editor = None;
+        self.rich_editor = Some(RichEditor {
+            id,
+            html,
+            status: String::new(),
+        });
+    }
+
+    /// 应用富文本编辑器内容：有样式/列表/图片则写 `<richcontent TYPE="NODE">`，否则降级纯文本。
+    pub(crate) fn apply_rich_edit(&mut self, id: NodeId, markup: &str, ctx: &Context) {
+        if self.map.find(id).is_none() {
+            self.rich_editor = None;
+            return;
+        }
+        let inner = crate::rich::body_inner(markup);
+        let full = format!("<html><head></head><body>{inner}</body></html>");
+        let doc = crate::rich::parse_html(&full);
+        let plain = crate::rich::html_to_plain(&full);
+        let has_fmt = crate::rich::has_formatting(&doc);
+        // 记录历史前先保留旧内容
+        self.push_undo();
+        if let Some(n) = self.map.find_mut(id) {
+            n.text = plain;
+            n.rich_html = if has_fmt { Some(full) } else { None };
+        }
+        self.touch();
+        self.rich_editor = None;
+        self.set_status(ctx, "已保存富文本");
+    }
+
+    /// 把富文本节点转为纯文本（保留文字回退）。
+    pub(crate) fn convert_rich_to_plain(&mut self, id: NodeId, ctx: &Context) {
+        let Some(node) = self.map.find(id) else {
+            return;
+        };
+        let Some(html) = node.rich_html.clone() else {
+            return;
+        };
+        let plain = if node.text.trim().is_empty() {
+            crate::rich::html_to_plain(&html)
+        } else {
+            node.text.clone()
+        };
+        self.push_undo();
+        if let Some(n) = self.map.find_mut(id) {
+            n.rich_html = None;
+            n.text = plain;
+        }
+        if self.rich_editor.as_ref().map(|e| e.id) == Some(id) {
+            self.rich_editor = None;
+        }
+        self.touch();
+        self.set_status(ctx, "已转为纯文本");
+    }
+
+    /// 为富文本编辑器准备图片引用：
+    /// - 地图已保存：把图片复制到 `<地图目录>/images/` 并返回相对路径；
+    /// - 地图未保存：返回绝对路径（保存后仍可用，但迁移地图不会自动带上）。
+    pub(crate) fn rich_image_src(&self, path: &Path) -> Result<String, String> {
+        let Some(map_path) = self.file_path.as_ref() else {
+            return Ok(path.display().to_string());
+        };
+        let Some(dir) = map_path.parent() else {
+            return Ok(path.display().to_string());
+        };
+        let images_dir = dir.join("images");
+        std::fs::create_dir_all(&images_dir)
+            .map_err(|e| format!("无法创建图片目录 {}：{e}", images_dir.display()))?;
+        let original = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("image.png");
+        let file_name = unique_image_name(&images_dir, original);
+        let dest = images_dir.join(&file_name);
+        std::fs::copy(path, &dest)
+            .map_err(|e| format!("复制图片到 {} 失败：{e}", dest.display()))?;
+        Ok(format!("images/{file_name}"))
     }
 
     /// 在系统浏览器中打开选中节点的链接（仅允许 http / https / mailto 协议）。
@@ -1557,6 +1708,7 @@ impl FreemindApp {
         if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::F))
             && self.editing.is_none()
             && self.note_editor.is_none()
+            && self.rich_editor.is_none()
             && !self.show_close_dialog
         {
             self.open_search();
@@ -1566,6 +1718,7 @@ impl FreemindApp {
         // 节点编辑、备注弹窗、确认弹窗、帮助/关于或任意输入框聚焦时屏蔽画布全局快捷键
         if self.editing.is_some()
             || self.note_editor.is_some()
+            || self.rich_editor.is_some()
             || self.show_close_dialog
             || self.show_help
             || self.show_about
@@ -1645,8 +1798,7 @@ impl FreemindApp {
             self.delete_selected(ctx);
         } else if kp(Key::F2) {
             if let Some(id) = self.selected {
-                let d = self.dirty;
-                self.start_edit(id, false, d);
+                self.edit_node(id, ctx);
             }
         } else if kp(Key::Space) {
             self.toggle_fold(ctx);
@@ -1728,6 +1880,22 @@ impl eframe::App for FreemindApp {
         if let Some(path) = self.initial_path.take() {
             self.open_path_with_backup(&path, ctx);
         }
+        // 截图验证辅助：仅 `screenshot` feature 构建，打开选中富文本节点的编辑框
+        #[cfg(feature = "screenshot")]
+        if std::env::var_os("FREEMIND_SCREENSHOT_RICH_EDITOR").is_some()
+            && self.rich_editor.is_none()
+        {
+            let is_rich = self
+                .selected
+                .and_then(|id| self.map.find(id))
+                .map(|n| n.rich_html.is_some())
+                .unwrap_or(false);
+            if let Some(id) = self.selected {
+                if is_rich {
+                    self.open_rich_editor(id, ctx);
+                }
+            }
+        }
         // 把 .mm / .opml / .md 文件拖进窗口即可打开（覆盖前自动备份）
         if let Some(path) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone())) {
             if path.is_file() {
@@ -1766,6 +1934,20 @@ fn apply_visuals(ctx: &Context, mode: ThemeMode) {
 }
 
 /// 校验外部链接协议白名单，仅允许安全链接（防止恶意 .mm 借 ShellExecute 执行本地程序）。
+/// 在 `images/` 目录中生成不冲突的图片文件名（如 `pic.png`、`pic-1.png`）。
+fn unique_image_name(dir: &Path, original: &str) -> String {
+    let p = Path::new(original);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
+    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("png");
+    let mut candidate = format!("{stem}.{ext}");
+    let mut i = 1;
+    while dir.join(&candidate).exists() {
+        candidate = format!("{stem}-{i}.{ext}");
+        i += 1;
+    }
+    candidate
+}
+
 pub(crate) fn is_safe_link(url: &str) -> bool {
     let s = url.trim();
     if s.is_empty() || s.chars().any(|c| c.is_control()) {
@@ -1837,6 +2019,7 @@ mod tests {
             pending_png: None,
             png_need_frame: false,
             note_editor: None,
+            rich_editor: None,
             search: SearchState::default(),
             prefs: AppPrefs::default(),
             canvas: Rect::NOTHING,
@@ -1851,6 +2034,63 @@ mod tests {
             last_autosave_rev: 1,
             initial_path: None,
         }
+    }
+
+    #[test]
+    fn 富文本保存与降级为纯文本() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let id = app.map.root.id;
+        app.apply_rich_edit(
+            id,
+            "<b>粗体</b> 和 <font color=\"#ff0000\">红字</font>",
+            &ctx,
+        );
+        let n = app.map.find(id).unwrap();
+        assert_eq!(n.text, "粗体 和 红字");
+        let html = n.rich_html.as_deref().unwrap();
+        assert!(html.starts_with("<html><head></head><body>"));
+        assert!(html.contains("<b>粗体</b>"));
+        assert_eq!(app.undo.len(), 1);
+        assert!(app.dirty);
+        // 无格式内容应降级为纯文本
+        app.apply_rich_edit(id, "普通文字", &ctx);
+        let n = app.map.find(id).unwrap();
+        assert_eq!(n.text, "普通文字");
+        assert!(n.rich_html.is_none());
+        assert_eq!(app.undo.len(), 2);
+        // 已经是纯文本时转为纯文本不应新增撤销
+        app.convert_rich_to_plain(id, &ctx);
+        assert_eq!(app.undo.len(), 2);
+    }
+
+    #[test]
+    fn 插入富文本图片会复制到images目录() {
+        let mut app = test_app();
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("rich-copy-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let map_dir = base.join("map");
+        std::fs::create_dir_all(&map_dir).unwrap();
+        let src = base.join("photo.png");
+        std::fs::write(&src, b"fake-png-bytes").unwrap();
+        // 未保存的地图：保留绝对路径
+        let abs = app.rich_image_src(&src).unwrap();
+        assert_eq!(abs, src.display().to_string());
+        // 已保存的地图：复制到 images/ 并返回相对路径
+        app.file_path = Some(map_dir.join("demo.mm"));
+        let rel = app.rich_image_src(&src).unwrap();
+        assert_eq!(rel, "images/photo.png");
+        assert_eq!(
+            std::fs::read(map_dir.join("images/photo.png")).unwrap(),
+            b"fake-png-bytes"
+        );
+        // 重名自动加序号
+        let rel2 = app.rich_image_src(&src).unwrap();
+        assert_eq!(rel2, "images/photo-1.png");
+        assert!(map_dir.join("images/photo-1.png").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

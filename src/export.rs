@@ -99,8 +99,13 @@ fn write_md(out: &mut String, n: &Node, depth: usize) {
 // SVG
 // ---------------------------------------------------------------------------
 
-/// 依据布局结果生成完整 SVG 图。
-pub fn to_svg(map: &MindMap, layout: &Layout, style: &LayoutStyle) -> String {
+/// 依据布局结果生成完整 SVG 图，并传入 .mm 所在目录以便内嵌富文本中的相对路径图片。
+pub fn to_svg_with_base(
+    map: &MindMap,
+    layout: &Layout,
+    style: &LayoutStyle,
+    base_dir: Option<&Path>,
+) -> String {
     const PAD: f32 = 40.0;
     let b = layout.bounds;
     if !b.is_finite() || b.width() <= 0.0 {
@@ -118,7 +123,7 @@ pub fn to_svg(map: &MindMap, layout: &Layout, style: &LayoutStyle) -> String {
     draw_arrowlinks(map, layout, ox, oy, &mut arrows);
     map.for_each(|n| {
         if let Some(nb) = layout.boxes.get(&n.id) {
-            draw_svg_node(n, nb, style, ox, oy, &mut nodes);
+            draw_svg_node(n, nb, style, ox, oy, base_dir, &mut nodes);
         }
     });
 
@@ -243,6 +248,7 @@ fn draw_svg_node(
     style: &LayoutStyle,
     ox: f32,
     oy: f32,
+    base_dir: Option<&Path>,
     out: &mut String,
 ) {
     let vis = theme::node_visual(node, nb.branch, nb.depth);
@@ -278,29 +284,43 @@ fn draw_svg_node(
         let cy = r.center().y + oy;
         out.push_str(&crate::icons::svg(icon, cx, cy, 14.0));
     }
-    let lines = crate::text::wrap_text_approx(&node.text, font_size, style.max_text_w);
-    let line_h = font_size * 1.25;
-    let total_h = line_h * lines.len() as f32;
-    let mut ty = r.center().y + oy - total_h / 2.0 + line_h / 2.0 + font_size * 0.35;
     // 统一在图标右侧起始绘制文字，避免左侧分支出现图标与文字重叠
     let tx = r.left() + ox + style.pad_x + icons_w;
-    let weight = if node.font.as_ref().map(|f| f.bold).unwrap_or(false) || nb.depth <= 1 {
-        "bold"
-    } else {
-        "normal"
-    };
-    let font_style = if node.font.as_ref().map(|f| f.italic).unwrap_or(false) {
-        "italic"
-    } else {
-        "normal"
-    };
-    for line in &lines {
-        out.push_str(&format!(
-            "<text x=\"{tx:.1}\" y=\"{ty:.1}\" font-size=\"{font_size:.1}\" font-weight=\"{weight}\" font-style=\"{font_style}\" fill=\"{}\" text-anchor=\"start\">{}</text>\n",
-            theme::to_hex(vis.text),
-            esc_xml(line)
+    if let Some(html) = node.rich_html.as_deref() {
+        // 富文本：混合样式 / 图片由 rich 模块生成 SVG 片段
+        let doc = crate::rich::parse_html(html);
+        out.push_str(&crate::rich::to_svg_doc(
+            &doc,
+            tx,
+            r.center().y + oy,
+            font_size,
+            style.max_text_w,
+            vis.text,
+            base_dir,
         ));
-        ty += line_h;
+    } else {
+        let lines = crate::text::wrap_text_approx(&node.text, font_size, style.max_text_w);
+        let line_h = font_size * 1.25;
+        let total_h = line_h * lines.len() as f32;
+        let mut ty = r.center().y + oy - total_h / 2.0 + line_h / 2.0 + font_size * 0.35;
+        let weight = if node.font.as_ref().map(|f| f.bold).unwrap_or(false) || nb.depth <= 1 {
+            "bold"
+        } else {
+            "normal"
+        };
+        let font_style = if node.font.as_ref().map(|f| f.italic).unwrap_or(false) {
+            "italic"
+        } else {
+            "normal"
+        };
+        for line in &lines {
+            out.push_str(&format!(
+                "<text x=\"{tx:.1}\" y=\"{ty:.1}\" font-size=\"{font_size:.1}\" font-weight=\"{weight}\" font-style=\"{font_style}\" fill=\"{}\" text-anchor=\"start\">{}</text>\n",
+                theme::to_hex(vis.text),
+                esc_xml(line)
+            ));
+            ty += line_h;
+        }
     }
 
     // 右侧备注 / 链接小徽标
@@ -405,10 +425,21 @@ pub fn export_headless(input: &Path, kind: &str, output: &Path) -> Result<()> {
             crate::text::install_fonts(&ctx);
             // egui 的字体系统要跑过一帧后才可用
             let _ = ctx.run(egui::RawInput::default(), |_| {});
+            // 富文本/图片测量需要字体与图片缓存，沿用与 GUI 相同的测量函数
+            let base_dir = input.parent();
             let lay = crate::layout::layout(&map, &style, |n, font| {
-                crate::text::measure_text(&ctx, &n.text, font, style.max_text_w)
+                if n.rich_html.is_some() {
+                    let m = crate::rich::measure_node(&ctx, n, font, style.max_text_w, base_dir);
+                    if m.y > 0.0 {
+                        m
+                    } else {
+                        crate::text::measure_text(&ctx, &n.text, font, style.max_text_w)
+                    }
+                } else {
+                    crate::text::measure_text(&ctx, &n.text, font, style.max_text_w)
+                }
             });
-            to_svg(&map, &lay, &style)
+            to_svg_with_base(&map, &lay, &style, base_dir)
         }
         other => anyhow::bail!("不支持的导出格式：{other}（可选 svg / opml / md）"),
     };
@@ -474,7 +505,7 @@ mod tests {
         let lay = crate::layout::layout(&m, &style, |n, f| {
             egui::vec2(n.text.chars().count() as f32 * f * 0.6, f * 1.2)
         });
-        let s = to_svg(&m, &lay, &style);
+        let s = to_svg_with_base(&m, &lay, &style, None);
         assert!(s.starts_with("<?xml"));
         assert!(s.contains("<svg"));
         assert!(s.contains("<rect"));
@@ -521,7 +552,7 @@ mod tests {
         let lay = crate::layout::layout(&m, &style, |n, f| {
             egui::vec2(n.text.chars().count() as f32 * f * 0.6, f * 1.2)
         });
-        let svg = to_svg(&m, &lay, &style);
+        let svg = to_svg_with_base(&m, &lay, &style, None);
         // 统一使用 start 对齐，图标在左、文字在右，不重叠
         assert!(!svg.contains("text-anchor=\"end\""));
         assert!(svg.contains("<line "));

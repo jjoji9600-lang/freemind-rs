@@ -17,6 +17,14 @@ const CJK_CANDIDATES: &[&str] = &[
     "C:\\Windows\\Fonts\\simkai.ttf",
 ];
 
+/// 粗体字体候选（Windows）
+#[cfg(target_os = "windows")]
+const BOLD_CANDIDATES: &[&str] = &[
+    "C:\\Windows\\Fonts\\Dengb.ttf",
+    "C:\\Windows\\Fonts\\msyhbd.ttc",
+    "C:\\Windows\\Fonts\\simhei.ttf",
+];
+
 #[cfg(target_os = "macos")]
 const CJK_CANDIDATES: &[&str] = &[
     "/System/Library/Fonts/PingFang.ttc",
@@ -24,6 +32,12 @@ const CJK_CANDIDATES: &[&str] = &[
     "/System/Library/Fonts/STHeiti Light.ttc",
     "/System/Library/Fonts/Hiragino Sans GB.ttc",
     "/Library/Fonts/Arial Unicode.ttf",
+];
+
+#[cfg(target_os = "macos")]
+const BOLD_CANDIDATES: &[&str] = &[
+    "/System/Library/Fonts/STHeiti Medium.ttc",
+    "/System/Library/Fonts/Hiragino Sans GB.ttc",
 ];
 
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
@@ -36,6 +50,21 @@ const CJK_CANDIDATES: &[&str] = &[
     "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
     "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
 ];
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+const BOLD_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
+];
+
+/// 粗体字体族的名称（供富文本 `<b>/<strong>` 使用）
+pub const BOLD_FAMILY: &str = "freemind-bold";
+
+/// 返回粗体字体族；如果系统没有粗体字体，会回退到常规字体族。
+pub fn bold_family() -> FontFamily {
+    FontFamily::Name(std::sync::Arc::from(BOLD_FAMILY))
+}
 
 /// 加载中文字体，返回实际加载的字体路径（失败返回 None）。
 pub fn install_fonts(ctx: &Context) -> Option<String> {
@@ -57,6 +86,34 @@ pub fn install_fonts(ctx: &Context) -> Option<String> {
             loaded = Some((*path).to_string());
             break;
         }
+    }
+    // 粗体字体族（富文本用）：加载失败时退化为常规字体族
+    let mut bold_loaded = false;
+    for path in BOLD_CANDIDATES {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert("cjk-bold".to_owned(), Arc::new(FontData::from_owned(bytes)));
+            let mut list = vec!["cjk-bold".to_owned()];
+            if let Some(base) = fonts.families.get(&FontFamily::Proportional) {
+                list.extend(base.iter().cloned());
+            }
+            fonts
+                .families
+                .insert(FontFamily::Name(Arc::from(BOLD_FAMILY)), list);
+            bold_loaded = true;
+            break;
+        }
+    }
+    if !bold_loaded {
+        let list = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        fonts
+            .families
+            .insert(FontFamily::Name(Arc::from(BOLD_FAMILY)), list);
     }
     ctx.set_fonts(fonts);
     loaded

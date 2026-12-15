@@ -1118,6 +1118,16 @@ impl FreemindApp {
         self.set_status(ctx, "已更新节点图标");
     }
 
+    /// 清除节点上的全部图标。
+    pub(crate) fn clear_node_icons(&mut self, id: NodeId, ctx: &Context) {
+        self.push_undo();
+        if let Some(n) = self.map.find_mut(id) {
+            n.icons.clear();
+        }
+        self.touch();
+        self.set_status(ctx, "已清除节点图标");
+    }
+
     /// 设置节点背景色（`None` 恢复主题默认）。
     pub(crate) fn set_node_background(&mut self, id: NodeId, hex: Option<&str>, ctx: &Context) {
         self.push_undo();

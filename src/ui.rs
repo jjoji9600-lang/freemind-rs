@@ -1,10 +1,11 @@
 //! 顶部菜单与工具栏、搜索条、左侧大纲面板、右侧样式属性面板、底部状态栏与弹窗。
 
 use crate::app::{ExportKind, FreemindApp, ImportKind};
+use crate::icons;
 use crate::layout::LayoutMode;
 use crate::model::{Node, NodeId};
 use crate::theme::{self, ThemeMode};
-use eframe::egui::{self, Align2, Color32, Context, Key, Ui, Vec2};
+use eframe::egui::{self, Align2, Color32, Context, Key, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 impl FreemindApp {
     // -----------------------------------------------------------------------
@@ -97,6 +98,27 @@ impl FreemindApp {
                     self.prefs.show_inspector = !self.prefs.show_inspector;
                     self.prefs.save();
                 }
+                // 常用图标快捷菜单（FreeMind 风格的图标工具条）
+                ui.menu_button("图标", |ui| {
+                    ui.set_max_width(300.0);
+                    let Some(id) = self.selected else {
+                        ui.label("请先选择一个节点");
+                        return;
+                    };
+                    let selected_icons = self
+                        .map
+                        .find(id)
+                        .map(|n| n.icons.clone())
+                        .unwrap_or_default();
+                    if let Some(code) = icon_palette_ui(ui, &selected_icons, 26.0) {
+                        self.toggle_node_icon(id, code, ctx);
+                        ui.close_menu();
+                    }
+                    if !selected_icons.is_empty() && ui.button("清除全部图标").clicked() {
+                        self.clear_node_icons(id, ctx);
+                        ui.close_menu();
+                    }
+                });
 
                 // 右侧显示当前文件名
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -572,6 +594,7 @@ impl FreemindApp {
 
         // 暂存本帧面板动作，避免借用冲突
         let mut act_icon: Option<&'static str> = None;
+        let mut act_clear_icons = false;
         let mut act_bg: Option<Option<&'static str>> = None;
         let mut act_fg: Option<Option<&'static str>> = None;
         let mut act_cloud: Option<Option<String>> = None;
@@ -635,14 +658,22 @@ impl FreemindApp {
                         ui.add_space(6.0);
                     }
 
-                    // 图标
+                    // 图标（分类展示，可多选；再点一次取消）
                     ui.label(egui::RichText::new("FreeMind 图标").small().color(muted));
-                    ui.horizontal_wrapped(|ui| {
-                        for (code, label) in theme::COMMON_ICONS {
-                            let active = node.icons.iter().any(|x| x == code);
-                            if ui.selectable_label(active, *label).clicked() {
-                                act_icon = Some(*code);
-                            }
+                    if let Some(code) = icon_palette_ui(ui, &node.icons, 26.0) {
+                        act_icon = Some(code);
+                    }
+                    ui.horizontal(|ui| {
+                        if !node.icons.is_empty() && ui.small_button("清除全部图标").clicked()
+                        {
+                            act_clear_icons = true;
+                        }
+                        if !node.icons.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!("已选 {} 个", node.icons.len()))
+                                    .small()
+                                    .color(muted),
+                            );
                         }
                     });
                     ui.add_space(6.0);
@@ -846,6 +877,9 @@ impl FreemindApp {
         if let Some(code) = act_icon {
             self.toggle_node_icon(id, code, ctx);
         }
+        if act_clear_icons {
+            self.clear_node_icons(id, ctx);
+        }
         if let Some(bg) = act_bg {
             self.set_node_background(id, bg, ctx);
         }
@@ -967,6 +1001,9 @@ impl FreemindApp {
                         "拖动节点：三区插入（节点上方/下方为兄弟，中部为子节点，根左/右换侧）",
                     );
                     ui.label("右键节点：弹出样式、图标、云框、箭头链接等快捷菜单");
+                    ui.label(
+                        "顶部「图标」菜单或右侧样式面板：按分类给节点添加/移除图标（可叠加多个）",
+                    );
                     ui.label("Ctrl+E：编辑选中节点的备注与链接；Ctrl+Enter：安全打开链接");
                     ui.separator();
                     ui.strong("导航与视图");
@@ -1150,4 +1187,94 @@ fn draw_outline_tree(
             draw_outline_tree(ui, c, depth + 1, selected, muted, jump_target, toggle_fold);
         }
     }
+}
+
+/// 图标选择网格：按分组绘制全部内置图标，返回被点击的图标代码。
+pub(crate) fn icon_palette_ui(ui: &mut Ui, selected: &[String], cell: f32) -> Option<&'static str> {
+    let mut clicked = None;
+    for group in icons::IconGroup::ALL {
+        let defs: Vec<&icons::IconDef> =
+            icons::CATALOG.iter().filter(|d| d.group == group).collect();
+        if defs.is_empty() {
+            continue;
+        }
+        ui.label(
+            egui::RichText::new(group.label())
+                .small()
+                .color(ui.visuals().weak_text_color()),
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(3.0);
+            for def in defs {
+                let active = selected.iter().any(|s| s == def.code);
+                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(cell), Sense::click());
+                let bg = if active {
+                    theme::with_alpha(theme::SELECTION, 45)
+                } else if resp.hovered() {
+                    ui.visuals().widgets.hovered.bg_fill
+                } else {
+                    Color32::TRANSPARENT
+                };
+                ui.painter().rect_filled(rect.shrink(1.0), 4.0, bg);
+                if active {
+                    ui.painter().rect_stroke(
+                        rect.shrink(1.0),
+                        4.0,
+                        Stroke::new(1.2, theme::SELECTION),
+                        StrokeKind::Inside,
+                    );
+                }
+                icons::paint(ui.painter(), rect.center(), cell * 0.72, def.code);
+                if resp
+                    .on_hover_text(format!("{}（{}）", def.label, def.code))
+                    .clicked()
+                {
+                    clicked = Some(def.code);
+                }
+            }
+        });
+        ui.add_space(2.0);
+    }
+    clicked
+}
+
+/// 一行常用图标快捷按钮（右键菜单/工具栏用）。
+pub(crate) fn icon_row_ui(
+    ui: &mut Ui,
+    codes: &[&'static str],
+    selected: &[String],
+    cell: f32,
+) -> Option<&'static str> {
+    let mut clicked = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(3.0);
+        for code in codes {
+            let active = selected.iter().any(|s| s == *code);
+            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(cell), Sense::click());
+            let bg = if active {
+                theme::with_alpha(theme::SELECTION, 45)
+            } else if resp.hovered() {
+                ui.visuals().widgets.hovered.bg_fill
+            } else {
+                Color32::TRANSPARENT
+            };
+            ui.painter().rect_filled(rect.shrink(1.0), 4.0, bg);
+            if active {
+                ui.painter().rect_stroke(
+                    rect.shrink(1.0),
+                    4.0,
+                    Stroke::new(1.2, theme::SELECTION),
+                    StrokeKind::Inside,
+                );
+            }
+            icons::paint(ui.painter(), rect.center(), cell * 0.72, code);
+            if resp
+                .on_hover_text(format!("{}（{}）", icons::label_of(code), code))
+                .clicked()
+            {
+                clicked = Some(*code);
+            }
+        }
+    });
+    clicked
 }

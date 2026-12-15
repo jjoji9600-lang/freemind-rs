@@ -85,19 +85,6 @@ pub const PRESET_COLORS: &[(&str, &str)] = &[
     ("砖红", "#d64550"),
 ];
 
-/// 常用 FreeMind 内置图标列表（供样式面板与右键菜单勾选）
-pub const COMMON_ICONS: &[(&str, &str)] = &[
-    ("idea", "灵感"),
-    ("button_ok", "完成"),
-    ("button_cancel", "取消"),
-    ("warning", "警告"),
-    ("info", "信息"),
-    ("help", "疑问"),
-    ("bookmark", "标记"),
-    ("clock", "待办"),
-    ("attach", "附件"),
-];
-
 /// 八种主分支颜色
 pub const BRANCH_COLORS: [Color32; 8] = [
     Color32::from_rgb(0x2E, 0x86, 0xAB), // 蓝
@@ -253,22 +240,6 @@ pub fn edge_is_linear(node: &Node) -> bool {
         .and_then(|e| e.style.as_deref())
         .map(|s| s.eq_ignore_ascii_case("linear") || s.eq_ignore_ascii_case("sharp_linear"))
         .unwrap_or(false)
-}
-
-/// FreeMind 内置图标的视觉表示：彩色圆底 + 符号。
-pub fn icon_style(name: &str) -> (Color32, &'static str) {
-    match name.to_ascii_lowercase().as_str() {
-        "idea" | "idea_2" => (Color32::from_rgb(0xF2, 0xA9, 0x1D), "★"),
-        "help" => (Color32::from_rgb(0x2E, 0x86, 0xAB), "?"),
-        "info" => (Color32::from_rgb(0x2E, 0x86, 0xAB), "i"),
-        "warning" | "messagebox_warning" => (Color32::from_rgb(0xE4, 0x57, 0x2E), "!"),
-        "button_ok" => (Color32::from_rgb(0x3B, 0xA5, 0x5C), "√"),
-        "button_cancel" | "closed" | "stop-sign" => (Color32::from_rgb(0xD6, 0x45, 0x50), "x"),
-        "attach" => (Color32::from_rgb(0x6B, 0x72, 0x80), "@"),
-        "bookmark" | "flag" | "bookmark_red" => (Color32::from_rgb(0xD6, 0x45, 0x50), "F"),
-        "clock" | "wait" => (Color32::from_rgb(0x6B, 0x72, 0x80), "t"),
-        _ => (Color32::from_rgb(0x8E, 0x5D, 0xB8), "•"),
-    }
 }
 
 /// 把颜色转成 `#rrggbb` 文本（SVG/OPML 导出用）。

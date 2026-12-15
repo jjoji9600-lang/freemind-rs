@@ -1,6 +1,7 @@
 //! 画布绘制、命中测试、三区拖拽、右键菜单、内联编辑、箭头连线拾取与缩略图（Minimap）。
 
 use crate::app::{Dragging, DropTarget, DropZone, FreemindApp};
+use crate::icons;
 use crate::layout::{self, NodeBox, Side};
 use crate::model::{Node, NodeId};
 use crate::text;
@@ -157,6 +158,11 @@ impl FreemindApp {
                     .map(|s| !s.trim().is_empty())
                     .unwrap_or(false);
                 let node_has_cloud = self.map.find(nid).and_then(|n| n.cloud.as_ref()).is_some();
+                let node_icons = self
+                    .map
+                    .find(nid)
+                    .map(|n| n.icons.clone())
+                    .unwrap_or_default();
                 resp.context_menu(|ui| {
                     if ui.button("＋ 添加子节点 (Tab)").clicked() {
                         context_action = Some(ContextAction::AddChild(nid));
@@ -231,14 +237,25 @@ impl FreemindApp {
                             ui.close_menu();
                         }
                     });
-                    ui.menu_button("切换图标", |ui| {
-                        for (code, label) in theme::COMMON_ICONS {
-                            if ui.button(*label).clicked() {
-                                context_action = Some(ContextAction::ToggleIcon(nid, code));
-                                ui.close_menu();
-                            }
+                    ui.menu_button("图标", |ui| {
+                        ui.set_max_width(300.0);
+                        ui.label(egui::RichText::new("常用").small());
+                        if let Some(code) =
+                            crate::ui::icon_row_ui(ui, icons::COMMON, &node_icons, 24.0)
+                        {
+                            context_action = Some(ContextAction::ToggleIcon(nid, code));
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if let Some(code) = crate::ui::icon_palette_ui(ui, &node_icons, 24.0) {
+                            context_action = Some(ContextAction::ToggleIcon(nid, code));
+                            ui.close_menu();
                         }
                     });
+                    if !node_icons.is_empty() && ui.button("清除节点图标").clicked() {
+                        context_action = Some(ContextAction::ClearIcons(nid));
+                        ui.close_menu();
+                    }
                     if ui
                         .button(if node_has_cloud {
                             "移除云框"
@@ -490,6 +507,9 @@ impl FreemindApp {
             }
             ContextAction::ToggleIcon(id, icon) => {
                 self.toggle_node_icon(id, icon, ctx);
+            }
+            ContextAction::ClearIcons(id) => {
+                self.clear_node_icons(id, ctx);
             }
             ContextAction::ToggleCloud(id) => {
                 let has = self.map.find(id).and_then(|n| n.cloud.as_ref()).is_some();
@@ -747,10 +767,10 @@ impl FreemindApp {
         );
 
         // 图标
-        let icon_r = (5.5 * z).max(2.0);
+        let icon_r = (7.0 * z).max(2.0);
         for (i, icon) in node.icons.iter().enumerate() {
-            let cx = rect.left() + (self.style.pad_x + i as f32 * self.style.icon_w + 5.5) * z;
-            paint_icon(painter, pos2(cx, rect.center().y), icon_r, icon);
+            let cx = rect.left() + (self.style.pad_x + i as f32 * self.style.icon_w + 7.0) * z;
+            icons::paint(painter, pos2(cx, rect.center().y), icon_r * 2.0, icon);
         }
 
         // 折叠标记
@@ -1035,6 +1055,7 @@ enum ContextAction {
     StartArrowLink(NodeId),
     SetBg(NodeId, Option<&'static str>),
     ToggleIcon(NodeId, &'static str),
+    ClearIcons(NodeId),
     ToggleCloud(NodeId),
     OpenInspector(NodeId),
     Delete(NodeId),
@@ -1059,19 +1080,6 @@ fn paint_bezier(painter: &egui::Painter, p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2,
         pts.push(pos2(x, y));
     }
     painter.add(egui::Shape::line(pts, stroke));
-}
-
-/// 画一个小图标（用彩色圆 + 符号代替 FreeMind 内置图标）。
-fn paint_icon(painter: &egui::Painter, center: Pos2, r: f32, name: &str) {
-    let (bg, glyph) = theme::icon_style(name);
-    painter.circle_filled(center, r, bg);
-    painter.text(
-        center,
-        Align2::CENTER_CENTER,
-        glyph,
-        FontId::proportional((r * 1.35).max(6.0)),
-        Color32::WHITE,
-    );
 }
 
 /// 画节点右侧状态小徽标（备注 `N` / 链接 `L`）。

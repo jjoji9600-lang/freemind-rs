@@ -274,18 +274,9 @@ fn draw_svg_node(
     let icons_w = style.icons_width(node.icons.len()) + icon_gap;
     // 图标统一位于节点左侧
     for (i, icon) in node.icons.iter().enumerate() {
-        let (bg, glyph) = theme::icon_style(icon);
-        let cx = r.left() + ox + style.pad_x + i as f32 * style.icon_w + 5.5;
+        let cx = r.left() + ox + style.pad_x + i as f32 * style.icon_w + 7.0;
         let cy = r.center().y + oy;
-        out.push_str(&format!(
-            "<circle cx=\"{cx:.1}\" cy=\"{cy:.1}\" r=\"5.5\" fill=\"{}\"/>\n",
-            theme::to_hex(bg)
-        ));
-        out.push_str(&format!(
-            "<text x=\"{cx:.1}\" y=\"{:.1}\" font-size=\"8\" fill=\"#ffffff\" text-anchor=\"middle\">{}</text>\n",
-            cy + 2.8,
-            esc_xml(glyph)
-        ));
+        out.push_str(&crate::icons::svg(icon, cx, cy, 14.0));
     }
     let lines = crate::text::wrap_text_approx(&node.text, font_size, style.max_text_w);
     let line_h = font_size * 1.25;

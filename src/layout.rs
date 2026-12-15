@@ -110,7 +110,7 @@ impl Default for LayoutStyle {
             root_font: 18.0,
             level1_font: 14.5,
             node_font: 13.0,
-            icon_w: 15.0,
+            icon_w: 19.0,
             max_text_w: Some(280.0),
             mode: LayoutMode::MindMap,
         }

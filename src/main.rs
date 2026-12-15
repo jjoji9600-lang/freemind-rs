@@ -10,6 +10,7 @@
 mod app;
 mod canvas;
 mod export;
+mod icons;
 mod import;
 mod layout;
 mod mm;

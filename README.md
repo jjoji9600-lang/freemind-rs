@@ -8,6 +8,17 @@
 
 ![界面截图](assets/screenshot.png)
 
+## 图标
+
+内置 **40 个自绘矢量图标**（状态与提示 / 标记 / 文件与设备 / 媒体 / 方向 / 优先级），节点可叠加多个图标，与 FreeMind 的 `<icon BUILTIN="...">` 一致：
+
+- 右侧样式面板的分类网格、顶部「图标」菜单、右键「图标」子菜单都可添加/移除图标，已选图标高亮，支持一键清除
+- `messagebox_warning`、`closed`、`wait`、`Mail`、`desktop_new`、`knot`、`up/down/left/right` 等常见 FreeMind 别名自动映射
+- 未知图标以紫色标签显示，写入 `.mm` 时原名完整保留
+- 图标全部为项目自绘图形（MIT），未使用 FreeMind 的 GPL 图片资源；画布、样式面板与 SVG 导出共用同一套图元
+
+![图标选择面板](assets/icons.png)
+
 ## 功能
 
 - **FreeMind 兼容**
@@ -110,7 +121,8 @@ src/
 ├── mm.rs        FreeMind .mm 的解析与序列化
 ├── import.rs    OPML 2.0 / Markdown / 剪贴板缩进大纲导入
 ├── layout.rs    思维导图与逻辑图双模式自动布局
-├── theme.rs     浅色/深色主题配色、节点外观、图标与连线样式
+├── theme.rs     浅色/深色主题配色、节点外观与连线样式
+├── icons.rs     40 个内置图标的矢量图元、别名映射与 SVG 输出
 ├── text.rs      跨平台系统字体加载与自动折行文本测量
 └── export.rs    SVG / OPML / Markdown / 纯净画布 PNG 导出
 assets/
@@ -125,8 +137,9 @@ assets/
 **写出**：输出标准 `<map version="…">` 结构，保留原文件的版本号；
 节点存在箭头链接时自动写出 `ID` 属性；`arrowlink` 目标会在保存时重新解析，悬空链接会被丢弃。
 
-**图标**：FreeMind 的 `BUILTIN` 图标用彩色圆 + 符号近似渲染（idea / help / info /
-warning / button_ok / button_cancel / attach / bookmark / clock 等），未知图标显示为紫色圆点。
+**图标**：内置 40 个自绘矢量图标（状态/标记/文件/媒体/方向/优先级），支持多图标叠加；
+常见 FreeMind `BUILTIN` 名称与别名自动映射，未知图标以紫色标签显示且原名原样保留；
+画布、样式面板与 SVG 导出共用同一套图元。
 
 ## 测试
 

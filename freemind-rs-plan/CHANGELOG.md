@@ -1,0 +1,454 @@
+# freemind-rs 开发交接记录
+
+> 仓库随本次任务提供的配套文档只有 `AGENTS.md` 与 `../freemind-rs-TODO.md`；ROADMAP.md / COMPATIBILITY.md / TEST_PLAN.md / CHANGELOG.md 模板未随附。本文件从 2026-12-15 起按批次记录交接；`COMPATIBILITY.md` 为 T10 补建的兼容矩阵。任务状态以 `../freemind-rs-TODO.md` 为准。
+
+## 2026-12-15 · 批次 16（第 14 轮）：T06 查找替换完成
+
+### 完成
+
+- **模型**：新增 `SearchScope::{Title, Note, Both}`（默认 `Both`）、`MindMap::search_in_scope` 与 `node_title_plain`（富文本标题取 `rich_html` 的显示纯文本，普通标题取 `text`）；既有 `MindMap::search` 保持默认“标题+备注”以兼容旧调用。查找、命中统计与替换共用同一标题文本来源。
+- **搜索栏与快捷键**：`Ctrl+H`（`open_replace`）打开搜索栏并展开替换行，`Ctrl+F` 切回仅查找；范围下拉「标题+备注 / 仅标题 / 仅备注」切换后立即重新查找并跳转；命中显示“当前/节点数 · N 处”（同一节点多处分别计数），空查询显示 `0/0`，无匹配显示「无匹配」。编辑菜单新增「查找与替换 (Ctrl+H)」，活动节点编辑或确认弹窗期间与替换按钮一样禁用；顶栏提示与帮助窗口补充替换说明。
+- **替换规则**：
+  - 不区分大小写的字面量匹配/替换；`ci_match_ranges` / `replace_ci_literal` 逐字符小写并保留原串字节下标映射，Unicode 小写展开（如 `İ`）不产生下标错位，匹配不重叠。
+  - 「替换当前」`replace_current`：只替换当前命中节点中按范围的第一处，同一节点标题与备注都命中时标题优先；替换后刷新命中并定位到当前或下一命中。
+  - 「全部替换」`replace_all`：`plan_replace_all` 先计算全部变更、出现处数与富文本降级计数，再一次性写入并只产生一次撤销；状态栏报告“已替换 N 处（M 个节点）”。
+  - 空查询、无匹配、替换文本与原文相同均不写文档、不产生撤销；活动节点编辑、备注/富文本编辑器、保存/草稿/冲突/保留孩子/合并/历史弹窗或关闭确认打开时拒绝替换（`replace_blocked`）。
+  - 替换标题不触碰 `note`/`note_html`，替换备注不触碰标题 `rich_html`。
+- **富文本降级确认（T02）**：标题 `rich_html` 或带格式备注（`html_body_has_formatting`）的替换会丢失格式时，先不改动并置 `confirm_lossy`，状态栏与搜索栏给出提示；用户再次点击「确认替换当前」或「确认全部替换」后才执行，按钮文案随之变为确认态。替换后保留原 `<head>`/`<body>` 外框，用 `rebuild_html` + 纯文本正文重建标题/备注 HTML；撤销可恢复。
+- **测试（6 项，累计 125 项）**：`t06_搜索范围与命中计数`、`t06_单个替换按标题优先且每次只替换一处`、`t06_全部替换不区分大小写并一次撤销`、`t06_替换范围与空查询安全`、`t06_ctrl_h打开替换与ctrl_f切换查找`、`t06_富文本替换需确认且不越界覆盖另一字段`。覆盖范围与命中计数、标题优先与逐处替换、全部替换一次撤销、空查询/无变化/编辑中拒绝、快捷键切换、富文本确认与字段互不覆盖。
+
+### 验证
+
+`cargo fmt --all -- --check`、`cargo test --locked`（125 通过、0 失败）、默认与 `--features perf` 的 `cargo clippy --locked --all-targets -- -D warnings`、`cargo check --locked --features screenshot`、`cargo check --locked --features "perf screenshot"`、`git diff --check` 均通过；T06 无新增依赖。
+
+### 限制与未验证
+
+- 真实界面中搜索栏按钮点击、替换输入框输入、范围下拉选择与富文本确认警示未做 GUI 手测/截图；`Ctrl+H`/`Ctrl+F` 由注入键盘事件测试覆盖，替换核心由 app 测试覆盖。
+- 替换采用不区分大小写的字面量匹配（不支持正则、大小写敏感或仅整词）；替换文本原样插入，不保留被替换文本的大小写形态。
+- 同一节点标题与备注中的每处出现分别计数；折叠节点仍参与查找与替换，替换不改变折叠状态。
+- T22 高级查找（分支范围、大小写、正则、结果列表）与 T23 条件过滤未做；T05 原版互操作仍待真实 FreeMind 环境。
+
+### 下一步
+
+- 按 TODO 推进 P1/P2 可执行项（如 T22 高级查找、T23 条件过滤、T27/T28 富文本与备注面板、T69/T70 性能优化）；T05 仍 blocked；提交/推送待用户确认。
+
+## 2026-12-15 · 批次 15（第 13 轮）：T21 批量移动复制完成
+
+### 完成
+
+- **批量目标规则**（`batch_top_level_selected` / `top_level_ids`）：忽略根节点；去掉“祖先也在选区”的后代；按文档顺序返回；单节点选区走常数时间快路径。单选根节点复制保留原有“复制整树”行为，根参与多选时忽略根。
+- **批量剪贴**：
+  - 内部剪贴板从单节点改为 `Vec<Node>`，按文档顺序保存多个顶层子树；系统剪贴板文本为各子树缩进文字的换行连接。
+  - `copy_selected` 批量复制（按顶层目标、不产生撤销）；`cut_selected` 批量剪切，只产生一次撤销；单选剪切保持原后继/父节点选区，多选剪切后选区落到第一个目标父节点。
+  - `paste_into_selected` 一次粘贴全部顶层子树，按顺序插入、重分配唯一 ID、清文件内 ID 与箭头链接、选择全部新节点、只产生一次撤销；失败的插入路径回滚。
+  - 内部粘贴与系统文本比较时统一 CRLF/LF 换行，Windows 上复制后的后续粘贴仍优先走内部子树路径，保留备注、样式等元数据；剪贴板为空或外部文本不同时沿用原外部大纲/Markdown 粘贴路径。
+- **多选拖拽移动/复制**：
+  - 拖动已选节点时保留多选，由 `drag_group_for` 取非根顶层目标；拖动未选节点仍恢复单选。落点计算跳过主拖拽节点及整组节点。
+  - 移动按文档顺序摘除整组、修正目标下标后一次插回；复制按文档顺序逐棵调用 `insert_subtree`。两者各只产生一次撤销，移动保留 ID/子树/引用，复制清文件内 ID 与箭头并生成唯一 ID。
+  - 目标落入任一源节点自身/子树、组内落点等非法情况在 `push_undo` 之前拒绝；测试固定“不改文档、不产生撤销、不丢重做栈”。移动目标父节点自动展开，根级分支方向沿用既有规则。
+- **插入共同父节点**：
+  - 编辑菜单按钮动态显示「插入共同父节点（N 个）」；右键菜单多选时显示共同父节点入口。
+  - `insert_parent_node` 多选时在第一个目标原位置插入新父节点，按文档顺序挂入全部顶层目标，忽略根；首目标为根级子节点时新父节点继承其 `POSITION` 并清空子节点根级方向；保留节点 ID、文件内 ID、子树与引用。
+  - 操作后进入新父节点编辑；Esc 取消会完整回滚到操作前（撤销栈清空），提交后成为普通节点；根节点只有选中时拒绝且不改文档。
+- **界面入口**：编辑菜单复制/剪切/粘贴标签按多选数量与剪贴板数量动态变化；右键菜单多选时显示复制/剪切选中节点及共同父节点；右键动作在点击节点属于多选时保留整组选区；帮助窗口与 README 补充批量规则。
+- **测试**：新增 6 项 T21 测试，覆盖批量复制去重/文档顺序/粘贴；批量剪切忽略根/去重/首目标父节点/一次撤销；共同父节点位置/方向/取消/根拒绝；整组移动去重、顺序与循环拒绝（不改文档、不丢重做栈）；整组 Ctrl 复制；剪贴板 CRLF 仍内部粘贴。旧 `t09_多选剪切只处理主节点` 已按 T21 语义替换为批量剪切测试。累计 **119 项通过**。
+
+### 验证
+
+`cargo fmt --all -- --check`、`cargo test --locked`（119 通过、0 失败）、默认与 `--features perf` 的 `cargo clippy --locked --all-targets -- -D warnings`、`cargo check --locked --features screenshot`、`cargo check --locked --features "perf screenshot"`、`git diff --check` 均通过；T21 无新增依赖。
+
+### 限制与未验证
+
+- 真实鼠标多选拖拽、右键/编辑菜单批量入口未做 GUI 手测或截图；多选拖拽幽灵仍只绘制锚点节点，未绘制整组堆叠/数量徽标。单元测试通过直接设置 `Dragging`/`DropTarget` 与选区验证核心移动、复制和拒绝路径。
+- 批量操作忽略根节点的规则沿用 T09 批量删除语义；单选根复制的“复制整树”旧行为保留，后续若要统一为忽略根需产品决策。
+- 外部文本粘贴分支保持既有行为（未改为批量原子选择），T21 的原子性保证覆盖内部剪贴板与多选拖拽路径。
+- 未实现 T26 跨图拖放与 T49 大纲批量；这些依赖 T21 的任务仍待后续批次。
+
+### 下一步
+
+- P0 的 T20/T21 可执行项已完成，T05 仍 blocked（需真实 FreeMind 环境）；继续按 TODO 推进可执行的 P1/P2（如 T69/T70 等）。
+
+## 2026-12-15 · 批次 14（第 12 轮）：T20 框选与范围命令完成
+
+### 完成
+
+- **范围命令**（编辑菜单「选择」）：
+  - `全选 (Ctrl+A)`：选择整图全部节点（含根），若当前主选仍存在则保留；`Ctrl+Shift+A` 不触发。`select_all_nodes` 不产生撤销。
+  - `选同级（全部兄弟）`：当前节点的全部同父兄弟（按文档顺序），主选不变；根节点没有同级，菜单禁用且命令给出状态。
+  - `直接孩子（仅下一层）`：仅当前节点的直接孩子，不含孙级；主选落到第一个孩子；无孩子时保留当前选择。
+  - `整分支（含自身及全部后代）`：当前节点及全部后代；与“直接孩子”和“选同级”区分明确。
+  - 以上最后三项在无主选时安全返回；框选、范围选择都不写入撤销栈。
+- **空白画布框选**：
+  - 设计：空白处按住 `Shift` 拖动进入框选，**普通空白拖动仍平移，中键拖动平移不变**；框选起点若落在节点上则不开始框选，继续走节点拖拽/Shift 范围点选。
+  - 框选矩形使用屏幕坐标；命中时对每个可见节点的布局框执行 `view.rect_to_screen` 再与矩形求交，因此缩放和平移后仍准确；只有当前布局中存在的可见节点（折叠子树/屏幕外仍按布局裁剪范围判断）参与。
+  - 松开鼠标结算：普通框选替换选区（空框清空并显示状态），按住 `Ctrl/Cmd` 框选追加到原选区并保留原主选；主选取文档顺序第一个命中（追加时保留原主选）。拖动过程绘制半透明矩形与描边。
+  - 新增 `Marquee` 状态与 `nodes_in_screen_rect`、`select_marquee`、`finish_marquee`；`reset_transient_state` 清理；右键菜单和原有平移/缩放路径未改动。未在框选期间抢占节点拖拽。
+- **测试（2 项，累计 113 项）**：
+  - `app::tests::t20_范围命令明确区分全选同级孩子与整分支`：全选含根并保留主选、选同级仅兄弟、直接孩子不含孙级、整分支含自身和后代、根/叶节点边界与不产生撤销记录。
+  - `app::tests::t20_框选按屏幕矩形命中且缩放平移后仍准确`：不同缩放/平移下按新屏幕坐标命中同一叶节点、反向拖动矩形、只命中目标节点、`Ctrl` 框选追加且保留原主选。
+- **验证**：`cargo fmt --all -- --check`、`cargo test --locked`（113 项通过、0 失败）、`cargo clippy --locked --all-targets -- -D warnings`、`cargo check --locked --features screenshot`、`git diff --check` 均通过。默认构建不编译 `perf` 工具；T68 的基准工具与报告未变。
+
+### 限制与未验证
+
+- 真实鼠标 `Shift`+空白拖动与空白拖动平移未做 GUI 手测/截图；命中与状态机由布局几何、修饰键事件测试及代码路径覆盖。手工验收步骤：在画布空白按住 Shift 划框（松开后选中相交节点，矩形随拖动出现）；不按 Shift 拖空白仍应平移；改缩放/平移后重复框选应仍命中同一节点；Ctrl+Shift 拖动应追加。
+- 框选只作用于当前布局中的可见节点；折叠子树内的隐藏节点不会被框选，需要展开后选择。追加框选不改变原主选，空框替换会清空选区。
+- 未实现 T21（批量移动/复制）；未新增快捷键给选同级/直接孩子/整分支（均走编辑菜单）。
+
+### 下一步
+
+- T21 批量移动复制（多选去重最上层、按文档顺序移动/剪贴、批量复制粘贴、插入共同父节点、阻止循环与原子失败）。
+
+## 2026-12-15 · 批次 13（第 11 轮）：T68 性能基线完成
+
+### 完成
+
+- 新增 **`perf` Cargo feature**（不进入默认发布二进制、不新增 crate 依赖）：
+  - `src/perf.rs`：`--perf <wide|deep|chain> <总节点数> [--write] [--budget-mib]` 无头模式，测生成、解析/打开、搜索、布局、拖拽落点重排帧、120 步撤销耗时与工作集峰值；`--perf-gui <形状> <节点数>` 在真实窗口中测启动/打开/空闲/拖拽状态整图更新帧，并通过注入 `Dragging` 保持拖拽态。
+  - 树形状：宽树（根 + N-1 直接子节点）；深树因现有解析器 200 层硬限制，采用 200 节点脊 + 最深层扇出，使 1k–100k 总节点数均为可加载深树；另提供 `chain` 作为纯链深度失败点诊断。
+  - 内存读取：Windows `K32GetProcessMemoryInfo` 工作集/峰值工作集；Linux `/proc/self/status` VmRSS/VmHWM；不引入额外 crate。撤销复制 120 个完整 `MindMap` 快照，与当前 `push_undo` 的 120 步上限一致。
+  - 默认 6 GiB 撤销内存预算，超出即停止并报告完成步数，避免本机触发 OOM；可用 `--budget-mib 0` 取消限制或调高。
+- 新增 `freemind-rs-plan/perf-baseline.ps1`：每个场景单独进程、带超时与 stdout/stderr 日志，APPDATA 隔离使 GUI 基准使用默认偏好；输出 `target/perf/summary.csv` 与 `target/perf/logs/*.txt`。
+- 新增 `freemind-rs-plan/PERF_BASELINE.md`：记录机器、构建、形状、指标定义、完整结果表、失败点/风险和复现命令。
+- **实测结论（当前机器 i7-8750H / 23.88 GiB / Win11 Build 26300；release opt-level z + lto）**：
+  - 可加载的 1k/10k/50k/100k 宽/深树，无头与真实窗口场景全部 exit 0、无超时。
+  - 启动（1 节点图，6 个独立进程样本）：冷启动 1161.85 ms；后续 5 次 285.75–364.28 ms，中位 343.75 ms。启动测量从 `run_native` 前到首个 `update` 入口，含窗口/GL/字体与应用构造，不含 exe 加载与打开文件。
+  - 100k 宽树：无头打开 157.08 ms、搜索 19.43 ms、布局 93.65 ms、拖拽落点重排帧 111.30 ms；GUI 打开 202.98 ms、空闲更新帧 385.62 ms、拖拽更新帧均 405.70 ms（390.81–413.24）。GUI 帧只包住 `update`，不含 GPU 呈现/垂直同步。
+  - 100k 深树：无头打开 171.55 ms、搜索 23.46 ms、布局 87.14 ms、拖拽重排帧 95.98 ms；GUI 打开 160.34 ms、空闲帧 89.77 ms、拖拽帧均 89.01 ms。
+  - 120 步撤销：默认 6 GiB 预算下宽/深 100k 均于 111/120 步停止（峰值 6168.1 / 6169.2 MiB）；放宽到 8 GiB 补测后 120 步全部完成，峰值 6662.7 / 6663.8 MiB，耗时 3845.27 / 3711.78 ms。50k 峰值约 3337–3338 MiB，1k/10k 约 76–78 / 676–677 MiB。
+  - 失败点：`--perf chain 1000` 与 `10000` 均 exit 1，报 `节点嵌套过深（超过 200 层），文件可能异常`；调试构建在 200 层深树解析阶段曾栈溢出，release 同形状成功。100k GUI 更新帧约 406 ms 表明绘制/遍历成本主导；6.66 GiB 撤销峰值支持 T70 增量撤销。
+- 基准二进制构建到独立 `target\perf-target`：本机已有一个 8:12 启动的用户 release GUI 窗口占用 `target\release\freemind-rs.exe`，重新链接失败；未停止/修改该用户进程与文件。
+
+### 验证
+
+- 本批默认构建测试数不变：`cargo test --locked` **111 项通过、0 失败**。未新增/删除回归测试；`perf` 代码由 feature 隔离，默认测试不编译它。
+- `cargo fmt --all -- --check`、默认 `cargo clippy --locked --all-targets -- -D warnings`、`cargo clippy --locked --features perf --all-targets -- -D warnings`、`cargo check --locked --features screenshot`、`cargo check --locked --features "perf screenshot"`、`git diff --check` 均通过。
+- release perf 二进制构建命令：`cargo build --release --locked --features perf --target-dir target\perf-target`。
+
+### 限制与未验证
+
+- 基准是单机、非独占、单次运行（启动 6 次、GUI 拖拽 3 帧除外），含用户已打开的另一个 GUI 窗口；数值不应直接作为精确回归阈值。未在 Linux/macOS 上运行性能基准。
+- 无头布局使用近似文字宽度且不加载系统字体；GUI 帧测的是应用 update 的 CPU 时间，不包含 GPU 呈现与 vsync；GUI 拖拽为状态注入，不是真实输入设备拖动。APPDATA 隔离与强制 outline/inspector 隐藏已在报告写明。
+- 失败点未在本批修复：纯链 >200 层硬限制、调试构建 200 层解析栈溢出风险、100k 120 步撤销约 6.66 GiB 内存、100k GUI 更新帧约 406 ms。T69/T70 仍未实现。
+- T05 真实 FreeMind 1.0.1 互操作仍 blocked。
+
+### 下一步
+
+- 结合本基线推进 T69（可视区裁剪/折叠跳过/缓存/增量布局/大纲虚拟化，需同机复测且命中与导出不变）与 T70（增量撤销与异步加载/保存/导出评估，报告内存与延迟），或按 TODO 选择其它 P1/P2 可执行项；T05 需真实 FreeMind 环境；提交/推送待用户确认。
+
+## 2026-12-15 · 批次 12（第 10 轮）：T78 自动回归完成
+
+### 完成
+
+- 新增 5 项回归测试（累计 **111 项通过**）：
+  - `model::tests::t78_树操作不变量与往返稳定`：固定种子 180 步混合操作（增子/兄弟、插入父节点、升降级、排序、同级移动、跨父移动、删除、保留孩子删除、复制子树、展开祖先）；每步检查 ID 唯一、父子关系与索引、`find` 指向同一对象、节点计数；随后序列化→解析→再序列化→再解析，对照文字与层级，并确认无保存风险。
+  - `mm::tests::t78_utf8_bom与gb18030四字节`：UTF-8 BOM 剥离；GB18030 回退解析含四字节 CJK 扩展字符与 emoji。
+  - `export::tests::t78_空标题与xml转义边界`：空根标题/空节点、OPML 的 note/link 属性转义、Markdown 空节点占位、SVG 文本转义（尖括号/和号/引号/emoji）与空布局占位。
+  - `export::tests::t78_深树导出与布局可完成`：400 层链导出 OPML/Markdown、完成布局与 SVG（防止递归爆栈回归）。
+  - `export::tests::t78_导出入口错误与样本冒烟`：不支持格式、缺失输入、输出不可写路径的错误；样本库全部 `.mm` 的 OPML/Markdown 无头导出冒烟。
+- 保存失败、草稿恢复、外部修改、历史快照、样本往返、GBK 等既有自动化覆盖继续保留；本轮没有删除、跳过或放宽任何旧测试。
+- 新增 `freemind-rs-plan/TEST_PLAN.md`：记录每批必跑命令、自动化覆盖地图、T78 新增回归、失败处理原则、未验证/手工项。测试覆盖从“各批零散记录”补成可执行的验收地图；同时修复 TODO 头部指向该文档的缺失链接。
+- 每批本地检查已执行：`cargo fmt --all -- --check`、`cargo test --locked`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo check --locked --features screenshot`、`git diff --check` 均通过；未隐藏失败、未使用跳过测试。`.github/workflows/ci.yml` 保持 fmt/clippy（Linux）+ 三平台测试；改动未提交/未推送，远端 CI 尚未运行。
+
+### 限制与未验证
+
+- T05 真实 FreeMind 1.0.1 交叉验证仍 blocked；本轮只做自解析/往返/导出和命令级测试，不代替原版互操作。
+- T68 性能基线尚未产出（P1）；真实中文输入法、真实 `Ctrl+Shift+K` 光标读取、鼠标拖动帧等仍为手工未测项（见 TEST_PLAN.md）。
+- 深树导出回归只覆盖 400 层；10 万节点深树的栈/内存失败点将在 T68 中单独记录。
+- 本轮未新增 UI 截图。
+
+### 下一步
+
+- T68 性能基线（1k/10k/50k/100k 宽树与深树，启动/打开/搜索/拖动帧/120 步撤销峰值内存，记录机器与失败点），然后视结果决定 T69/T70。
+- T05 原版交叉验证需真实 FreeMind 1.0.1 环境；随后按 TODO 继续 P1/P2 可执行项。
+
+## 2026-12-15 · 批次 11（第 9 轮）：T17 拆分与合并完成
+
+### 完成
+
+- **按光标拆分**：
+  - 内联编辑器使用稳定 `Id`，编辑中 `Ctrl+Shift+K` 读取 `TextEditState::cursor.char_range()` 的 primary 字符光标；只在文字内部拆分，光标位于开头/结尾或根节点时拒绝并保留编辑状态。
+  - 新增 `grapheme_safe_split_index` / `safe_split_boundary`：组合记号、变体选择符、emoji 修饰符、keycap、标签、ZWJ 序列与区域指示符（成对）按字符簇边界对齐；优先向后找，找不到再向前找；中文与 emoji 不按字节切。
+  - 原节点保留前半段、全部子树（顺序不变）、备注、LINK、属性、ID、箭头；新兄弟获得后半段，复制字体/颜色/背景/样式/图标/云框/连线样式，根级节点继承 `POSITION`，不复制备注、LINK、属性、ID、箭头。一次撤销；父节点会展开。
+- **合并相邻同级**：
+  - 编辑菜单与右键菜单入口；单选与下一个相邻同级合并；多选依赖 T08，要求同一父节点下连续同级（否则拒绝）；按文档顺序以第一个节点为保留节点，`Shift` 连续多选可用。右键合并在多选时保留已有选区。
+  - 合并后文字以换行连接（空文字跳过）；子树按原顺序追加；图标去重合并、`attribute` 追加、扩展属性同名同值去重（同名不同值拒绝）、未知元素追加并调整子节点偏移；被合并节点的出站箭头追加到保留节点；视觉样式以第一个节点为准，`folded=false`。
+  - **备注冲突预览**：多个节点都带非空备注时创建 `pending_merge`，窗口显示合并后的文字与备注、子节点/箭头/属性等追加计数，以及“原备注富文本格式丢失”提示；用户确认后才执行，取消/关闭不改树。只有一个备注来源时直接沿用（保留其 `note_html`），多个来源合并为纯文本、清空 `note_html`（保存时重建）。
+  - **引用不悬空**：保留节点优先沿用自身 ID；否则接管第一个被合并节点的 ID；若仍无 ID 但有入边箭头则生成唯一 `ID_<runtime>`。所有存活节点指向被合并节点的箭头重定向到保留节点、`destination` 更新；本地 `LINK="#ID"` 同步改写；被合并节点的出站箭头保留。跨文件/外部引用无法自动更新（已列为限制）。
+  - 拒绝：根节点、非连续/跨父级多选、含富文本节点、多个不同 LINK、同名不同值扩展属性；不静默丢弃这类信息。合并一次撤销。
+- **测试（3 项，累计 106 项）**：
+  - `app::tests::t17_按光标拆分保留子树样式与emoji边界`：使用编辑缓冲区而非已提交文字、中文+😀 按字符切分、保留子树/备注/ID、样式复制、重做撤销、光标在边界拒绝、根节点拒绝、ZWJ 家庭 emoji 内部光标对齐到完整序列之后。
+  - `app::tests::t17_合并备注冲突先预览并重映射引用`：多选两个带格式备注的节点，确认预览计划（文字、备注、格式丢失、子节点计数）；取消不改树；确认后子树顺序、图标合并、ID、箭头与 LINK 重映射、一次撤销恢复。
+  - `app::tests::t17_合并无备注直接执行_采纳id并拒绝非相邻`：单选与下一个同级直接执行、保留节点采纳被合并节点 ID 后引用仍有效、出站箭头；撤销；非相邻多选拒绝；多个不同 LINK 拒绝。
+- **验证**：`cargo test --locked` **106 项通过**；`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo check --locked --features screenshot`、`git diff --check` 均通过。
+- **截图**：`target/t17-merge-preview-shot.png`（`FREEMIND_SCREENSHOT_MERGE_PREVIEW`，`samples/freemind-0.9.0-rich.mm`；窗口显示合并文字、备注冲突、后备注预览、子节点/箭头等计数、富文本格式丢失提示与取消/合并按钮；只打开预览，未执行合并）。
+- **限制与未验证**：拆分只支持内联编辑普通节点，富文本节点需在富文本编辑器中处理；新兄弟不复制备注/链接/属性/ID/箭头；合并拒绝富文本节点、多个不同 LINK、冲突扩展属性；视觉样式以第一个节点为准（其它节点的颜色/字体/云框/连线样式不复制，图标会合并）；合并后备注若冲突会转为纯文本；跨文件引用无法自动更新；真实 `Ctrl+Shift+K` 光标读取尚未 GUI 手测（命令级单测覆盖光标边界；预览窗口已截图验证）。
+
+### 下一步
+
+- 剩余 P0：T68 性能基线、T78 自动回归；T05 需真实 FreeMind 1.0.1 环境人工交叉验证。
+
+## 2026-12-15 · 批次 10（第 8 轮）：T16 快速录入完成
+
+### 完成
+
+- **上方插入兄弟**：新增 `MindMap::add_sibling(..., after=false)` 的 App 入口 `add_sibling_before_node`；`Shift+Enter`、编辑菜单、右键菜单可用；根节点下仍等价于添加子节点；新节点继承根级兄弟的 `POSITION`，一次撤销。
+- **Insert 加子**：`Insert` 与 Tab 一样调用 `add_child_node`，编辑/右键/顶栏提示同步标注。
+- **直接键入编辑**：
+  - 新增 `typing_events` 与 `handle_direct_typing`/`begin_direct_typing`：无 Ctrl/Alt 的普通 `Event::Text`（排除纯空白）或 IME `Commit` 文本会编辑主选节点；文本追加到原文字末尾，`Esc`/取消回滚，原文字不写入；富文本节点不接管键入，提示 F2/双击。
+  - 一旦开始编辑，后续按键由内联 TextEdit 处理，普通快捷键不回退；本帧的 Text/IME 事件被消费，避免新 TextEdit 重复插入。
+  - `F` 原为“适应窗口”，与直接键入字母冲突：F 让位给直接键入，适应窗口改为 `Ctrl+Shift+F`；`Ctrl+F` 搜索保持不变；顶栏提示、视图菜单、帮助与 README 同步更新。
+  - IME：任何 `Event::Ime`（如 Preedit）出现的帧都优先走直接键入处理并跳过全局快捷键，因此候选确认的 `Enter` 不会触发“添加兄弟/子节点”；`ImeEvent::Commit` 文本用于开始编辑。真实中文输入法的预编辑显示/候选交互未手测，当前实现从提交文本开始编辑。
+- **插入时间**：`insert_current_time` 在编辑中追加到缓冲区（Esc 可丢弃），非编辑状态追加到主选节点文字并记一次撤销；格式 `YYYY-MM-DD HH:MM:SS UTC`；入口 `F5`、编辑菜单、右键菜单，明确标注 UTC。编辑中按 F5 不生效（全局快捷键在编辑时屏蔽），可用菜单完成。
+- **Esc 取消不留空节点**：新节点（上方兄弟、Insert/Tab 子节点）的取消仍走 `cancel_edit`→`rollback_new_edit`；测试通过取消空节点验证原树/撤销栈恢复。真实 Esc 按键在编辑器 UI 处理，本轮用核心取消方法配合注入按键覆盖。
+- **测试（2 项，累计 103 项）**：
+  - `app::tests::t16_上方兄弟insert加子与中文候选不创建节点`：通过 `Context::run` 注入 egui 事件，覆盖 Shift+Enter 上方插入、Insert 加子、Esc/取消无空节点、IME Preedit+Enter 不创建节点、IME Commit 直接编辑。
+  - `app::tests::t16_直接键入编辑与esc取消及插入时间`：覆盖 `f` 直接编辑而非适应窗口、文本直接键入与撤销、Ctrl+Shift+F 适应窗口/Ctrl+F 搜索、UTC 时间插入与撤销、编辑中插入时间只改缓冲区、空节点取消。
+- **验证**：`cargo test --locked` **103 项通过**；`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo check --locked --features screenshot`、`git diff --check` 均通过。
+- **限制与产品决定**：直接键入采用“追加到原文字末尾”而非替换；富文本节点需 F2/双击；时间固定 UTC（不引入时区依赖/新依赖）；适应窗口从 `F` 改为 `Ctrl+Shift+F`；IME 仅从提交文本开始编辑，未验证预编辑在画布上的显示，真实输入法与真实按键未手测；编辑中 F5 不生效；F5/插入时间为 UTC。
+
+### 下一步
+
+- 剩余 P0：T17 拆分与合并、T68 性能基线、T78 自动回归；T05 需真实 FreeMind 1.0.1 环境人工交叉验证。
+
+## 2026-12-15 · 批次 9（第 7 轮）：T19 复制与排序完成
+
+### 完成
+
+- **复制节点纯文字**：`copy_selected_text` 只复制主选节点自身 `TEXT` 到系统剪贴板，快捷键 `Ctrl+Shift+C`，编辑/右键菜单入口。复制后清空内部子树剪贴板并把 `clipboard_text` 更新为该文本，避免下一次 Ctrl+V 误用旧内部子树；测试覆盖“外部文本与上次复制相同也不误粘旧子树”。
+- **快速复制分支**：`duplicate_selected_branch` 在选中节点之后插入同级副本（`Ctrl+D`，编辑/右键菜单）。副本经 `insert_subtree` 重新分配运行期 ID、清除文件内 ID 与箭头链接，因此不产生重复 ID；原节点与子树保持不变；一次撤销，根节点禁用，复制到非根层级时清除根级 `POSITION`。
+- **Ctrl 拖动复制**：`Dragging` 新增 `copy`，画布拖拽开始时读取 Ctrl/Cmd，`finish_drag` 同时接受拖拽期间按下的 Ctrl/Cmd。复制路径不移动原节点，按三区落点（前/后/子节点/根左右）把克隆子树插入目标位置；根节点禁止复制；保留原分支，选中新副本，一次撤销并保持目标位置；移动路径原有阻止拖入自身子树逻辑只在非复制时生效。
+- **同级排序**：
+  - 模型新增 `ChildSort::{Text, Natural, Date}` 与 `MindMap::sort_children(parent, mode)`；使用稳定 `sort_by`，仅重排直接孩子，保持节点 ID、子树、`POSITION` 与折叠状态。
+  - 文字排序忽略大小写；自然数排序按数字段数值比较（`A2` 在 `A10` 前，前导零数值相等时保持原序）；日期排序从节点文字中查找并校验 `YYYY-MM-DD` / `YYYY/MM/DD` / `YYYY.MM.DD` / `YYYY年M月D日`，缺日期或不合法日期排末尾；键相等保持原顺序。
+  - App 层 `sort_siblings`（主选节点的同级）与 `sort_selected_children`（主选节点的孩子）；编辑/右键菜单提供“排序同级节点 / 排序子节点”三种方式；子节点少于两个时不修改；排序无变化时不留下撤销记录，实际变化时一次撤销并保持选择。
+- **测试（4 项，累计 101 项）**：
+  - `model::tests::t19_同级排序文字自然数与日期稳定`（三种排序、稳定顺序、日期格式、缺失日期末尾、子树保留、无变化返回 false）。
+  - `app::tests::{t19_快速复制与ctrl拖动复制保持id唯一可撤销, t19_复制纯文字替换剪贴板且不改文档, t19_同级与子节点排序一次撤销并保持选择}`。
+- **验证**：`cargo test --locked` **101 项通过**；`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo check --locked --features screenshot`、`git diff --check` 均通过。
+- **核对与限制**：本轮未新增 GUI 截图；排序/复制菜单项、`Ctrl+D`/`Ctrl+Shift+C` 与真实 Ctrl 拖动未做鼠标/按键手测（核心命令与拖拽结束逻辑由 app 测试覆盖）；快速复制只处理主选节点、根禁用；副本不继承文件内 ID/箭头链接（沿用 T01 复制规则）；排序仅升序，没有降序/自定义键；日期仅识别上述四种格式，取节点文字中第一个合法日期；T16/T17/T68/T78 未做；T05 待真实 FreeMind 环境；改动未提交、未推送。
+
+### 下一步
+
+- 剩余 P0：T16 快速录入、T17 拆分与合并、T68 性能基线、T78 自动回归；T05 需真实 FreeMind 1.0.1 环境人工交叉验证。
+
+## 2026-12-15 · 批次 8（第 7 轮）：T18 删除但保留孩子完成
+
+### 完成
+
+- **模型**：新增 `MindMap::remove_node_keep_children(id)`：
+  - 根节点返回 `None`；找到父节点与原下标，移除节点并把其直接孩子按原顺序插入原位置，返回被提升孩子的运行期 ID 列表（叶子为空列表）。
+  - 被删节点是根的直接子节点时，被提升孩子继承其 `POSITION`（左右分支侧）；子树与顺序保持。
+  - 清理其余节点（含被提升孩子）指向被删节点的箭头链接：运行期 `target` 等于该节点，或 `target` 未解析且 `DESTINATION` 等于其文件内 ID；不清理指向被保留孩子的箭头。
+  - `LINK="#ID"` 不自动改写；由 App 层在删除前计数并提示。
+- **App / 交互**：
+  - 新增 `PendingKeepDelete` 与 `pending_keep_delete`；`keep_delete_ref_counts` 统计入边箭头（含未解析 destination）、被删节点自身箭头、其它节点 `LINK="#ID"` 本地链接。
+  - `delete_selected_keep_children` 仅作用于主选节点；根节点提示禁用；无引用直接删除，有引用先设置确认状态且不修改地图。
+  - `confirm_keep_delete` 先重新校验节点仍存在且非根，再执行；`cancel_keep_delete` 保留原树并提示；二者清空确认状态。
+  - `perform_keep_delete` 一次 `push_undo`，调用模型方法；选中首个被提升孩子（无孩子则为父节点），`touch` 后更新状态；撤销快照包含被删节点、孩子与原箭头链接。
+  - 入口：`Shift+Delete`、编辑菜单「删除节点但保留孩子」、右键菜单同项（新增 `ContextAction::DeleteKeepChildren`）。确认窗口说明入边/自身箭头与本地链接数量，按钮为“取消 / 删除并保留孩子”，关闭窗口等同取消；确认窗口打开时屏蔽画布快捷键并清理瞬态状态。
+- **测试（3 项，累计 97 项）**：
+  - `model::tests::t18_删除但保留孩子保持顺序位置与引用清理`（顺序、根级 `POSITION` 继承、子树保留、入边箭头清理、未解析 destination 清理、`LINK` 不改写、叶子空列表、根禁用）。
+  - `app::tests::{t18_删除但保留孩子重要引用先确认并可撤销, t18_无引用直接删除保留孩子且根节点禁用}`（确认前不修改、取消、三种引用计数、一次撤销、选中首个提升孩子、根禁用、无引用直接删除）。
+- **GUI 复核**：Windows screenshot 构建，通过 `FREEMIND_SCREENSHOT_KEEP_DELETE` 在 `complex-1.0.1.mm` 选中带孩子的 `ID_a`（有 B 指向它的 arrowlink），打开确认窗口；`target/keep-delete-shot.png` 显示入边箭头 1 条、“取消 / 删除并保留孩子”按钮与一次撤销说明。真实按钮/Shift+Delete 按键未手测；核心命令由测试覆盖，窗口与按钮状态由截图核对。
+- **验证**：`cargo test --locked` **97 项通过**；`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo build --locked --features screenshot`、`git diff --check` 均通过。
+- **限制与遗留**：只处理主选节点，不做多选批量；根节点禁用；`LINK="#ID"` 仅提示不自动清除/改写；无文件内 ID 的节点无法按 destination 统计未解析箭头；确认窗口只给计数与说明，不列出各引用来源；确认窗口不是操作系统级模态，打开期间菜单仍可能被点击；T19、T16、T17、T68、T78 未做；T05 待真实 FreeMind 环境；改动未提交、未推送。
+
+### 下一步
+
+- 剩余 P0：T19 复制与排序、T16 快速录入、T17 拆分与合并、T68 性能基线、T78 自动回归；T05 需真实 FreeMind 1.0.1 环境人工交叉验证。
+
+## 2026-12-15 · 批次 7（第 6 轮）：T14 历史版本完成
+
+### 完成
+
+- **配置（T14）**：`AppPrefs` 新增 `history_interval_secs`（默认 300 秒，范围 1–86400）与 `history_limit`（默认 30，范围 1–200）。偏好解析/序列化拆出 `from_text`/`to_text`，历史窗口用 DragValue 修改并立即 `prefs.save()`；越界或非法值回退/钳制。
+- **全 ID 快照**：
+  - `mm::to_xml_with_all_ids` 与 `mm::all_ids` 为所有节点生成稳定 ID；普通 `mm::to_xml` 仍遵守 T01（只给已有 ID 或 arrowlink 目标写 ID），已有 t01 测试与新增 `mm::tests::t14_全量id历史快照不改普通保存规则` 双重覆盖。
+  - 快照写入 `<备份目录>/history/history-<来源指纹>-<纳秒>.mm`，侧车 `.meta` 写入 `version=1`、`kind=history`、`source=<来源文件>`。只有带 `kind=history` 且来源匹配的 `.mm` 会被列出或清理；无元数据、其它来源、草稿备份均不参与。
+  - 触发：保存成功后在 `write_file` 记录；定时 `tick_history` 在有未保存修改、`map_rev` 变化且达到配置间隔时记录；历史窗口“立即记录版本”可手动记录。与最新版本内容完全相同时跳过。打开文件不主动记录。
+  - 保留上限：`prune_history_for_source` 按来源只保留最新 `history_limit` 个本应用快照，并清理对应 `.meta`；修改上限时立即清理当前来源一次。测试覆盖无元数据外来文件、其它来源历史与草稿备份不被误删。
+- **按 ID 对比**：
+  - 新增 `HistoryKind`（新增/删除/修改/移动）、`HistoryChange`、`HistoryVersion`、`HistoryView`，以及 `list_history_versions`、`diff_history_version`、`open_history_view`、`reload_history_view`、`select_history_version`、`refresh_history_diff_if_stale`。
+  - 节点内容指纹包含文字、链接、样式、颜色、字体、图标、云框、连线、备注/富文本、未知属性/XML 与 arrowlink 目标字符串/属性；排除运行期 ID、文件 ID、父子结构、折叠、分支侧、保存风险与运行期箭头 target，避免结构变化误报“修改”。
+  - 修改按内容指纹；移动按父节点变化或“同父节点下两边都存在的兄弟中的相对顺序变化”判定；仅兄弟新增/删除导致的下标平移不报移动。新增/删除按 ID 集合。根节点与“新增”节点标记不可恢复。
+  - 历史窗口列出 UTC 时间与节点数；损坏版本仍列出并标“无法解析”、禁用对比；窗口打开期间文档变化时按 `map_rev` 刷新对比。
+- **恢复单分支**：
+  - `restore_history_branch(version_path, id, ctx)` 只接受非根节点；当前存在该稳定 ID 时替换其子树，否则按旧父节点和旧同级位置插回；根节点与新增节点拒绝。
+  - 恢复前校验旧父节点在当前存在且不在将被替换的子树内，并检查旧子树稳定 ID 不与当前“被替换子树之外”的 ID 冲突；冲突时拒绝且不产生撤销记录。
+  - 恢复使用新的运行期 ID 克隆旧子树，保留旧内容、子树、文件内 ID 与 `position`；推入一条撤销记录。恢复会保留快照里的全部节点 ID，因此原本没有显式 ID 的节点在恢复后可能获得历史 ID。
+  - 箭头引用：子树内部箭头按旧→新运行期 ID 重映射；指向子树外的箭头按稳定 ID 重新绑定；外部指向被替换子树的原箭头按被替换前稳定 ID 改指向恢复后的节点，找不到则清空 target，再尝试按 destination 解析。测试覆盖外部入边、内部箭头与撤销后的原引用恢复。
+  - UI：文件菜单“历史版本…”，窗口含来源、间隔/上限配置、“立即记录版本”、版本列表、按 ID 的变更列表（类型/文字/详情/悬停稳定 ID）与“恢复所选分支（可撤销）”；恢复不会自动写盘，状态栏与窗口提示。
+- **新增测试（9 项，累计 94 项）**：
+  - `mm::tests::t14_全量id历史快照不改普通保存规则`
+  - `app::tests::{t14_历史配置偏好序列化往返与钳制, t14_历史快照按来源保留且不清理非本应用文件, t14_按id对比新增删除修改移动并刷新窗口, t14_恢复单分支恢复内容位置并可撤销, t14_恢复分支时稳定id冲突被拒绝, t14_恢复分支重映射外部箭头与撤销, t14_同父相对顺序变化判定为移动, t14_定时历史快照遵循间隔配置}`
+- **GUI 复核**：Windows screenshot 构建，通过 `FREEMIND_SCREENSHOT_HISTORY` 钩子记录加载状态、制造一处修改与新增后打开历史窗口；`target/history-shot.png` 显示来源、300 秒/30 版配置、版本 #1、`[修改]` 与 `[新增]` 两行、可用的“恢复所选分支（可撤销）”按钮。真实鼠标点击配置/恢复按钮未手测；核心命令由 app 测试覆盖，窗口与按钮状态由截图核对。
+- **验证**：`cargo test --locked` **94 项通过**；`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo build --locked --features screenshot`、`git diff --check` 均通过。
+- **限制与遗留**：历史仅对已命名文件启用；保留上限按来源生效，其它来源的旧版本不会因当前文件操作而被清理；无显式 ID 的节点跨会话 ID 不稳定（依赖运行时遍历 ID），界面已提示；根节点/整图不支持按分支恢复；恢复后的节点若来自无 ID 节点会新增历史 ID；冲突只给拒绝提示，无合并预览；历史窗口恢复按钮未做真实点击手测；T05 原版互操作待真实环境；T16–T19、T68、T78 等未做；改动未提交、未推送。
+
+### 下一步
+
+- 剩余 P0：T18 删除但保留孩子、T16 快速录入、T17 拆分与合并、T19 复制与排序、T68 性能基线、T78 自动回归；T05 需真实 FreeMind 1.0.1 环境人工交叉验证。
+- 之后按 TODO 推进 P1/P2；用户回来后确认提交/推送。
+
+## 2026-12-15 · 批次 6（第 5 轮）：T08 多选与 T09 批量操作完成
+
+### 完成
+
+- **T08 多选**：
+  - 选区状态：`FreemindApp` 新增 `multi_selected: Vec<NodeId>` 与 `selection_anchor: Option<NodeId>`，`selected` 仍是主选区。新增 `selected_ids`、`is_multi_selected`、`select_only`、`clear_selection`、`set_primary_selection`、`toggle_select_node`、`select_range_to`；`fix_selection` 在撤销/重做后过滤失效节点并去重。
+  - 画布：普通点击单选；`Ctrl/Cmd+点击` 增减选区；`Shift+点击` 选择与锚点同父的连续兄弟（跨父节点或根节点退化为单选）；点多选节点时保留多选状态；`Delete`/右键批量入口见 T09。背景点击清空选区。
+  - 大纲：`draw_outline_tree` 改为按完整选区高亮，并把 Ctrl/Shift 点击接入同一套选择 helper；折叠箭头仍单选并折叠。
+  - 普通编辑：重命名/编辑主节点、提交与取消编辑保留多选；Tab 新建子节点仍作用于主选区并转到新节点单选；剪切只处理主选区节点并先转为单选，避免“复制一个、删除多个”；导航、搜索跳转、新建/加载等进入单选。右键普通动作选择被点击节点；快速配色/删除在多选且点击节点属于选区时作用于整批。
+  - 测试（2 项）：`app::tests::{t08_ctrl点选与shift同父连续选择及单选恢复,t08_多选时普通编辑仍作用于主选区}`。
+- **T09 批量操作**：
+  - 批量删除：`delete_selected` 现在按完整选区删除；根节点始终忽略/不可删除；同时选中祖先与后代时只保留最上层非根节点；一次 `push_undo`；单选保持原后继选择，多选后选区落到首个目标的父节点。入口包括 Delete 键、工具栏删除、编辑菜单与右键“删除选中节点（N 个）”。
+  - 批量改色：新增 `set_selected_background`，对完整选区设置背景色或恢复默认，一次撤销；入口为编辑菜单“批量改色（N 个）”与右键“批量改色/快速配色”（多选时作用于全部选中节点）。
+  - 剪切：`cut_selected` 先单选主节点，再复制/删除，保证多选下不会复制主节点却删除整批。
+  - 测试（3 项）：`app::tests::{t09_批量删除只删最上层且只产生一次撤销,t09_批量改色只产生一次撤销并保留其他节点,t09_多选剪切只处理主节点}`。
+  - GUI 复核：Windows screenshot 构建，通过 `FREEMIND_SCREENSHOT_MULTISELECT` 钩子选中根下两个子节点并展开大纲，截图 `target/multiselect-shot.png`：画布两个节点均有选中描边，大纲两个条目同步高亮；真实鼠标 Ctrl/Shift 点击与快捷键未手测，选择 helper、命令逻辑与界面接线已由测试/截图核对。
+- **验证**：`cargo test --locked` **85 项通过**；`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo build --locked --features screenshot`、`git diff --check` 均通过。
+- **说明与遗留**：批量改色目前仅改背景色，未扩展批量文字色/图标/复制/移动；`Ctrl/Cmd+点击`、`Shift+点击` 的真实鼠标事件与快捷键未手测；根节点与后代同时选中时忽略根、删除其余最上层非根节点（已在测试中固定）；批量复制/剪切/移动（T21）未做；T14 历史版本与 T05 原版互操作待做/待环境；本批未提交、未推送。
+
+### 下一步
+
+- T14 历史版本（T13/T01 依赖已满足）：配置间隔与保留上限、按 ID 对比新增/删改/移动、恢复单分支、只清理本应用生成的过期版本。
+- T05/T79 原版互操作与发布验收待环境；用户回来后确认提交/推送。
+
+## 2026-12-15 · 批次 5（第 4 轮）：T12 外部修改与跨实例冲突完成
+
+### 完成
+
+- **T12 外部修改与重复打开**：
+  - 磁盘基线：新增 `DiskState { path, hash }`；`load_file` 与成功写入后记录 64 位 FNV-1a 内容指纹（`remember_disk_state`）。保存前用 `check_external_conflict` 读取当前路径并与基线比较，检测外部改写或删除。
+  - 跨实例编辑：通过标准库 `File::try_lock` 对备份目录下 `locks/<路径哈希>.lock` 加独占锁（`acquire_doc_lock`）；启动/打开时被其它实例占用会设置 `other_instance`，保存前再尝试获取；仍被占用则进入冲突。锁目录不可写时只依赖内容指纹，不阻塞普通保存。
+  - 保存冲突：`save_document` / `save_as` / `confirm_pending_save` 在写入前检查冲突；有冲突时设置 `pending_conflict`（外部改写、删除、第二实例编辑）并默认不覆盖。`confirm_pending_save` 遇到等待风险确认期间出现的新冲突会恢复待保存提示。
+  - 冲突处理：`cancel_conflict` 只取消不写入；`reload_conflicted_file` 重新加载外部版本，加载前若有未保存修改先 `backup_current`，备份失败则取消重载；`conflict_save_as` 清除冲突并复用“另存为”（`save_as` 拆出 `save_as_path` 便于测试/复用）；`ui.rs` 新增“保存冲突”窗口（取消 / 另存为… / 重新加载，删除场景禁用重新加载），无强制覆盖按钮；冲突窗口打开时屏蔽全局快捷键。
+  - 同路径复用：`open_path_with_backup` 检测到目标即当前文件时直接沿用当前文档并提示，不再备份/重载，避免重复打开丢失未保存修改。
+  - 测试（4 项）：`app::tests::{t12_外部改写时保存被拦截并可重新加载,t12_外部删除时保存被拦截且不重建,t12_第二实例编辑时拦截且释放锁后可保存,t12_同路径再次打开沿用当前文档}`。覆盖外部改写后的取消与重载（重载前备份并验证备份内容）、删除不重建、第二实例锁释放后保存成功、同路径复用不产生备份。
+  - GUI 复核：Windows `screenshot` 构建，打开 `samples/freemind-0.9.0-rich.mm` 后用 `FREEMIND_SCREENSHOT_CONFLICT` 构造冲突状态，截图 `target/conflict-shot.png` 正确显示“保存冲突”窗口、两个冲突原因与取消/另存为/重新加载按钮；真实鼠标点击未手测，冲突检测、取消、重载与另存路径由测试覆盖。
+- **验证**：`cargo test --locked` **80 项通过**；`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo build --locked --features screenshot`、`git diff --check` 均通过。
+- **说明与遗留**：检测在保存前触发（非实时文件监听）；冲突窗口不提供“仍然覆盖”，需通过另存为保留当前修改；跨实例锁仅协调 freemind-rs 实例，不阻止其它程序改写（由内容指纹兜底）；锁文件保留在备份目录的 `locks/` 下（过期文件无害）；未做 Linux/macOS 上跨实例的 CI 实跑；另存为文件对话框本身未自动化。T05 原版互操作仍未验证；本批未提交、未推送。
+
+### 下一步
+
+- T14 历史版本（可复用 T13 的备份元数据、T12 的内容指纹/文件状态）；T08/T09 多选与批处理。
+- T05/T79 原版互操作与发布验收待环境；用户回来后确认提交/推送。
+
+## 2026-12-15 · 批次 4（第 3 轮）：T13 草稿恢复完成
+
+### 完成
+
+- **T13 草稿恢复**：
+  - 备份扫描：`scan_drafts` 扫描备份目录下所有 `.mm`（含旧版 `backup-*.mm` 与 `autosave.mm`；无元数据的旧备份仍列出并标为“来源未知”）；每个条目记录文件、来源、修改时间（UTC）、节点数、预览与可恢复性；损坏的备份也会列出并标红，恢复按钮禁用。
+  - 元数据与分离：`backup_current` 与定时 `tick_autosave` 写入旁边的 `<备份名>.meta`（`kind=named/unnamed`，已命名文件记录原始路径）；`backup_current` 改用纳秒时间戳并在文件名冲突时追加序号，避免短时间多次备份（尤其已命名/未命名文档连续备份）互相覆盖。未命名文档与已命名文件分开标记；旧备份无元数据时标为来源未知。
+  - 启动恢复窗口：`check_startup_drafts` 在启动扫描一次，发现草稿即打开“草稿恢复”窗口；条目展示文件、时间、来源标签、节点数与预览，默认选中第一个可恢复项；损坏条目不显示恢复按钮并提示原因；关闭窗口/“稍后处理”不删除任何备份。文件菜单新增“恢复草稿…”（`reopen_draft_recovery`）可手动重新扫描；草稿恢复窗口打开时屏蔽画布快捷键。
+  - 按副本恢复（`restore_draft`）：从备份重新解析后加载为**无文件路径、未保存**的新文档（用户需另存），不写入或覆盖原文件，也不删除备份；当前文档有未保存修改时先 `backup_current`，备份失败则取消恢复；扫描后备份损坏/消失时拒绝恢复并保留当前文档。恢复前未保存修改的安全备份路径会在状态栏提示。
+  - 测试（5 项）：`app::tests::{t13_时间格式化为utc,t13_草稿扫描区分已命名未命名与旧备份,t13_启动列出草稿并按副本恢复不覆盖原文件,t13_损坏草稿拒绝恢复且不删除备份,t13_恢复前备份当前未保存修改}`。
+  - GUI 复核：Windows，`screenshot` feature 构建，使用 `target/draft-demo` 内“已命名草稿 / 未命名草稿 / 损坏备份”三份文件；实际截图 `target/draft-recovery-shot.png` 正确显示文件、UTC 时间、来源、节点数、预览及损坏提示。窗口由 `FREEMIND_SCREENSHOT_DRAFTS_DIR` 调试钩子挂载测试目录，真实按钮点击未手工重放，恢复/拒绝/保留备份行为由 app 测试覆盖。
+- **验证**：`cargo test --locked` **76 项通过**；`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo check --locked --features screenshot`、`git diff --check` 均通过。
+- **说明与遗留**：时间显示为 UTC（不引入额外时间依赖）；旧版无元数据备份只能标为“来源未知”；恢复后的副本必须用户另存，不自动生成副本文件；备份的保留上限、过期清理属于 T14；定时 autosave 的元数据写入与 `backup_current` 共用同一路径，未单独做 120 秒计时触发的测试。T05 原版互操作仍未验证；本批未提交、未推送。
+
+### 下一步
+
+- T12 外部修改与重复打开、T14 历史版本（T13 已完成，可复用备份元数据与 `backup_root`）、T08/T09 多选与批处理。
+- T05/T79 原版互操作与发布验收待环境；用户回来后确认提交/推送。
+
+## 2026-12-15 · 批次 3（第 2 轮）：T15 收尾并完成
+
+### 完成
+
+- **T15 异常写入收尾**：
+  - 备份目录可测化：`FreemindApp` 新增 `backup_root: Option<PathBuf>` 与 `backup_dir()`（默认仍为系统临时目录下 `freemind-rs-backup`）；`backup_current` 与 `tick_autosave` 统一使用该入口。测试中把 `backup_root` 指向 `target` 下的可写目录，绕开本机 `cargo test` 进程写系统临时目录被拒（`PermissionDenied`）的环境限制，使“切换文件前备份未保存内容”的核对成为强制断言。
+  - 关闭确认：新增 `cancel_close_dialog` 与 `close_after_save`。取消/关闭确认窗口会保留脏状态并提示“已取消退出，未保存修改仍在”；“保存并退出”只有保存成功才设置 `allow_close` 并关闭确认窗口，保存失败（例如目标目录不存在）时窗口与脏状态都保留。`src/ui.rs` 中关闭确认弹窗的两个入口已改为调用这两个方法。
+  - 临时文件命名：抽出 `atomic_temp_path`，格式为 `.<目标文件名>.tmp-<pid>-<纳秒>`；新增测试核对文件位于目标同目录、点号开头并带进程号。`write_file_atomic` 仍只做临时文件 + rename，失败清理临时文件，不回退直接覆盖。
+  - 新增/强化 2 项测试：`app::tests::{t15_临时文件名可识别,t15_关闭取消与保存失败都不会关闭窗口}`；`t15_切换文件保留旧文件并加载新文件` 改为强制验证备份路径与备份内容。
+  - T15 现已在 TODO 勾选 `[x]`；全部 7 项 `t15_*` 测试通过。
+- **验证**：`cargo test --locked` 71 项通过；`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo check --locked --features screenshot`、`git diff --check` 均通过。
+- **说明与遗留**：Windows 专用的只读/占用测试只在 Windows 运行（本机已通过）；关闭确认弹窗及“保存并退出”按钮未做真实鼠标点击手测，行为由 app 方法测试覆盖；`close_after_save` 在保存风险/另存为取消返回 false 时保留确认窗口，尚未单独写测试。T05 原版互操作仍未验证；本批未提交、未推送。
+
+### 下一步
+
+- T13 草稿恢复（复用 `backup_root`/备份文件，补启动列表、预览与按副本恢复）；T12 外部修改与重复打开；T14 历史版本；T08/T09 多选与批处理。
+- T05/T79 原版互操作与发布验收待环境；用户回来后确认提交/推送。
+
+## 2026-12-15 · 批次 2：T07 完成、T15 部分加固
+
+### 完成
+
+- **T07 层级编辑**：
+  - 模型：新增 `MindMap::can_insert_parent / can_promote / can_demote` 与 `insert_parent / promote_node / demote_node`（`src/model.rs`）。`insert_parent` 让新父节点占据原节点同级位置并接管子树，根级子节点的 `POSITION` 移交给新父节点保持左右分支侧；`promote_node` 成为父节点之后的兄弟，升到根级时继承原父节点的 `POSITION`；`demote_node` 挂为前一个同级节点的最后一个子节点，从根级降级时清除根级 `POSITION`。三者都保留子树、顺序、运行期 id、`file_id`、箭头链接与链接字符串；`move_node` 不重建节点。
+  - 应用层：新增 `insert_parent_node`（新父节点直接进入命名编辑，提交一次撤销、空名/取消回滚且不污染状态）、`promote_selected`、`demote_selected`；无效操作不产生撤销记录（`src/app.rs`）。
+  - 界面：编辑菜单、节点右键菜单增加「插入父节点」（根节点禁用）、「升一级 (Alt+←)」「降一级 (Alt+→)」（按 `can_*` 禁用）；`Alt+← / Alt+→` 快捷键；帮助窗口与 README 同步（`src/ui.rs`、`src/canvas.rs`、`README.md`）。
+  - 测试（5 项）：`model::tests::{t07_插入父节点保持顺序分支侧与引用,t07_升一级保留子树顺序id与引用,t07_降一级挂到前一个同级并保持引用}`、`app::tests::{t07_层级命令产生单次撤销且无效操作不产生撤销,t07_插入父节点取消编辑回滚且不污染状态}`。均包含保存/重开后的 ID/链接/引用核对。
+  - 说明：本轮未做真实鼠标点击/按键手测，菜单/右键/快捷键为代码接入，命令与禁用判定由上述单测覆盖。
+- **T15 异常写入（部分）**：
+  - 问题：原 `write_file_atomic` 在 `rename` 失败后会退化为 `fs::write` 直接覆盖目标，替换被拒绝时可能削弱“旧文件完整”的保证。
+  - 修改：现在只在同目录写临时文件 `.<name>.tmp-<pid>-<纳秒>`，再用一次 `rename` 替换；写入临时文件失败与替换失败都会清理临时文件并返回错误，不再直接覆盖目标；错误状态明确提示“原文件未改动，可重试”（`src/app.rs`）。
+  - 测试（5 项）：`app::tests::{t15_替换失败保留旧内容并清理临时文件,t15_写入失败保持脏状态并可重试,t15_切换文件保留旧文件并加载新文件}`（跨平台），以及 Windows 下 `t15_替换权限被占用时旧文件不被直接覆盖且可重试`、`t15_只读目标失败后保持原文件且可重试`。验证了旧文件保留、临时文件清理、脏标记保持、失败后可重试。
+  - 批次 2 结束时仍未闭环（T15 当时保持 `[~]`，已在批次 3 收尾并勾选 `[x]`）：关闭取消未做自动化/真实点击验证；切换文件时备份未保存内容的验证受本机环境限制——DSH 环境中 `cargo test` 子进程写系统临时目录被拒绝（`PermissionDenied`），只在状态栏出现备份路径时核对备份内容；Windows 专用只读/占用测试未在 Linux/macOS 运行。
+
+### 验证
+
+- `cargo fmt --all -- --check`：通过。
+- `cargo test --locked`：**69 项通过、0 失败**（批次 1 的 59 项 + 批次 2 新增 10 项）。
+- `cargo clippy --locked --all-targets -- -D warnings`：通过。
+- `cargo check --locked --features screenshot`：通过。
+- `git diff --check`：通过。
+- 本批未提交、未推送（AGENTS.md 与用户要求）；网络/代理状态未变。
+
+### 下一步
+
+- T15 收尾（关闭取消、备份目录可测化）与 T13 草稿恢复可一起处理临时目录/备份路径问题；T12 外部修改与 T14 历史版本仍在 P0 队列。
+- T08/T09 多选与批处理（P0）；T05/T79 原版互操作与发布验收待环境。
+- 用户回来后确认提交/推送。
+
+## 2026-12-15 · 批次 1：T00 / T10 / T11 / T01 / T02 / T03 / T04
+
+### 环境与基线（T00）
+
+- 仓库：`D:\tmp\freemind-rs`；remote `origin` = `https://github.com/jjoji9600-lang/freemind-rs.git`；分支 `main`；基线 HEAD `b2f307006529c975ee293adf8b336a65d2478ec5`（工作区起始干净）。
+- 工具链：`rustc 1.96.0 (ac68faa20 2026-05-25)`、`cargo 1.96.0 (30a34c682 2026-05-25)`。
+- 原有测试：`cargo test --locked` **48 项通过、0 失败**；`cargo fmt --all -- --check` 通过；`cargo clippy --locked --all-targets -- -D warnings` 通过；`git diff --check` 通过。
+- 网络环境：本机 Clash 节点故障（`vless-reality-vision-us` 延迟检测 504；GitHub TLS EOF），因此本地 cargo 命令临时通过 rsproxy 镜像源参数执行；未改动用户代理配置。推送与提交按 AGENTS.md 及用户要求暂缓。
+- T00 代码核查要点：
+  - `src/mm.rs::parse` / `write_node`：解析保留节点 `extra_attrs`；但在写出时只有当存在 arrowlink 或 `serialize_ids` 时才写 `ID`，且会给**所有**节点补 ID，导致无箭头文件的 `LINK="#ID_A"` 在保存后悬空（T01）。
+  - NOTE 只保存纯文本、写出时重建为 `<p>` 段落；NODE 原文已保留于 `rich_html`（T02）。
+  - map 级未知属性及 map/node 级未知元素会被丢弃（T03）。
+  - `arrowlink` 目标无法解析时保存时被静默跳过，缺少 `DESTINATION` 的 arrowlink 解析时被丢弃，没有保存前风险提示（T04）。
+  - `NodeId` 为运行期自增 id；`MindMap::insert_subtree` 会重分配运行期 id 并清空 `file_id` 与 `arrowlinks`；`resolve_arrowlinks` 在解析后建立目标映射。
+
+### 完成
+
+- **T01 保留节点 ID**：`mm.rs::emitted_ids` 只为已有 `file_id` 的节点或被 arrowlink 引用的目标节点分配 ID；不再批量补 ID；无 ID 目标被 arrowlink 引用时生成 `ID_<运行期 id>`；悬空 arrowlink 保留原 `DESTINATION`；复制子树经 `insert_subtree` 清除旧 `file_id`，不产生重复 ID。测试：`t01_已有id不依赖箭头且保存保持内部链接`、`t01_箭头目标自动获得id而其他节点不补`、`t01_复制子树不产生重复id`。
+- **T02 保留富文本原文**：`Node.note_html` 保存 NOTE 原始 HTML，`note` 仍为纯文本显示；`note_output_html` 在原文与显示文本一致时写回原文；`rich::rebuild_html` 在编辑正文时保留原 `<head>`/`<body>` 外框与属性；备注纯文本编辑在会丢失格式时先给出警告，再次确认才保存（`ui.rs` + `app.rs::note_edit_loses_formatting/apply_note_edit`）；NODE 与 NOTE 互不覆盖。测试：`t02_富文本与备注原文保留且互不覆盖`、`t02_备注编辑需确认且不覆盖标题富文本`、`重建富文本保留head与body属性`、`备注格式检测与段落生成`。
+- **T03 保护未知 XML**：`MindMap.extra_attrs`、`extra_xml_before/after`，`Node.extra_xml: Vec<ExtraXml>`（记录 `after_children` 以保持相对子节点的位置）；解析用 `read_element_raw` / `raw_empty` 原样保留未知 map/node 元素（含自闭合、嵌套、未知 TYPE 的 `richcontent`）；`write_extra_xml` 按相对子节点位置写回；连续保存两次不重复。测试：`t03_未知xml与属性往返且幂等`。
+- **T04 有损保存保护**：`SaveRisk` + `Node.save_risks` + `MindMap::save_risks()` 汇总解析时未保留内容（已知子元素的未知属性、重复的 cloud/edge/richcontent、缺少 BUILTIN/NAME/VALUE/DESTINATION 的元素）与当前无法解析目标的 arrowlink 数量；`risky_save_guard` 拦截保存并弹出风险窗口，默认不写文件，提供「取消」「另存为副本…」「仍然保存」；取消保持原文件字节与脏状态，另存副本不改原文件并把当前文档切到副本，明确保存后清理解析阶段风险，`save_risks` 中动态悬空 arrowlink 仍会提示；无风险文件直接保存。测试：`t04_保存风险统计与悬空箭头保留`、`t04_有损保存默认拦截且可取消或另存副本`。
+- **T10 模块盘点**：新增 `freemind-rs-plan/COMPATIBILITY.md`，记录菜单、快捷键、右键、CLI、数据模型、读写、测试、CI 七类入口与兼容矩阵。
+- **T11 样本库**：新增 `samples/` 下 6 个合成样本（FreeMind 0.8.0 / 0.9.0 / 1.0.1、Freeplane 1.9.0、GBK、复杂图）与 `samples/README.md`（标明全部为合成、非原版导出）。测试：`mm::tests::样本库全部可解析并往返稳定`。
+
+### 验证
+
+- `cargo fmt --all -- --check`：通过。
+- `cargo test --locked`：**59 项通过、0 失败**（起始 48 项 + 本批 11 项）。
+- `cargo clippy --locked --all-targets -- -D warnings`：通过。
+- `cargo check --locked --features screenshot`：通过。
+- 命令行导出手动验证（2026-12-15，本地构建）：`samples/freemind-0.9.0-rich.mm` → SVG（含 6 个 `<tspan>`）、`samples/complex-1.0.1.mm` → OPML、`samples/gbk-0.9.0.mm` → Markdown，均生成成功。
+- GUI 复核（Windows，`screenshot` feature 构建；`EFRAME_SCREENSHOT_TO` + 调试 env 钩子，不修改用户地图）：
+  - 风险窗口：打开 `target/risk-demo.mm` 触发保存，实际截图为 `target/save-risk-shot.png`；显示 2 类风险共 2 处（font 未知属性 COLOR、无法解析目标的 arrowlink）与「取消 / 另存为副本… / 仍然保存」按钮；自动测试覆盖取消不改文件、副本不改原文件、确认后写入。
+  - 备注降级确认：打开 `samples/freemind-0.9.0-rich.mm` 的富文本备注，实际截图为 `target/note-confirm-shot.png`；显示橙色格式丢失提示与「确认丢失格式并保存」按钮；测试覆盖未确认不修改、确认后保留 `<head>` 并重建正文。
+  - 说明：上述弹窗由 `#[cfg(feature = "screenshot")]` 调试环境变量驱动状态，未以真实鼠标点击逐按钮重放；按钮行为由 app 层单元测试与截图界面共同核对。
+
+### 未验证 / 遗留风险
+
+- **T05** 未验证：当前环境没有 FreeMind 1.0.1 原版，未做真实原版打开/保存互操作；“原版重开”不能由自解析代替。样本全部为合成样本。
+- 本批未提交、未推送（AGENTS.md 与用户要求）；本地 `main` 在 `origin/main` 之前已有图标与富文本两个旧提交，本批改动还在工作区。远端 CI 因此未实跑。
+- 已知子元素的未知属性仍不保留，只在保存前作为风险提示；未知元素与已知元数据的交错顺序不能完全保持（相对子节点位置保留）。
+- 保存风险弹窗的「另存为副本」会将当前文档路径切换到副本（原文件保持不变），README 已说明；如希望保留当前路径，可后续调整交互。
+- 备注窗口仍为纯文本编辑（有格式备注保存前确认）；T28 富文本备注常驻面板/表格未做。
+- 本批未新增依赖；T01–T04 之外的数据安全（T12–T15）、层级编辑（T07）、多选/批量（T08/T09）、自动回归扩展（T78）等尚未实施。
+
+### 下一步
+
+- 继续 P0：T12（外部修改/重复打开）、T13（草稿恢复）、T15（异常写入失败路径）、T07（层级编辑）、T08/T09（多选与批量操作），随后 T16–T21；按批次更新清单、补测试与交接。
+- T05 / T79 原版互操作与发布验收待真实 FreeMind 环境；T68 性能基线可在后续批次补测。
+- 用户回来后确认提交/推送（待推送内容：既有 5d80a38、b2f3070 + 本批未提交改动）。

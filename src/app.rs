@@ -809,7 +809,8 @@ impl AppPrefs {
 ///
 /// 活动标签页的状态保存在 [`FreemindApp`] 的扁平字段中（保持既有单文档代码与测试不变），
 /// 切换标签页时通过 `stow_active_doc` / `load_active_doc` 整体移入/移出本结构，
-/// 因此路径、脏标记、撤销栈、选区、搜索、草稿时间戳、缩放与平移都不会在标签页之间串用。
+/// 因此路径、脏标记、撤销栈、选区、搜索、属性编辑器草稿、过滤条件/隐藏视图、
+/// 编辑时间基线、草稿时间戳、缩放与平移都不会在标签页之间串用。
 pub(crate) struct Document {
     pub(crate) map: MindMap,
     pub(crate) layout: Layout,
@@ -836,6 +837,12 @@ pub(crate) struct Document {
     pub(crate) pending_merge: Option<MergePlan>,
     pub(crate) history_view: Option<HistoryView>,
     pub(crate) search: SearchState,
+    /// 属性编辑器界面状态（T40；按文档隔离，避免编辑草稿串到其它标签页）
+    pub(crate) attr_editor: AttributeEditor,
+    /// 编辑时间基线（T41；按文档隔离，切换标签页不拿其它文档的基线比较时间）
+    pub(crate) time_baseline: MindMap,
+    /// 条件过滤面板与生效状态（T23；按文档隔离，条件/匹配/窗口/隐藏视图随文档切换）
+    pub(crate) filter: FilterState,
     pub(crate) fit_pending: bool,
     pub(crate) ensure_visible_pending: Option<NodeId>,
     pub(crate) center_node_pending: Option<NodeId>,
@@ -852,6 +859,7 @@ impl Document {
     fn fresh() -> Self {
         let map = MindMap::new();
         let root = map.root.id;
+        let time_baseline = map.clone();
         Self {
             cached_total_nodes: map.total_nodes(),
             cached_visible_nodes: map.visible_nodes(),
@@ -883,6 +891,9 @@ impl Document {
             pending_merge: None,
             history_view: None,
             search: SearchState::default(),
+            attr_editor: AttributeEditor::default(),
+            time_baseline,
+            filter: FilterState::default(),
             fit_pending: true,
             ensure_visible_pending: None,
             center_node_pending: None,
@@ -1834,6 +1845,8 @@ impl FreemindApp {
         self.export_dialog = None;
         // T23：视图过滤属于当前文档；切换/新建文档时关闭并清空条件（已保存预设仍保留）。
         self.reset_filter_state_for_document();
+        // T40：属性编辑器行内编辑草稿属于旧文档，替换内容时清空。
+        self.attr_editor = AttributeEditor::default();
         self.editing = None;
         self.note_editor = None;
         self.rich_editor = None;
@@ -2481,6 +2494,8 @@ impl FreemindApp {
     /// - 当前文档有未保存修改时先另存一份备份，备份失败则取消恢复；
     /// - 备份损坏或消失时拒绝恢复并保留原文档。
     pub(crate) fn restore_draft(&mut self, index: usize, ctx: &Context) -> bool {
+        // T52：恢复草稿会替换当前文档，先丢弃待确认的导入对话框，避免确认后落到新文档。
+        self.clear_import_dialogs(ctx);
         let Some(entry) = self
             .draft_recovery
             .as_ref()
@@ -7100,6 +7115,9 @@ impl FreemindApp {
             pending_merge: self.pending_merge.take(),
             history_view: self.history_view.take(),
             search: std::mem::take(&mut self.search),
+            attr_editor: std::mem::take(&mut self.attr_editor),
+            time_baseline: std::mem::take(&mut self.time_baseline),
+            filter: std::mem::take(&mut self.filter),
             fit_pending: std::mem::replace(&mut self.fit_pending, false),
             ensure_visible_pending: self.ensure_visible_pending.take(),
             center_node_pending: self.center_node_pending.take(),
@@ -7142,6 +7160,9 @@ impl FreemindApp {
             pending_merge,
             history_view,
             search,
+            attr_editor,
+            time_baseline,
+            filter,
             fit_pending,
             ensure_visible_pending,
             center_node_pending,
@@ -7177,6 +7198,9 @@ impl FreemindApp {
         self.pending_merge = pending_merge;
         self.history_view = history_view;
         self.search = search;
+        self.attr_editor = attr_editor;
+        self.time_baseline = time_baseline;
+        self.filter = filter;
         self.fit_pending = fit_pending;
         self.ensure_visible_pending = ensure_visible_pending;
         self.center_node_pending = center_node_pending;
@@ -14750,6 +14774,21 @@ mod tests {
         assert!(app.undo.is_empty());
         assert_eq!(app.selected, None, "非匹配的旧选区应清空");
 
+        // T55/T56 集成：导出派生副本不继承过滤隐藏标记，导出只读当前文档与视图状态
+        app.open_export_dialog(ExportKind::Svg);
+        let export_state = app.export_dialog.clone().unwrap();
+        let svg = String::from_utf8(app.export_dialog_bytes(&export_state, None).unwrap()).unwrap();
+        for hidden in ["A2 普通", "C 普通"] {
+            assert!(
+                svg.contains(hidden),
+                "导出 SVG 应包含被过滤隐藏的节点：{hidden}"
+            );
+        }
+        assert!(app.filter.active);
+        assert!(app.map.find(a2).unwrap().filter_hidden);
+        assert_eq!(app.map.visible_nodes(), 5);
+        app.close_export_dialog();
+
         // 未明确选中任何结果时，批处理不生效，也不会自动作用于全部匹配
         app.set_selected_background(Some("#00ff00"), &ctx);
         assert!(app.undo.is_empty());
@@ -14903,5 +14942,489 @@ mod tests {
         assert!(app.filter.matches.is_empty());
         assert_eq!(app.prefs.filter_presets, presets_before);
         assert!(!app.map.find(c).unwrap().filter_hidden);
+    }
+
+    /// T24 集成：切换标签页不串属性编辑/时间基线/过滤与编辑器草稿；预设列表为全局偏好。
+    #[test]
+    fn t24_标签页隔离属性时间过滤与编辑器状态() {
+        let ctx = Context::default();
+        let dir = tabs_dir("filter-props-isolation");
+        let a = write_tab_file(&dir, "a.mm", "A根", &["A一", "A二"]);
+        let b = write_tab_file(&dir, "b.mm", "B根", &["B一", "B二"]);
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.tabs.session_path_override = Some(dir.join("session.json"));
+        const OLD_CREATED: &str = "1000000000";
+        const OLD_MODIFIED: &str = "1000000000000";
+
+        app.open_path_with_backup(&a, &ctx);
+        assert_eq!(app.tabs.entries.len(), 1);
+        let a_root = app.map.root.id;
+        let a1 = app.map.root.children[0].id;
+        let a2 = app.map.root.children[1].id;
+        for id in [a_root, a1, a2] {
+            let node = app.map.find_mut(id).unwrap();
+            node.created = Some(OLD_CREATED.to_string());
+            node.modified = Some(OLD_MODIFIED.to_string());
+        }
+        // A：属性编辑 + 图标编辑；撤销栈、属性与时间戳属于 A
+        app.select_only(a1);
+        app.set_node_attribute(
+            a1,
+            "优先级",
+            "高",
+            AttributeDuplicatePolicy::Overwrite,
+            &ctx,
+        );
+        app.toggle_node_icon(a1, "idea", &ctx);
+        assert_eq!(app.undo.len(), 2);
+        let a1_modified = app.map.find(a1).unwrap().modified.clone().unwrap();
+        assert_ne!(a1_modified, OLD_MODIFIED);
+        assert_eq!(
+            app.map.find(a1).unwrap().created.as_deref(),
+            Some(OLD_CREATED)
+        );
+        assert_eq!(
+            app.map.find(a_root).unwrap().modified.as_deref(),
+            Some(OLD_MODIFIED)
+        );
+        assert_eq!(
+            app.map.find(a2).unwrap().modified.as_deref(),
+            Some(OLD_MODIFIED)
+        );
+        // A：属性编辑器草稿与过滤状态
+        app.attr_editor.node = Some(a1);
+        app.attr_editor.new_key = "A待新增".into();
+        app.attr_editor.new_value = "A值".into();
+        app.attr_editor.edit_index = Some(0);
+        app.attr_editor.edit_key = "优先级".into();
+        app.attr_editor.edit_value = "高".into();
+        app.attr_editor.policy = AttributeDuplicatePolicy::Append;
+        app.attr_editor.batch_key = "A批量键".into();
+        app.attr_editor.batch_value = "A批量值".into();
+        app.attr_editor.batch_policy = AttributeDuplicatePolicy::Append;
+        app.filter.logic = FilterLogic::And;
+        app.filter.conditions = vec![FilterCondition::Icon {
+            icon: "idea".into(),
+        }];
+        app.filter.preset_name = "A预设名".into();
+        app.filter.open = true;
+        assert_eq!(app.apply_filter(&ctx), 1);
+        assert_eq!(app.filter.matches, vec![a1]);
+        assert_eq!(app.map.visible_nodes(), 2);
+        assert!(app.map.find(a2).unwrap().filter_hidden);
+        let global_preset =
+            FilterPreset::new("全局预设", FilterLogic::And, app.filter.conditions.clone());
+        assert!(!app.prefs.upsert_filter_preset(global_preset));
+        assert!(app.dirty);
+
+        // 打开 B：新标签页默认状态，不继承 A 的属性草稿、时间、过滤或撤销
+        app.open_export_dialog(ExportKind::Markdown);
+        app.open_dir_import(dir.clone(), &ctx);
+        assert!(app.export_dialog.is_some());
+        assert!(app.dir_import_dialog(&ctx).is_some());
+        app.open_path_with_backup(&b, &ctx);
+        assert_eq!(app.tabs.entries.len(), 2);
+        assert_eq!(app.tabs.active, 1);
+        assert_eq!(app.map.root.text, "B根");
+        assert!(app.export_dialog.is_none(), "打开新标签页应重置导出设置");
+        assert!(
+            app.dir_import_dialog(&ctx).is_none(),
+            "打开文件应清理导入对话框"
+        );
+        assert!(!app.dirty);
+        assert!(app.undo.is_empty());
+        assert!(!app.filter.active && !app.filter.open);
+        assert!(app.filter.conditions.is_empty() && app.filter.matches.is_empty());
+        assert!(app.filter.preset_name.is_empty());
+        assert_eq!(app.attr_editor.node, None);
+        assert!(app.attr_editor.new_key.is_empty());
+        assert_eq!(app.attr_editor.edit_index, None);
+        assert!(app.attr_editor.batch_key.is_empty());
+        assert_eq!(app.attr_editor.policy, AttributeDuplicatePolicy::Overwrite);
+        assert_eq!(app.map.visible_nodes(), app.map.total_nodes());
+        assert!(app
+            .map
+            .root
+            .children
+            .iter()
+            .all(|c| c.attributes.is_empty() && !c.filter_hidden));
+        assert_eq!(app.prefs.filter_presets.len(), 1, "预设列表是全局偏好");
+
+        // B：旧时间戳 + 编辑/批量赋值/过滤，均只作用于 B
+        let b_root = app.map.root.id;
+        let b1 = app.map.root.children[0].id;
+        let b2 = app.map.root.children[1].id;
+        for id in [b_root, b1, b2] {
+            let node = app.map.find_mut(id).unwrap();
+            node.created = Some(OLD_CREATED.to_string());
+            node.modified = Some(OLD_MODIFIED.to_string());
+        }
+        app.set_node_background(b1, Some("#ff0000"), &ctx);
+        assert_eq!(app.undo.len(), 1);
+        assert_ne!(
+            app.map.find(b1).unwrap().modified.as_deref(),
+            Some(OLD_MODIFIED)
+        );
+        assert_eq!(
+            app.map.find(b_root).unwrap().modified.as_deref(),
+            Some(OLD_MODIFIED),
+            "B 根不应被 A 的时间基线误判"
+        );
+        assert_eq!(
+            app.map.find(b2).unwrap().modified.as_deref(),
+            Some(OLD_MODIFIED)
+        );
+        app.select_only(b1);
+        app.toggle_select_node(b2);
+        app.assign_attribute_to_selected("标签", "B", AttributeDuplicatePolicy::Overwrite, &ctx);
+        assert_eq!(app.undo.len(), 2);
+        assert_eq!(
+            app.map.find(b1).unwrap().attribute_values("标签"),
+            vec!["B"]
+        );
+        assert_eq!(
+            app.map.find(b2).unwrap().attribute_values("标签"),
+            vec!["B"]
+        );
+        let b1_modified = app.map.find(b1).unwrap().modified.clone().unwrap();
+        let b2_modified = app.map.find(b2).unwrap().modified.clone().unwrap();
+        app.attr_editor.node = Some(b1);
+        app.attr_editor.new_key = "B待新增".into();
+        app.attr_editor.batch_key = "B批量键".into();
+        app.filter.conditions = vec![FilterCondition::Attribute {
+            key: "标签".into(),
+            value: Some("B".into()),
+        }];
+        app.filter.preset_name = "B预设名".into();
+        app.filter.open = true;
+        assert_eq!(app.apply_filter(&ctx), 2);
+        assert_eq!(app.filter.matches, vec![b1, b2]);
+        assert_eq!(app.map.visible_nodes(), 3);
+
+        // 切回 A：A 的属性、撤销栈、时间、过滤与编辑器草稿原样恢复；B 的编辑/过滤不串入
+        app.open_export_dialog(ExportKind::Html);
+        app.open_dir_import(dir.clone(), &ctx);
+        assert!(app.export_dialog.is_some());
+        assert!(app.dir_import_dialog(&ctx).is_some());
+        app.switch_tab(0, &ctx);
+        assert_eq!(app.file_path.as_deref(), Some(a.as_path()));
+        assert_eq!(app.map.root.text, "A根");
+        assert!(app.export_dialog.is_none(), "切换标签页应重置导出设置");
+        assert!(
+            app.dir_import_dialog(&ctx).is_none(),
+            "切换标签页应清理导入对话框"
+        );
+        assert!(app.filter.active && app.filter.open);
+        assert_eq!(
+            app.filter.conditions,
+            vec![FilterCondition::Icon {
+                icon: "idea".into()
+            }]
+        );
+        assert_eq!(app.filter.matches, vec![a1]);
+        assert_eq!(app.filter.preset_name, "A预设名");
+        assert_eq!(app.map.visible_nodes(), 2);
+        assert!(app.map.find(a2).unwrap().filter_hidden);
+        assert!(!app.map.find(a1).unwrap().filter_hidden);
+        assert_eq!(
+            app.map.find(a1).unwrap().attribute_values("优先级"),
+            vec!["高"]
+        );
+        assert!(
+            app.map.find(a2).unwrap().attributes.is_empty(),
+            "B 批量赋值不得串入 A"
+        );
+        assert_eq!(app.undo.len(), 2);
+        assert!(app.undo.iter().all(|m| m.root.text == "A根"));
+        assert_eq!(
+            app.map.find(a1).unwrap().modified.as_deref(),
+            Some(a1_modified.as_str())
+        );
+        assert_eq!(
+            app.map.find(a_root).unwrap().modified.as_deref(),
+            Some(OLD_MODIFIED)
+        );
+        assert_eq!(
+            app.map.find(a2).unwrap().modified.as_deref(),
+            Some(OLD_MODIFIED)
+        );
+        assert_eq!(app.attr_editor.node, Some(a1));
+        assert_eq!(app.attr_editor.new_key, "A待新增");
+        assert_eq!(app.attr_editor.new_value, "A值");
+        assert_eq!(app.attr_editor.edit_index, Some(0));
+        assert_eq!(app.attr_editor.edit_key, "优先级");
+        assert_eq!(app.attr_editor.edit_value, "高");
+        assert_eq!(app.attr_editor.policy, AttributeDuplicatePolicy::Append);
+        assert_eq!(app.attr_editor.batch_key, "A批量键");
+        assert_eq!(
+            app.attr_editor.batch_policy,
+            AttributeDuplicatePolicy::Append
+        );
+
+        // A 上修改使过滤随当前文档重算；B 的过滤状态不受影响
+        app.select_only(a2);
+        app.toggle_node_icon(a2, "idea", &ctx);
+        assert_eq!(app.filter.matches, vec![a1, a2]);
+        assert!(!app.map.find(a2).unwrap().filter_hidden);
+        assert_eq!(app.map.visible_nodes(), 3);
+        assert_eq!(app.undo.len(), 3);
+
+        app.switch_tab(1, &ctx);
+        assert_eq!(app.map.root.text, "B根");
+        assert!(app.filter.active && app.filter.open);
+        assert_eq!(
+            app.filter.conditions,
+            vec![FilterCondition::Attribute {
+                key: "标签".into(),
+                value: Some("B".into())
+            }]
+        );
+        assert_eq!(app.filter.matches, vec![b1, b2]);
+        assert_eq!(app.filter.preset_name, "B预设名");
+        assert_eq!(app.map.visible_nodes(), 3);
+        assert_eq!(
+            app.map.find(b1).unwrap().attribute_values("标签"),
+            vec!["B"]
+        );
+        assert!(
+            app.map
+                .find(b1)
+                .unwrap()
+                .attributes
+                .iter()
+                .all(|(k, _)| k != "优先级"),
+            "A 属性不得串入 B"
+        );
+        assert_eq!(app.undo.len(), 2);
+        assert_eq!(
+            app.map.find(b1).unwrap().modified.as_deref(),
+            Some(b1_modified.as_str())
+        );
+        assert_eq!(
+            app.map.find(b2).unwrap().modified.as_deref(),
+            Some(b2_modified.as_str())
+        );
+        assert_eq!(
+            app.map.find(b_root).unwrap().modified.as_deref(),
+            Some(OLD_MODIFIED)
+        );
+        assert_eq!(app.attr_editor.new_key, "B待新增");
+        assert_eq!(app.attr_editor.policy, AttributeDuplicatePolicy::Overwrite);
+        assert_eq!(app.attr_editor.batch_key, "B批量键");
+        assert_eq!(app.prefs.filter_presets.len(), 1, "保存的预设仍为全局偏好");
+
+        // 全局预设加载到当前文档 B 只作用于 B；A 的过滤状态保持不变
+        assert!(app.load_filter_preset("全局预设", &ctx));
+        assert!(app.filter.active);
+        assert_eq!(app.filter.preset_name, "全局预设");
+        assert_eq!(
+            app.filter.conditions,
+            vec![FilterCondition::Icon {
+                icon: "idea".into()
+            }]
+        );
+        assert!(app.filter.matches.is_empty(), "B 中没有 idea 节点");
+        assert_eq!(app.map.visible_nodes(), 1);
+        assert!(app.map.find(b1).unwrap().filter_hidden);
+        app.switch_tab(0, &ctx);
+        assert_eq!(app.filter.preset_name, "A预设名");
+        assert_eq!(app.filter.matches, vec![a1, a2]);
+        assert_eq!(app.map.visible_nodes(), 3);
+
+        // T52/T55/T24 集成：目录预览不改文档；确认导入替换后重置本页属性草稿、时间基线、
+        // 过滤隐藏视图与引用旧文档的导出设置
+        let import_root = dir.join("import-src");
+        std::fs::create_dir_all(&import_root).unwrap();
+        std::fs::write(import_root.join("leaf.txt"), "leaf").unwrap();
+        app.open_export_dialog(ExportKind::Markdown);
+        app.open_dir_import(import_root, &ctx);
+        assert!(app.export_dialog.is_some());
+        assert!(app.dir_import_dialog(&ctx).is_some());
+        assert!(app.filter.active);
+        assert_eq!(app.filter.matches, vec![a1, a2]);
+        assert_eq!(app.attr_editor.new_key, "A待新增");
+        assert_eq!(app.map.root.text, "A根");
+        app.confirm_dir_import(&ctx);
+        assert!(app.dir_import_dialog(&ctx).is_none());
+        assert!(
+            app.export_dialog.is_none(),
+            "导入替换应关闭引用旧文档的导出设置"
+        );
+        assert_eq!(app.map.root.text, "import-src");
+        assert!(!app.filter.active && !app.filter.open);
+        assert!(app.filter.conditions.is_empty() && app.filter.matches.is_empty());
+        assert!(app.filter.preset_name.is_empty());
+        assert_eq!(app.attr_editor.node, None);
+        assert!(app.attr_editor.new_key.is_empty());
+        assert!(app.attr_editor.edit_key.is_empty());
+        assert!(app.attr_editor.batch_key.is_empty());
+        assert_eq!(app.attr_editor.policy, AttributeDuplicatePolicy::Overwrite);
+        assert!(app.undo.is_empty() && app.redo.is_empty());
+        assert!(!app.map.root.filter_hidden);
+        assert!(app.map.root.children.iter().all(|c| !c.filter_hidden));
+        let imported_child = app.map.root.children[0].id;
+        assert_eq!(app.map.find(imported_child).unwrap().text, "leaf.txt");
+        let root_modified_before = app.map.root.modified.clone();
+        let child_modified_before = app.map.find(imported_child).unwrap().modified.clone();
+        app.toggle_node_icon(imported_child, "idea", &ctx);
+        assert_eq!(app.undo.len(), 1);
+        assert_eq!(
+            app.map.root.modified, root_modified_before,
+            "导入替换后的时间基线应指向新地图"
+        );
+        assert_ne!(
+            app.map.find(imported_child).unwrap().modified,
+            child_modified_before
+        );
+
+        app.reset_transient_state();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T25 集成：关闭未保存标签页与恢复快照保留本页属性/时间/过滤/编辑器状态，不串到其它标签页。
+    #[test]
+    fn t25_关闭恢复保留属性时间过滤与编辑器状态() {
+        let ctx = Context::default();
+        let dir = tabs_dir("filter-props-close-reopen");
+        let a = write_tab_file(&dir, "a.mm", "A根", &["A一", "A二"]);
+        let b = write_tab_file(&dir, "b.mm", "B根", &["B一", "B二"]);
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.tabs.session_path_override = Some(dir.join("session.json"));
+        const OLD: &str = "1000000000000";
+
+        app.open_path_with_backup(&a, &ctx);
+        let a1 = app.map.root.children[0].id;
+        let a2 = app.map.root.children[1].id;
+        for child in &mut app.map.root.children {
+            child.modified = Some(OLD.to_string());
+        }
+        app.select_only(a1);
+        app.set_node_attribute(
+            a1,
+            "负责人",
+            "甲",
+            AttributeDuplicatePolicy::Overwrite,
+            &ctx,
+        );
+        app.toggle_node_icon(a1, "idea", &ctx);
+        let a1_modified = app.map.find(a1).unwrap().modified.clone().unwrap();
+        app.attr_editor.node = Some(a1);
+        app.attr_editor.new_key = "A草稿".into();
+        app.attr_editor.batch_key = "A批量".into();
+        app.filter.conditions = vec![FilterCondition::Icon {
+            icon: "idea".into(),
+        }];
+        app.filter.preset_name = "关闭前过滤".into();
+        app.filter.open = true;
+        assert_eq!(app.apply_filter(&ctx), 1);
+        assert_eq!(app.filter.matches, vec![a1]);
+        assert!(app.map.find(a2).unwrap().filter_hidden);
+        assert!(app.dirty);
+
+        // 打开 B 并建立不同的过滤/编辑器状态
+        app.open_path_with_backup(&b, &ctx);
+        let b1 = app.map.root.children[0].id;
+        let b2 = app.map.root.children[1].id;
+        app.toggle_node_icon(b1, "star", &ctx);
+        app.filter.conditions = vec![FilterCondition::Icon {
+            icon: "star".into(),
+        }];
+        app.filter.preset_name = "B过滤".into();
+        app.filter.open = true;
+        assert_eq!(app.apply_filter(&ctx), 1);
+        assert_eq!(app.filter.matches, vec![b1]);
+        assert!(app.map.find(b2).unwrap().filter_hidden);
+
+        // 切回 A（脏、过滤生效）并关闭/丢弃
+        app.open_dir_import(dir.clone(), &ctx);
+        assert!(app.dir_import_dialog(&ctx).is_some());
+        app.switch_tab(0, &ctx);
+        assert!(
+            app.dir_import_dialog(&ctx).is_none(),
+            "切换标签页应清理导入对话框"
+        );
+        assert_eq!(app.filter.preset_name, "关闭前过滤");
+        app.open_dir_import(dir.clone(), &ctx);
+        assert!(app.dir_import_dialog(&ctx).is_some());
+        app.close_tab_request(0, &ctx);
+        assert!(
+            app.dir_import_dialog(&ctx).is_none(),
+            "关闭标签页应清理导入对话框"
+        );
+        assert!(app.tabs.pending_close.is_some());
+        assert_eq!(app.tabs.active, 0);
+        app.confirm_close_tab_discard(&ctx);
+        assert_eq!(app.tabs.entries.len(), 1);
+        // 关闭后活动 B：B 自己的过滤/草稿/撤销仍在，不是 A 的隐藏视图
+        assert_eq!(app.file_path.as_deref(), Some(b.as_path()));
+        assert_eq!(app.map.root.text, "B根");
+        assert!(app.filter.active && app.filter.open);
+        assert_eq!(
+            app.filter.conditions,
+            vec![FilterCondition::Icon {
+                icon: "star".into()
+            }]
+        );
+        assert_eq!(app.filter.matches, vec![b1]);
+        assert_eq!(app.filter.preset_name, "B过滤");
+        assert_eq!(app.map.visible_nodes(), 2);
+        assert!(app.map.find(b2).unwrap().filter_hidden);
+        assert!(!app.map.find(b1).unwrap().filter_hidden);
+        assert_eq!(app.attr_editor.node, None);
+        assert!(app.attr_editor.new_key.is_empty());
+        assert_eq!(app.undo.len(), 1, "B 的撤销栈仅含自己的图标编辑");
+
+        // 恢复关闭的脏标签页（内存快照，保留属性/时间/过滤/编辑器状态）
+        app.open_dir_import(dir.clone(), &ctx);
+        assert!(app.dir_import_dialog(&ctx).is_some());
+        assert!(app.reopen_closed_tab(&ctx));
+        assert!(
+            app.dir_import_dialog(&ctx).is_none(),
+            "恢复关闭标签页应清理导入对话框"
+        );
+        assert_eq!(app.tabs.entries.len(), 2);
+        assert_eq!(app.tabs.active, 1);
+        assert_eq!(app.file_path.as_deref(), Some(a.as_path()));
+        assert!(app.dirty);
+        assert!(app.filter.active && app.filter.open);
+        assert_eq!(
+            app.filter.conditions,
+            vec![FilterCondition::Icon {
+                icon: "idea".into()
+            }]
+        );
+        assert_eq!(app.filter.matches, vec![a1]);
+        assert_eq!(app.filter.preset_name, "关闭前过滤");
+        assert_eq!(app.map.visible_nodes(), 2);
+        assert!(app.map.find(a2).unwrap().filter_hidden);
+        assert!(!app.map.find(a1).unwrap().filter_hidden);
+        assert_eq!(
+            app.map.find(a1).unwrap().attribute_values("负责人"),
+            vec!["甲"]
+        );
+        assert_eq!(
+            app.map.find(a1).unwrap().modified.as_deref(),
+            Some(a1_modified.as_str())
+        );
+        assert_eq!(app.undo.len(), 2);
+        assert_eq!(app.attr_editor.node, Some(a1));
+        assert_eq!(app.attr_editor.new_key, "A草稿");
+        assert_eq!(app.attr_editor.batch_key, "A批量");
+
+        // 再切到 B：B 自身状态保持，未被恢复的 A 覆盖
+        app.switch_tab(0, &ctx);
+        assert_eq!(app.map.root.text, "B根");
+        assert!(app.filter.active && app.filter.open);
+        assert_eq!(app.filter.preset_name, "B过滤");
+        assert_eq!(app.filter.matches, vec![b1]);
+        assert_eq!(app.attr_editor.node, None);
+        assert!(app.attr_editor.new_key.is_empty());
+
+        app.reset_transient_state();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

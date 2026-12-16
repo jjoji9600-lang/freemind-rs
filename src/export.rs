@@ -191,6 +191,9 @@ pub fn derive_export_map(map: &MindMap, options: &ExportOptions) -> Result<MindM
         ExportScope::Whole => map.clone(),
         ExportScope::Branch(id) => branch_map(map, id)?,
     };
+    // T23：条件过滤只是当前视图；导出派生副本不得继承隐藏标记，
+    // 否则 SVG/位图布局与嵌入导出会漏掉被过滤隐藏的节点。
+    let _ = derived.clear_filter_visibility();
     match options.fold {
         ExportFold::Expanded => clear_folded(&mut derived.root),
         ExportFold::Current => prune_folded(&mut derived.root),

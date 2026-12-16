@@ -2,31 +2,41 @@
 
 > 仓库随本次任务提供的配套文档只有 `AGENTS.md` 与 `../freemind-rs-TODO.md`；ROADMAP.md / COMPATIBILITY.md / TEST_PLAN.md / CHANGELOG.md 模板未随附。本文件从 2026-12-15 起按批次记录交接；`COMPATIBILITY.md` 为 T10 补建的兼容矩阵。任务状态以 `../freemind-rs-TODO.md` 为准。
 
-## 2026-12-17 · 版本 0.5.1 准备中（未发布）：T60 Linux/macOS CUPS 系统打印、版本升级至 0.5.1
+## 2026-12-17 · 正式发布 v0.5.1（GitHub Release、资产/CI 验收与发布后记录）
 
-> 本地 `main` 为 `3f2ce55`（包含 `808abeb` 的 T60 Unix 提交与版本升级提交；尚未推送），`origin/main` 仍为 `808abeb`；本次 v0.5.1 预发布文档提交仅改文档，不改变 `3f2ce55` 的发布代码、版本或资产，`3f2ce55` 与文档提交待 lead 后续推送。v0.5.1 **尚未打 tag、尚未发布**；当前正式发布仍为 **v0.5.0**（tag `ec33d2f`，2026-12-16T18:43:58Z；发布记录与资产见下节）；v0.5.1 新资产、校验和与验收待发布后更新。
+### 发布结果
 
-### 版本升级至 0.5.1（待发布）
+- GitHub Release [v0.5.1](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.5.1) 已正式发布（非草稿/非预发布），发布时间 **2026-12-16T20:31:51Z**（北京时间 2026-12-17 04:31:51）；v0.5.1 tag 指向 `da4607a`；当前 `main`/`origin/main` 为 `da4607a`（已推送）；本次发布后文档提交仅改文档，不改变 tag 发布代码 `da4607a`、版本或资产。`v0.5.0` 历史发布记录与资产表保留（tag `ec33d2f`，2026-12-16T18:43:58Z）。
+- 发布工作流 **run 49896732520（attempt 1）一次成功**：Android、Windows、Linux、macOS 四构建 job 与 Publish GitHub Release 全部成功；Windows/Linux/macOS 便携包 smoke、Verify Windows installer lifecycle、`SHA256SUMS` 生成/校验/上传均成功；**未发生首发失败或移 tag**。
+- 当前 main CI：`da4607a` 的 run **49898139558（attempt 1）三平台全部通过**（Ubuntu/macOS 466 passed、3 ignored，运行 469 项；Windows 467 passed、3 ignored，运行 470 项；Linux：fmt + Clippy + test；Windows/macOS：test）。
+- 历史 CI：`808abeb` 的 run 49889660487（attempt 1）三平台通过（Ubuntu/macOS 466/3、Windows 467/3）；`8ff1bcc` 的 run 49881307455 三平台通过；`ec33d2f` 的 run 49875694075 attempt 2 三平台通过（attempt 1 的 macOS 因排队 15 分钟无 runner 被系统取消，基础设施；同提交 Release run 49874608103 成功）；`5b8a9c5` run 49870461025、`78fc9fb` run 49864295200 三平台通过；`593162b` 失败→`95cf252` 修复（当时 macOS 因 runner 排队取消）、`537f912` 失败→`4033b85` 修复、T05 run 49793894294 通过记录保留。
+- 测试与资源：静态 `#[test]` 471 项（3 ignored）；Windows 本机/CI 467 passed、3 ignored（运行 470 项）；Linux Ubuntu 与 macOS CI 466 passed、3 ignored（运行 469 项；Ubuntu/macOS 运行 `print_unix::tests::t60_unix_真实命令执行器执行与缺失命令 ... ok`）；本地 fmt/Clippy（Rust 1.100）/英文 locale 通过。i18n 当前 1876 条（静态 1489 + 模板 387；T60 Unix +4 静态/+5 模板）；v0.5.0 实际 1867 条（1485+382）；旧文档 1833 为多行 `(` 元组漏数的行数口径，已纠正；旧 1833 仅作更正说明保留。
 
-- `Cargo.toml`、`android/rust/Cargo.toml` 为 `0.5.1`；`Cargo.lock` 中 `freemind-rs`、`android/rust/Cargo.lock` 中 `freemind-rs` / `freemind-rs-android` 均为 `0.5.1`；`android/app/build.gradle` 为 `versionCode 6` / `versionName "0.5.1"`。对应提交 `3f2ce55`；v0.5.1 尚未打 tag/未发布，v0.5.0 仍是当前正式发布。
+### v0.5.1 发布资产（实际下载核验）
 
-### T60 系统打印（v0.5.1 标记 `[x]`，带限制）
+字节数与 SHA-256 以 `SHA256SUMS` 为准；`generate_checksums.py --check` 与 GitHub API digest 一致；`SHA256SUMS` 为 500 B，SHA-256 `0c68057a5cdd511d8e6f8472b7c76feac902f4ff312ff098dc4e9378c6a4f457`。
 
-- 提交 `808abeb` 新增 Linux/macOS CUPS 系统打印：新 `src/print_unix.rs`（1182 行），并修改 `print.rs`/`app.rs`/`ui.rs`/`lib.rs`/`i18n_data.rs`；无新依赖、未改 Cargo 版本（版本升级在 `3f2ce55`）。
-- CUPS 行为：`lpstat -a` 枚举队列、`lpstat -d` 默认队列；`lp -d <queue> -P <pages> -- <tmp.pdf>` 分页提交（PDF 已按用户范围筛选为 1..N；`-P` 限制输出页）；队列名保守白名单、逐项 argv、无 shell；`lpstat`/`lp` 缺失、启动失败、非零退出、信号终止、无队列/无默认、无设备/空页数等均有错误提示与 UI CUPS 诊断；临时 PDF 在提交返回后清理；取消仍只保证提交前（T70 契约；交给 `lp`/OS 后无法取消）；Android/非 Windows 非 Unix 仍仅打印到文件。
-- Windows 切片（5b8a9c5 起）：winspool 枚举设备/默认、页码范围、取消（后台生成/写盘前；提交 OS 后无法取消）、无打印机/设备不存在/提交失败提示；虚拟打印=写多页 PDF 文件；系统打印=ShellExecuteW `"printto"` 交默认 PDF 关联程序。
-- 限制/未验证：**真实物理打印机和真实 CUPS 命令未在本机/CI 实际执行**（测试用假执行器；Linux CI 另有 Unix-only 真实 Command 执行器/缺失命令测试）；**Windows ShellExecute `printto` 仍未实测**；CUPS 同步 `lpstat` 可能阻塞 UI；队列名白名单拒绝非 ASCII/额外标点；CUPS 返回即认为文件已被接收故随后清理临时 PDF；提交 OS 后不可取消。T59 既有固定全图全部展开、跨页缝可能切开节点、每页 360px 缩略图连续重建、真实鼠标按钮未逐一点击手测（截图/离屏渲染验证）等限制保留；Windows 切片既有临时打印 PDF 留在 `%TEMP%\freemind-rs-print` 不自动清理的记录保留，CUPS 路径在提交返回后清理临时 PDF。
+| 资产 | 字节数 | SHA-256 |
+| --- | ---: | --- |
+| `freemind-rs-windows-x86_64.zip` | 4,980,801 | `61c204456acc299b755d6f36f810593f167ab5f40184066560f44e8be8ef030a` |
+| `freemind-rs-0.5.1-windows-x86_64-setup.exe` | 6,150,521 | `f38438bcccd54f4ab802ff38b50ff0e493865faafb25de1d53451a1f8562d52c` |
+| `freemind-rs-linux-x86_64.tar.gz` | 6,777,724 | `86c3116f54dfed7849bff46c37a0a154f6c8b3d25a0baa5c82b86de7b3d2323a` |
+| `freemind-rs-macos-arm64.zip` | 4,889,702 | `24625bf34a58fc75969ea23f000645669cae69a3d2855d859ee438543d7b2e71` |
+| `freemind-rs-0.5.1-android-debug.apk` | 20,943,547 | `ce9cc8c6b013bf1932c81a3047c3fc54cd3962ee567d220f8f58409aa90b5d8e` |
+| `SHA256SUMS` | 500 | `0c68057a5cdd511d8e6f8472b7c76feac902f4ff312ff098dc4e9378c6a4f457` |
 
-### 测试、CI 与 i18n
+- 内容、签名与验证：Windows zip、Windows 安装包、Linux tar.gz、macOS zip 均含程序、README（65,460 B）、LICENSE、`demo.mm` 与 `licenses/OFL-NotoSansSC.txt`；Windows exe 与安装包**未签名（NotSigned）**（SmartScreen 提示），macOS 便携包未签名；Android APK 仍 debug 签名且**未带 OFL 许可文件**；Windows 便携包在干净中文路径实际冒烟通过（`--help`、`--export html`、demo/LICENSE/OFL）；Verify Windows installer lifecycle 由 run 49896732520 通过；Linux/macOS 无安装器；T81 仅 Windows 安装包范围，**不是全平台安装包**。
 
-- 静态源码 `#[test]` 共 **471** 项（原 464 + 新增 7；3 ignored）；新增 `print_unix::tests` 6 项 + `app::tests` 1 项。**Windows 本机/CI：467 passed、3 ignored（运行 470 项）**；**Linux Ubuntu 与 macOS CI：466 passed、3 ignored（运行 469 项）**；平台专属测试使 Linux/Windows 总数相差 1（Ubuntu/macOS 运行 `print_unix::tests::t60_unix_真实命令执行器执行与缺失命令 ... ok`）。不要写 468；原 461 Windows 基线 + 新增 6 Windows 运行 = 467。本地 fmt/Clippy（Rust 1.100）/英文 locale 通过。
-- CI：`808abeb` 的 run **49889660487**（attempt 1）三平台 Test 全部通过（Linux：fmt + Clippy + test；Windows/macOS：test；Ubuntu/macOS 466 passed/3 ignored，Windows 467/3）；`8ff1bcc` 的 run 49881307455 三平台通过；`ec33d2f` 的 run 49875694075 attempt 2 三平台通过（attempt 1 的 macOS Test 因排队 15 分钟无 runner 取消，基础设施；同提交 Release run 49874608103 成功）；`5b8a9c5` run 49870461025、`78fc9fb` run 49864295200 三平台通过；`593162b` 失败→`95cf252` 修复（当时 macOS 因 runner 排队取消）、`537f912` 失败→`4033b85` 修复、T05 run 49793894294 通过记录保留。`3f2ce55` 仅版本升级、尚未推送，尚无 CI 记录。
-- i18n 计数更正：当前 v0.5.1 实际 **1876** 条（静态 1489 + 模板 387；T60 Unix 新增 4 静态 + 5 模板）；v0.5.0 实际 **1867** 条（1485 + 382）。此前文档的 **1833** 是把多行 `(` 元组漏数的行数口径，已纠正；旧 1833 仅作为更正说明保留。资源无重复/缺翻译回退既有断言仍通过。
-- 发布状态：v0.5.1 尚未打 tag/未发布；当前正式发布仍为 v0.5.0；T57/T59/T79/T80/T81 维持 `[x]`（T81 仅 Windows 安装包范围；v0.5.1 将重新发布这些资产，校验和/验收待发布后更新）；T73 可选离线拼写检查未实现；T05–T78 既有状态不变；v0.5.0 历史发布记录、资产表、tag `ec33d2f` 与 Release run 49874608103 保持不变。
+### 版本、T60 与验收
+
+- 版本升级（`3f2ce55`，包含在 v0.5.1 tag `da4607a` 中）：`Cargo.toml`、`android/rust/Cargo.toml` 为 `0.5.1`；`Cargo.lock` 中 `freemind-rs`、`android/rust/Cargo.lock` 中 `freemind-rs` / `freemind-rs-android` 均为 `0.5.1`；`android/app/build.gradle` 为 `versionCode 6` / `versionName "0.5.1"`。
+- **T60 系统打印 `[x]`（带限制）**：Windows 切片（5b8a9c5 起）保留 winspool 枚举设备/默认、页码范围、取消（后台生成/写盘前；提交 OS 后无法取消）、无打印机/设备不存在/提交失败提示、虚拟打印=多页 PDF、ShellExecuteW `"printto"` 交默认 PDF 关联程序；Linux/macOS CUPS（808abeb，新 `src/print_unix.rs` 1182 行 + print.rs/app.rs/ui.rs/lib.rs/i18n_data.rs，无新依赖、未改 Cargo 版本）：`lpstat -a` 枚举队列、`lpstat -d` 默认、`lp -d <queue> -P <pages> -- <tmp.pdf>` 分页提交（PDF 已按用户范围筛选为 1..N；`-P` 限制输出页）；队列名保守白名单、逐项 argv 无 shell；lpstat/lp 缺失、启动失败、非零退出、信号终止、无队列/无默认、无设备/空页数等均有错误提示与 UI CUPS 诊断；临时 PDF 在提交返回后清理；取消仍只保证提交前（T70 契约；交给 lp/OS 后无法取消）；Android/非 Windows 非 Unix 仍仅打印到文件。
+- T60 限制/未验证（保留）：真实物理打印机和真实 CUPS 命令未在本机/CI 实际执行（测试用假执行器；Linux CI 另有 Unix-only 真实 Command 执行器/缺失命令测试）；Windows ShellExecute `printto` 仍未实测；CUPS 同步 `lpstat` 可能阻塞 UI；队列名白名单拒绝非 ASCII/额外标点；CUPS 返回即认为文件已被接收故随后清理临时 PDF；提交 OS 后不可取消；T59 固定全图全部展开、跨页缝可能切开节点、每页 360px 缩略图连续重建、真实鼠标按钮未逐一点击手测（截图/离屏渲染验证）等限制保留；Windows 切片既有临时打印 PDF 留在 `%TEMP%\freemind-rs-print` 不自动清理的记录保留，CUPS 路径在提交返回后清理。
+- 验收：**T79 发布验收、T80 打包验证、T81 安装和升级均保持 `[x]`**（T81 仅 Windows 安装包范围；v0.5.1 已重新发布并完成再发布验收：发布工作流 run 49896732520、当前 main CI run 49898139558 attempt 1、资产大小/SHA-256 与 `SHA256SUMS`/digest 核验、Windows 便携包本地干净中文路径冒烟均通过；v0.5.0 历史资产与验收记录保留）；T57/T59 `[x]`（带限制）；T60 `[x]`（带限制）；T73 可选离线拼写检查未实现；T05–T78 既有状态不变。T79 限制保留：T05（`a59d91f`）FreeMind 1.0.1 原版互操作与 T27 此前原版重开验证、本次未重跑完整原版 GUI 重开、T69/T70 性能沿用此前实测（最终整合后未重跑基准）；不新增 Freeplane 验收声明。
 
 ## 2026-12-17 · 正式发布 v0.5.0（GitHub Release、资产/CI 验收与发布后记录）
 
-> **本段为 v0.5.0 发布记录（历史；当前正式发布仍为 v0.5.0）**。v0.5.1 准备状态见顶部章节；T60 在 v0.5.0 发布时仅有 Windows 切片、当时为 `[~]`，Linux/macOS CUPS 后续于 808abeb 完成并在 v0.5.1 标记 `[x]`；旧文档 i18n 1833 已纠正为 v0.5.0 实际 1867。
+> **本段为 v0.5.0 发布记录（历史；当前正式发布为 v0.5.1，见顶部章节）**。v0.5.1 准备状态见顶部章节；T60 在 v0.5.0 发布时仅有 Windows 切片、当时为 `[~]`，Linux/macOS CUPS 后续于 808abeb 完成并在 v0.5.1 标记 `[x]`；旧文档 i18n 1833 已纠正为 v0.5.0 实际 1867。
 
 ### 发布结果
 

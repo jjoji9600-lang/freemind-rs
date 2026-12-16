@@ -1,25 +1,25 @@
 # 打包与安装验证（T80 / T81）
 
-本目录是 freemind-rs 发布打包的可复现脚本与验证说明。当前正式发布仍为 v0.5.0（2026-12-16T18:43:58Z；tag 指向 `ec33d2f`）；v0.5.1 准备中、尚未打 tag/尚未发布（版本 0.5.1；本地 `main` 为 `3f2ce55`、`origin/main` 仍为 `808abeb`；`3f2ce55` 与本次文档提交尚未推送；v0.5.1 新资产、校验和与验收待发布后更新）。
-当前切片覆盖 **Windows 可选安装包**、**三平台便携包的干净环境冒烟** 与 **SHA256SUMS 校验和**；v0.5.0 发布记录与资产表保留。
+本目录是 freemind-rs 发布打包的可复现脚本与验证说明。当前正式发布为 **v0.5.1**（2026-12-16T20:31:51Z，北京时间 2026-12-17 04:31:51；tag 指向 `da4607a`；[Release v0.5.1](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.5.1)）；发布工作流 run 49896732520（attempt 1）一次成功，当前 main CI run 49898139558（attempt 1）三平台通过；当前 `main`/`origin/main` 为 `da4607a`（已推送）；本次发布后文档提交仅改文档，不改变 tag 发布代码 `da4607a` 或资产。v0.5.0 历史发布记录与资产表保留（tag `ec33d2f`，2026-12-16T18:43:58Z）。
+当前切片覆盖 **Windows 可选安装包**、**三平台便携包的干净环境冒烟** 与 **SHA256SUMS 校验和**；v0.5.1 已发布并完成再发布验收，v0.5.0 发布记录与资产表保留。
 Linux / macOS 仍没有安装包，Android 仍沿用原有 debug APK 构建。
 
 ## 1. 现状与交付范围
 
 | 项目 | 状态 | 说明 |
 | --- | --- | --- |
-| 既有四类发布资产 | 已随 v0.5.0 发布 | Windows x64 zip、Linux x64 tar.gz、macOS ARM zip、Android debug APK，名称不变 |
-| Windows 便携 zip | 已随 v0.5.0 发布（未签名） | `freemind-rs-windows-x86_64.zip`；解压即用；含随包字体 OFL 许可文本 |
-| Windows 安装包（新增，可选） | 已随 v0.5.0 发布（未签名） | `freemind-rs-0.5.0-windows-x86_64-setup.exe`，按当前用户安装，版本取自 `Cargo.toml` |
-| SHA256SUMS（新增） | 已实现并随 v0.5.0 发布 | 发布 job 统一生成并上传，覆盖当次全部发布资产 |
+| 既有四类发布资产 | 已随 v0.5.1 发布（v0.5.0 历史保留） | Windows x64 zip、Linux x64 tar.gz、macOS ARM zip、Android debug APK，名称不变 |
+| Windows 便携 zip | 已随 v0.5.1 发布（未签名） | `freemind-rs-windows-x86_64.zip`（4,980,801 B）；解压即用；含随包字体 OFL 许可文本 |
+| Windows 安装包（新增，可选） | 已随 v0.5.1 发布（未签名） | `freemind-rs-0.5.1-windows-x86_64-setup.exe`（6,150,521 B），按当前用户安装，版本取自 `Cargo.toml` |
+| SHA256SUMS（新增） | 已实现并随 v0.5.1 发布 | 发布 job 统一生成并上传，覆盖当次全部发布资产；v0.5.1 的 SHA-256 见第 6 节 |
 | Linux / macOS 安装包 | **未做** | 仅 Windows 安装切片；Linux/macOS 只有便携包，不声称全平台安装器完成 |
 | Android APK | 不变 | 仍为 debug 签名、实验性构建；未带字体 OFL 许可文件 |
 | 代码签名 | 未做 | `freemind-rs.exe` 与 Windows 安装包都未做 Authenticode 签名（NotSigned）；不伪造签名状态 |
-| 现有代码测试 | 当前 v0.5.1 静态 471 项（3 ignored）；Windows 467 passed/3 ignored（运行 470 项）；Linux Ubuntu 与 macOS 466 passed/3 ignored（运行 469 项） | 打包脚本不涉及 `src/`；v0.5.0 为 461 passed、3 ignored（共 464 项）；v0.5.1 新增 7 项（print_unix 6 + app 1）；CI run 49889660487（attempt 1）三平台通过 |
-| v0.5.1（准备中，未发布） | 版本号 0.5.1；未打 tag/未发布 | 本地 `main` 为 `3f2ce55`、`origin/main` 为 `808abeb`（`3f2ce55` 与文档提交尚未推送）；v0.5.1 新资产、`SHA256SUMS` 与验收待发布后更新；当前正式发布仍为 v0.5.0；T81 仍仅 Windows 安装包范围 |
+| 现有代码测试 | 当前 v0.5.1 静态 471 项（3 ignored）；Windows 467 passed/3 ignored（运行 470 项）；Linux Ubuntu 与 macOS 466 passed/3 ignored（运行 469 项） | 打包脚本不涉及 `src/`；v0.5.0 为 461 passed、3 ignored（共 464 项）；v0.5.1 新增 7 项（print_unix 6 + app 1）；当前 main CI run 49898139558（attempt 1）三平台通过，v0.5.1 发布工作流 run 49896732520（attempt 1）一次成功 |
+| v0.5.1（已正式发布） | 2026-12-16T20:31:51Z，tag 指向 `da4607a`；发布工作流 run 49896732520 attempt 1 一次成功；当前 main CI run 49898139558 attempt 1 三平台通过 | 本地 `main`/`origin/main` 均为 `da4607a`（已推送）；本次发布后文档提交仅改文档，不改变 tag 发布代码或资产；v0.5.0 历史资产与发布记录保留；T81 仍仅 Windows 安装包范围 |
 
 T57 起程序内嵌 Noto Sans SC 字体（SIL OFL 1.1，见 `assets/fonts/README.md`）。
-为避免发布包缺失字体许可声明，三平台便携包与 Windows 安装包均已随 v0.5.0 携带
+为避免发布包缺失字体许可声明，三平台便携包与 Windows 安装包均已随 v0.5.1 携带（v0.5.0 亦携带）
 `licenses/OFL-NotoSansSC.txt`（Android APK 的打包不在本切片内，未改，仍缺该许可文件）。
 
 安装包文件名中的 `<版本>` 由 `packaging/windows/build-installer.ps1` 从仓库根 `Cargo.toml` 的
@@ -29,14 +29,14 @@ CI 正式产物不使用该参数。
 
 ## 2. 发布资产与校验和
 
-v0.5.0 实际发布资产（当前正式发布；v0.5.1 尚未发布，新资产与校验和待发布后更新；`release.yml` 的 release job 汇总后上传，完整字节数/SHA-256 见第 6 节）：
+v0.5.1 实际发布资产（当前正式发布；`release.yml` 的 release job 汇总后上传，完整字节数/SHA-256 见第 6 节）：
 
-- `freemind-rs-windows-x86_64.zip`（4,977,492 B；便携；含 `licenses/OFL-NotoSansSC.txt`）
-- `freemind-rs-0.5.0-windows-x86_64-setup.exe`（6,146,757 B；Windows 安装包）
-- `freemind-rs-linux-x86_64.tar.gz`（6,770,294 B；便携；含 `licenses/OFL-NotoSansSC.txt`）
-- `freemind-rs-macos-arm64.zip`（4,878,097 B；便携；含 `licenses/OFL-NotoSansSC.txt`）
-- `freemind-rs-0.5.0-android-debug.apk`（20,940,347 B；Android debug，未带 OFL 许可文件）
-- `SHA256SUMS`（500 B；`<sha256>  <文件名>`，LF 换行，按文件名排序；SHA-256 `acaf7daf108145b209cac04befc1970e28b4bd4417c904ff70b8b8787459dfb5`）
+- `freemind-rs-windows-x86_64.zip`（4,980,801 B；便携；含 `licenses/OFL-NotoSansSC.txt`）
+- `freemind-rs-0.5.1-windows-x86_64-setup.exe`（6,150,521 B；Windows 安装包）
+- `freemind-rs-linux-x86_64.tar.gz`（6,777,724 B；便携；含 `licenses/OFL-NotoSansSC.txt`）
+- `freemind-rs-macos-arm64.zip`（4,889,702 B；便携；含 `licenses/OFL-NotoSansSC.txt`）
+- `freemind-rs-0.5.1-android-debug.apk`（20,943,547 B；Android debug，未带 OFL 许可文件）
+- `SHA256SUMS`（500 B；`<sha256>  <文件名>`，LF 换行，按文件名排序；SHA-256 `0c68057a5cdd511d8e6f8472b7c76feac902f4ff312ff098dc4e9378c6a4f457`）
 
 资产下载后已核验：字节数/SHA-256 与 `SHA256SUMS`、`generate_checksums.py --check` 及 GitHub API digest 一致。
 
@@ -156,7 +156,13 @@ python packaging/generate_checksums.py <资产目录> --check
 6. `release` job 增加 checkout 与 Python 后，先 `generate_checksums.py dist` 再 `--check` 与
    `sha256sum -c` 复核，最后仍由 `softprops/action-gh-release@v2` 上传 `dist/*`（含 `SHA256SUMS`）。
 
-**v0.5.0 发布工作流（run 49874608103）实际验证**：
+**v0.5.1 发布工作流（run 49896732520）实际验证**：
+
+- `run 49896732520`（attempt 1）**一次成功**：Android、Windows、Linux、macOS 四构建 job 与 Publish GitHub Release 全部成功；上述 1–6 步（三平台便携包 smoke、Verify Windows installer lifecycle、`SHA256SUMS` 生成/`--check`/`sha256sum -c`、发布上传）均由 CI 实际执行并通过；**未发生首发失败或移 tag**。
+- 当前 main CI：`da4607a` 的 run 49898139558（attempt 1）三平台全部通过（Ubuntu/macOS 466 passed/3 ignored，运行 469 项；Windows 467 passed/3 ignored，运行 470 项）。
+- 仍属范围限制：真实跨发布版本升级未实测（CI 用 `99.0.0` 测试版本验证同 `AppId` 原地升级路径）；Authenticode 签名未做；Linux/macOS 无安装包；Android APK 未带 OFL 许可文件；T60（Windows `printto`/真实 CUPS/物理打印机未实测等）与 T81（仅 Windows 安装包范围）限制保留。
+
+**v0.5.0 历史发布工作流（run 49874608103）实际验证**：
 
 - `run 49874608103` **成功**：Android（修复后）、Windows、Linux、macOS 四构建 job 与 Publish GitHub Release 全部成功；上述 1–6 步（三平台便携包 smoke、Verify Windows installer lifecycle、`SHA256SUMS` 生成/`--check`/`sha256sum -c`、发布上传）均由 CI 实际执行并通过。
 - 首发 `run 49873126951` 仅 Android 因 `android/rust/Cargo.lock` 缺少 T57 新依赖（`--locked`）失败；Linux/Windows/macOS 构建与烟测通过但未创建 Release。修复 `ec33d2f` 同步 Android 锁文件（含 hanconv/pinyin/pdf-writer/ryu/subsetter 等），在未发布任何资产前将 v0.5.0 tag 从 `dc0d041` 移到 `ec33d2f` 重跑成功。
@@ -165,19 +171,27 @@ python packaging/generate_checksums.py <资产目录> --check
 
 ## 6. 实测与发布验收记录（2026-12-17）
 
-### v0.5.1 准备中（未发布）与 T60 Unix 系统打印
+### v0.5.1 发布与资产验收（2026-12-17）
 
-- 当前状态：本地 `main` 为 `3f2ce55`（含 `808abeb` 的 T60 Linux/macOS CUPS 提交与版本升级提交；尚未推送），`origin/main` 仍为 `808abeb`；本次 v0.5.1 预发布文档提交仅改文档，不改变 `3f2ce55` 发布代码、版本或资产。v0.5.1 **尚未打 tag、尚未发布**；当前正式发布仍为 **v0.5.0**；v0.5.0 发布记录、资产表、Release run 49874608103 与最终 CI run 49875694075 attempt 2 历史保留；v0.5.1 新资产、`SHA256SUMS` 与验收待发布后更新。T81 仍仅 Windows 安装包范围，**不是全平台安装包**；v0.5.1 将重新发布现有四类资产与安装包，校验和/再验收待发布后更新。
-- 版本升级：`3f2ce55` 将 `Cargo.toml`、`android/rust/Cargo.toml` 升至 `0.5.1`；`Cargo.lock`/`android/rust/Cargo.lock` 中 `freemind-rs`/`freemind-rs-android` 为 `0.5.1`；`android/app/build.gradle` 为 `versionCode 6` / `versionName "0.5.1"`。
-- T60 系统打印（v0.5.1 标记 `[x]` 带限制）：`808abeb` 新增 Linux/macOS CUPS：新 `src/print_unix.rs`（1182 行）+ print.rs/app.rs/ui.rs/lib.rs/i18n_data.rs，无新依赖、未改 Cargo 版本；`lpstat -a` 枚举队列、`lpstat -d` 默认队列、`lp -d <queue> -P <pages> -- <tmp.pdf>` 分页提交（PDF 已按用户范围筛选为 1..N；`-P` 限制输出页）；队列名保守白名单、逐项 argv 无 shell；lpstat/lp 缺失、启动失败、非零退出、信号终止、无队列/无默认、无设备/空页数等错误提示与 UI CUPS 诊断；临时 PDF 在提交返回后清理；取消仍只保证提交前（T70 契约；交给 lp/OS 后无法取消）；Android/非 Windows 非 Unix 仍仅打印到文件。Windows 切片（5b8a9c5 起）保持 winspool/ShellExecuteW `"printto"` 路径。
-- 未验证项与限制：真实物理打印机和真实 CUPS 命令未在本机/CI 实际执行（测试用假执行器；Linux CI 另有 Unix-only 真实 Command 执行器/缺失命令测试）；Windows ShellExecute `printto` 仍未实测；CUPS 同步 `lpstat` 可能阻塞 UI；队列名白名单拒绝非 ASCII/额外标点；CUPS 返回即认为文件已被接收故随后清理；提交 OS 后不可取消；T59 固定全图全部展开、跨页缝可能切开节点、每页 360px 缩略图连续重建、真实鼠标按钮未逐一点击手测（截图/离屏渲染验证）等限制保留；Windows 切片既有临时打印 PDF 留在 `%TEMP%\freemind-rs-print` 不自动清理的记录保留，CUPS 路径在提交返回后清理。
-- 测试与 CI：静态 `#[test]` 471 项（原 464 + 新增 7 = print_unix 6 + app 1；3 ignored）；Windows 本机/CI 467 passed、3 ignored（运行 470 项）；Linux Ubuntu 与 macOS CI 466 passed、3 ignored（运行 469 项；Ubuntu/macOS 运行 `print_unix::tests::t60_unix_真实命令执行器执行与缺失命令 ... ok`）；平台专属测试使 Linux/Windows 总数相差 1；本地 fmt/Clippy（Rust 1.100）/英文 locale 通过。CI：`808abeb` 的 run 49889660487（attempt 1）三平台通过（Ubuntu/macOS 466/3、Windows 467/3）；`8ff1bcc` 的 run 49881307455 三平台通过；`ec33d2f` 的 run 49875694075 attempt 2 与同提交 Release run 49874608103 历史保留；`3f2ce55` 仅版本升级、尚未推送，尚无 CI 记录。
+- GitHub Release [v0.5.1](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.5.1) 已正式发布（非草稿/非预发布），发布时间 **2026-12-16T20:31:51Z**（北京时间 2026-12-17 04:31:51）；v0.5.1 tag 指向 `da4607a`；当前 `main`/`origin/main` 为 `da4607a`（已推送）；本次发布后文档提交仅改文档，不改变 tag 发布代码 `da4607a`、版本或资产；v0.5.0 历史发布记录与资产表保留（tag `ec33d2f`，2026-12-16T18:43:58Z）。
+- 发布工作流 run **49896732520**（attempt 1）**一次成功**（Android、Windows、Linux、macOS 四构建 job 与 Publish GitHub Release 全部成功；Windows/Linux/macOS 便携包 smoke、Verify Windows installer lifecycle、`SHA256SUMS` 生成/校验/上传均成功）；**未发生首发失败或移 tag**。当前 main CI：`da4607a` 的 run **49898139558**（attempt 1）三平台全部通过（Ubuntu/macOS 466 passed/3 ignored，运行 469 项；Windows 467 passed/3 ignored，运行 470 项）。
+- 版本升级（`3f2ce55`，包含在 v0.5.1 tag `da4607a` 中）：`Cargo.toml`、`android/rust/Cargo.toml` 为 `0.5.1`；`Cargo.lock`/`android/rust/Cargo.lock` 中 `freemind-rs`/`freemind-rs-android` 为 `0.5.1`；`android/app/build.gradle` 为 `versionCode 6` / `versionName "0.5.1"`。
+- 实际下载核验资产（字节数/SHA-256 以 `SHA256SUMS` 为准，`generate_checksums.py --check` 与 GitHub API digest 一致；`SHA256SUMS` 500 B / `0c68057a5cdd511d8e6f8472b7c76feac902f4ff312ff098dc4e9378c6a4f457`）：
+  - `freemind-rs-windows-x86_64.zip`：4,980,801 B；SHA-256 `61c204456acc299b755d6f36f810593f167ab5f40184066560f44e8be8ef030a`
+  - `freemind-rs-0.5.1-windows-x86_64-setup.exe`：6,150,521 B；SHA-256 `f38438bcccd54f4ab802ff38b50ff0e493865faafb25de1d53451a1f8562d52c`
+  - `freemind-rs-linux-x86_64.tar.gz`：6,777,724 B；SHA-256 `86c3116f54dfed7849bff46c37a0a154f6c8b3d25a0baa5c82b86de7b3d2323a`
+  - `freemind-rs-macos-arm64.zip`：4,889,702 B；SHA-256 `24625bf34a58fc75969ea23f000645669cae69a3d2855d859ee438543d7b2e71`
+  - `freemind-rs-0.5.1-android-debug.apk`：20,943,547 B；SHA-256 `ce9cc8c6b013bf1932c81a3047c3fc54cd3962ee567d220f8f58409aa90b5d8e`
+- 内容与签名：Windows zip、Windows 安装包、Linux tar.gz、macOS zip 均含程序、README（65,460 B）、LICENSE、`demo.mm` 与 `licenses/OFL-NotoSansSC.txt`；Windows 便携包在干净中文路径实际冒烟通过（`--help`、`--export html`、demo/LICENSE/OFL）；Windows exe 与安装包**未签名（NotSigned）**（SmartScreen 提示），macOS 便携包未签名；Android APK 仍 debug 签名且**未带 OFL 许可文件**；Linux/macOS 无安装器；T81 仅 Windows 安装包范围，**不是全平台安装包**。
+- 测试与 CI：静态 `#[test]` 471 项（原 464 + 新增 7 = print_unix 6 + app 1；3 ignored）；Windows 本机/CI 467 passed、3 ignored（运行 470 项）；Linux Ubuntu 与 macOS CI 466 passed、3 ignored（运行 469 项；Ubuntu/macOS 运行 `print_unix::tests::t60_unix_真实命令执行器执行与缺失命令 ... ok`）；平台专属测试使 Linux/Windows 总数相差 1；本地 fmt/Clippy（Rust 1.100）/英文 locale 通过。CI：当前 main `da4607a` 的 run 49898139558（attempt 1）三平台通过（Ubuntu/macOS 466/3、Windows 467/3）；历史：`808abeb` run 49889660487 attempt 1、`8ff1bcc` run 49881307455、`ec33d2f` run 49875694075 attempt 2 三平台通过（同提交 Release run 49874608103 成功）、`5b8a9c5` run 49870461025、`78fc9fb` run 49864295200 三平台通过。
 - i18n 计数更正：当前 v0.5.1 实际 1876 条（静态 1489 + 模板 387；T60 Unix +4 静态/+5 模板）；v0.5.0 实际 1867 条（1485+382）；旧文档 1833 为多行 `(` 元组漏数的行数口径，已纠正。
-- 验收状态：T79/T80/T81 维持 `[x]`（T81 仅 Windows 安装包范围；v0.5.1 将重新发布资产，校验和/验收待发布后更新）；T57/T59 `[x]`（带限制）；**T60 在 v0.5.1 标记 `[x]` 带限制**；T73 可选离线拼写检查未实现；T05–T78 既有状态不变。
+- T60 系统打印（v0.5.1 已发布并标记 `[x]` 带限制）：`808abeb` 新增 Linux/macOS CUPS：新 `src/print_unix.rs`（1182 行）+ print.rs/app.rs/ui.rs/lib.rs/i18n_data.rs，无新依赖、未改 Cargo 版本；`lpstat -a` 枚举队列、`lpstat -d` 默认队列、`lp -d <queue> -P <pages> -- <tmp.pdf>` 分页提交（PDF 已按用户范围筛选为 1..N；`-P` 限制输出页）；队列名保守白名单、逐项 argv 无 shell；lpstat/lp 缺失、启动失败、非零退出、信号终止、无队列/无默认、无设备/空页数等错误提示与 UI CUPS 诊断；临时 PDF 在提交返回后清理；取消仍只保证提交前（T70 契约；交给 lp/OS 后无法取消）；Android/非 Windows 非 Unix 仅打印到文件；Windows 切片（5b8a9c5 起）保持 winspool/ShellExecuteW `"printto"` 路径。
+- T60 限制/未验证（保留）：真实物理打印机和真实 CUPS 命令未在本机/CI 实际执行（测试用假执行器；Linux CI 另有 Unix-only 真实 Command 执行器/缺失命令测试）；Windows ShellExecute `printto` 仍未实测；CUPS 同步 `lpstat` 可能阻塞 UI；队列名白名单拒绝非 ASCII/额外标点；CUPS 返回即认为文件已被接收故随后清理；提交 OS 后不可取消；T59 固定全图全部展开、跨页缝可能切开节点、每页 360px 缩略图连续重建、真实鼠标按钮未逐一点击手测（截图/离屏渲染验证）等限制保留；Windows 切片既有临时打印 PDF 留在 `%TEMP%\freemind-rs-print` 不自动清理的记录保留，CUPS 路径在提交返回后清理。
+- 验收状态：T79/T80/T81 保持 `[x]`（T81 仅 Windows 安装包范围；v0.5.1 已重新发布并完成再发布验收，资产/校验和核验与 Windows 便携包本地干净中文路径冒烟通过；T79 的 T05/T27 原版互操作证据、本次未重跑完整原版 GUI 重开、T69/T70 性能沿用此前实测等限制保留）；T57/T59 `[x]`（带限制）；T60 `[x]`（带限制）；T73 可选离线拼写检查未实现；T05–T78 既有状态不变。
 
 ### v0.5.0 发布与实际资产验收
 
-- GitHub Release [v0.5.0](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.5.0) 已正式发布（非草稿/非预发布），发布时间 2026-12-16T18:43:58Z（北京时间 2026-12-17 02:43）；v0.5.0 tag 指向 `ec33d2f`，v0.5.0 发布时 `main`/`origin/main` 为 `ec33d2f`（已推送；v0.5.1 准备中状态见上节）；此发布后文档更新仅改文档，不改变发布代码、tag 或资产；v0.4.0 历史记录保留。
+- GitHub Release [v0.5.0](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.5.0) 已正式发布（非草稿/非预发布），发布时间 2026-12-16T18:43:58Z（北京时间 2026-12-17 02:43）；v0.5.0 tag 指向 `ec33d2f`，v0.5.0 发布时 `main`/`origin/main` 为 `ec33d2f`（已推送；v0.5.1 已发布，见上节；本段为 v0.5.0 历史记录）；此发布后文档更新仅改文档，不改变发布代码、tag 或资产；v0.4.0 历史记录保留。
 - 发布工作流 `run 49874608103` **成功**（Android 修复后、Windows、Linux、macOS 构建与 Publish GitHub Release 全部成功；三平台便携包 smoke、Verify Windows installer lifecycle、`SHA256SUMS` 生成/校验/上传均成功）。首发 `run 49873126951` 仅 Android 因 `android/rust/Cargo.lock` 缺少 T57 新依赖（`--locked`）失败，Linux/Windows/macOS 构建与烟测通过但未创建 Release；修复 `ec33d2f` 同步 Android 锁文件（含 hanconv/pinyin/pdf-writer/ryu/subsetter 等），在未发布任何资产前将 v0.5.0 tag 从 `dc0d041` 移到 `ec33d2f` 重跑成功。
 - 最终 CI：`ec33d2f` 的 main CI run 49875694075：attempt 2 三平台 Test 全部通过（Linux：fmt + Clippy + test；Windows/macOS：test）；attempt 1 的 macOS Test 曾因排队 15 分钟无 runner 被系统取消（基础设施，不是断言失败），重试（attempt 2）成功；同提交 Release run 49874608103 成功；已确认通过历史 CI：`5b8a9c5` run 49870461025、`78fc9fb` run 49864295200 三平台通过。
 - 实际下载核验资产（字节数/SHA-256 以 `SHA256SUMS` 为准，`generate_checksums.py --check` 与 GitHub API digest 一致）：

@@ -3688,7 +3688,7 @@ fn read_zip_directory(data: &[u8]) -> Result<Vec<ZipEntry>> {
     let mut entries = Vec::with_capacity(entry_count);
     let mut pos = cd_offset;
     for _ in 0..entry_count {
-        if pos.checked_add(46).map_or(true, |end| end > cd_end) {
+        if pos.checked_add(46).is_none_or(|end| end > cd_end) {
             bail!("ZIP 中央目录损坏（条目头越界）");
         }
         if data[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
@@ -3762,7 +3762,7 @@ fn read_zip_entry(data: &[u8], entry: &ZipEntry) -> Result<Vec<u8>> {
         );
     }
     let offset = entry.local_header_offset as usize;
-    if offset.checked_add(30).map_or(true, |end| end > data.len()) {
+    if offset.checked_add(30).is_none_or(|end| end > data.len()) {
         bail!("ZIP 本地文件头超出文件范围：{}", entry.name);
     }
     if data[offset..offset + 4] != [0x50, 0x4b, 0x03, 0x04] {
@@ -3934,9 +3934,9 @@ impl Huffman {
         }
         // 拒绝超额树（left 为负）；允许不完整树（单符号距离树等）。
         let mut left: i32 = 1;
-        for len in 1..=15 {
+        for &count in counts.iter().skip(1) {
             left <<= 1;
-            left -= counts[len] as i32;
+            left -= count as i32;
             if left < 0 {
                 bail!("deflate 霍夫曼树码长超额");
             }
@@ -4007,21 +4007,21 @@ fn read_dynamic_trees(reader: &mut BitReader) -> Result<(Huffman, Huffman)> {
                 if lengths.len() + repeat > total {
                     bail!("deflate 码长重复越过表尾");
                 }
-                lengths.extend(std::iter::repeat(prev).take(repeat));
+                lengths.extend(std::iter::repeat_n(prev, repeat));
             }
             17 => {
                 let repeat = reader.read_bits(3)? as usize + 3;
                 if lengths.len() + repeat > total {
                     bail!("deflate 零码长重复越过表尾");
                 }
-                lengths.extend(std::iter::repeat(0u8).take(repeat));
+                lengths.extend(std::iter::repeat_n(0u8, repeat));
             }
             18 => {
                 let repeat = reader.read_bits(7)? as usize + 11;
                 if lengths.len() + repeat > total {
                     bail!("deflate 零码长重复越过表尾");
                 }
-                lengths.extend(std::iter::repeat(0u8).take(repeat));
+                lengths.extend(std::iter::repeat_n(0u8, repeat));
             }
             _ => bail!("deflate 码长码非法"),
         }
@@ -4091,7 +4091,7 @@ fn inflate_raw(data: &[u8], expected_len: usize, limit: usize) -> Result<Vec<u8>
                 reader.align_to_byte();
                 let len = reader.read_raw_u16()? as usize;
                 let nlen = reader.read_raw_u16()?;
-                if len != ((!nlen) & 0xFFFF) as usize {
+                if len != (!nlen) as usize {
                     bail!("deflate 存储块长度校验失败");
                 }
                 if out.len() + len > limit {

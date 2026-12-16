@@ -490,6 +490,10 @@ impl FreemindApp {
                 self.action_import(ctx, ImportKind::Directory);
                 ui.close_menu();
             }
+            if ui.button("XMind 文件 (.xmind)…").clicked() {
+                self.action_import(ctx, ImportKind::Xmind);
+                ui.close_menu();
+            }
         });
         ui.menu_button("导出", |ui| {
             if ui.button("PNG 图片…").clicked() {
@@ -1836,7 +1840,7 @@ impl FreemindApp {
                     ui.label("文件 → 恢复草稿…：列出备份草稿；按副本恢复，不覆盖原文件");
                     ui.label("文件 → 历史版本…：按 ID 对比历史快照，可恢复单分支；可配置间隔与保留上限");
                     ui.label("外部修改或另一实例编辑时：保存前提示冲突，可选重新加载/另存为/取消");
-                    ui.label("文件 → 导入：Markdown / OPML / JSON / CSV / TXT 缩进 / 结构化 HTML / 目录树（预览）；导出：SVG / OPML / Markdown / 离线 HTML");
+                    ui.label("文件 → 导入：Markdown / OPML / JSON / CSV / TXT 缩进 / 结构化 HTML / 目录树（预览）/ XMind（多画布+报告）；导出：SVG / OPML / Markdown / 离线 HTML");
                     ui.separator();
                     ui.label(
                         egui::RichText::new("导出的 .mm 文件可直接用 FreeMind / Freeplane 打开")
@@ -1856,7 +1860,7 @@ impl FreemindApp {
                     ui.heading("freemind-rs");
                     ui.label("用 Rust + egui 编写的 FreeMind 兼容思维导图编辑器。");
                     ui.label(
-                        "支持 .mm 读写、Markdown/OPML 双向导入导出、JSON/CSV/TXT/HTML/目录树导入、离线 HTML 导出、大纲视图、缩略图、样式编辑、搜索与深浅色主题。",
+                        "支持 .mm 读写、Markdown/OPML 双向导入导出、JSON/CSV/TXT/HTML/目录树/XMind 导入、离线 HTML 导出、大纲视图、缩略图、样式编辑、搜索与深浅色主题。",
                     );
                     ui.label("渲染字体来自系统字体，导图数据完全保存在本地。");
                     ui.label(
@@ -3024,6 +3028,167 @@ impl FreemindApp {
                 self.cancel_pending_text_decode(ctx);
             } else if let Some(encoding) = force {
                 self.force_pending_text_decode(encoding, ctx);
+            }
+        }
+
+        // T54：XMind 多画布选择（预览/报告确认前不修改当前导图）
+        if let Some(mut dialog) = self.xmind_dialog(ctx) {
+            if dialog.preview.is_none() {
+                let mut open = true;
+                let mut selected = dialog.selected;
+                let mut start_preview = false;
+                let mut cancel = false;
+                egui::Window::new("导入 XMind（选择画布）")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .default_width(440.0)
+                    .show(ctx, |ui| {
+                        ui.label(format!("文件：{}", dialog.path.display()));
+                        if let Some(first) = dialog.sheets.first() {
+                            ui.label(
+                                egui::RichText::new(format!("格式：{}", first.format.label()))
+                                    .color(muted)
+                                    .small(),
+                            );
+                        }
+                        ui.label("选择要导入的画布（主题数只统计可导入的 attached 主题）：");
+                        egui::ScrollArea::vertical()
+                            .id_salt("xmind_sheet_list")
+                            .max_height(220.0)
+                            .show(ui, |ui| {
+                                for sheet in &dialog.sheets {
+                                    let label = format!(
+                                        "画布 {}：{}（{} 个主题）",
+                                        sheet.index + 1,
+                                        sheet.title,
+                                        sheet.topic_count
+                                    );
+                                    if ui
+                                        .selectable_label(selected == sheet.index, label)
+                                        .clicked()
+                                    {
+                                        selected = sheet.index;
+                                    }
+                                }
+                            });
+                        if let Some(err) = &dialog.error {
+                            ui.colored_label(Color32::from_rgb(200, 70, 60), err);
+                        }
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(
+                                "原文件只读；下一步会先显示只读预览与未支持内容报告，确认后才替换当前导图。",
+                            )
+                            .color(muted)
+                            .small(),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.button("预览并确认导入").clicked() {
+                                start_preview = true;
+                            }
+                            if ui.button("取消").clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
+                dialog.selected = selected;
+                if !open || cancel {
+                    self.cancel_xmind_import(ctx);
+                } else if start_preview {
+                    self.set_xmind_dialog(ctx, Some(dialog));
+                    self.preview_xmind_sheet(ctx);
+                } else {
+                    self.set_xmind_dialog(ctx, Some(dialog));
+                }
+            } else {
+                let mut open = true;
+                let mut confirm = false;
+                let mut back = false;
+                let mut cancel = false;
+                if let Some(preview) = &dialog.preview {
+                    let report = &preview.report;
+                    egui::Window::new("XMind 导入预览与报告")
+                        .open(&mut open)
+                        .collapsible(false)
+                        .resizable(true)
+                        .default_size([580.0, 440.0])
+                        .show(ctx, |ui| {
+                            ui.label(format!("文件：{}", dialog.path.display()));
+                            ui.label(format!(
+                                "画布 {}：{}（共 {} 个画布）",
+                                dialog.selected + 1,
+                                report.sheet_title,
+                                report.sheet_count
+                            ));
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "格式：{}；可导入主题 {} 个（含根主题）",
+                                    report.format.label(),
+                                    report.node_count
+                                ))
+                                .color(muted)
+                                .small(),
+                            );
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new("未支持内容报告（以下内容不会映射到导图）").strong(),
+                            );
+                            if report.unsupported.is_empty() {
+                                ui.label(report.unsupported_summary());
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("xmind_unsupported")
+                                    .max_height(160.0)
+                                    .show(ui, |ui| {
+                                        for (label, count) in &report.unsupported {
+                                            ui.label(format!("· {label}：{count}"));
+                                        }
+                                    });
+                            }
+                            for warning in &report.warnings {
+                                ui.label(
+                                    egui::RichText::new(format!("提示：{warning}"))
+                                        .color(muted)
+                                        .small(),
+                                );
+                            }
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new(
+                                    "原文件只读；确认前当前导图保持不变。主题样式、浮动主题、概要、标注、标签、标记、图片等不会导入。",
+                                )
+                                .color(muted)
+                                .small(),
+                            );
+                            if let Some(err) = &dialog.error {
+                                ui.colored_label(Color32::from_rgb(200, 70, 60), err);
+                            }
+                            ui.horizontal(|ui| {
+                                if ui.button("确认导入并替换当前导图").clicked() {
+                                    confirm = true;
+                                }
+                                if ui.button("返回选择画布").clicked() {
+                                    back = true;
+                                }
+                                if ui.button("取消").clicked() {
+                                    cancel = true;
+                                }
+                            });
+                        });
+                }
+                if !open || cancel {
+                    self.cancel_xmind_import(ctx);
+                } else if confirm {
+                    self.set_xmind_dialog(ctx, Some(dialog));
+                    self.confirm_xmind_import(ctx);
+                } else if back {
+                    dialog.preview = None;
+                    dialog.error = None;
+                    self.set_xmind_dialog(ctx, Some(dialog));
+                } else {
+                    self.set_xmind_dialog(ctx, Some(dialog));
+                }
             }
         }
     }

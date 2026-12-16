@@ -408,6 +408,7 @@ pub(crate) enum ImportKind {
     Txt,
     Html,
     Directory,
+    Xmind,
 }
 
 /// T52：目录树导入预览对话框状态（存放在 egui 临时存储中，避免改动 FreemindApp
@@ -436,8 +437,21 @@ pub(crate) struct PendingTextDecode {
     pub(crate) reason: String,
 }
 
+/// T54：XMind 多画布选择与导入预览/报告状态（同样存放在 egui 临时存储中）。
+#[derive(Clone, Debug)]
+pub(crate) struct XmindDialog {
+    pub(crate) path: PathBuf,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) sheets: Vec<import::XmindSheetInfo>,
+    pub(crate) selected: usize,
+    /// 已解析好、等待用户确认的导图与报告；None 表示仍在选择画布。
+    pub(crate) preview: Option<import::XmindImport>,
+    pub(crate) error: Option<String>,
+}
+
 const DIR_IMPORT_DIALOG_KEY: &str = "freemind-rs.import.dir-dialog";
 const TEXT_DECODE_DIALOG_KEY: &str = "freemind-rs.import.text-decode-dialog";
+const XMIND_DIALOG_KEY: &str = "freemind-rs.import.xmind-dialog";
 
 /// 读取 egui 临时存储中的导入对话框状态（按 Context 隔离）。
 fn import_ctx_get<T: Clone + Send + Sync + 'static>(ctx: &Context, key: &str) -> Option<T> {
@@ -2408,6 +2422,10 @@ impl FreemindApp {
                 self.action_import_directory(ctx);
                 return;
             }
+            ImportKind::Xmind => {
+                self.action_import_xmind(ctx);
+                return;
+            }
             _ => {}
         }
         let (title, exts): (&str, &[&str]) = match kind {
@@ -2415,7 +2433,9 @@ impl FreemindApp {
             ImportKind::Opml => ("OPML 大纲", &["opml", "xml"]),
             ImportKind::Json => ("JSON 数据", &["json"]),
             ImportKind::Csv => ("CSV 表格数据", &["csv"]),
-            ImportKind::Txt | ImportKind::Html | ImportKind::Directory => unreachable!(),
+            ImportKind::Txt | ImportKind::Html | ImportKind::Directory | ImportKind::Xmind => {
+                unreachable!()
+            }
         };
         let Some(path) = crate::platform::pick_file(title, exts) else {
             return;
@@ -2426,7 +2446,9 @@ impl FreemindApp {
             ImportKind::Opml => self.load_opml_file(&path, ctx),
             ImportKind::Json => self.load_structured_file(&path, ctx, true),
             ImportKind::Csv => self.load_structured_file(&path, ctx, false),
-            ImportKind::Txt | ImportKind::Html | ImportKind::Directory => unreachable!(),
+            ImportKind::Txt | ImportKind::Html | ImportKind::Directory | ImportKind::Xmind => {
+                unreachable!()
+            }
         };
         if ok {
             if let Some(p) = backup {
@@ -2557,6 +2579,7 @@ impl FreemindApp {
     pub(crate) fn clear_import_dialogs(&self, ctx: &Context) {
         import_ctx_set::<DirImportDialog>(ctx, DIR_IMPORT_DIALOG_KEY, None);
         import_ctx_set::<PendingTextDecode>(ctx, TEXT_DECODE_DIALOG_KEY, None);
+        import_ctx_set::<XmindDialog>(ctx, XMIND_DIALOG_KEY, None);
     }
 
     /// T52：选择 TXT/HTML 文件并尝试导入（编码失败时进入可取消的待处理状态）。
@@ -2759,6 +2782,122 @@ impl FreemindApp {
     pub(crate) fn cancel_dir_import(&mut self, ctx: &Context) {
         if import_ctx_take::<DirImportDialog>(ctx, DIR_IMPORT_DIALOG_KEY).is_some() {
             self.set_status(ctx, "已取消目录树导入（当前导图未改动）");
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // T54 XMind 导入（多画布选择 + 预览报告 + 确认/取消）
+    // -----------------------------------------------------------------------
+
+    /// 当前 XMind 选择/预览对话框（UI 用）。
+    pub(crate) fn xmind_dialog(&self, ctx: &Context) -> Option<XmindDialog> {
+        import_ctx_get(ctx, XMIND_DIALOG_KEY)
+    }
+
+    /// 写入/清空 XMind 导入对话框（UI 用）。
+    pub(crate) fn set_xmind_dialog(&self, ctx: &Context, dialog: Option<XmindDialog>) {
+        import_ctx_set(ctx, XMIND_DIALOG_KEY, dialog);
+    }
+
+    /// T54：选择 XMind 文件并列出画布（只读；不修改当前导图）。
+    fn action_import_xmind(&mut self, ctx: &Context) {
+        let Some(path) = crate::platform::pick_file("XMind 文件", &["xmind"]) else {
+            return;
+        };
+        match std::fs::read(&path) {
+            Ok(bytes) => self.start_xmind_import(path, bytes, ctx),
+            Err(e) => self.set_status(ctx, format!("读取文件失败：{e}")),
+        }
+    }
+
+    /// T54：解析 XMind 画布列表并打开选择对话框；失败只报状态，不修改当前图。
+    pub(crate) fn start_xmind_import(&mut self, path: PathBuf, bytes: Vec<u8>, ctx: &Context) {
+        match import::xmind_list_sheets(&bytes) {
+            Ok(sheets) => {
+                let count = sheets.len();
+                self.set_xmind_dialog(
+                    ctx,
+                    Some(XmindDialog {
+                        path: path.clone(),
+                        bytes,
+                        sheets,
+                        selected: 0,
+                        preview: None,
+                        error: None,
+                    }),
+                );
+                self.set_status(
+                    ctx,
+                    format!(
+                        "XMind 画布：{}（共 {count} 个画布；选择并预览，确认前不会修改当前导图）",
+                        path.display()
+                    ),
+                );
+            }
+            Err(e) => {
+                self.set_status(ctx, format!("读取 XMind 失败：{e}（当前导图未改动）"));
+            }
+        }
+    }
+
+    /// T54：按对话框中选中的画布生成导图预览与未支持内容报告（尚未替换当前图）。
+    pub(crate) fn preview_xmind_sheet(&mut self, ctx: &Context) {
+        let Some(mut dialog) = self.xmind_dialog(ctx) else {
+            return;
+        };
+        let stem = dialog
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("XMind")
+            .to_string();
+        match import::from_xmind_sheet(&dialog.bytes, dialog.selected, &stem) {
+            Ok(preview) => {
+                dialog.preview = Some(preview);
+                dialog.error = None;
+            }
+            Err(e) => {
+                dialog.preview = None;
+                dialog.error = Some(format!("导入 XMind 画布失败：{e}"));
+            }
+        }
+        self.set_xmind_dialog(ctx, Some(dialog));
+    }
+
+    /// T54：用户确认预览后替换当前导图；替换前备份旧内容，成功后清空对话框。
+    pub(crate) fn confirm_xmind_import(&mut self, ctx: &Context) {
+        let Some(mut dialog) = import_ctx_take::<XmindDialog>(ctx, XMIND_DIALOG_KEY) else {
+            return;
+        };
+        let Some(preview) = dialog.preview.take() else {
+            // 没有预览时不应确认；保持当前导图不变。
+            self.set_status(ctx, "XMind 导入尚未生成预览（当前导图未改动）");
+            return;
+        };
+        let backup = self.backup_current(ctx);
+        let report = preview.report;
+        self.apply_imported_map(preview.map);
+        let mut msg = format!(
+            "已导入 XMind：{}（{} 个节点，请另存为 .mm）",
+            dialog.path.display(),
+            report.node_count
+        );
+        if let Some(p) = backup {
+            msg.push_str(&format!("；旧内容备份到 {}", p.display()));
+        }
+        if !report.unsupported.is_empty() {
+            msg.push_str(&format!(
+                "；未映射内容 {} 项（详见导入预览报告）",
+                report.unsupported.len()
+            ));
+        }
+        self.set_status(ctx, msg);
+    }
+
+    /// T54：取消 XMind 导入；当前导图与撤销栈不变。
+    pub(crate) fn cancel_xmind_import(&mut self, ctx: &Context) {
+        if import_ctx_take::<XmindDialog>(ctx, XMIND_DIALOG_KEY).is_some() {
+            self.set_status(ctx, "已取消 XMind 导入（当前导图未改动）");
         }
     }
 
@@ -12621,5 +12760,88 @@ mod tests {
 
         drop(app);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn t54_xmind_多画布预览报告确认与取消不改图() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let original_root = app.map.root.text.clone();
+        let original_nodes = app.map.total_nodes();
+        // 两个画布的小型 XMind（stored ZIP；第二个画布带 labels）。
+        let b64 = "UEsDBBQAAAAAAAAAIVhlvKIAIQEAACEBAAAMAAAAY29udGVudC5qc29uW3siaWQiOiJzMSIsImNsYXNzIjoic2hlZXQiLCJ0aXRsZSI6IueUsueUu+W4gyIsInJvb3RUb3BpYyI6eyJpZCI6InIxIiwiY2xhc3MiOiJ0b3BpYyIsInRpdGxlIjoi5qC555SyIiwiY2hpbGRyZW4iOnsiYXR0YWNoZWQiOlt7ImlkIjoiYzEiLCJ0aXRsZSI6IuWtkOeUsiJ9XX19fSx7ImlkIjoiczIiLCJjbGFzcyI6InNoZWV0IiwidGl0bGUiOiLkuZnnlLvluIMiLCJyb290VG9waWMiOnsiaWQiOiJyMiIsImNsYXNzIjoidG9waWMiLCJ0aXRsZSI6IuagueS5mSIsImxhYmVscyI6WyLmoIfnrb7kuIAiXX19XVBLAQIUABQAAAAAAAAAIVhlvKIAIQEAACEBAAAMAAAAAAAAAAAAAACAAQAAAABjb250ZW50Lmpzb25QSwUGAAAAAAEAAQA6AAAASwEAAAAA";
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+
+        // 列出两个画布：打开选择对话框本身不修改当前导图。
+        app.start_xmind_import(PathBuf::from("示例.xmind"), bytes.clone(), &ctx);
+        let dialog = app.xmind_dialog(&ctx).unwrap();
+        assert_eq!(dialog.sheets.len(), 2);
+        assert_eq!(dialog.sheets[0].title, "甲画布");
+        assert_eq!(dialog.sheets[0].topic_count, 2);
+        assert_eq!(dialog.sheets[1].title, "乙画布");
+        assert_eq!(dialog.sheets[1].topic_count, 1);
+        assert_eq!(app.map.root.text, original_root);
+        assert_eq!(app.map.total_nodes(), original_nodes);
+        assert!(!app.dirty);
+
+        // 选择第二个画布并生成预览与报告：仍未替换当前图。
+        let mut dialog = app.xmind_dialog(&ctx).unwrap();
+        dialog.selected = 1;
+        app.set_xmind_dialog(&ctx, Some(dialog));
+        app.preview_xmind_sheet(&ctx);
+        let dialog = app.xmind_dialog(&ctx).unwrap();
+        assert!(dialog.error.is_none());
+        let preview = dialog.preview.as_ref().unwrap();
+        assert_eq!(preview.map.root.text, "根乙");
+        assert_eq!(preview.report.node_count, 1);
+        assert!(
+            preview
+                .report
+                .unsupported_summary()
+                .contains("主题标签（labels）：1"),
+            "{}",
+            preview.report.unsupported_summary()
+        );
+        assert_eq!(app.map.root.text, original_root);
+        assert!(!app.dirty);
+
+        // 取消：不修改当前图，关闭对话框。
+        app.cancel_xmind_import(&ctx);
+        assert!(app.xmind_dialog(&ctx).is_none());
+        assert_eq!(app.map.root.text, original_root);
+        assert_eq!(app.map.total_nodes(), original_nodes);
+        assert!(!app.dirty);
+        assert!(app.status.contains("已取消 XMind 导入"), "{}", app.status);
+
+        // 重新打开、选默认画布并确认：此时才替换导图。
+        app.start_xmind_import(PathBuf::from("示例.xmind"), bytes.clone(), &ctx);
+        app.preview_xmind_sheet(&ctx);
+        app.confirm_xmind_import(&ctx);
+        assert!(app.xmind_dialog(&ctx).is_none());
+        assert_eq!(app.map.root.text, "根甲");
+        assert_eq!(app.map.root.children[0].text, "子甲");
+        assert!(app.dirty);
+        assert!(app.status.contains("已导入 XMind"), "{}", app.status);
+
+        // 无效文件只报状态，不修改当前图。
+        let before = app.map.root.text.clone();
+        app.start_xmind_import(
+            PathBuf::from("坏.xmind"),
+            b"not a zip file.....".to_vec(),
+            &ctx,
+        );
+        assert!(app.xmind_dialog(&ctx).is_none());
+        assert_eq!(app.map.root.text, before);
+        assert!(app.status.contains("读取 XMind 失败"), "{}", app.status);
+
+        // 没有预览时确认不会改变当前图。
+        app.start_xmind_import(PathBuf::from("示例.xmind"), bytes, &ctx);
+        let before = app.map.root.text.clone();
+        app.confirm_xmind_import(&ctx);
+        assert_eq!(app.map.root.text, before);
+        assert!(app.status.contains("尚未生成预览"), "{}", app.status);
     }
 }

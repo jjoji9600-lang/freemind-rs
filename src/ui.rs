@@ -574,6 +574,8 @@ impl FreemindApp {
             tooltip: String,
             pinned: bool,
             selected: bool,
+            /// T26：该标签页正显示在另一窗格
+            other_pane: bool,
         }
         /// 拖拽排序载荷：来源标签页索引。
         #[derive(Clone, Copy)]
@@ -581,20 +583,30 @@ impl FreemindApp {
             from: usize,
         }
         // 绘制前收集显示信息；闭包内只操作局部变量，动作在闭包结束后统一执行。
+        let other_idx = self.split_other_idx();
+        let split_active = self.split_enabled();
+        let active_idx = self.tabs.active;
         let views: Vec<TabView> = (0..self.tabs.entries.len())
             .map(|i| {
                 let pinned = self.tabs.entries[i].pinned;
                 let dirty = self.tab_dirty(i);
+                let other_pane = Some(i) == other_idx;
                 TabView {
                     title: format!(
-                        "{}{}{}",
+                        "{}{}{}{}",
                         if pinned { "📌 " } else { "" },
+                        if other_pane { "◧ " } else { "" },
                         self.tab_display_name(i),
                         if dirty { " *" } else { "" }
                     ),
-                    tooltip: self.tab_tooltip(i),
+                    tooltip: if other_pane {
+                        format!("{}（{}）", self.tab_tooltip(i), tr(lang, "显示在另一窗格"))
+                    } else {
+                        self.tab_tooltip(i)
+                    },
                     pinned,
                     selected: i == self.tabs.active,
+                    other_pane,
                 }
             })
             .collect();
@@ -608,6 +620,9 @@ impl FreemindApp {
         let mut new_tab = false;
         let mut reopen = false;
         let mut moved: Option<(usize, usize, bool)> = None;
+        // T26：标签页右键菜单动作
+        let mut other_for_tab: Option<usize> = None;
+        let mut toggle_split: Option<bool> = None;
         let mut rects: Vec<egui::Rect> = Vec::new();
         egui::ScrollArea::horizontal()
             .id_salt("tabbar_scroll")
@@ -647,6 +662,31 @@ impl FreemindApp {
                                             .clicked()
                                     {
                                         close = Some(i);
+                                        ui.close_menu();
+                                    }
+                                    // T26：与分屏交互——把本标签页放到另一窗格显示 / 开启或关闭分屏。
+                                    ui.separator();
+                                    if split_active {
+                                        if i != active_idx
+                                            && !view.other_pane
+                                            && ui.button(tr(lang, "在另一窗格显示")).clicked()
+                                        {
+                                            other_for_tab = Some(i);
+                                            ui.close_menu();
+                                        }
+                                        if ui.button(tr(lang, "关闭分屏")).clicked() {
+                                            toggle_split = Some(false);
+                                            ui.close_menu();
+                                        }
+                                    } else if i != active_idx
+                                        && ui.button(tr(lang, "在另一窗格打开（分屏）")).clicked()
+                                    {
+                                        other_for_tab = Some(i);
+                                        ui.close_menu();
+                                    } else if i == active_idx
+                                        && ui.button(tr(lang, "开启左右分屏")).clicked()
+                                    {
+                                        toggle_split = Some(true);
                                         ui.close_menu();
                                     }
                                 });
@@ -718,6 +758,13 @@ impl FreemindApp {
         }
         if let Some(i) = close {
             self.close_tab_request(i, ctx);
+        }
+        if let Some(i) = other_for_tab {
+            // 无分屏时以该标签页作为另一窗格开启分屏；已有分屏时替换另一窗格的文档。
+            self.set_split_other_tab(i, ctx);
+        }
+        if let Some(enabled) = toggle_split {
+            self.set_split_enabled(enabled, ctx);
         }
         if new_tab {
             self.action_new(ctx);
@@ -1759,6 +1806,48 @@ impl FreemindApp {
         {
             self.zoom_by(self.canvas, 1.0 / self.view.zoom.max(0.0001));
             ui.close_menu();
+        }
+        ui.separator();
+        // T26：左右分屏（双窗格对比）与焦点窗格切换。
+        let mut split_enabled = self.split_enabled();
+        if ui
+            .checkbox(&mut split_enabled, tr(lang, "左右分屏（双窗格对比）"))
+            .on_hover_text(tr(
+                lang,
+                "左右两个窗格各自显示一个标签页文档；焦点窗格决定菜单/快捷键/搜索/撤销/保存作用对象",
+            ))
+            .changed()
+        {
+            self.set_split_enabled(split_enabled, ctx);
+            ui.close_menu();
+        }
+        if let Some((left, right)) = self.split_pane_titles() {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}：{left} · {}：{right}",
+                    tr(lang, "左侧"),
+                    tr(lang, "右侧")
+                ))
+                .color(self.prefs.theme.text_muted())
+                .small(),
+            );
+            ui.label(format!(
+                "{}：{}",
+                tr(lang, "当前焦点"),
+                tr(lang, self.focused_pane().label())
+            ));
+            if ui
+                .button(tr(lang, "切换焦点窗格 (F6)"))
+                .on_hover_text(tr(lang, "在左右窗格之间切换焦点；也可直接点击另一窗格"))
+                .clicked()
+            {
+                self.toggle_focus_pane(ctx);
+                ui.close_menu();
+            }
+            if ui.button(tr(lang, "关闭分屏")).clicked() {
+                self.set_split_enabled(false, ctx);
+                ui.close_menu();
+            }
         }
         ui.separator();
         ui.menu_button(tr(lang, "布局模式"), |ui| {
@@ -5201,6 +5290,19 @@ impl FreemindApp {
                             .color(self.prefs.theme.text_muted())
                             .small(),
                     );
+                    if self.split_enabled() {
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} · {} {}",
+                                tr(lang, "分屏"),
+                                tr(lang, "焦点"),
+                                tr(lang, self.focused_pane().label())
+                            ))
+                            .color(theme::SELECTION)
+                            .small(),
+                        );
+                    }
                 });
             });
         });
@@ -6596,6 +6698,10 @@ impl FreemindApp {
                     ui.label(tr(lang, "文件 → 历史版本…：按 ID 对比历史快照，可恢复单分支；可配置间隔与保留上限"));
                     ui.label(tr(lang, "外部修改或另一实例编辑时：保存前提示冲突，可选重新加载/另存为/取消"));
                     ui.label(tr(lang, "文件 → 导入：Markdown / OPML / JSON / CSV / TXT 缩进 / 结构化 HTML / 目录树（预览）/ XMind（多画布+报告）；导出：SVG / OPML / Markdown / 离线 HTML"));
+                    ui.label(tr(lang, "分屏（视图 → 左右分屏）：左右窗格各显示一个标签页文档；点击窗格或按 F6 切换焦点，焦点窗格决定菜单/快捷键/搜索/撤销/保存/关闭作用对象"));
+                    ui.label(tr(lang, "分屏与标签页：标签栏切换焦点窗格的文档；点击已显示在另一窗格的标签页会聚焦那一窗格；“◧”标记另一窗格文档；标签页右键可“在另一窗格显示/关闭分屏”"));
+                    ui.label(tr(lang, "跨图拖放：把节点拖到另一窗格默认复制整棵子树（源图不变、目标一次撤销）；新节点分配独立 ID，清除文件内 ID 与箭头链接；图片/自定义图标复制到目标图 images//icons/ 且不覆盖同名文件，失败不改源图也不留半套修改"));
+                    ui.label(tr(lang, "分屏会话：退出时一并保存分屏状态（另一窗格文档与焦点所在侧），下次启动还原；分屏与标签页的独立焦点状态互不串写"));
                     ui.separator();
                     ui.label(
                         egui::RichText::new(tr(lang, "导出的 .mm 文件可直接用 FreeMind / Freeplane 打开"))

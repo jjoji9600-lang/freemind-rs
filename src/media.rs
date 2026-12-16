@@ -990,6 +990,289 @@ pub fn prepare_save_resources(
 }
 
 // ---------------------------------------------------------------------------
+// 跨图复制（T26）：为待插入目标地图的复制子树迁移图片资源
+// ---------------------------------------------------------------------------
+
+/// 收集一组源节点（及其子树）富文本标题/备注引用的图片地址（按出现顺序去重）。
+fn collect_image_srcs_in_nodes(nodes: &[&Node]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    fn rec(node: &Node, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+        for html in [node.rich_html.as_deref(), node.note_html.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            for src in html_image_srcs(html) {
+                if seen.insert(src.clone()) {
+                    out.push(src);
+                }
+            }
+        }
+        for child in &node.children {
+            rec(child, out, seen);
+        }
+    }
+    for node in nodes {
+        rec(node, &mut out, &mut seen);
+    }
+    out
+}
+
+/// 便于 `unique_image_name` 的逆向查找：由 MIME 推断安全扩展名（最终由 `unique_image_name` 规范化）。
+fn ext_from_mime(mime: &str) -> &'static str {
+    match mime.to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/bmp" => "bmp",
+        _ => "png",
+    }
+}
+
+/// 跨图拖放复制（T26）：为将插入目标文档的复制子树迁移图片资源，复用保存/迁移（T29–T31）规则。
+///
+/// - `nodes`：本次要插入目标文档的顶层复制子树（尚未分配目标运行期 ID 的克隆节点）；
+/// - `source_base`：源地图所在目录（未命名源文档为 `None`，相对 `src` 无法解析）；
+/// - `target_base`：目标地图所在目录；`None` 表示目标未命名（尚未保存）。
+///
+/// 规则与 [`prepare_save_resources`] 一致：
+/// - 目标已保存：
+///   * `pending-image://` 暂存图片（源文档未保存时）写入 `<目标目录>/images/`（唯一名不覆盖）
+///     并改写为 `<目标>/images/<name>`（**不消费**源文档的暂存 token，源图仍完整可用）；
+///   * 源目录与目标目录不同时：位于源地图目录内的资源保持相对目录结构复制到目标目录（同名不同内容
+///     用 `unique_image_name` 避让、相同内容复用；`images/x.png` 等仍引用原相对路径），源目录外或绝对
+///     路径资源复制到 `<目标目录>/images/`（唯一名）并改写成 `images/<name>`；
+///   * 源文件缺失/非普通文件：记入 `missing`、保持原引用，不阻断节点复制；data:/远程引用保持原样；
+/// - 目标未保存：
+///   * `pending-image://` 暂存图片以相同字节注册为**新的**暂存 token 并改写引用（避免两个未命名
+///     文档共用 token 生命周期）；
+///   * 可解析为本地文件的相对引用改写成源文件的绝对路径（与 `rich_image_src` 对未命名地图的规则一致）；
+///     绝对/file:///data:/远程引用保持原样；
+/// - 失败（创建目录/复制/写入失败）会删除本次新建的全部目标文件后再返回 `Err`；
+///   绝不修改或删除源文件，也不覆盖目标已有文件；
+/// - 调用方负责把返回的 `mapping` 只应用到被复制的节点（不要把整张目标地图交给
+///   [`rewrite_map_image_srcs`]，以免误改目标图原有节点的同名字符串）。
+pub fn migrate_copied_resources(
+    nodes: &[&Node],
+    source_base: Option<&Path>,
+    target_base: Option<&Path>,
+) -> Result<(HashMap<String, String>, SaveResourceReport), String> {
+    let srcs = collect_image_srcs_in_nodes(nodes);
+    let mut report = SaveResourceReport::default();
+    let mut created: Vec<PathBuf> = Vec::new();
+    fn rollback(created: &[PathBuf]) {
+        for p in created {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    let old_norm = source_base
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(normalize_path);
+
+    let Some(target_base) = target_base else {
+        // 目标未保存：不复制文件；暂存图片注册新 token、相对引用改绝对路径，其余保持原样。
+        let mut mapping = HashMap::new();
+        for src in srcs {
+            if is_pending_image(&src) {
+                if let Some((bytes, mime)) = pending_image_bytes(&src) {
+                    let name = pending_image_name(&src)
+                        .unwrap_or_else(|| format!("image.{}", ext_from_mime(&mime)));
+                    let new_token = register_pending_image(&name, bytes);
+                    if new_token != src {
+                        mapping.insert(src, new_token);
+                    }
+                    report.reused += 1;
+                } else {
+                    report.missing.push(src);
+                }
+                continue;
+            }
+            if is_remote_src(&src) || is_data_src(&src) {
+                continue;
+            }
+            let Some(old_path) = resolve_local_src(&src, old_norm.as_deref()) else {
+                continue;
+            };
+            if !old_path.is_file() {
+                report.missing.push(src);
+                continue;
+            }
+            let src_is_rel =
+                !Path::new(&src).is_absolute() && !src.to_ascii_lowercase().starts_with("file://");
+            if src_is_rel {
+                let abs = old_path.display().to_string();
+                if abs != src.trim() {
+                    mapping.insert(src, abs);
+                }
+            }
+            report.reused += 1;
+        }
+        return Ok((mapping, report));
+    };
+
+    let new_base = if target_base.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        target_base
+    };
+    let new_norm = normalize_path(new_base);
+    let images_dir = new_norm.join("images");
+    let mut mapping: HashMap<String, String> = HashMap::new();
+
+    // 1) 暂存图片写入目标 images/（不消费源 token；同名不覆盖）。
+    for src in &srcs {
+        if !is_pending_image(src) {
+            continue;
+        }
+        let Some((bytes, mime)) = pending_image_bytes(src) else {
+            report.missing.push(src.clone());
+            continue;
+        };
+        let name =
+            pending_image_name(src).unwrap_or_else(|| format!("image.{}", ext_from_mime(&mime)));
+        if let Err(e) = std::fs::create_dir_all(&images_dir) {
+            rollback(&created);
+            return Err(format!(
+                "无法创建图片目录 {}：{e}（已回滚本次复制的文件）",
+                images_dir.display()
+            ));
+        }
+        let file_name = unique_image_name(&images_dir, &name);
+        let dest = images_dir.join(&file_name);
+        if let Err(e) = std::fs::write(&dest, &bytes) {
+            rollback(&created);
+            return Err(format!(
+                "写入待保存图片 {} 失败：{e}（已回滚本次复制的文件）",
+                dest.display()
+            ));
+        }
+        created.push(dest);
+        report.copied += 1;
+        mapping.insert(src.clone(), format!("images/{file_name}"));
+    }
+
+    // 2) 仅当目标目录与源目录不同才迁移已有本地资源（与 prepare_save_resources 一致）。
+    let different_dir = old_norm.as_deref() != Some(new_norm.as_path());
+    if different_dir {
+        for src in &srcs {
+            if is_pending_image(src)
+                || is_remote_src(src)
+                || is_data_src(src)
+                || mapping.values().any(|v| v == src)
+            {
+                continue;
+            }
+            let Some(old_path) = resolve_local_src(src, old_norm.as_deref()) else {
+                continue;
+            };
+            if !old_path.is_file() {
+                report.missing.push(src.clone());
+                continue;
+            }
+            let file_name = old_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("image.png");
+            let inside_rel = old_norm
+                .as_deref()
+                .and_then(|base| relative_inside(base, &old_path))
+                .filter(|rel| !rel.as_os_str().is_empty());
+            if let Some(rel) = inside_rel {
+                let rel_slash = path_to_slash(&rel);
+                if rel_slash.is_empty() {
+                    report.missing.push(src.clone());
+                    continue;
+                }
+                let dest = new_norm.join(&rel);
+                let src_is_rel = !Path::new(src).is_absolute()
+                    && !src.to_ascii_lowercase().starts_with("file://");
+                if normalize_path(&dest) == normalize_path(&old_path) {
+                    report.reused += 1;
+                    continue;
+                }
+                if dest.exists() {
+                    if read_same_file(&old_path, &dest) {
+                        report.reused += 1;
+                        if !src_is_rel {
+                            mapping.insert(src.clone(), rel_slash);
+                        }
+                        continue;
+                    }
+                    let parent = dest.parent().unwrap_or(&new_norm);
+                    let unique = unique_image_name(parent, file_name);
+                    let new_dest = parent.join(&unique);
+                    if new_dest.exists() {
+                        report.reused += 1;
+                    } else {
+                        if let Err(e) = copy_into(&old_path, &new_dest) {
+                            rollback(&created);
+                            return Err(format!("{e}（已回滚本次复制的文件）"));
+                        }
+                        created.push(new_dest);
+                        report.copied += 1;
+                    }
+                    let rel_parent = rel.parent().map(path_to_slash).unwrap_or_default();
+                    let new_rel = if rel_parent.is_empty() {
+                        unique
+                    } else {
+                        format!("{rel_parent}/{unique}")
+                    };
+                    mapping.insert(src.clone(), new_rel);
+                } else {
+                    if let Err(e) = copy_into(&old_path, &dest) {
+                        rollback(&created);
+                        return Err(format!("{e}（已回滚本次复制的文件）"));
+                    }
+                    created.push(dest);
+                    report.copied += 1;
+                    if !src_is_rel || rel_slash != src.trim() {
+                        mapping.insert(src.clone(), rel_slash);
+                    }
+                }
+            } else {
+                // 源目录之外（绝对路径/外部资源）：复制进目标 images/ 并改写为相对路径。
+                if let Err(e) = std::fs::create_dir_all(&images_dir) {
+                    rollback(&created);
+                    return Err(format!(
+                        "无法创建图片目录 {}：{e}（已回滚本次复制的文件）",
+                        images_dir.display()
+                    ));
+                }
+                let unique = unique_image_name(&images_dir, file_name);
+                let dest = images_dir.join(&unique);
+                if dest.exists() && read_same_file(&old_path, &dest) {
+                    report.reused += 1;
+                } else if dest.exists() {
+                    let unique2 = unique_image_name(&images_dir, file_name);
+                    let dest2 = images_dir.join(&unique2);
+                    if dest2.exists() && read_same_file(&old_path, &dest2) {
+                        report.reused += 1;
+                    } else {
+                        if let Err(e) = copy_into(&old_path, &dest2) {
+                            rollback(&created);
+                            return Err(format!("{e}（已回滚本次复制的文件）"));
+                        }
+                        created.push(dest2);
+                        report.copied += 1;
+                    }
+                    mapping.insert(src.clone(), format!("images/{unique2}"));
+                    continue;
+                } else {
+                    if let Err(e) = copy_into(&old_path, &dest) {
+                        rollback(&created);
+                        return Err(format!("{e}（已回滚本次复制的文件）"));
+                    }
+                    created.push(dest);
+                    report.copied += 1;
+                }
+                mapping.insert(src.clone(), format!("images/{unique}"));
+            }
+        }
+    }
+    Ok((mapping, report))
+}
+
+// ---------------------------------------------------------------------------
 // 未引用图片清理（预览 + 移入备份）
 // ---------------------------------------------------------------------------
 

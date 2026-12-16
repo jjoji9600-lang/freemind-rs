@@ -1391,6 +1391,63 @@ pub(crate) struct ClosedTab {
     pub(crate) doc: Document,
 }
 
+/// 分屏窗格标识（T26）：左窗格或右窗格。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PaneSide {
+    Left,
+    Right,
+}
+
+impl PaneSide {
+    pub(crate) fn opposite(self) -> Self {
+        match self {
+            PaneSide::Left => PaneSide::Right,
+            PaneSide::Right => PaneSide::Left,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            PaneSide::Left => "左侧",
+            PaneSide::Right => "右侧",
+        }
+    }
+}
+
+/// 分屏状态（T26）：两个窗格各自显示一个标签页文档。
+///
+/// 设计（与 T24/T25 标签页相容）：
+/// - 焦点窗格的文档始终保存在 `FreemindApp` 的扁平字段中，其标签页索引为 `Tabs.active`；
+/// - 另一窗格的文档保存在 `Tabs.entries[other_uid 对应条目].doc`（实时快照，可被跨图拖放、
+///   在另一窗格内的点击/拖动/缩放直接修改）；
+/// - 两个窗格始终显示**不同**的标签页；标签栏切换的是焦点窗格的文档，点击当前显示在另一窗格的
+///   标签页会切换焦点到那一窗格（不复制文档）；
+/// - `focus_right` 只决定焦点窗格画在左边还是右边；交换焦点不改变两侧显示的文档。
+pub(crate) struct SplitView {
+    /// 非焦点窗格显示的标签页 uid
+    pub(crate) other_uid: u64,
+    /// 焦点窗格是否位于右侧（false 表示焦点在左侧）
+    pub(crate) focus_right: bool,
+}
+
+/// T46/T47/T48 视图模式瞬态快照（专注根、仅路径、折叠恢复、大纲与投影缓存）。
+///
+/// 这些状态是“焦点文档级”的界面视图状态，保存在扁平字段中；分屏临时换入另一窗格
+/// 渲染时必须先让出（置空，按完整地图渲染），渲染结束换回焦点文档后原样恢复，
+/// 避免焦点窗格的专注/仅路径/大纲状态套到另一窗格文档上（T26）。
+pub(crate) struct ViewModeSnapshot {
+    pub(crate) focus_root: Option<NodeId>,
+    pub(crate) focus_view_backup: Option<FocusBackupView>,
+    pub(crate) path_only: Option<NodeId>,
+    pub(crate) fold_restore: Option<FoldBackup>,
+    pub(crate) view_projection: Option<MindMap>,
+    pub(crate) view_projection_key: Option<(Option<NodeId>, Option<NodeId>, u64)>,
+    pub(crate) outline_mode: bool,
+    pub(crate) outline_pending_focus: Option<NodeId>,
+    pub(crate) outline_batch_note_open: bool,
+    pub(crate) outline_batch_note: String,
+}
+
 /// 标签页容器与会话状态（T25）。
 ///
 /// 不变量：`active` 指向当前标签页；活动标签页的实时状态在 [`FreemindApp`] 扁平字段中，
@@ -1409,6 +1466,16 @@ pub(crate) struct Tabs {
     pub(crate) restore_pending: bool,
     /// 测试用会话文件路径覆盖（None 时使用用户配置目录）
     pub(crate) session_path_override: Option<PathBuf>,
+    /// 分屏状态（T26）；None 表示单窗格，保持旧行为
+    pub(crate) split: Option<SplitView>,
+    /// 拖拽源文档 uid（T26）：Some 时表示该拖拽属于哪个标签页文档；None 视为当前文档
+    pub(crate) drag_source_uid: Option<u64>,
+    /// 拖拽启动时源窗格所处的专注根/仅路径目标（T26 与 T46/T47 联动）。
+    /// 跨图复制时源节点必须位于该投影/过滤可见视图内，不能复制隐藏或投影之外的节点。
+    pub(crate) drag_source_focus_root: Option<NodeId>,
+    pub(crate) drag_source_path_only: Option<NodeId>,
+    /// 非焦点窗格在帧内请求切换焦点（T26，帧末统一应用）
+    pub(crate) pending_pane_focus: Option<PaneSide>,
 }
 
 impl Default for Tabs {
@@ -1427,6 +1494,11 @@ impl Default for Tabs {
             last_session_sig: String::new(),
             restore_pending: false,
             session_path_override: None,
+            split: None,
+            drag_source_uid: None,
+            drag_source_focus_root: None,
+            drag_source_path_only: None,
+            pending_pane_focus: None,
         }
     }
 }
@@ -2170,8 +2242,20 @@ impl FreemindApp {
             // 清理预览会移动文件；进入只读时关闭待确认预览，查看器与附件列表保留可只读查看。
             self.pending_cleanup = None;
             self.drag = None;
+            self.clear_drag_source_tracking();
             self.drop_target = None;
             self.linking_from = None;
+            // T26/T47：分屏另一窗格（以及后台标签页）文档里的待确认写入弹窗同样
+            // 按全局只读清理，避免切回焦点后确认造成写入；查看器/附件列表保留只读查看。
+            for entry in self.tabs.entries.iter_mut() {
+                let doc = &mut entry.doc;
+                doc.note_editor = None;
+                doc.rich_editor = None;
+                doc.pending_save = None;
+                doc.pending_merge = None;
+                doc.pending_keep_delete = None;
+                doc.pending_cleanup = None;
+            }
             self.set_status(ctx, "已开启只读模式：禁止修改、撤销重做与保存");
         } else {
             self.set_status(ctx, "已关闭只读模式：可以继续编辑");
@@ -2586,6 +2670,11 @@ impl FreemindApp {
     pub(crate) fn set_outline_mode(&mut self, enabled: bool, ctx: &Context) {
         if enabled == self.outline_mode {
             return;
+        }
+        // T26/T48：大纲编辑是独占中央区模式，与分屏互斥；进入大纲编辑前先收起分屏，
+        // 并保留当前焦点文档作为单窗格显示（另一窗格文档仍留在标签页中）。
+        if enabled && self.split_enabled() {
+            self.collapse_split_keeping_focus();
         }
         if self.editing.is_some() {
             self.commit_edit(ctx);
@@ -3520,6 +3609,48 @@ impl FreemindApp {
         self.layout_rev = self.layout_rev.wrapping_sub(1);
     }
 
+    /// 让出并返回当前扁平字段中的 T46–T48 视图模式状态（分屏临时渲染另一窗格用）。
+    fn take_view_modes_snapshot(&mut self) -> ViewModeSnapshot {
+        ViewModeSnapshot {
+            focus_root: self.focus_root.take(),
+            focus_view_backup: self.focus_view_backup.take(),
+            path_only: self.path_only.take(),
+            fold_restore: self.fold_restore.take(),
+            view_projection: self.view_projection.take(),
+            view_projection_key: self.view_projection_key.take(),
+            outline_mode: std::mem::replace(&mut self.outline_mode, false),
+            outline_pending_focus: self.outline_pending_focus.take(),
+            outline_batch_note_open: std::mem::replace(&mut self.outline_batch_note_open, false),
+            outline_batch_note: std::mem::take(&mut self.outline_batch_note),
+        }
+    }
+
+    /// 恢复先前让出的视图模式状态（分屏临时渲染另一窗格结束、换回焦点文档后调用）。
+    fn restore_view_modes_snapshot(&mut self, snap: ViewModeSnapshot) {
+        self.focus_root = snap.focus_root;
+        self.focus_view_backup = snap.focus_view_backup;
+        self.path_only = snap.path_only;
+        self.fold_restore = snap.fold_restore;
+        self.view_projection = snap.view_projection;
+        self.view_projection_key = snap.view_projection_key;
+        self.outline_mode = snap.outline_mode;
+        self.outline_pending_focus = snap.outline_pending_focus;
+        self.outline_batch_note_open = snap.outline_batch_note_open;
+        self.outline_batch_note = snap.outline_batch_note;
+    }
+
+    /// 退出并清理独占大纲编辑瞬态（开启分屏前调用）：提交/释放键盘焦点，
+    /// 清掉待聚焦行与批量备注缓冲，避免进入分屏后仍抢键盘或把旧大纲瞬态带到双窗格。
+    fn clear_outline_ui_state(&mut self, ctx: &Context) {
+        if self.outline_mode {
+            self.set_outline_mode(false, ctx);
+        }
+        self.outline_pending_focus = None;
+        self.outline_batch_note_open = false;
+        self.outline_batch_note.clear();
+        Self::release_keyboard_focus(ctx);
+    }
+
     pub(crate) fn reset_transient_state(&mut self) {
         // T22：切换/新建文档前关闭搜索并恢复临时展开，避免旧分支状态套用到新文档。
         self.close_search();
@@ -3549,8 +3680,10 @@ impl FreemindApp {
         self.disk_state = None;
         self.other_instance = false;
         self.drag = None;
+        self.clear_drag_source_tracking();
         self.drop_target = None;
         self.linking_from = None;
+        self.tabs.pending_pane_focus = None;
         self.image_viewer = None;
         self.show_resources = false;
         self.pending_cleanup = None;
@@ -10841,9 +10974,30 @@ impl FreemindApp {
             return;
         };
         let Some(drop) = self.drop_target.take() else {
+            self.clear_drag_source_tracking();
             return;
         };
+        // T26：拖拽源文档与当前扁平文档不同 → 跨图拖放（默认复制整棵子树，源文档不变）。
+        let source_uid = self.tabs.drag_source_uid.take();
+        // 拖拽启动时源窗格的专注/仅路径视图约束（T46/T47）：约束跨图复制的源节点可见性。
+        let source_focus_root = self.tabs.drag_source_focus_root.take();
+        let source_path_only = self.tabs.drag_source_path_only.take();
+        let same_doc = source_uid
+            .map(|u| u == self.current_doc_uid())
+            .unwrap_or(true);
+        // T47 只读：禁止任何拖动提交（同图移动/复制与跨图复制/资源写入都受保护）。
         if !self.ensure_writable(ctx, "拖动节点") {
+            return;
+        }
+        if !same_doc {
+            self.finish_cross_doc_drop(
+                drag,
+                drop,
+                source_uid.unwrap_or(0),
+                source_focus_root,
+                source_path_only,
+                ctx,
+            );
             return;
         }
         let copy = drag.copy || ctx.input(|i| i.modifiers.command);
@@ -11054,6 +11208,229 @@ impl FreemindApp {
             "已移动节点".to_string()
         } else {
             format!("已移动 {} 个节点", group.len())
+        };
+        self.set_status(ctx, status);
+    }
+
+    /// T26：跨图拖放结算——把源文档的拖拽组整棵子树**复制**到当前（目标）文档的落点位置。
+    ///
+    /// - 源文档完全不修改（不删除/不移动节点，不写文件）；只读模式（T47）下即使直接调用也会拒绝；
+    /// - 源拖拽组按源文档选区与拖拽启动时源窗格的专注/仅路径视图约束计算：根节点/专注临时根拒绝，
+    ///   T23 过滤隐藏或投影之外的节点不参与复制（T46/T47/T23 与分屏的隔离）；
+    /// - 复制沿用既有复制规则（`MindMap::insert_subtree`）：目标分配全新运行期 ID，复制节点清除文件内 ID、
+    ///   全部箭头链接与保存风险标记，并清掉源文档的 T23 过滤隐藏标记（到目标后由目标过滤重新计算）；
+    /// - 落点换算与同图拖放一致：专注模式（T47）下的根区块以当前专注临时根为插入父节点；根级落点才保留分支方向；
+    /// - 图片资源交给 [`crate::media::migrate_copied_resources`]（T29–T31 同一套规则）：目标已保存时复制到目标
+    ///   目录并改写为相对路径（不覆盖同名不同内容、相同内容复用、缺失保留原引用、暂存图片写入目标 images/ 且
+    ///   不消费源 token）；目标未保存时相对引用改写为绝对路径、暂存图片注册为新的独立 token；失败由 media
+    ///   回滚本次新建文件并整体放弃，不留下半套目标修改；源文件/源图绝不修改或删除；
+    /// - 根节点、源节点缺失、目标父节点无效、源标签页已关闭等失败情况不修改目标文档与撤销/重做栈。
+    fn finish_cross_doc_drop(
+        &mut self,
+        drag: Dragging,
+        drop: DropTarget,
+        source_uid: u64,
+        source_focus_root: Option<NodeId>,
+        source_path_only: Option<NodeId>,
+        ctx: &Context,
+    ) {
+        // T47 只读模式：直接调用也要阻止跨图复制与资源写入（finish_drag 已先给出提示）。
+        if !self.ensure_writable(ctx, "拖动节点") {
+            return;
+        }
+        // 源文档：正常流程中它是另一窗格的文档（临时交换后位于 split_other_idx）；兜底查找同 uid 的非活动条目。
+        let Some(src_idx) = self
+            .split_other_idx()
+            .filter(|&i| self.tabs.entries[i].uid == source_uid)
+            .or_else(|| {
+                self.tabs
+                    .entries
+                    .iter()
+                    .position(|t| t.uid == source_uid && t.uid != self.current_doc_uid())
+            })
+        else {
+            self.set_status(ctx, "跨图拖放失败：源标签页已关闭；文档未修改");
+            return;
+        };
+        let (group, subtrees, source_dir) = {
+            let src_doc = &self.tabs.entries[src_idx].doc;
+            let group = drag_group_in_doc(src_doc, drag.id, source_focus_root, source_path_only);
+            if group.is_empty() {
+                self.set_status(
+                    ctx,
+                    "跨图拖放失败：源节点已不存在或不在当前视图内（被过滤/专注/仅路径隐藏）；文档未修改",
+                );
+                return;
+            }
+            if group
+                .iter()
+                .any(|id| src_doc.map.is_root(*id) || source_focus_root == Some(*id))
+            {
+                self.set_status(ctx, "根节点/专注临时根不能跨图拖放；文档未修改");
+                return;
+            }
+            let mut subtrees: Vec<Node> = group
+                .iter()
+                .filter_map(|id| src_doc.map.find(*id).cloned())
+                .collect();
+            if subtrees.len() != group.len() {
+                self.set_status(ctx, "跨图拖放失败：源节点已不存在；文档未修改");
+                return;
+            }
+            // T23 过滤隐藏标记只属于源文档视图，不能随复制带到目标文档；由目标 touch 重新计算可见性。
+            for node in &mut subtrees {
+                clear_filter_hidden_in_subtree(node);
+            }
+            let source_dir = src_doc
+                .file_path
+                .as_ref()
+                .and_then(|p| p.parent())
+                .map(|p| p.to_path_buf());
+            (group, subtrees, source_dir)
+        };
+
+        // 目标落点换算（与同图拖放一致）：专注模式下根区块插入到专注临时根下（T47），其余按真实根。
+        let view_root = self.view_root_id();
+        let root_id = self.map.root.id;
+        let (new_parent, base_index, new_pos) = match drop.zone {
+            DropZone::RootLeft | DropZone::RootRight => {
+                let idx = self
+                    .map
+                    .find(view_root)
+                    .map(|n| n.children.len())
+                    .unwrap_or(0);
+                let pos = if view_root == root_id {
+                    Some(
+                        if drop.zone == DropZone::RootLeft {
+                            "left"
+                        } else {
+                            "right"
+                        }
+                        .to_string(),
+                    )
+                } else {
+                    None
+                };
+                (view_root, idx, pos)
+            }
+            DropZone::Into => {
+                let Some(node) = self.map.find(drop.node_id) else {
+                    self.set_status(ctx, "跨图拖放失败：目标节点不存在；文档未修改");
+                    return;
+                };
+                let idx = node.children.len();
+                (drop.node_id, idx, None)
+            }
+            DropZone::Before | DropZone::After => {
+                let Some(parent) = self.map.parent_of(drop.node_id) else {
+                    self.set_status(ctx, "跨图拖放失败：目标节点不存在；文档未修改");
+                    return;
+                };
+                let Some(target_idx) = self.map.index_of(parent, drop.node_id) else {
+                    self.set_status(ctx, "跨图拖放失败：目标节点不存在；文档未修改");
+                    return;
+                };
+                let idx = if drop.zone == DropZone::Before {
+                    target_idx
+                } else {
+                    target_idx + 1
+                };
+                let pos = if parent == root_id {
+                    self.map.find(drop.node_id).and_then(|n| n.position.clone())
+                } else {
+                    None
+                };
+                (parent, idx, pos)
+            }
+        };
+        if self.map.find(new_parent).is_none() {
+            self.set_status(ctx, "跨图拖放失败：目标父节点不存在；文档未修改");
+            return;
+        }
+        let target_dir = self
+            .file_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_path_buf());
+
+        // 1) 先在目标地图副本上完成插入（纯内存；失败直接放弃，不触碰目标文档与撤销/重做栈）。
+        let mut staged = self.map.clone();
+        let mut new_ids: Vec<NodeId> = Vec::with_capacity(subtrees.len());
+        for (offset, subtree) in subtrees.into_iter().enumerate() {
+            let Some(new_id) =
+                staged.insert_subtree(new_parent, subtree, Some(base_index + offset))
+            else {
+                self.set_status(ctx, "跨图复制失败：目标地图未能插入子树；文档未修改");
+                return;
+            };
+            if let Some(node) = staged.find_mut(new_id) {
+                // 与同图 Ctrl 复制一致：只有插入到根级时才保留分支方向，非根层级清除根级 POSITION。
+                node.position = if new_parent == root_id {
+                    new_pos.clone()
+                } else {
+                    None
+                };
+            }
+            new_ids.push(new_id);
+        }
+        let Some(&primary_fallback) = new_ids.first() else {
+            return;
+        };
+
+        // 2) 图片资源迁移：复用 media.rs 的 T29–T31 规则（扫描/唯一命名/复制/改写/暂存图片/失败回滚）。
+        let (mapping, report) = {
+            let copied_nodes: Vec<&Node> =
+                new_ids.iter().filter_map(|id| staged.find(*id)).collect();
+            match crate::media::migrate_copied_resources(
+                &copied_nodes,
+                source_dir.as_deref(),
+                target_dir.as_deref(),
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.set_status(ctx, format!("跨图复制失败：{e}；文档未修改"));
+                    return;
+                }
+            }
+        };
+        // 只改写本次复制出的新节点；目标文档原有节点的同名 src 引用保持不动。
+        if !mapping.is_empty() {
+            for &id in &new_ids {
+                if let Some(node) = staged.find_mut(id) {
+                    rewrite_node_img_srcs_with_mapping(node, &mapping);
+                }
+            }
+        }
+
+        // 3) 提交：一次撤销记录（目标文档），选中新节点并保证其可见；重做栈按正常编辑清空。
+        let primary = group
+            .iter()
+            .position(|id| *id == drag.id)
+            .and_then(|idx| new_ids.get(idx).copied())
+            .unwrap_or(primary_fallback);
+        self.push_undo();
+        self.map = staged;
+        self.touch();
+        self.select_group(&new_ids, primary);
+        self.ensure_visible_pending = Some(primary);
+        let resource_count = report.copied + report.reused;
+        let resource_note = if resource_count == 0 && report.missing.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "，图片资源：复制 {}、复用/保留 {}、缺失 {}",
+                report.copied,
+                report.reused,
+                report.missing.len()
+            )
+        };
+        let status = if new_ids.len() == 1 {
+            format!("已跨图复制 1 个节点（默认复制，源图未修改）{resource_note}")
+        } else {
+            format!(
+                "已跨图复制 {} 个顶层节点（默认复制，源图未修改）{resource_note}",
+                new_ids.len()
+            )
         };
         self.set_status(ctx, status);
     }
@@ -11903,6 +12280,7 @@ impl FreemindApp {
     /// 清除只属于当前交互的瞬态（拖动、框选、连线起点），避免切换标签页后串到另一张图。
     fn clear_interaction_transient(&mut self) {
         self.drag = None;
+        self.clear_drag_source_tracking();
         self.marquee = None;
         self.drop_target = None;
         self.linking_from = None;
@@ -11987,6 +12365,301 @@ impl FreemindApp {
         })
     }
 
+    // -----------------------------------------------------------------------
+    // 分屏窗格（T26）：两窗格各自显示不同标签页文档，焦点窗格文档在扁平字段
+    // -----------------------------------------------------------------------
+
+    /// 清空拖拽源元数据（源文档 uid 与启动时的专注/仅路径视图约束）。
+    fn clear_drag_source_tracking(&mut self) {
+        self.tabs.drag_source_uid = None;
+        self.tabs.drag_source_focus_root = None;
+        self.tabs.drag_source_path_only = None;
+    }
+
+    /// 收起分屏但保留当前焦点文档作为单窗格焦点（大纲编辑等独占模式进入前使用）。
+    fn collapse_split_keeping_focus(&mut self) {
+        if self.tabs.split.take().is_none() {
+            return;
+        }
+        self.tabs.pending_pane_focus = None;
+        self.clear_interaction_transient();
+        self.cached_title.clear();
+        self.tabs.session_dirty = true;
+    }
+
+    /// 非焦点窗格对应的标签页索引；未分屏或 uid 失效时返回 None。
+    pub(crate) fn split_other_idx(&self) -> Option<usize> {
+        let split = self.tabs.split.as_ref()?;
+        self.tabs
+            .entries
+            .iter()
+            .position(|t| t.uid == split.other_uid)
+            .filter(|&i| i != self.tabs.active)
+    }
+
+    /// 是否处于左右分屏状态。
+    pub(crate) fn split_enabled(&self) -> bool {
+        self.split_other_idx().is_some()
+    }
+
+    /// 当前焦点窗格（未分屏时视为左侧单窗格）。
+    pub(crate) fn focused_pane(&self) -> PaneSide {
+        if self.split_enabled()
+            && self
+                .tabs
+                .split
+                .as_ref()
+                .map(|s| s.focus_right)
+                .unwrap_or(false)
+        {
+            PaneSide::Right
+        } else {
+            PaneSide::Left
+        }
+    }
+
+    /// 当前扁平字段所代表的文档 uid（分屏渲染另一窗格时被临时交换为该窗格文档）。
+    pub(crate) fn current_doc_uid(&self) -> u64 {
+        self.tabs.entries[self.tabs.active].uid
+    }
+
+    /// 请求在帧末把焦点切换到指定窗格（由非焦点窗格内的指针按下触发）。
+    pub(crate) fn request_pane_focus(&mut self, side: PaneSide) {
+        // 注意：非焦点窗格渲染期间焦点被临时交换到该窗格，因此这里不能与 `focused_pane()`
+        // 比较（那时看起来“已经是焦点”）；只在分屏仍有效时登记，帧末由
+        // `apply_pending_pane_focus` 与实际焦点比较后决定是否切换。
+        if self.split_enabled() {
+            self.tabs.pending_pane_focus = Some(side);
+        }
+    }
+
+    /// 交换焦点窗格（底层）：把焦点文档与另一窗格文档在扁平字段/条目间对调，两侧显示的文档原地不动。
+    ///
+    /// - `mark_session`：false 表示仅用于同一帧内临时渲染另一窗格（不改会话状态）；
+    /// - `clear_transient`：true 表示显式切换焦点，清理未完成的拖动/框选/连线起点。
+    fn swap_focus_raw(&mut self, mark_session: bool, clear_transient: bool) {
+        let Some(other_idx) = self.split_other_idx() else {
+            return;
+        };
+        let old_active = self.tabs.active;
+        // 先把焦点文档的实时状态写入其条目，再让另一窗格条目成为活动条目并载入扁平字段。
+        self.stow_active_doc();
+        let old_uid = self.tabs.entries[old_active].uid;
+        self.tabs.active = other_idx;
+        if let Some(split) = self.tabs.split.as_mut() {
+            split.other_uid = old_uid;
+            split.focus_right = !split.focus_right;
+        }
+        self.load_active_doc();
+        // 显式切换焦点文档时按既有标签切换契约清理 T46–T48 视图模式瞬态；
+        // 临时渲染另一窗格（mark_session=false）由调用方快照/让出，不在此清。
+        if mark_session {
+            self.clear_view_modes_transient();
+        }
+        if clear_transient {
+            self.clear_interaction_transient();
+        }
+        if mark_session {
+            self.tabs.session_dirty = true;
+        }
+    }
+
+    /// 显式切换焦点窗格（菜单 / F6）：提交当前行内编辑后交换焦点，两侧文档保持原位。
+    pub(crate) fn focus_pane(&mut self, side: PaneSide, ctx: &Context) {
+        if !self.split_enabled() || side == self.focused_pane() {
+            return;
+        }
+        if self.tabs.pending_close.is_some() {
+            self.set_status(ctx, "请先处理标签页关闭确认");
+            return;
+        }
+        // 切换前提交焦点文档的行内编辑，避免编辑缓冲留在失焦文档里。
+        if self.editing.is_some() {
+            self.commit_edit(ctx);
+        }
+        // 导入/解码确认对话框绑定焦点文档：切换焦点前关闭，避免确认后替换到另一份文档。
+        self.clear_import_dialogs(ctx);
+        self.tabs.pending_pane_focus = None;
+        self.swap_focus_raw(true, true);
+        self.cached_title.clear();
+        let label = self.tab_display_name(self.tabs.active);
+        self.set_status(
+            ctx,
+            format!("焦点已切换到{}窗格：{label}", self.focused_pane().label()),
+        );
+        ctx.request_repaint();
+    }
+
+    /// 在左右窗格间切换焦点（F6 / 菜单）；未分屏时无操作。
+    pub(crate) fn toggle_focus_pane(&mut self, ctx: &Context) {
+        if !self.split_enabled() {
+            return;
+        }
+        self.focus_pane(self.focused_pane().opposite(), ctx);
+    }
+
+    /// 应用帧内来自非焦点窗格的焦点请求（两侧窗格都渲染完成后调用）。
+    fn apply_pending_pane_focus(&mut self, ctx: &Context) {
+        let Some(side) = self.tabs.pending_pane_focus.take() else {
+            return;
+        };
+        if self.tabs.pending_close.is_some() || self.show_close_dialog {
+            return;
+        }
+        if !self.split_enabled() || side == self.focused_pane() {
+            return;
+        }
+        // 旧焦点文档若在编辑先提交；新焦点文档里刚开始的拖动/框选/编辑保留。
+        if self.editing.is_some() {
+            self.commit_edit(ctx);
+        }
+        self.clear_import_dialogs(ctx);
+        // 连线起点属于旧焦点文档，避免跨窗格误连。
+        self.linking_from = None;
+        self.swap_focus_raw(true, false);
+        self.cached_title.clear();
+        if self.drag.is_none() && self.marquee.is_none() {
+            let label = self.tab_display_name(self.tabs.active);
+            self.set_status(
+                ctx,
+                format!("焦点已切换到{}窗格：{label}", self.focused_pane().label()),
+            );
+        }
+        ctx.request_repaint();
+    }
+
+    /// 把指定标签页设为焦点文档（关闭流程/保存全部使用）：若它在另一窗格则交换焦点而不是重复打开。
+    fn focus_tab_index(&mut self, idx: usize, ctx: &Context) {
+        if idx >= self.tabs.entries.len() || idx == self.tabs.active {
+            return;
+        }
+        if self.editing.is_some() {
+            self.commit_edit(ctx);
+        }
+        if self.split_other_idx() == Some(idx) {
+            self.swap_focus_raw(true, false);
+            self.cached_title.clear();
+        } else {
+            self.activate_tab_index(idx);
+        }
+    }
+
+    /// 左右窗格当前显示的文档标题（左侧，右侧）；未分屏返回 None。
+    pub(crate) fn split_pane_titles(&self) -> Option<(String, String)> {
+        let other = self.split_other_idx()?;
+        let focus_right = self.tabs.split.as_ref()?.focus_right;
+        let focused_name = self.tab_display_name(self.tabs.active);
+        let other_name = self.tab_display_name(other);
+        Some(if focus_right {
+            (other_name, focused_name)
+        } else {
+            (focused_name, other_name)
+        })
+    }
+
+    /// 开启/关闭左右分屏（T26，视图菜单与按钮入口）。
+    pub(crate) fn set_split_enabled(&mut self, enabled: bool, ctx: &Context) {
+        if self.tabs.pending_close.is_some() {
+            self.set_status(ctx, "请先处理标签页关闭确认");
+            return;
+        }
+        if enabled {
+            if self.split_enabled() {
+                return;
+            }
+            // T48/T26：大纲编辑（独占中央区）与分屏互斥，开启分屏前先退出大纲编辑并清理大纲瞬态。
+            self.clear_outline_ui_state(ctx);
+            if self.editing.is_some() {
+                self.commit_edit(ctx);
+            }
+            self.clear_import_dialogs(ctx);
+            // 另一窗格优先显示下一个标签页；只有当前一个标签页时新开一个空白未命名标签页放在另一窗格。
+            let other_uid = if self.tabs.entries.len() >= 2 {
+                let cur = self.tabs.active;
+                let next = (cur + 1) % self.tabs.entries.len();
+                self.tabs.entries[next].uid
+            } else {
+                let uid = self.tabs.alloc_uid();
+                self.tabs.entries.push(TabEntry {
+                    uid,
+                    pinned: false,
+                    doc: Document::fresh(),
+                });
+                uid
+            };
+            self.tabs.split = Some(SplitView {
+                other_uid,
+                focus_right: false,
+            });
+            self.tabs.pending_pane_focus = None;
+            self.clear_interaction_transient();
+            self.tabs.session_dirty = true;
+            let (left, right) = self.split_pane_titles().unwrap_or_default();
+            self.set_status(
+                ctx,
+                format!("已开启左右分屏：左侧 {left}，右侧 {right}（点击窗格或按 F6 切换焦点）"),
+            );
+        } else {
+            let Some(split) = self.tabs.split.take() else {
+                return;
+            };
+            if self.editing.is_some() {
+                self.commit_edit(ctx);
+            }
+            self.clear_import_dialogs(ctx);
+            self.tabs.pending_pane_focus = None;
+            if split.focus_right {
+                // 焦点在右侧时左侧显示另一窗格文档：先把焦点换回左侧，再收起分屏，
+                // 保证左侧文档留在单窗格。swap_focus_raw 依赖 split 在场，故先放回再交换。
+                self.tabs.split = Some(split);
+                self.swap_focus_raw(true, false);
+                self.tabs.split = None;
+            }
+            self.clear_interaction_transient();
+            self.cached_title.clear();
+            self.tabs.session_dirty = true;
+            let label = self.tab_display_name(self.tabs.active);
+            self.set_status(ctx, format!("已关闭分屏，单窗格显示：{label}"));
+        }
+    }
+
+    /// 把指定标签页放到另一窗格显示（标签页右键菜单）：不改变焦点文档、不移动文档内容。
+    pub(crate) fn set_split_other_tab(&mut self, idx: usize, ctx: &Context) {
+        if idx >= self.tabs.entries.len() || idx == self.tabs.active {
+            return;
+        }
+        if self.tabs.pending_close.is_some() {
+            self.set_status(ctx, "请先处理标签页关闭确认");
+            return;
+        }
+        if self.split_other_idx() == Some(idx) {
+            return;
+        }
+        self.clear_import_dialogs(ctx);
+        let uid = self.tabs.entries[idx].uid;
+        let name = self.tab_display_name(idx);
+        match self.tabs.split.as_mut() {
+            Some(split) => split.other_uid = uid,
+            None => {
+                // T48/T26：从单窗格进入分屏时退出独占大纲编辑瞬态。
+                self.clear_outline_ui_state(ctx);
+                self.tabs.split = Some(SplitView {
+                    other_uid: uid,
+                    focus_right: false,
+                });
+            }
+        }
+        self.tabs.pending_pane_focus = None;
+        self.tabs.session_dirty = true;
+        self.set_status(
+            ctx,
+            format!(
+                "已在{}窗格显示：{name}",
+                self.focused_pane().opposite().label()
+            ),
+        );
+    }
+
     /// 底层标签页切换：不提交编辑、不改状态栏、不标会话脏（供会话恢复复用）。
     fn activate_tab_index(&mut self, idx: usize) {
         if idx >= self.tabs.entries.len() {
@@ -12013,6 +12686,18 @@ impl FreemindApp {
         // 切换前提交正在进行的行内编辑，避免编辑缓冲丢失或写错文档。
         if self.editing.is_some() {
             self.commit_edit(ctx);
+        }
+        // T26：该标签页正显示在另一窗格时，切换焦点到那一窗格（两侧文档原地不动，不重复打开）。
+        if self.split_other_idx() == Some(idx) {
+            self.swap_focus_raw(true, true);
+            self.cached_title.clear();
+            let label = self.tab_display_name(idx);
+            self.set_status(
+                ctx,
+                format!("焦点已切换到{}窗格：{label}", self.focused_pane().label()),
+            );
+            ctx.request_repaint();
+            return;
         }
         self.activate_tab_index(idx);
         let label = self.tab_display_name(idx);
@@ -12073,7 +12758,7 @@ impl FreemindApp {
                 if self.editing.is_some() {
                     self.commit_edit(ctx);
                 }
-                self.activate_tab_index(idx);
+                self.focus_tab_index(idx, ctx);
                 self.tabs.session_dirty = true;
             } else {
                 self.close_tab_now(idx);
@@ -12152,6 +12837,10 @@ impl FreemindApp {
     }
 
     /// 立即移除标签页（不弹确认）：保存恢复快照、释放编辑锁，并在必要时切换活动标签页。
+    ///
+    /// T26：分屏时保持两个窗格互不相同——关闭焦点窗格标签页会在剩余标签页中为焦点窗格
+    /// 另选一个（跳过另一窗格）；若只剩另一窗格的标签页则收起分屏并聚焦它。
+    /// 关闭另一窗格的标签页会为另一窗格另选一个标签页；没有候选时收起分屏。
     fn close_tab_now(&mut self, idx: usize) {
         if idx >= self.tabs.entries.len() {
             return;
@@ -12159,6 +12848,8 @@ impl FreemindApp {
         // T55：关闭标签页（含关闭非活动标签页）时收起导出设置窗口，避免停留在已变化的标签页集合上。
         self.export_dialog = None;
         let was_active = idx == self.tabs.active;
+        let removed_uid = self.tabs.entries[idx].uid;
+        let other_uid = self.tabs.split.as_ref().map(|s| s.other_uid);
         if was_active {
             // 先把活动标签页的实时状态写入条目，再移除，确保恢复快照是最新内容。
             self.stow_active_doc();
@@ -12179,13 +12870,47 @@ impl FreemindApp {
                 doc: Document::fresh(),
             });
         }
+        self.tabs.pending_pane_focus = None;
         if was_active {
-            self.tabs.active = idx.min(self.tabs.entries.len() - 1);
+            // 为焦点窗格另选一个标签页（跳过另一窗格）；只剩另一窗格的标签页时收起分屏。
+            let other_idx =
+                other_uid.and_then(|u| self.tabs.entries.iter().position(|t| t.uid == u));
+            let n = self.tabs.entries.len();
+            let start = idx.min(n - 1);
+            let candidate = (start..n)
+                .chain((0..start).rev())
+                .find(|&i| Some(i) != other_idx);
+            match candidate {
+                Some(target) => self.tabs.active = target,
+                None => {
+                    self.tabs.split = None;
+                    self.tabs.active = other_idx.unwrap_or(0);
+                }
+            }
             self.load_active_doc();
             self.clear_interaction_transient();
             self.cached_title.clear();
-        } else if idx < self.tabs.active {
-            self.tabs.active -= 1;
+        } else {
+            if idx < self.tabs.active {
+                self.tabs.active -= 1;
+            }
+            // 关闭的是另一窗格标签页：为它另选一个标签页，无候选时收起分屏。
+            if other_uid == Some(removed_uid) {
+                let active = self.tabs.active;
+                let n = self.tabs.entries.len();
+                let chosen = (0..n)
+                    .map(|step| (idx + step) % n)
+                    .find(|&i| i != active)
+                    .map(|i| self.tabs.entries[i].uid);
+                match chosen {
+                    Some(uid) => {
+                        if let Some(split) = self.tabs.split.as_mut() {
+                            split.other_uid = uid;
+                        }
+                    }
+                    None => self.tabs.split = None,
+                }
+            }
         }
         self.tabs.session_dirty = true;
     }
@@ -12416,6 +13141,20 @@ impl FreemindApp {
     /// 会话签名：标签页顺序、固定状态、路径、活动标签页与各页视图。用于判断是否需要落盘。
     fn session_signature(&self) -> String {
         let mut sig = format!("active={};", self.tabs.active);
+        // T26：分屏状态（另一窗格文档 uid 与焦点所在侧）也纳入会话签名。
+        if let Some(other_idx) = self.split_other_idx() {
+            let focus_right = self
+                .tabs
+                .split
+                .as_ref()
+                .map(|s| s.focus_right)
+                .unwrap_or(false);
+            sig.push_str(&format!(
+                "split={}|{};",
+                self.tabs.entries[other_idx].uid,
+                u8::from(focus_right)
+            ));
+        }
         for (i, t) in self.tabs.entries.iter().enumerate() {
             let (path, view) = if i == self.tabs.active {
                 (&self.file_path, self.view)
@@ -12466,6 +13205,11 @@ impl FreemindApp {
             "version": 1,
             "active": self.tabs.active,
             "tabs": items,
+            // T26：分屏状态（另一窗格在标签页顺序中的下标与焦点所在侧）；旧会话无此字段。
+            "split": self.split_other_idx().map(|other_idx| serde_json::json!({
+                "other": other_idx,
+                "focus_right": self.tabs.split.as_ref().map(|s| s.focus_right).unwrap_or(false),
+            })),
         });
         let Ok(text) = serde_json::to_string_pretty(&doc) else {
             return;
@@ -12519,8 +13263,10 @@ impl FreemindApp {
             view: View,
         }
         let mut saved: Vec<SavedTab> = Vec::new();
+        // 每个有效条目在原始会话 tabs 数组中的下标（缺失/损坏被跳过后用于映射分屏另一窗格）
+        let mut saved_orig: Vec<usize> = Vec::new();
         let mut skipped = 0usize;
-        for item in items {
+        for (orig_idx, item) in items.iter().enumerate() {
             let path = item
                 .get("path")
                 .and_then(|p| p.as_str())
@@ -12562,6 +13308,7 @@ impl FreemindApp {
                     .unwrap_or(false),
                 view: View { pan, zoom },
             });
+            saved_orig.push(orig_idx);
         }
         if saved.is_empty() {
             return false;
@@ -12580,11 +13327,33 @@ impl FreemindApp {
                 view: saved[i].view,
             })
             .collect();
+        // T26：还原分屏状态（映射到重建后的标签页下标；另一窗格不能与焦点窗格相同）。
+        let saved_split = value.get("split").and_then(|s| {
+            if s.is_null() {
+                return None;
+            }
+            let other = s.get("other").and_then(|o| o.as_u64())? as usize;
+            let focus_right = s
+                .get("focus_right")
+                .and_then(|f| f.as_bool())
+                .unwrap_or(false);
+            Some((other, focus_right))
+        });
+        let split_info = saved_split.and_then(|(saved_other, focus_right)| {
+            let saved_idx = saved_orig.iter().position(|&orig| orig == saved_other)?;
+            let ordered_idx = order.iter().position(|&orig| orig == saved_idx)?;
+            Some((ordered_idx, focus_right))
+        });
 
         // 重建标签页容器：当前空白文档被替换为第 0 个恢复标签页。
         self.tabs.entries.clear();
         self.tabs.closed.clear();
         self.tabs.pending_close = None;
+        self.tabs.split = None;
+        self.tabs.pending_pane_focus = None;
+        self.tabs.drag_source_uid = None;
+        self.tabs.drag_source_focus_root = None;
+        self.tabs.drag_source_path_only = None;
         let uid = self.tabs.alloc_uid();
         let first_pinned = ordered[0].pinned;
         self.tabs.entries.push(TabEntry {
@@ -12621,6 +13390,18 @@ impl FreemindApp {
         self.load_active_doc();
         self.clear_interaction_transient();
         self.cached_title.clear();
+        // T26：恢复分屏（另一窗格文档此时已在其条目中；索引有效且不同才启用）。
+        self.tabs.split = match split_info {
+            Some((other_idx, focus_right))
+                if other_idx < self.tabs.entries.len() && other_idx != self.tabs.active =>
+            {
+                Some(SplitView {
+                    other_uid: self.tabs.entries[other_idx].uid,
+                    focus_right,
+                })
+            }
+            _ => None,
+        };
         self.tabs.session_dirty = false;
         self.tabs.last_session_sig = self.session_signature();
         let count = self.tabs.entries.len();
@@ -12681,10 +13462,8 @@ impl FreemindApp {
             }
             // 切到该标签页，使保存对话框/风险与冲突提示对应正确文档。
             if i != self.tabs.active {
-                if self.editing.is_some() {
-                    self.commit_edit(ctx);
-                }
-                self.activate_tab_index(i);
+                // T26：若该标签页在另一窗格，交换焦点而不是重复载入；焦点窗格不变量保持成立。
+                self.focus_tab_index(i, ctx);
             }
             if !self.save_document(ctx) {
                 return false;
@@ -12709,6 +13488,153 @@ impl FreemindApp {
                 self.save_session();
             }
         }
+    }
+
+    /// T26：左右分屏画布。焦点窗格走常规交互（含全局快捷键）；另一窗格临时把其文档换入
+    /// 扁平字段后渲染与交互（不运行全局快捷键），非焦点窗格上的选择/拖动/缩放/右键命令
+    /// 随交换写回其文档条目；在其内部按下指针会登记焦点切换请求，帧末统一交换焦点。
+    fn split_canvas_ui(&mut self, ui: &mut egui::Ui, ctx: &Context) {
+        let full = ui.available_rect_before_wrap();
+        let gap = 6.0_f32;
+        let mid = full.center().x;
+        let left_rect = Rect::from_min_max(full.min, egui::pos2(mid - gap * 0.5, full.max.y));
+        let right_rect = Rect::from_min_max(egui::pos2(mid + gap * 0.5, full.min.y), full.max);
+        let initial_focus_right = self
+            .tabs
+            .split
+            .as_ref()
+            .map(|s| s.focus_right)
+            .unwrap_or(false);
+        let (focused_rect, focused_key, focused_side) = if initial_focus_right {
+            (right_rect, "pane-right", PaneSide::Right)
+        } else {
+            (left_rect, "pane-left", PaneSide::Left)
+        };
+        let (other_rect, other_key, other_side) = if initial_focus_right {
+            (left_rect, "pane-left", PaneSide::Left)
+        } else {
+            (right_rect, "pane-right", PaneSide::Right)
+        };
+
+        // A. 焦点窗格：完整交互（含全局快捷键）。
+        ui.scope_builder(egui::UiBuilder::new().max_rect(focused_rect), |ui| {
+            ui.set_clip_rect(focused_rect);
+            self.canvas_pane_ui(ui, ctx, focused_key, focused_side, true);
+        });
+        self.canvas = focused_rect;
+        let still_same = self.split_enabled()
+            && self
+                .tabs
+                .split
+                .as_ref()
+                .map(|s| s.focus_right)
+                .unwrap_or(false)
+                == initial_focus_right;
+        if !still_same {
+            // 帧内快捷键改变了焦点、分屏或标签页（如 F6 / Ctrl+Tab / Ctrl+W）：本帧不再画另一窗格，
+            // 下一帧按新状态绘制，避免两个窗格的交互 id 与实际文档错位。
+            let painter = ui.painter_at(full);
+            painter.rect_filled(full, 0.0, self.prefs.theme.canvas_bg());
+            if self.split_enabled() {
+                self.paint_split_divider(&painter, full, mid, gap);
+            }
+            ctx.request_repaint();
+            return;
+        }
+
+        // B. 非焦点窗格：临时交换焦点让该文档进入扁平字段；保存/恢复只属于应用级/焦点文档级的
+        // 状态：导出对话框、标题缓存，以及 T46–T48 专注/仅路径/折叠恢复/大纲视图模式与投影缓存。
+        // 让出视图模式后另一窗格按其自身文档完整地图（含自身 T23 过滤隐藏与媒体窗口）渲染，
+        // 绝不复用焦点窗格的专注根/仅路径投影或大纲模式。
+        let view_modes = self.take_view_modes_snapshot();
+        let export_backup = self.export_dialog.take();
+        let title_backup = std::mem::take(&mut self.cached_title);
+        self.swap_focus_raw(false, false);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(other_rect), |ui| {
+            ui.set_clip_rect(other_rect);
+            self.canvas_pane_ui(ui, ctx, other_key, other_side, false);
+        });
+        // 换回原焦点：另一窗格上的选择/拖动/缩放/右键命令已写回其文档条目。
+        self.swap_focus_raw(false, false);
+        self.restore_view_modes_snapshot(view_modes);
+        self.export_dialog = export_backup;
+        self.cached_title = title_backup;
+        self.canvas = focused_rect;
+
+        // C. 分隔线、焦点描边与窗格标签；跨窗格拖拽幽灵需整幅画布绘制（不被源窗格裁剪）。
+        let painter = ui.painter_at(full);
+        self.paint_split_divider(&painter, full, mid, gap);
+        let accent = crate::theme::SELECTION;
+        painter.rect_stroke(
+            focused_rect.shrink(1.5),
+            2.0,
+            egui::Stroke::new(2.0_f32, accent),
+            egui::StrokeKind::Inside,
+        );
+        let lang = self.ui_lang();
+        let focused_label = format!(
+            "{}（{}）· {}",
+            i18n::tr(lang, "焦点窗格"),
+            i18n::tr(lang, focused_side.label()),
+            self.tab_display_name(self.tabs.active)
+        );
+        let other_name = self
+            .split_other_idx()
+            .map(|i| self.tab_display_name(i))
+            .unwrap_or_default();
+        let other_label = format!("{} · {}", i18n::tr(lang, other_side.label()), other_name);
+        self.paint_pane_tag(&painter, focused_rect, &focused_label, accent);
+        let muted = crate::theme::with_alpha(self.prefs.theme.text_muted(), 200);
+        self.paint_pane_tag(&painter, other_rect, &other_label, muted);
+        if self.drag.is_some() {
+            self.paint_drag_ghost(&painter);
+        }
+    }
+
+    /// 分屏分隔线（T26）：中间留出细缝并画出分隔条与细线。
+    fn paint_split_divider(&self, painter: &egui::Painter, full: Rect, mid: f32, gap: f32) {
+        let divider = Rect::from_min_max(
+            egui::pos2(mid - gap * 0.5, full.top()),
+            egui::pos2(mid + gap * 0.5, full.bottom()),
+        );
+        let bar = crate::theme::with_alpha(
+            crate::theme::TEXT_MUTED,
+            if self.prefs.theme.is_dark() { 110 } else { 70 },
+        );
+        painter.rect_filled(divider, 0.0, bar);
+        painter.line_segment(
+            [egui::pos2(mid, full.top()), egui::pos2(mid, full.bottom())],
+            egui::Stroke::new(1.0_f32, crate::theme::SELECTION),
+        );
+    }
+
+    /// 窗格左上角的半透明标签（T26，仅提示焦点与文档名，不阻挡点击）。
+    fn paint_pane_tag(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        text: &str,
+        color: egui::Color32,
+    ) {
+        let font = egui::FontId::proportional(12.0);
+        let galley = painter.layout_no_wrap(text.to_string(), font, color);
+        let pad = egui::vec2(6.0, 3.0);
+        let size = galley.size() + pad * 2.0;
+        let pos = egui::pos2(rect.left() + 10.0, rect.top() + 8.0);
+        let bg = Rect::from_min_size(pos, size);
+        let fill = if self.prefs.theme.is_dark() {
+            egui::Color32::from_rgba_unmultiplied(0x1E, 0x24, 0x33, 215)
+        } else {
+            egui::Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 225)
+        };
+        painter.rect_filled(bg, 4.0, fill);
+        painter.rect_stroke(
+            bg,
+            4.0,
+            egui::Stroke::new(1.0_f32, crate::theme::with_alpha(color, 140)),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(pos + pad, galley, color);
     }
 
     fn update_title(&mut self, ctx: &Context) {
@@ -12754,6 +13680,19 @@ impl eframe::App for FreemindApp {
                 if std::env::var_os("FREEMIND_SCREENSHOT_PIN_FIRST").is_some() {
                     self.set_tab_pinned(0, true, ctx);
                 }
+            }
+        }
+        // 截图验证辅助：分屏视图（T26）。设置 FREEMIND_SCREENSHOT_SPLIT=1 时自动开启左右分屏
+        // （已有第二个标签页则显示它，否则新开空白页）；可选 FREEMIND_SCREENSHOT_SPLIT_FOCUS_RIGHT 把焦点切到右侧。
+        #[cfg(feature = "screenshot")]
+        if std::env::var_os("FREEMIND_SCREENSHOT_SPLIT").is_some() {
+            if !self.split_enabled() {
+                self.set_split_enabled(true, ctx);
+            }
+            if std::env::var_os("FREEMIND_SCREENSHOT_SPLIT_FOCUS_RIGHT").is_some()
+                && self.focused_pane() == PaneSide::Left
+            {
+                self.toggle_focus_pane(ctx);
             }
         }
         // 截图验证辅助：指定草稿目录并触发启动扫描（仅 screenshot feature 构建）
@@ -13180,12 +14119,22 @@ impl eframe::App for FreemindApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(bg))
             .show(ctx, |ui| {
-                if self.outline_mode {
+                if self.split_enabled() {
+                    self.split_canvas_ui(ui, ctx);
+                } else if self.outline_mode {
                     self.outline_editor_ui(ui, ctx);
                 } else {
                     self.canvas_ui(ui, ctx);
                 }
             });
+        // T26：应用非焦点窗格内点击产生的焦点切换请求（帧末统一交换，保证本帧两窗格绘制一致）；
+        // 并取消在两窗格之外（分隔缝/面板外）释放的拖拽。
+        self.apply_pending_pane_focus(ctx);
+        if self.drag.is_some() && ctx.input(|i| i.pointer.any_released()) {
+            self.drag = None;
+            self.drop_target = None;
+            self.clear_drag_source_tracking();
+        }
         // T22：画布/大纲在本次交互中可能改变主选；在绘制搜索栏前同步“当前分支”结果。
         self.sync_search_selection();
         if self.search.open && !self.png_need_frame {
@@ -13300,6 +14249,127 @@ fn apply_ui_font(ctx: &Context, ui_font_size: f32) {
             }
         }
     });
+}
+// ---------------------------------------------------------------------------
+// T26 跨图拖放/复制辅助：源拖拽组（受源文档选区与 T46/T47/T23 视图约束）、
+// 过滤隐藏标记清理与只复制节点内的图片引用改写（资源迁移由 media.rs 负责）
+// ---------------------------------------------------------------------------
+
+/// 跨图拖放的源拖拽组：按源文档选区规则取顶层节点，并受源窗格拖拽启动时的专注/仅路径
+/// 投影（T46/T47）与 T23 过滤隐藏约束——投影之外或隐藏的节点不能参与跨图复制。
+pub(crate) fn drag_group_in_doc(
+    doc: &Document,
+    drag_id: NodeId,
+    focus_root: Option<NodeId>,
+    path_only: Option<NodeId>,
+) -> Vec<NodeId> {
+    let map = &doc.map;
+    if map.find(drag_id).is_none() {
+        return Vec::new();
+    }
+    let root = map.root.id;
+    // 根/专注临时根自身的拖拽交给调用方按既有规则拒绝。
+    if drag_id == root || focus_root == Some(drag_id) {
+        return vec![drag_id];
+    }
+    // 源窗格当前显示投影（专注/仅路径）内的节点集合；T23 过滤隐藏节点同样不可参与拖出。
+    let projection = if let Some(target) = path_only {
+        map.project_path_only(target)
+    } else if let Some(focus) = focus_root {
+        map.project_focus(focus)
+    } else {
+        None
+    };
+    let mut projected_ids: HashSet<NodeId> = HashSet::new();
+    if let Some(p) = &projection {
+        p.for_each(|n| {
+            projected_ids.insert(n.id);
+        });
+    }
+    let visible = |id: NodeId| -> bool {
+        let Some(node) = map.find(id) else {
+            return false;
+        };
+        if projection.is_some() && !projected_ids.contains(&id) {
+            return false;
+        }
+        !node.filter_hidden
+    };
+    if !visible(drag_id) {
+        return Vec::new();
+    }
+    // 源文档完整选区（与 `selected_ids` 规则一致：主选在前、多选去重、过滤不存在）。
+    let mut selected: Vec<NodeId> = Vec::new();
+    if let Some(sel) = doc.selected {
+        if map.find(sel).is_some() {
+            selected.push(sel);
+        }
+    }
+    for &id in &doc.multi_selected {
+        if Some(id) != doc.selected && !selected.contains(&id) && map.find(id).is_some() {
+            selected.push(id);
+        }
+    }
+    if selected.len() > 1 && selected.contains(&drag_id) {
+        // 多选批量：排除根/专注临时根/当前视图不可见节点后取顶层（忽略祖先也已选中的后代），按文档顺序。
+        let candidates: Vec<NodeId> = selected
+            .iter()
+            .copied()
+            .filter(|id| *id != root && focus_root != Some(*id) && visible(*id))
+            .collect();
+        let top: Vec<NodeId> = candidates
+            .iter()
+            .copied()
+            .filter(|id| {
+                let mut cur = map.parent_of(*id);
+                while let Some(parent) = cur {
+                    if parent != root && candidates.contains(&parent) {
+                        return false;
+                    }
+                    cur = map.parent_of(parent);
+                }
+                true
+            })
+            .collect();
+        let mut out: Vec<NodeId> = Vec::new();
+        map.for_each(|node| {
+            if top.contains(&node.id) && !out.contains(&node.id) {
+                out.push(node.id);
+            }
+        });
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    vec![drag_id]
+}
+
+/// 清除复制子树内所有节点的 T23 过滤隐藏标记（视图状态不跨文档复制）。
+fn clear_filter_hidden_in_subtree(node: &mut Node) {
+    node.filter_hidden = false;
+    for child in &mut node.children {
+        clear_filter_hidden_in_subtree(child);
+    }
+}
+
+/// 把跨图复制得到的图片引用改写映射只应用到被复制的节点子树（富文本标题与备注 HTML）；
+/// 扫描/改写算法复用 `media::rewrite_html_image_srcs`，不触碰目标图原有节点（T29–T31）。
+fn rewrite_node_img_srcs_with_mapping(node: &mut Node, mapping: &HashMap<String, String>) {
+    if let Some(html) = node.rich_html.as_deref() {
+        let (new_html, changed) = crate::media::rewrite_html_image_srcs(html, mapping);
+        if changed > 0 {
+            node.rich_html = Some(new_html);
+        }
+    }
+    if let Some(html) = node.note_html.as_deref() {
+        let (new_html, changed) = crate::media::rewrite_html_image_srcs(html, mapping);
+        if changed > 0 {
+            node.note_html = Some(new_html);
+        }
+    }
+    for child in &mut node.children {
+        rewrite_node_img_srcs_with_mapping(child, mapping);
+    }
 }
 
 /// 校验外部链接协议白名单，仅允许安全链接（防止恶意 .mm 借 ShellExecute 执行本地程序）。

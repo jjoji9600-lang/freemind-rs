@@ -1,6 +1,6 @@
 //! 画布绘制、命中测试、三区拖拽、右键菜单、内联编辑、箭头连线拾取与缩略图（Minimap）。
 
-use crate::app::{Dragging, DropTarget, DropZone, FreemindApp, Marquee, View};
+use crate::app::{Dragging, DropTarget, DropZone, FreemindApp, Marquee, PaneSide, View};
 use crate::icons;
 use crate::layout::{self, Layout, NodeBox, Side};
 use crate::model::{arrow_curve_points, ArrowLink, ChildSort, Node, NodeId};
@@ -191,6 +191,9 @@ impl FreemindApp {
             if !self.touch_gesture_suppress {
                 // 第二根手指落下时取消已开始的单指节点拖动/框选，手势结束后也不提交拖动结果。
                 self.drag = None;
+                self.tabs.drag_source_uid = None;
+                self.tabs.drag_source_focus_root = None;
+                self.tabs.drag_source_path_only = None;
                 self.drop_target = None;
                 self.marquee = None;
             }
@@ -212,12 +215,45 @@ impl FreemindApp {
         self.touch_gesture_suppress
     }
 
+    /// 单窗格画布入口（既有行为）：等价于左侧焦点窗格的完整画布交互。
     pub(crate) fn canvas_ui(&mut self, ui: &mut Ui, ctx: &Context) {
+        self.canvas_pane_ui(ui, ctx, "pane-left", PaneSide::Left, true);
+    }
+
+    /// 分屏画布窗格入口（T26）。
+    ///
+    /// - `pane_key`：物理窗格标识（"pane-left"/"pane-right"），保证两个窗格的 egui 交互 id 互不冲突；
+    /// - `side`：该窗格位于左侧还是右侧；
+    /// - `focused`：该窗格是否拥有焦点。非焦点窗格不运行全局快捷键，但在其内部按下鼠标/触摸
+    ///   会记录焦点切换请求（帧末由 `apply_pending_pane_focus` 交换焦点窗格）。
+    pub(crate) fn canvas_pane_ui(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &Context,
+        pane_key: &'static str,
+        side: PaneSide,
+        focused: bool,
+    ) {
         let rect = ui.available_rect_before_wrap();
         self.canvas = rect;
 
-        self.handle_shortcuts(ctx);
-        // T47：保证本帧布局使用最新的专注/仅路径视图投影。
+        if focused {
+            self.handle_shortcuts(ctx);
+        } else {
+            // T26：在非焦点窗格内按下指针（点击节点/空白/缩略图或开始拖动）时请求切换焦点。
+            let pressed_inside = ctx.input(|i| {
+                i.pointer.any_pressed()
+                    && i.pointer
+                        .press_origin()
+                        .map(|p| rect.contains(p))
+                        .unwrap_or(false)
+            });
+            if pressed_inside {
+                self.request_pane_focus(side);
+            }
+        }
+        // T47/T46：保证本帧布局使用该窗格文档最新的专注/仅路径视图投影
+        // （非焦点窗格渲染前临时换入其文档，此时刷新的是它自己的投影状态）。
         self.refresh_view_projection();
 
         // 布局：内容或编辑状态变化时才重新计算
@@ -336,7 +372,7 @@ impl FreemindApp {
         // 背景交互：点击空白取消选择/取消连线模式、拖动平移
         let bg = ui.interact(
             rect,
-            Id::new("mindmap_canvas"),
+            Id::new((pane_key, "mindmap_canvas")),
             if suppress_pointer {
                 Sense::hover()
             } else {
@@ -455,7 +491,11 @@ impl FreemindApp {
                     continue;
                 }
                 let scr = view.rect_to_screen(rect, nb.rect);
-                let resp = ui.interact(scr, Id::new(("node", nid)), Sense::click_and_drag());
+                let resp = ui.interact(
+                    scr,
+                    Id::new((pane_key, "node", nid)),
+                    Sense::click_and_drag(),
+                );
                 if resp.hovered() {
                     hovered_node = Some(nid);
                 }
@@ -738,7 +778,7 @@ impl FreemindApp {
                     let mr =
                         Rect::from_center_size(c, vec2(18.0 * z, 18.0 * z).max(vec2(16.0, 16.0)));
                     if ui
-                        .interact(mr, Id::new(("fold", nid)), Sense::click())
+                        .interact(mr, Id::new((pane_key, "fold", nid)), Sense::click())
                         .clicked()
                     {
                         fold_toggle = Some(nid);
@@ -801,19 +841,36 @@ impl FreemindApp {
                 pointer: p,
                 copy: ctx.input(|i| i.modifiers.command),
             });
+            // T26：记录拖拽源文档 uid，用于区分同图移动/复制与跨图复制。
+            self.tabs.drag_source_uid = Some(self.current_doc_uid());
+            // T26 + T46/T47：记录拖拽启动时源窗格的专注/仅路径视图约束（非焦点窗格渲染时
+            // 已让出焦点文档的视图模式，故此处读到的正是源窗格实际显示视图）。
+            self.tabs.drag_source_focus_root = self.focus_root;
+            self.tabs.drag_source_path_only = self.path_only;
             if !keep_multi {
                 self.select_only(id);
             }
         }
         if self.drag.is_some() {
-            if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
+            let pointer = ctx.input(|i| i.pointer.interact_pos());
+            if let Some(p) = pointer {
                 if let Some(d) = self.drag.as_mut() {
                     d.pointer = p;
                 }
-                self.drop_target = self.drop_target_at(rect, p);
+                if rect.contains(p) {
+                    self.drop_target = self.drop_target_at(rect, p);
+                } else {
+                    // 分屏时指针可能位于另一窗格：本窗格没有落点，由指针所在窗格负责结算。
+                    self.drop_target = None;
+                }
             }
             if ctx.input(|i| i.pointer.any_released()) {
-                self.finish_drag(ctx);
+                let inside = pointer.map(|p| rect.contains(p)).unwrap_or(false);
+                // 单窗格保持原行为（在画布外释放也结算/取消）；分屏时只在指针所在窗格结算，
+                // 指针落在两窗格之外的情况由 update() 末尾统一取消。
+                if inside || !self.split_enabled() {
+                    self.finish_drag(ctx);
+                }
             }
         }
 
@@ -838,7 +895,7 @@ impl FreemindApp {
             self.paint_linking_preview(&painter, ctx, rect, from_id);
         }
         if editing_id.is_some() {
-            self.paint_editor(ui, ctx, rect);
+            self.paint_editor(ui, ctx, rect, pane_key);
         }
         if self.drag.is_some() {
             self.paint_drag_ghost(&painter);
@@ -862,7 +919,7 @@ impl FreemindApp {
                         egui::show_tooltip_at_pointer(
                             ctx,
                             ui.layer_id(),
-                            Id::new(("node_tip", id)),
+                            Id::new((pane_key, "node_tip", id)),
                             |ui| {
                                 ui.set_max_width(360.0);
                                 if let Some(l) = link {
@@ -883,7 +940,7 @@ impl FreemindApp {
 
         // 右下角缩略图（Minimap）：PNG 截图帧不绘制
         if let Some(mr) = minimap_rect {
-            self.paint_minimap(ui, &painter, rect, mr, !suppress_pointer);
+            self.paint_minimap(ui, &painter, rect, mr, !suppress_pointer, pane_key);
         }
 
         // 截图（导出 PNG）：在完成布局与 fit 的这一帧请求，下一帧拿到图像
@@ -978,7 +1035,18 @@ impl FreemindApp {
     /// 命中检测拖拽的三区落点（根节点区分左/右，普通节点区分上插入/子节点/下插入）。
     fn drop_target_at(&self, canvas: Rect, pos: Pos2) -> Option<DropTarget> {
         let drag_id = self.drag.as_ref()?.id;
-        let drag_group = self.drag_group_for(drag_id);
+        // T26：跨图拖放时源节点不在本图，不按运行期 id 排除本图节点（两图 id 可能重号）。
+        let same_doc = self
+            .tabs
+            .drag_source_uid
+            .map(|u| u == self.current_doc_uid())
+            .unwrap_or(true);
+        let drag_group = if same_doc {
+            self.drag_group_for(drag_id)
+        } else {
+            Vec::new()
+        };
+        // T47/T46：落点只来自目标窗格当前投影（专注/仅路径/过滤）中的可见节点与投影根。
         let root_id = self.display_map().root.id;
         let mut best: Option<(f32, NodeId, Rect)> = None;
         // T69：落点必须包含指针，因此只遍历“子树外接矩形（外扩 4px）包含指针”的节点。
@@ -995,8 +1063,9 @@ impl FreemindApp {
             vp,
             &mut |node, nb, _| {
                 let id = node.id;
-                // 拖拽节点及同一批量组内的节点都不能作为落点（T21）。
-                if id == drag_id || drag_group.contains(&id) {
+                // 拖拽节点及同一批量组内的节点都不能作为落点（T21）；
+                // 跨图时拖拽源节点不在本图，不按运行期 id 排除（两图 id 可能重号）。
+                if same_doc && (id == drag_id || drag_group.contains(&id)) {
                     return;
                 }
                 let scr = vp.screen(nb.rect);
@@ -1651,7 +1720,7 @@ impl FreemindApp {
         }
     }
 
-    fn paint_editor(&mut self, ui: &mut Ui, ctx: &Context, canvas: Rect) {
+    fn paint_editor(&mut self, ui: &mut Ui, ctx: &Context, canvas: Rect, pane_key: &'static str) {
         let Some(editing) = self.editing.as_ref() else {
             return;
         };
@@ -1697,7 +1766,7 @@ impl FreemindApp {
         let min_h = (lines as f32 * font_size * 1.4 + 6.0).max(rect.height());
         let edit_rect =
             Rect::from_center_size(rect.center(), vec2((rect.width() - 8.0).max(80.0), min_h));
-        let edit_id = Id::new(("inline_node_editor", id));
+        let edit_id = Id::new((pane_key, "inline_node_editor", id));
         let resp = ui.put(
             edit_rect,
             egui::TextEdit::multiline(&mut buf)
@@ -1765,10 +1834,19 @@ impl FreemindApp {
         }
     }
 
-    fn paint_drag_ghost(&self, painter: &egui::Painter) {
+    pub(crate) fn paint_drag_ghost(&self, painter: &egui::Painter) {
         let Some(d) = &self.drag else {
             return;
         };
+        // T26：分屏时只在拖拽源窗格绘制拖拽幽灵；另一窗格文档里同号运行期 id 不能误当源节点。
+        if self
+            .tabs
+            .drag_source_uid
+            .map(|u| u != self.current_doc_uid())
+            .unwrap_or(false)
+        {
+            return;
+        }
         let Some(node) = self.map.find(d.id) else {
             return;
         };
@@ -1812,6 +1890,7 @@ impl FreemindApp {
         canvas: Rect,
         mr: Rect,
         interactive: bool,
+        pane_key: &'static str,
     ) {
         let b = self.layout.bounds;
         if !b.is_finite() || b.width() < 1.0 || b.height() < 1.0 {
@@ -1891,7 +1970,7 @@ impl FreemindApp {
         // 点击或拖动缩略图，直接平移主画布到对应世界坐标
         let resp = ui.interact(
             mr,
-            Id::new("mindmap_minimap"),
+            Id::new((pane_key, "mindmap_minimap")),
             if interactive {
                 Sense::click_and_drag()
             } else {

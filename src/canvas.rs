@@ -60,6 +60,8 @@ impl FreemindApp {
         self.canvas = rect;
 
         self.handle_shortcuts(ctx);
+        // T47：保证本帧布局使用最新的专注/仅路径视图投影。
+        self.refresh_view_projection();
 
         // 布局：内容或编辑状态变化时才重新计算
         let editing_id = self.editing.as_ref().map(|e| e.id);
@@ -75,7 +77,8 @@ impl FreemindApp {
                 .as_ref()
                 .and_then(|p| p.parent())
                 .map(|p| p.to_path_buf());
-            let l = layout::layout(&self.map, &self.style, |n, font| {
+            let layout_map = self.view_projection.as_ref().unwrap_or(&self.map);
+            let l = layout::layout(layout_map, &self.style, |n, font| {
                 if Some(n.id) == editing_id {
                     let measured = text::measure_text(ctx, &n.text, font, max_w);
                     vec2(
@@ -222,7 +225,7 @@ impl FreemindApp {
         let selection_count = selection_ids.len();
         {
             let view = self.view;
-            let root_id = self.map.root.id;
+            let root_id = self.display_map().root.id;
             // T69：先按视口裁剪收集真正与画布相交的节点（文档顺序；整棵屏幕外子树由
             // `NodeBox::subtree_bounds` 跳过），再只对它们注册交互与右键菜单。旧实现遍历
             // 全部 layout.boxes，并对每个可见节点反复 `MindMap::find`/`parent_of`/`index_of`
@@ -236,7 +239,7 @@ impl FreemindApp {
                 margin: 0.0,
             };
             visit_visible_nodes(
-                &self.map.root,
+                &self.display_map().root,
                 0,
                 &self.layout,
                 vp,
@@ -687,11 +690,17 @@ impl FreemindApp {
             margin: 0.0,
         };
         let mut hit = false;
-        visit_visible_nodes(&self.map.root, 0, &self.layout, vp, &mut |_, nb, _| {
-            if vp.screen(nb.rect).contains(pos) {
-                hit = true;
-            }
-        });
+        visit_visible_nodes(
+            &self.display_map().root,
+            0,
+            &self.layout,
+            vp,
+            &mut |_, nb, _| {
+                if vp.screen(nb.rect).contains(pos) {
+                    hit = true;
+                }
+            },
+        );
         hit
     }
 
@@ -748,7 +757,7 @@ impl FreemindApp {
     fn drop_target_at(&self, canvas: Rect, pos: Pos2) -> Option<DropTarget> {
         let drag_id = self.drag.as_ref()?.id;
         let drag_group = self.drag_group_for(drag_id);
-        let root_id = self.map.root.id;
+        let root_id = self.display_map().root.id;
         let mut best: Option<(f32, NodeId, Rect)> = None;
         // T69：落点必须包含指针，因此只遍历“子树外接矩形（外扩 4px）包含指针”的节点。
         let vp = Viewport {
@@ -757,18 +766,24 @@ impl FreemindApp {
             query: Rect::from_center_size(pos, vec2(0.0, 0.0)),
             margin: 4.0,
         };
-        visit_visible_nodes(&self.map.root, 0, &self.layout, vp, &mut |node, nb, _| {
-            let id = node.id;
-            // 拖拽节点及同一批量组内的节点都不能作为落点（T21）。
-            if id == drag_id || drag_group.contains(&id) {
-                return;
-            }
-            let scr = vp.screen(nb.rect);
-            let area = scr.width() * scr.height();
-            if best.map(|(a, _, _)| area < a).unwrap_or(true) {
-                best = Some((area, id, scr));
-            }
-        });
+        visit_visible_nodes(
+            &self.display_map().root,
+            0,
+            &self.layout,
+            vp,
+            &mut |node, nb, _| {
+                let id = node.id;
+                // 拖拽节点及同一批量组内的节点都不能作为落点（T21）。
+                if id == drag_id || drag_group.contains(&id) {
+                    return;
+                }
+                let scr = vp.screen(nb.rect);
+                let area = scr.width() * scr.height();
+                if best.map(|(a, _, _)| area < a).unwrap_or(true) {
+                    best = Some((area, id, scr));
+                }
+            },
+        );
         let (_, target_id, scr) = best?;
         let zone = if target_id == root_id {
             if pos.x < scr.center().x {
@@ -944,7 +959,12 @@ impl FreemindApp {
         // 也避免逐条加形状时反复获取绘制列表锁。父/子节点都在屏幕外但连线穿过画布时
         // 仍会绘制，保持原有视觉行为。
         let mut shapes: Vec<egui::Shape> = Vec::new();
-        self.collect_edges_rec(&mut shapes, &self.map.root, canvas, self.view.zoom);
+        self.collect_edges_rec(
+            &mut shapes,
+            &self.display_map().root,
+            canvas,
+            self.view.zoom,
+        );
         if !shapes.is_empty() {
             painter.extend(shapes);
         }
@@ -1021,15 +1041,21 @@ impl FreemindApp {
             query: canvas,
             margin: 24.0,
         };
-        visit_visible_nodes(&self.map.root, 0, &self.layout, vp, &mut |node, nb, _| {
-            self.paint_node(painter, node, nb, canvas, Some(node.id) == editing_id);
-        });
+        visit_visible_nodes(
+            &self.display_map().root,
+            0,
+            &self.layout,
+            vp,
+            &mut |node, nb, _| {
+                self.paint_node(painter, node, nb, canvas, Some(node.id) == editing_id);
+            },
+        );
     }
 
     /// 绘制可见节点之间的箭头链接（`<arrowlink>`）。
     fn paint_arrowlinks(&self, painter: &egui::Painter, canvas: Rect) {
         let z = self.view.zoom;
-        self.map.for_each(|node| {
+        self.display_map().for_each(|node| {
             // 绝大多数节点没有箭头链接；先判空，避免给每个节点都查一次布局映射。
             if node.arrowlinks.is_empty() {
                 return;
@@ -1500,7 +1526,7 @@ impl FreemindApp {
         let grid_w = ((inner.width() / MINIMAP_GRID).ceil() as usize + 1).max(1);
         let grid_h = ((inner.height() / MINIMAP_GRID).ceil() as usize + 1).max(1);
         let mut seen = vec![false; grid_w * grid_h];
-        let root_id = self.map.root.id;
+        let root_id = self.display_map().root.id;
         for (id, nb) in &self.layout.boxes {
             let r = Rect::from_min_max(to_mini(nb.rect.min), to_mini(nb.rect.max));
             let r = Rect::from_center_size(r.center(), r.size().max(vec2(3.0, 2.0)));
@@ -1952,6 +1978,17 @@ mod tests {
             last_history_rev: 1,
             tabs: Tabs::default(),
             initial_path: None,
+            focus_root: None,
+            focus_view_backup: None,
+            path_only: None,
+            fold_restore: None,
+            fullscreen: false,
+            view_projection: None,
+            view_projection_key: None,
+            outline_mode: false,
+            outline_pending_focus: None,
+            outline_batch_note_open: false,
+            outline_batch_note: String::new(),
         }
     }
 

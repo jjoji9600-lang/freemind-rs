@@ -1392,6 +1392,165 @@ impl MindMap {
         rec(&mut self.root, id).1
     }
 
+    /// 返回从根到 `id` 的完整路径（含首尾）；节点不存在时返回 `None`（T47 面包屑/折叠）。
+    pub fn path_to(&self, id: NodeId) -> Option<Vec<NodeId>> {
+        fn rec(n: &Node, id: NodeId, path: &mut Vec<NodeId>) -> bool {
+            path.push(n.id);
+            if n.id == id {
+                return true;
+            }
+            for c in &n.children {
+                if rec(c, id, path) {
+                    return true;
+                }
+            }
+            path.pop();
+            false
+        }
+        let mut path = Vec::new();
+        if rec(&self.root, id, &mut path) {
+            Some(path)
+        } else {
+            None
+        }
+    }
+
+    /// 收集整棵树的折叠状态（按文档顺序，T46 恢复原状态/测试核对）。
+    pub fn collect_fold_states(&self) -> Vec<(NodeId, bool)> {
+        fn rec(n: &Node, out: &mut Vec<(NodeId, bool)>) {
+            out.push((n.id, n.folded));
+            for c in &n.children {
+                rec(c, out);
+            }
+        }
+        let mut out = Vec::new();
+        rec(&self.root, &mut out);
+        out
+    }
+
+    /// 按稳定节点 id 恢复折叠状态，返回实际改变的节点数；已不存在的节点忽略（T46）。
+    pub fn apply_fold_states(&mut self, states: &[(NodeId, bool)]) -> usize {
+        let mut changed = 0;
+        for (id, folded) in states {
+            if let Some(n) = self.find_mut(*id) {
+                if n.folded != *folded {
+                    n.folded = *folded;
+                    changed += 1;
+                }
+            }
+        }
+        changed
+    }
+
+    /// 构造以 `id` 为临时根的只读视图副本（不修改原树，T47 专注模式）。
+    ///
+    /// 副本保留原节点及全部后代与运行期 id，临时根强制展开，便于在注意力视图里
+    /// 直接看到其直接子节点；调用方只用于布局/绘制，编辑仍作用于原树。
+    pub fn project_focus(&self, id: NodeId) -> Option<MindMap> {
+        let mut sub = self.find(id)?.clone();
+        sub.folded = false;
+        let mut view = self.clone();
+        view.root = sub;
+        Some(view)
+    }
+
+    /// 构造只包含“根到 `target` 路径”的视图副本（隐藏节点仍保留在原树，T46 仅显示路径）。
+    pub fn project_path_only(&self, target: NodeId) -> Option<MindMap> {
+        let path = self.path_to(target)?;
+        fn build(node: &Node, path: &[NodeId], idx: usize) -> Option<Node> {
+            let mut out = node.clone();
+            if let Some(next_id) = path.get(idx + 1).copied() {
+                let child = out.children.iter().find(|c| c.id == next_id)?.clone();
+                let built = build(&child, path, idx + 1)?;
+                out.children = vec![built];
+                out.folded = false;
+            } else {
+                // 路径终点只显示自身，隐藏其后代（原树不变）。
+                out.children.clear();
+                out.folded = false;
+            }
+            Some(out)
+        }
+        let root = build(&self.root, &path, 0)?;
+        let mut view = self.clone();
+        view.root = root;
+        Some(view)
+    }
+
+    /// 展开包含 `id` 的子树并强制展开该子树的全部节点（T46 递归展开当前分支）。
+    /// 返回实际改变的节点数；节点不存在返回 0。
+    pub fn expand_subtree(&mut self, id: NodeId) -> usize {
+        fn rec(n: &mut Node) -> usize {
+            let mut changed = 0;
+            if n.folded {
+                n.folded = false;
+                changed += 1;
+            }
+            for c in &mut n.children {
+                changed += rec(c);
+            }
+            changed
+        }
+        match self.find_mut(id) {
+            Some(n) => rec(n),
+            None => 0,
+        }
+    }
+
+    /// 按层级设置折叠状态（T46）：深度小于 `levels` 的节点展开，深度达到 `levels`
+    /// 且有子节点的节点折叠；根始终展开。返回实际改变的节点数。
+    pub fn fold_to_level(&mut self, levels: usize) -> usize {
+        fn rec(n: &mut Node, depth: usize, levels: usize, changed: &mut usize) {
+            if depth < levels {
+                if n.folded {
+                    n.folded = false;
+                    *changed += 1;
+                }
+            } else if !n.children.is_empty() && !n.folded {
+                n.folded = true;
+                *changed += 1;
+            }
+            for c in &mut n.children {
+                rec(c, depth + 1, levels, changed);
+            }
+        }
+        let mut changed = 0;
+        self.root.folded = false;
+        rec(&mut self.root, 0, levels, &mut changed);
+        changed
+    }
+
+    /// 折叠除 `keep` 路径及 `keep_root` 子树之外的所有分支（T46 折叠其他）。
+    ///
+    /// `path` 为根到当前节点的 id 链；路径上的节点展开，`keep_root` 及其全部后代展开，
+    /// 其余有子节点的节点折叠。返回实际改变的节点数。
+    pub fn fold_others_except(&mut self, path: &[NodeId], keep_root: NodeId) -> usize {
+        let mut changed = 0;
+        fn rec(
+            n: &mut Node,
+            path: &[NodeId],
+            keep_root: NodeId,
+            in_keep: bool,
+            changed: &mut usize,
+        ) {
+            let on_path = path.contains(&n.id);
+            let keep_subtree = in_keep || n.id == keep_root;
+            if !n.children.is_empty() {
+                let want_folded = !(on_path || keep_subtree);
+                if n.folded != want_folded {
+                    n.folded = want_folded;
+                    *changed += 1;
+                }
+            }
+            for c in &mut n.children {
+                rec(c, path, keep_root, keep_subtree, changed);
+            }
+        }
+        rec(&mut self.root, path, keep_root, false, &mut changed);
+        self.root.folded = false;
+        changed
+    }
+
     /// 调整节点在同级兄弟中的上下顺序（`delta < 0` 上移，`delta > 0` 下移）。
     /// 对根节点的一级子节点，在同侧（`left` 或 `right`）兄弟内移动，使视觉顺序一致。
     pub fn move_sibling(&mut self, id: NodeId, delta: isize) -> bool {

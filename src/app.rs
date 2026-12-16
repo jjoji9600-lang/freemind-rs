@@ -59,6 +59,20 @@ pub(crate) struct Editing {
     pub(crate) just_opened: bool,
 }
 
+/// 专注模式进入前的视图快照（T47）：退出专注时恢复原平移与缩放，不改原树。
+pub(crate) struct FocusBackupView {
+    pub(crate) view: View,
+}
+
+/// 层级折叠命令前的折叠/路径过滤/视图快照（T46）：供“恢复原状态”还原。
+pub(crate) struct FoldBackup {
+    pub(crate) folds: Vec<(NodeId, bool)>,
+    pub(crate) path_only: Option<NodeId>,
+    pub(crate) view: View,
+    pub(crate) focus_root: Option<NodeId>,
+    pub(crate) focus_view: Option<View>,
+}
+
 /// 拖拽中的节点。
 pub(crate) struct Dragging {
     pub(crate) id: NodeId,
@@ -614,6 +628,8 @@ pub(crate) struct AppPrefs {
     pub(crate) favorite_files: Vec<PathBuf>,
     /// 保存的条件过滤预设（T23）
     pub(crate) filter_presets: Vec<FilterPreset>,
+    /// 只读模式（T47）：开启后禁止修改文档、撤销重做与保存，视图/搜索/导航仍可用。
+    pub(crate) read_only: bool,
 }
 
 impl Default for AppPrefs {
@@ -630,6 +646,7 @@ impl Default for AppPrefs {
             recent_files: Vec::new(),
             favorite_files: Vec::new(),
             filter_presets: Vec::new(),
+            read_only: false,
         }
     }
 }
@@ -691,6 +708,7 @@ impl AppPrefs {
                 "show_outline" => prefs.show_outline = v.trim() == "true",
                 "show_inspector" => prefs.show_inspector = v.trim() == "true",
                 "show_minimap" => prefs.show_minimap = v.trim() != "false",
+                "read_only" => prefs.read_only = v.trim() == "true",
                 "history_interval_secs" => {
                     if let Ok(secs) = v.trim().parse::<u64>() {
                         prefs.history_interval_secs = secs.clamp(1, 86_400);
@@ -767,6 +785,7 @@ impl AppPrefs {
         out.push_str(&format!("show_outline={}\n", self.show_outline));
         out.push_str(&format!("show_inspector={}\n", self.show_inspector));
         out.push_str(&format!("show_minimap={}\n", self.show_minimap));
+        out.push_str(&format!("read_only={}\n", self.read_only));
         out.push_str(&format!(
             "history_interval_secs={}\n",
             self.history_interval_secs
@@ -1118,6 +1137,28 @@ pub struct FreemindApp {
     pub(crate) tabs: Tabs,
     /// 启动时命令行传入的文件
     pub(crate) initial_path: Option<PathBuf>,
+    /// 专注模式临时根（T47）：只改变画布/侧栏展示，不修改原树与折叠状态。
+    pub(crate) focus_root: Option<NodeId>,
+    /// 进入专注前的视图快照（T47 退出还原）。
+    pub(crate) focus_view_backup: Option<FocusBackupView>,
+    /// “仅显示路径”过滤目标（T46，视图状态；隐藏节点仍保留在原树）。
+    pub(crate) path_only: Option<NodeId>,
+    /// 最近一次层级折叠命令前的折叠/视图快照（T46 恢复原状态）。
+    pub(crate) fold_restore: Option<FoldBackup>,
+    /// 窗口全屏状态（T47；F11/视图菜单切换）。
+    pub(crate) fullscreen: bool,
+    /// 视图投影缓存（专注/仅路径时生成只读副本，避免每帧克隆整树）。
+    pub(crate) view_projection: Option<MindMap>,
+    /// 投影缓存键：专注根、仅路径目标与地图版本号。
+    pub(crate) view_projection_key: Option<(Option<NodeId>, Option<NodeId>, u64)>,
+    /// 独占大纲编辑模式（T48）：主区域显示可编辑大纲列表。
+    pub(crate) outline_mode: bool,
+    /// 大纲编辑下一帧需要聚焦的行节点（T48）。
+    pub(crate) outline_pending_focus: Option<NodeId>,
+    /// 大纲批量备注面板是否展开（T49）。
+    pub(crate) outline_batch_note_open: bool,
+    /// 大纲批量备注输入缓冲（T49）。
+    pub(crate) outline_batch_note: String,
 }
 
 impl FreemindApp {
@@ -1213,6 +1254,17 @@ impl FreemindApp {
             last_history_rev: 1,
             tabs: Tabs::for_startup(),
             initial_path,
+            focus_root: None,
+            focus_view_backup: None,
+            path_only: None,
+            fold_restore: None,
+            fullscreen: false,
+            view_projection: None,
+            view_projection_key: None,
+            outline_mode: false,
+            outline_pending_focus: None,
+            outline_batch_note_open: false,
+            outline_batch_note: String::new(),
         }
     }
 
@@ -1391,11 +1443,795 @@ impl FreemindApp {
         if self.filter.active {
             self.prune_hidden_selection();
         }
+        // T23/T46/T47：过滤隐藏变化后校正专注/仅路径投影与选区，避免投影读取失效目标。
+        self.reconcile_view_filters_with_filter();
         if self.search.open {
             self.refresh_search(false);
         }
         // 同步内容基线：下一次编辑只比较本次之后发生的变化（含已写入的时间戳）。
         self.time_baseline = self.map.clone();
+    }
+
+    // -----------------------------------------------------------------------
+    // 只读、专注、层级折叠与大纲状态（T46–T49）
+    // -----------------------------------------------------------------------
+
+    /// 只读模式是否阻止本次写操作；阻止时更新状态栏并返回 `false`。
+    pub(crate) fn ensure_writable(&mut self, ctx: &Context, what: &str) -> bool {
+        if !self.prefs.read_only {
+            return true;
+        }
+        self.set_status(
+            ctx,
+            format!("只读模式：已禁止{what}（可在「视图 → 只读模式」关闭）"),
+        );
+        false
+    }
+
+    /// 切换只读模式（T47）：持久化到偏好；开启时取消进行中的编辑与拖拽，原树不变。
+    pub(crate) fn toggle_read_only(&mut self, ctx: &Context) {
+        self.prefs.read_only = !self.prefs.read_only;
+        self.prefs.save();
+        if self.prefs.read_only {
+            if self.editing.is_some() {
+                self.cancel_edit(ctx);
+            }
+            // 关闭与当前文档绑定的待确认导入/保存/合并弹窗，避免只读期间确认造成写入。
+            self.clear_import_dialogs(ctx);
+            self.note_editor = None;
+            self.rich_editor = None;
+            self.pending_save = None;
+            self.pending_merge = None;
+            self.pending_keep_delete = None;
+            // 清理预览会移动文件；进入只读时关闭待确认预览，查看器与附件列表保留可只读查看。
+            self.pending_cleanup = None;
+            self.drag = None;
+            self.drop_target = None;
+            self.linking_from = None;
+            self.set_status(ctx, "已开启只读模式：禁止修改、撤销重做与保存");
+        } else {
+            self.set_status(ctx, "已关闭只读模式：可以继续编辑");
+        }
+    }
+
+    /// 切换全屏（T47）；状态用于菜单勾选与测试核对。
+    pub(crate) fn toggle_fullscreen(&mut self, ctx: &Context) {
+        self.fullscreen = !self.fullscreen;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+        self.set_status(
+            ctx,
+            if self.fullscreen {
+                "已进入全屏（F11 退出）"
+            } else {
+                "已退出全屏"
+            },
+        );
+    }
+
+    /// 校验专注/路径过滤目标是否仍存在；节点被删或撤销掉时自动还原视图。
+    fn validate_view_state(&mut self) {
+        let mut changed = false;
+        if let Some(id) = self.focus_root {
+            if self.map.find(id).is_none() {
+                self.focus_root = None;
+                self.path_only = None;
+                if let Some(backup) = self.focus_view_backup.take() {
+                    self.view = backup.view;
+                }
+                changed = true;
+            }
+        }
+        if let Some(id) = self.path_only {
+            if self.map.find(id).is_none() {
+                self.path_only = None;
+                changed = true;
+            }
+        }
+        if changed {
+            self.view_projection = None;
+            self.view_projection_key = None;
+            self.layout_rev = self.layout_rev.wrapping_sub(1);
+        }
+    }
+
+    /// 按需重建专注/仅路径视图投影（只读副本，编辑仍写原树）。
+    pub(crate) fn refresh_view_projection(&mut self) {
+        self.validate_view_state();
+        let key = (self.focus_root, self.path_only, self.map_rev);
+        if self.view_projection_key == Some(key) {
+            return;
+        }
+        let projection = if let Some(target) = self.path_only {
+            self.map.project_path_only(target)
+        } else if let Some(id) = self.focus_root {
+            self.map.project_focus(id)
+        } else {
+            None
+        };
+        self.view_projection = projection;
+        self.view_projection_key = Some(key);
+    }
+
+    /// 当前画布/侧栏应展示的地图：专注或仅路径时返回投影，否则为原树。
+    pub(crate) fn display_map(&self) -> &MindMap {
+        self.view_projection.as_ref().unwrap_or(&self.map)
+    }
+
+    /// 当前视图的根节点：专注模式为临时根，其余（含仅路径过滤）为真实根（T47）。
+    pub(crate) fn view_root_id(&self) -> NodeId {
+        self.focus_root
+            .filter(|id| self.map.find(*id).is_some())
+            .unwrap_or(self.map.root.id)
+    }
+
+    /// 使投影与布局失效（专注/路径过滤变化时调用）。
+    fn invalidate_view_projection(&mut self) {
+        self.view_projection = None;
+        self.view_projection_key = None;
+        self.layout_rev = self.layout_rev.wrapping_sub(1);
+    }
+
+    /// 专注模式面包屑：从真实根到临时根（T47）。
+    pub(crate) fn focus_breadcrumb(&self) -> Vec<(NodeId, String)> {
+        let Some(root) = self.focus_root else {
+            return Vec::new();
+        };
+        self.map
+            .path_to(root)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|id| self.map.find(id).map(|n| (id, n.text.clone())))
+            .collect()
+    }
+
+    /// 以当前选中节点作为临时根进入专注（T47）：不改原树与折叠状态，退出时恢复原视图。
+    pub(crate) fn enter_focus(&mut self, ctx: &Context) {
+        if self.editing.is_some() {
+            self.commit_edit(ctx);
+        }
+        let Some(id) = self.selected else {
+            self.set_status(ctx, "请先选择一个节点再专注");
+            return;
+        };
+        if self.map.find(id).is_none() {
+            self.set_status(ctx, "节点已不存在");
+            return;
+        }
+        if id == self.map.root.id {
+            self.set_status(ctx, "根节点即全图视图；请选择非根节点专注");
+            return;
+        }
+        if self.focus_root == Some(id) {
+            return;
+        }
+        if self.focus_root.is_none() {
+            self.focus_view_backup = Some(FocusBackupView { view: self.view });
+        }
+        self.focus_root = Some(id);
+        self.path_only = None;
+        self.select_only(id);
+        self.invalidate_view_projection();
+        self.fit_pending = true;
+        self.set_status(ctx, "已专注当前节点（临时根）；Esc /「全图」退出");
+    }
+
+    /// 在专注模式中切换临时根到同一路径上的节点；`id` 为根时退出专注。
+    pub(crate) fn focus_jump(&mut self, id: NodeId, ctx: &Context) {
+        let Some(current) = self.focus_root else {
+            return;
+        };
+        if id == self.map.root.id {
+            self.exit_focus(ctx);
+            return;
+        }
+        if self.map.find(id).is_none() {
+            return;
+        }
+        self.focus_root = Some(id);
+        self.path_only = None;
+        self.select_only(id);
+        self.invalidate_view_projection();
+        self.fit_pending = true;
+        self.set_status(
+            ctx,
+            if current == id {
+                "已刷新专注视图".to_string()
+            } else {
+                format!("专注临时根：{}", self.node_display_label(id))
+            },
+        );
+    }
+
+    /// 专注模式“上级”：临时根切换到父节点；父节点是真实根时退出专注回到全图。
+    pub(crate) fn focus_to_parent(&mut self, ctx: &Context) {
+        let Some(current) = self.focus_root else {
+            self.set_status(ctx, "当前未处于专注模式");
+            return;
+        };
+        match self.map.parent_of(current) {
+            Some(parent) if parent != self.map.root.id => self.focus_jump(parent, ctx),
+            _ => self.exit_focus(ctx),
+        }
+    }
+
+    /// 退出专注，恢复进入前的平移与缩放；原树从未被专注本身修改。
+    pub(crate) fn exit_focus(&mut self, ctx: &Context) {
+        if self.focus_root.take().is_none() {
+            self.set_status(ctx, "当前未处于专注模式");
+            return;
+        }
+        if let Some(backup) = self.focus_view_backup.take() {
+            self.view = backup.view;
+        }
+        self.path_only = None;
+        self.invalidate_view_projection();
+        self.fit_pending = false;
+        self.set_status(ctx, "已退出专注，恢复全图视图");
+    }
+
+    /// Home：回到真实根节点并退出专注/路径过滤，适应窗口显示全图（T47）。
+    pub(crate) fn go_home(&mut self, ctx: &Context) {
+        let root = self.map.root.id;
+        let had_focus = self.focus_root.take().is_some();
+        self.focus_view_backup = None;
+        self.path_only = None;
+        self.invalidate_view_projection();
+        self.select_only(root);
+        self.fit_pending = true;
+        self.set_status(
+            ctx,
+            if had_focus {
+                "已回到根节点并退出专注（Home）"
+            } else {
+                "已回到根节点（Home）"
+            },
+        );
+    }
+
+    /// 节点单行展示标签（截断过长文字，空标题用占位符）。
+    pub(crate) fn node_display_label(&self, id: NodeId) -> String {
+        let text = self
+            .map
+            .find(id)
+            .map(|n| n.text.lines().next().unwrap_or("").trim().to_string())
+            .unwrap_or_default();
+        if text.is_empty() {
+            "（空节点）".to_string()
+        } else if text.chars().count() > 18 {
+            let mut s: String = text.chars().take(18).collect();
+            s.push('…');
+            s
+        } else {
+            text
+        }
+    }
+
+    /// 记录层级折叠命令前的折叠/过滤/视图快照（只保留第一次，供“恢复原状态”）。
+    fn remember_fold_state(&mut self, folds: Vec<(NodeId, bool)>, path_only: Option<NodeId>) {
+        if self.fold_restore.is_none() {
+            self.fold_restore = Some(FoldBackup {
+                folds,
+                path_only,
+                view: self.view,
+                focus_root: self.focus_root,
+                focus_view: self.focus_view_backup.as_ref().map(|b| b.view),
+            });
+        }
+    }
+
+    /// T46 “展开至 N 层”：深度 < N 展开，深度 >= N 且有子节点的折叠；根始终展开。
+    pub(crate) fn fold_to_level_cmd(&mut self, levels: usize, ctx: &Context) {
+        if !self.ensure_writable(ctx, "修改折叠层级") {
+            return;
+        }
+        let levels = levels.clamp(1, 32);
+        let folds_before = self.map.collect_fold_states();
+        let path_before = self.path_only;
+        let mut candidate = self.map.clone();
+        let changed = candidate.fold_to_level(levels);
+        if changed == 0 {
+            self.set_status(ctx, format!("已处于展开至 {levels} 层的状态"));
+            return;
+        }
+        self.remember_fold_state(folds_before, path_before);
+        self.push_undo();
+        self.map = candidate;
+        self.path_only = None;
+        self.invalidate_view_projection();
+        self.touch();
+        self.set_status(ctx, format!("已展开至 {levels} 层"));
+    }
+
+    /// T46 “递归展开当前”：展开主选节点及其全部后代。
+    pub(crate) fn expand_current_recursive(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, "展开当前分支") {
+            return;
+        }
+        let Some(id) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
+            self.set_status(ctx, "请先选择一个节点");
+            return;
+        };
+        let folds_before = self.map.collect_fold_states();
+        let path_before = self.path_only;
+        let mut candidate = self.map.clone();
+        let changed = candidate.expand_subtree(id);
+        if changed == 0 {
+            self.set_status(ctx, "当前分支已全部展开");
+            return;
+        }
+        self.remember_fold_state(folds_before, path_before);
+        self.push_undo();
+        self.map = candidate;
+        self.touch();
+        self.set_status(ctx, format!("已递归展开当前分支（{changed} 处）"));
+    }
+
+    /// T46 “折叠其他”：保留根到当前节点的路径与当前子树展开，其余分支折叠。
+    pub(crate) fn fold_others_cmd(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, "折叠其他分支") {
+            return;
+        }
+        let Some(id) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
+            self.set_status(ctx, "请先选择一个节点");
+            return;
+        };
+        let Some(path) = self.map.path_to(id) else {
+            return;
+        };
+        let folds_before = self.map.collect_fold_states();
+        let path_before = self.path_only;
+        let mut candidate = self.map.clone();
+        let changed = candidate.fold_others_except(&path, id);
+        if changed == 0 {
+            self.set_status(ctx, "其他分支已折叠");
+            return;
+        }
+        self.remember_fold_state(folds_before, path_before);
+        self.push_undo();
+        self.map = candidate;
+        self.path_only = None;
+        self.invalidate_view_projection();
+        self.touch();
+        self.set_status(ctx, "已折叠其他分支（保留当前分支与路径）");
+    }
+
+    /// T46 “仅显示路径”：只显示根到主选节点的路径，隐藏节点仍在原树中。
+    /// 这是视图过滤，不修改折叠状态/脏标记，也不产生撤销记录。
+    pub(crate) fn show_only_path_cmd(&mut self, ctx: &Context) {
+        if self.editing.is_some() {
+            self.commit_edit(ctx);
+        }
+        let Some(id) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
+            self.set_status(ctx, "请先选择一个节点");
+            return;
+        };
+        let folds_before = self.map.collect_fold_states();
+        let path_before = self.path_only;
+        self.remember_fold_state(folds_before, path_before);
+        // 专注与仅路径互斥：退出专注但保留折叠快照，以便恢复原状态。
+        if self.focus_root.take().is_some() {
+            self.focus_view_backup = None;
+        }
+        self.path_only = Some(id);
+        self.invalidate_view_projection();
+        self.fit_pending = true;
+        self.set_status(
+            ctx,
+            "仅显示当前路径（隐藏节点仍保留在文档中）；「恢复原状态」可还原",
+        );
+    }
+
+    /// T46 “恢复原状态”：还原最近层级折叠命令前的折叠状态、路径过滤与视图。
+    pub(crate) fn restore_fold_state_cmd(&mut self, ctx: &Context) {
+        let Some(backup) = self.fold_restore.take() else {
+            if self.path_only.take().is_some() {
+                self.invalidate_view_projection();
+                self.fit_pending = false;
+                self.set_status(ctx, "已恢复原视图状态");
+            } else {
+                self.set_status(ctx, "没有可恢复的折叠状态");
+            }
+            return;
+        };
+        let mut candidate = self.map.clone();
+        let changed = candidate.apply_fold_states(&backup.folds);
+        if changed > 0 && !self.ensure_writable(ctx, "恢复折叠状态") {
+            self.fold_restore = Some(backup);
+            return;
+        }
+        if changed > 0 {
+            self.push_undo();
+            self.map = candidate;
+            self.touch();
+        }
+        self.path_only = backup.path_only;
+        self.view = backup.view;
+        self.focus_root = backup.focus_root;
+        self.focus_view_backup = backup.focus_view.map(|view| FocusBackupView { view });
+        self.invalidate_view_projection();
+        self.fit_pending = false;
+        self.set_status(
+            ctx,
+            if changed > 0 {
+                "已恢复折叠前状态"
+            } else {
+                "已恢复原视图状态"
+            },
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 独占大纲编辑与批量操作（T48/T49）
+    // -----------------------------------------------------------------------
+
+    /// 大纲当前可见行（文档顺序）：遵循与画布相同的折叠状态，折叠节点的后代不列出。
+    /// T23：条件过滤隐藏的节点（`filter_hidden`）同样跳过，保持与画布/侧栏大纲同步。
+    pub(crate) fn outline_visible_ids(&self) -> Vec<(NodeId, usize)> {
+        fn rec(n: &Node, depth: usize, out: &mut Vec<(NodeId, usize)>) {
+            if n.filter_hidden {
+                return;
+            }
+            out.push((n.id, depth));
+            if !n.folded {
+                for c in &n.children {
+                    rec(c, depth + 1, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        rec(&self.map.root, 0, &mut out);
+        out
+    }
+
+    /// 释放 egui 键盘焦点并停止文本输入，保证退出大纲后画布快捷键恢复响应（T48）。
+    pub(crate) fn release_keyboard_focus(ctx: &Context) {
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+            m.stop_text_input();
+        });
+    }
+
+    /// 进入/退出独占大纲编辑模式（T48）。
+    ///
+    /// 进入前提交画布内联编辑；退出时提交大纲内联编辑并释放键盘焦点，
+    /// 使画布恢复 Tab 添加子节点等既有快捷键。
+    pub(crate) fn set_outline_mode(&mut self, enabled: bool, ctx: &Context) {
+        if enabled == self.outline_mode {
+            return;
+        }
+        if self.editing.is_some() {
+            self.commit_edit(ctx);
+        }
+        if !enabled {
+            Self::release_keyboard_focus(ctx);
+            self.outline_pending_focus = None;
+            self.outline_batch_note_open = false;
+        }
+        self.outline_mode = enabled;
+        self.set_status(
+            ctx,
+            if enabled {
+                "独占大纲编辑：双击/F2 行内改名，Enter 新增，Tab 降级，Shift+Tab 升级，Ctrl+多选"
+            } else {
+                "已返回画布：Tab 仍可添加子节点"
+            },
+        );
+    }
+
+    /// 大纲行内改名入口（T48）：选中目标节点并进入编辑，下一帧聚焦输入框。
+    pub(crate) fn outline_begin_edit(&mut self, id: NodeId, ctx: &Context) {
+        if !self.ensure_writable(ctx, "修改节点文字") {
+            return;
+        }
+        if self.map.find(id).is_none() {
+            return;
+        }
+        if self.editing.as_ref().map(|e| e.id) != Some(id) {
+            if self.editing.is_some() {
+                self.commit_edit(ctx);
+            }
+            if self.map.find(id).is_none() {
+                return;
+            }
+            self.select_only(id);
+            let prev_dirty = self.dirty;
+            self.start_edit(id, false, prev_dirty);
+        }
+        self.outline_pending_focus = Some(id);
+    }
+
+    /// 大纲中按 Enter：先提交当前行内编辑，再新增兄弟节点并开始编辑（T48）。
+    ///
+    /// 若当前是空的新建节点，提交会回滚该空节点，此时不再额外新增，避免误建节点。
+    pub(crate) fn outline_enter_new(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, "新增节点") {
+            return;
+        }
+        if let Some(editing_id) = self.editing.as_ref().map(|e| e.id) {
+            self.commit_edit(ctx);
+            if self.map.find(editing_id).is_none() {
+                self.outline_pending_focus = None;
+                return;
+            }
+            self.select_only(editing_id);
+        }
+        self.add_sibling_node(ctx);
+        if let Some(id) = self.editing.as_ref().map(|e| e.id) {
+            self.outline_pending_focus = Some(id);
+        }
+    }
+
+    /// 大纲中 Tab/Shift+Tab：降一级/升一级并保持该节点处于编辑状态（T48）。
+    pub(crate) fn outline_indent(&mut self, demote: bool, ctx: &Context) {
+        if !self.ensure_writable(
+            ctx,
+            if demote {
+                "降级节点"
+            } else {
+                "升级节点"
+            },
+        ) {
+            return;
+        }
+        let Some(target) = self
+            .editing
+            .as_ref()
+            .map(|e| e.id)
+            .or(self.selected)
+            .filter(|id| self.map.find(*id).is_some())
+        else {
+            self.set_status(ctx, "请先选择一个节点");
+            return;
+        };
+        if self.editing.is_some() {
+            self.commit_edit(ctx);
+            if self.map.find(target).is_none() {
+                self.outline_pending_focus = None;
+                return;
+            }
+            self.select_only(target);
+        }
+        if demote {
+            self.demote_selected(ctx);
+        } else {
+            self.promote_selected(ctx);
+        }
+        if self.map.find(target).is_some() {
+            let prev_dirty = self.dirty;
+            self.start_edit(target, false, prev_dirty);
+            self.outline_pending_focus = Some(target);
+        }
+    }
+
+    /// 大纲多行粘贴（T49）：解析外部缩进大纲并插入到主选节点下，一次撤销。
+    pub(crate) fn outline_paste_multiline(&mut self, text: &str, ctx: &Context) {
+        if !self.ensure_writable(ctx, "粘贴大纲") {
+            return;
+        }
+        if text.trim().is_empty() {
+            self.set_status(ctx, "剪贴板为空");
+            return;
+        }
+        self.paste_into_selected(ctx, Some(text));
+    }
+
+    /// 大纲拖动排序（T49）：把一组节点移动到目标节点之前/之后，一次撤销。
+    ///
+    /// - 自动过滤根节点/专注临时根与“祖先已选中的后代”，按文档顺序插入；
+    /// - 禁止拖入自身、自身后代或作为目标父节点形成循环；
+    /// - 目标父节点自动展开；同父且顺序未变化时不写文档、不产生撤销。
+    pub(crate) fn move_nodes_relative(
+        &mut self,
+        ids: &[NodeId],
+        target: NodeId,
+        after: bool,
+        ctx: &Context,
+    ) -> bool {
+        if !self.ensure_writable(ctx, "拖动排序") {
+            return false;
+        }
+        let Some(target_parent) = self.map.parent_of(target) else {
+            self.set_status(ctx, "不能拖动到根节点位置");
+            return false;
+        };
+        let mut moving: Vec<NodeId> = Vec::new();
+        for id in ids {
+            if self.map.find(*id).is_none()
+                || self.map.is_root(*id)
+                || self.focus_root == Some(*id)
+                || moving.contains(id)
+            {
+                continue;
+            }
+            moving.push(*id);
+        }
+        let moving_set: HashSet<NodeId> = moving.iter().copied().collect();
+        moving.retain(|id| {
+            let mut cur = self.map.parent_of(*id);
+            while let Some(p) = cur {
+                if moving_set.contains(&p) {
+                    return false;
+                }
+                cur = self.map.parent_of(p);
+            }
+            true
+        });
+        if moving.is_empty() {
+            self.set_status(ctx, "没有可移动的节点");
+            return false;
+        }
+        if moving.contains(&target) {
+            self.set_status(ctx, "不能把节点拖动到自身位置");
+            return false;
+        }
+        if moving
+            .iter()
+            .any(|id| target_parent == *id || self.map.is_descendant_of(target_parent, *id))
+        {
+            self.set_status(ctx, "不能把节点移动到自己的子节点内");
+            return false;
+        }
+        // 按文档顺序排列移动组，保持原有相对顺序。
+        let mut order: HashMap<NodeId, usize> = HashMap::new();
+        let mut counter = 0usize;
+        self.map.for_each(|n| {
+            order.insert(n.id, counter);
+            counter += 1;
+        });
+        moving.sort_by_key(|id| order.get(id).copied().unwrap_or(usize::MAX));
+
+        let all_same_parent = moving
+            .iter()
+            .all(|id| self.map.parent_of(*id) == Some(target_parent));
+        let before_children: Vec<NodeId> = if all_same_parent {
+            self.map
+                .find(target_parent)
+                .map(|p| p.children.iter().map(|c| c.id).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let parent_folded_before = self
+            .map
+            .find(target_parent)
+            .map(|p| p.folded)
+            .unwrap_or(false);
+        let before_dirty = self.dirty;
+
+        self.push_undo();
+        let Some(detached) = self.detach_nodes_for_move(&moving) else {
+            if let Some(prev) = self.undo.pop() {
+                self.map = prev;
+                self.dirty = before_dirty;
+            }
+            self.set_status(ctx, "拖动排序失败；未修改文档");
+            return false;
+        };
+        let inserted = match self.map.find_mut(target_parent) {
+            Some(parent) => match parent.children.iter().position(|c| c.id == target) {
+                Some(target_idx) => {
+                    let insert_at = if after { target_idx + 1 } else { target_idx };
+                    parent.children.splice(insert_at..insert_at, detached);
+                    parent.folded = false;
+                    true
+                }
+                None => false,
+            },
+            None => false,
+        };
+        if !inserted {
+            if let Some(prev) = self.undo.pop() {
+                self.map = prev;
+                self.dirty = before_dirty;
+            }
+            self.set_status(ctx, "拖动排序失败；未修改文档");
+            return false;
+        }
+        if target_parent != self.map.root.id {
+            for id in &moving {
+                if let Some(node) = self.map.find_mut(*id) {
+                    node.position = None;
+                }
+            }
+        }
+        if all_same_parent {
+            let after_children: Vec<NodeId> = self
+                .map
+                .find(target_parent)
+                .map(|p| p.children.iter().map(|c| c.id).collect())
+                .unwrap_or_default();
+            if before_children == after_children {
+                if let Some(prev) = self.undo.pop() {
+                    self.map = prev;
+                    self.dirty = before_dirty;
+                }
+                if let Some(node) = self.map.find_mut(target_parent) {
+                    node.folded = parent_folded_before;
+                }
+                self.set_status(ctx, "顺序未变化");
+                return false;
+            }
+        }
+        let primary = self
+            .selected
+            .filter(|id| moving.contains(id))
+            .unwrap_or(moving[0]);
+        self.touch();
+        self.select_group(&moving, primary);
+        self.ensure_visible_pending = Some(primary);
+        let status = if moving.len() == 1 {
+            "已拖动排序节点".to_string()
+        } else {
+            format!("已拖动排序 {} 个节点", moving.len())
+        };
+        self.set_status(ctx, status);
+        true
+    }
+
+    /// 批量设置备注（T49）：一次撤销覆盖全部目标节点；已有富文本备注保留外框并重建纯文本正文。
+    pub(crate) fn apply_batch_note(&mut self, ids: &[NodeId], text: &str, ctx: &Context) -> bool {
+        if !self.ensure_writable(ctx, "批量编辑备注") {
+            return false;
+        }
+        let mut targets: Vec<NodeId> = Vec::new();
+        for id in ids {
+            if self.map.find(*id).is_some() && !targets.contains(id) {
+                targets.push(*id);
+            }
+        }
+        if targets.is_empty() {
+            self.set_status(ctx, "请先选择要设置备注的节点");
+            return false;
+        }
+        let new_note = text.trim_end();
+        let new_note_empty = new_note.trim().is_empty();
+        let mut changes: Vec<(NodeId, Option<String>, Option<String>)> = Vec::new();
+        for id in &targets {
+            let Some(node) = self.map.find(*id) else {
+                continue;
+            };
+            let old_note = node.note.clone().unwrap_or_default();
+            let same = if new_note_empty {
+                node.note.is_none() || old_note.is_empty()
+            } else {
+                old_note == new_note
+            };
+            if same {
+                continue;
+            }
+            if new_note_empty {
+                changes.push((*id, None, None));
+            } else {
+                let html = node.note_html.as_deref().map(|raw| {
+                    crate::rich::rebuild_html(Some(raw), &crate::rich::plain_to_note_body(new_note))
+                });
+                changes.push((*id, Some(new_note.to_string()), html));
+            }
+        }
+        if changes.is_empty() {
+            self.set_status(ctx, "所选节点的备注未变化");
+            return false;
+        }
+        let count = changes.len();
+        self.push_undo();
+        for (id, note, html) in changes {
+            if let Some(node) = self.map.find_mut(id) {
+                node.note = note;
+                node.note_html = html;
+            }
+        }
+        self.touch();
+        self.set_status(ctx, format!("已为 {count} 个节点设置备注"));
+        true
+    }
+
+    /// 把批量备注应用到当前选区（T49）。
+    pub(crate) fn apply_batch_note_selected(&mut self, ctx: &Context) -> bool {
+        let ids = self.selected_ids();
+        let text = self.outline_batch_note.clone();
+        self.apply_batch_note(&ids, &text, ctx)
     }
 
     /// 取得当前完整选区：主选区在最前，去重并过滤已不存在的节点（T08）。
@@ -1425,6 +2261,7 @@ impl FreemindApp {
         self.multi_selected = vec![id];
         self.selection_anchor = Some(id);
         self.sync_search_selection();
+        self.ensure_selection_in_view();
     }
 
     /// 清空选区（点击画布空白；T08）。
@@ -1440,6 +2277,7 @@ impl FreemindApp {
         if self.multi_selected.contains(&id) {
             self.selected = Some(id);
             self.sync_search_selection();
+            self.ensure_selection_in_view();
         } else {
             self.select_only(id);
         }
@@ -1717,12 +2555,13 @@ impl FreemindApp {
     /// 并按文档顺序返回；T21。用于批量移动/剪切/复制及共用父节点。
     fn top_level_ids(&self, selected: &[NodeId]) -> Vec<NodeId> {
         let root = self.map.root.id;
+        let focus_root = self.focus_root;
         if selected.is_empty() {
             return Vec::new();
         }
         if selected.len() == 1 {
             let id = selected[0];
-            return if id != root && self.map.find(id).is_some() {
+            return if id != root && Some(id) != focus_root && self.map.find(id).is_some() {
                 vec![id]
             } else {
                 Vec::new()
@@ -1731,7 +2570,7 @@ impl FreemindApp {
         let candidates: Vec<NodeId> = selected
             .iter()
             .copied()
-            .filter(|id| *id != root && self.map.find(*id).is_some())
+            .filter(|id| *id != root && Some(*id) != focus_root && self.map.find(*id).is_some())
             .collect();
         let top: Vec<NodeId> = candidates
             .iter()
@@ -1768,13 +2607,20 @@ impl FreemindApp {
         if selected.len() == 1 && selected.first() == Some(&self.map.root.id) {
             return vec![self.map.root.id];
         }
+        if selected.len() == 1
+            && self.focus_root == selected.first().copied()
+            && self.map.find(selected[0]).is_some()
+        {
+            // 专注临时根与真实根一样可单独复制其自身（视图根）子树。
+            return vec![selected[0]];
+        }
         self.top_level_ids(&selected)
     }
 
     /// 拖拽组：若按下的节点是多选成员且不是根，则移动/复制全部顶层选中节点；
     /// 否则只处理该节点（T21）。
     pub(crate) fn drag_group_for(&self, drag_id: NodeId) -> Vec<NodeId> {
-        if self.map.is_root(drag_id) {
+        if self.map.is_root(drag_id) || self.focus_root == Some(drag_id) {
             return vec![drag_id];
         }
         let selected = self.selected_ids();
@@ -1807,6 +2653,7 @@ impl FreemindApp {
         self.multi_selected = valid;
         self.selection_anchor = Some(primary);
         self.sync_search_selection();
+        self.ensure_selection_in_view();
     }
 
     /// 多个顶层子树的缩进文字，换行连接；用于系统剪贴板文本（T21）。
@@ -1875,6 +2722,114 @@ impl FreemindApp {
             self.selection_anchor = self.selected;
         }
         self.sync_search_selection();
+        self.ensure_selection_in_view();
+        self.refresh_view_projection();
+    }
+
+    /// 若当前选区被专注/仅路径视图过滤隐藏（例如搜索跳转、大纲选择或插入新节点），自动退出
+    /// 对应视图过滤，保证选中节点在全图中可见；不修改原树与折叠状态（T46/T47）。
+    fn ensure_selection_in_view(&mut self) {
+        let selected = self.selected_ids();
+        if selected.is_empty() {
+            return;
+        }
+        if let Some(target) = self.path_only {
+            let visible = self
+                .map
+                .path_to(target)
+                .map(|path| selected.iter().all(|id| path.contains(id)))
+                .unwrap_or(false);
+            if !visible {
+                self.path_only = None;
+                self.invalidate_view_projection();
+            }
+        }
+        if let Some(focus) = self.focus_root {
+            let visible = selected
+                .iter()
+                .all(|id| *id == focus || self.map.is_descendant_of(*id, focus));
+            if !visible {
+                self.focus_root = None;
+                if let Some(backup) = self.focus_view_backup.take() {
+                    self.view = backup.view;
+                }
+                self.invalidate_view_projection();
+            }
+        }
+    }
+
+    /// T23 过滤隐藏与 T46/T47 投影协同校正：
+    /// - 当前编辑节点被过滤隐藏时放弃未提交的内联编辑（新建节点按原撤销回滚）；
+    /// - 专注临时根/仅路径目标被过滤隐藏时退出对应视图过滤并还原视图；
+    /// - 过滤隐藏/匹配刷新后重算投影缓存，避免把隐藏节点与投影混用。
+    fn reconcile_view_filters_with_filter(&mut self) {
+        let editing_hidden = self
+            .editing
+            .as_ref()
+            .map(|e| self.map.find(e.id).map(|n| n.filter_hidden).unwrap_or(true))
+            .unwrap_or(false);
+        if editing_hidden {
+            if let Some(ed) = self.editing.take() {
+                if ed.is_new {
+                    self.rollback_new_edit(ed);
+                    // 回滚后重新应用当前过滤隐藏标记与选区约束。
+                    self.reapply_filter_visibility();
+                    if self.filter.active {
+                        self.prune_hidden_selection();
+                    }
+                }
+            }
+            self.outline_pending_focus = None;
+        }
+        let mut filter_exited = false;
+        if let Some(focus) = self.focus_root {
+            let hidden = self
+                .map
+                .find(focus)
+                .map(|n| n.filter_hidden)
+                .unwrap_or(true);
+            if hidden {
+                self.focus_root = None;
+                if let Some(backup) = self.focus_view_backup.take() {
+                    self.view = backup.view;
+                }
+                filter_exited = true;
+            }
+        }
+        if let Some(target) = self.path_only {
+            let hidden = self
+                .map
+                .find(target)
+                .map(|n| n.filter_hidden)
+                .unwrap_or(true);
+            if hidden {
+                self.path_only = None;
+                filter_exited = true;
+            }
+        }
+        if filter_exited {
+            self.invalidate_view_projection();
+        }
+        self.ensure_selection_in_view();
+        self.refresh_view_projection();
+    }
+
+    /// 清理专注/仅路径/折叠恢复/大纲焦点等视图模式瞬态（切换或重载文档时）。
+    fn clear_view_modes_transient(&mut self) {
+        // T48：大纲编辑与批量备注面板是当前文档的临时界面状态，切换/关闭/新建/打开/导入
+        // 替换文档时一并退出，绝不能把上一张图的大纲/批量缓冲带到新文档。
+        self.outline_mode = false;
+        self.focus_root = None;
+        self.focus_view_backup = None;
+        self.path_only = None;
+        self.fold_restore = None;
+        self.view_projection = None;
+        self.view_projection_key = None;
+        self.outline_pending_focus = None;
+        self.outline_batch_note_open = false;
+        self.outline_batch_note.clear();
+        // 视图过滤被清除后布局需按原树重算（即使切换标签页后旧布局来自投影）。
+        self.layout_rev = self.layout_rev.wrapping_sub(1);
     }
 
     pub(crate) fn reset_transient_state(&mut self) {
@@ -1906,6 +2861,7 @@ impl FreemindApp {
         self.image_viewer = None;
         self.show_resources = false;
         self.pending_cleanup = None;
+        self.clear_view_modes_transient();
     }
 
     pub(crate) fn set_theme(&mut self, ctx: &Context, mode: ThemeMode) {
@@ -2365,6 +3321,9 @@ impl FreemindApp {
         id: &str,
         ctx: &Context,
     ) -> Result<(), String> {
+        if !self.ensure_writable(ctx, "恢复历史分支") {
+            return Err("只读模式：已禁止恢复历史分支".to_string());
+        }
         let bytes = std::fs::read(version_path).map_err(|e| format!("读取历史版本失败：{e}"))?;
         let old_map = mm::parse(&bytes).map_err(|e| format!("解析历史版本失败：{e}"))?;
         let old_ids = mm::all_ids(&old_map);
@@ -2536,6 +3495,9 @@ impl FreemindApp {
     /// - 当前文档有未保存修改时先另存一份备份，备份失败则取消恢复；
     /// - 备份损坏或消失时拒绝恢复并保留原文档。
     pub(crate) fn restore_draft(&mut self, index: usize, ctx: &Context) -> bool {
+        if !self.ensure_writable(ctx, "恢复草稿") {
+            return false;
+        }
         // T52：恢复草稿会替换当前文档，先丢弃待确认的导入对话框，避免确认后落到新文档。
         self.clear_import_dialogs(ctx);
         let Some(entry) = self
@@ -2734,6 +3696,9 @@ impl FreemindApp {
     }
 
     pub(crate) fn action_import(&mut self, ctx: &Context, kind: ImportKind) {
+        if !self.ensure_writable(ctx, "导入文件") {
+            return;
+        }
         // 同一时刻只保留一个导入对话框；选择新的导入时先丢弃旧的待确认状态。
         self.clear_import_dialogs(ctx);
         match kind {
@@ -2957,6 +3922,9 @@ impl FreemindApp {
 
     /// 解析并应用文本/HTML 导入；成功前不触碰当前导图，成功后替换并记录备份。
     fn finish_text_import(&mut self, path: &Path, text: &str, kind: TextImportKind, ctx: &Context) {
+        if !self.ensure_writable(ctx, "导入文本/HTML") {
+            return;
+        }
         self.set_pending_text_decode(ctx, None);
         let stem = path
             .file_stem()
@@ -2999,6 +3967,9 @@ impl FreemindApp {
         encoding: import::TextEncoding,
         ctx: &Context,
     ) {
+        if !self.ensure_writable(ctx, "强制导入文本/HTML") {
+            return;
+        }
         let Some(pending) = import_ctx_take::<PendingTextDecode>(ctx, TEXT_DECODE_DIALOG_KEY)
         else {
             return;
@@ -3072,6 +4043,9 @@ impl FreemindApp {
 
     /// T52：确认目录树预览后导入；替换前备份旧内容，失败时当前导图不变。
     pub(crate) fn confirm_dir_import(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, "导入目录树") {
+            return;
+        }
         let Some(dialog) = import_ctx_take::<DirImportDialog>(ctx, DIR_IMPORT_DIALOG_KEY) else {
             return;
         };
@@ -3189,6 +4163,9 @@ impl FreemindApp {
 
     /// T54：用户确认预览后替换当前导图；替换前备份旧内容，成功后清空对话框。
     pub(crate) fn confirm_xmind_import(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, "导入 XMind") {
+            return;
+        }
         let Some(mut dialog) = import_ctx_take::<XmindDialog>(ctx, XMIND_DIALOG_KEY) else {
             return;
         };
@@ -3239,6 +4216,9 @@ impl FreemindApp {
 
     /// 保存到当前路径（无路径则弹出另存为），返回是否成功。
     pub(crate) fn save_document(&mut self, ctx: &Context) -> bool {
+        if !self.ensure_writable(ctx, "保存文档") {
+            return false;
+        }
         if self.pending_save.is_some() {
             self.set_status(ctx, "请先处理保存风险提示");
             return false;
@@ -3262,6 +4242,9 @@ impl FreemindApp {
     }
 
     pub(crate) fn save_as(&mut self, ctx: &Context) -> bool {
+        if !self.ensure_writable(ctx, "另存为") {
+            return false;
+        }
         if self.pending_save.is_some() {
             self.set_status(ctx, "请先处理保存风险提示");
             return false;
@@ -3327,6 +4310,9 @@ impl FreemindApp {
 
     /// 用户在风险提示中明确选择“仍然保存”：写回目标路径，并清理解析阶段的保留风险。
     pub(crate) fn confirm_pending_save(&mut self, ctx: &Context) -> bool {
+        if !self.ensure_writable(ctx, "确认保存") {
+            return false;
+        }
         let Some(pending) = self.pending_save.take() else {
             return false;
         };
@@ -3830,6 +4816,9 @@ impl FreemindApp {
 
     /// T55：把另一个 `.mm` 文件作为子树插入当前导图（仅修改当前目标图，可一步撤销）。
     pub(crate) fn insert_map_dialog(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, "插入导图") {
+            return;
+        }
         let Some(path) = crate::platform::pick_file("插入导图（.mm）", &["mm"]) else {
             return;
         };
@@ -3867,6 +4856,9 @@ impl FreemindApp {
     /// 内容保留（备注、富文本、属性等）；插入节点作为新的主选并展开可见。
     /// 成功后可用一次撤销还原；失败时不改地图、不留下撤销记录。
     pub(crate) fn insert_external_map(&mut self, external: MindMap) -> Option<NodeId> {
+        if self.prefs.read_only {
+            return None;
+        }
         let parent = self
             .selected
             .filter(|id| self.map.find(*id).is_some())
@@ -3898,6 +4890,9 @@ impl FreemindApp {
     // -----------------------------------------------------------------------
 
     pub(crate) fn start_edit(&mut self, id: NodeId, is_new: bool, prev_dirty: bool) {
+        if self.prefs.read_only {
+            return;
+        }
         let text = self
             .map
             .find(id)
@@ -3943,6 +4938,9 @@ impl FreemindApp {
         let Some(ed) = self.editing.take() else {
             return;
         };
+        if self.prefs.read_only {
+            return;
+        }
         let new_text = ed.buf.trim_end().to_string();
         let old_text = self
             .map
@@ -3985,6 +4983,9 @@ impl FreemindApp {
     /// 接收后半段并复制视觉样式，但不复制备注、链接、属性、ID 与箭头。光标落在
     /// 组合字符/常见 emoji 序列内部时自动对齐到安全边界；只允许在文字内部拆分。
     pub(crate) fn split_editing_at(&mut self, char_index: usize, ctx: &Context) -> bool {
+        if !self.ensure_writable(ctx, "拆分节点") {
+            return false;
+        }
         let Some(ed) = self.editing.as_ref() else {
             self.set_status(ctx, "请先进入节点编辑再按光标拆分");
             return false;
@@ -4090,6 +5091,9 @@ impl FreemindApp {
 
     /// 在当前主选节点上按已键入文本开始内联编辑（追加到原文字末尾；T16）。
     fn begin_direct_typing(&mut self, typed: &str, ctx: &Context) -> bool {
+        if !self.ensure_writable(ctx, "直接键入编辑") {
+            return false;
+        }
         if typed.is_empty() {
             return false;
         }
@@ -4115,6 +5119,9 @@ impl FreemindApp {
     }
 
     pub(crate) fn add_child_node(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, "添加子节点") {
+            return;
+        }
         let parent = self
             .selected
             .filter(|id| self.map.find(*id).is_some())
@@ -4141,10 +5148,18 @@ impl FreemindApp {
     }
 
     fn add_sibling_node_at(&mut self, ctx: &Context, after: bool) {
+        if !self.ensure_writable(ctx, "添加兄弟节点") {
+            return;
+        }
         let Some(sel) = self.selected else {
             self.add_child_node(ctx);
             return;
         };
+        // T47：专注临时根在视图里等同于根节点，新增兄弟按新增子节点处理。
+        if self.focus_root == Some(sel) {
+            self.add_child_node(ctx);
+            return;
+        }
         // 若是根节点的一级子节点，新建兄弟自动继承同一侧方向
         let inherit_pos = if self.map.parent_of(sel) == Some(self.map.root.id) {
             self.map.find(sel).and_then(|n| n.position.clone())
@@ -4177,6 +5192,9 @@ impl FreemindApp {
     /// 时间格式为 `YYYY-MM-DD HH:MM:SS UTC`；编辑中只改缓冲区，Esc 可丢弃；
     /// 非编辑状态记一次撤销。界面菜单明确标注 UTC，避免误认为本地时间。
     pub(crate) fn insert_current_time(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, "插入时间") {
+            return;
+        }
         let stamp = format_system_time_utc(SystemTime::now());
         if let Some(ed) = self.editing.as_mut() {
             if !ed.buf.is_empty()
@@ -4392,6 +5410,17 @@ impl FreemindApp {
 
     /// 合并相邻同级节点；多个备注需要拼接时先展示预览确认（T17）。
     pub(crate) fn merge_selected_siblings(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, "合并节点") {
+            return;
+        }
+        if self
+            .focus_root
+            .map(|id| self.selected_ids().contains(&id))
+            .unwrap_or(false)
+        {
+            self.set_status(ctx, "专注临时根节点不能合并");
+            return;
+        }
         if self.editing.is_some() {
             self.set_status(ctx, "请先结束当前编辑再合并节点");
             return;
@@ -4420,6 +5449,9 @@ impl FreemindApp {
 
     /// 确认备注冲突的合并预览（T17）。
     pub(crate) fn confirm_merge(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, "确认合并") {
+            return;
+        }
         let Some(pending) = self.pending_merge.take() else {
             return;
         };
@@ -4602,6 +5634,9 @@ impl FreemindApp {
 
     /// 在选中节点与父节点之间插入新父节点，并进入命名编辑。
     pub(crate) fn insert_parent_node(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, "插入父节点") {
+            return;
+        }
         let targets = self.batch_top_level_selected();
         if targets.is_empty() {
             self.set_status(ctx, "根节点不能插入父节点");
@@ -4711,10 +5746,17 @@ impl FreemindApp {
 
     /// 将选中节点升一级（保留子树、ID、顺序与引用）。
     pub(crate) fn promote_selected(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, "升级节点") {
+            return;
+        }
         let Some(id) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
             self.set_status(ctx, "请先选择一个节点");
             return;
         };
+        if self.focus_root == Some(id) {
+            self.set_status(ctx, "专注临时根节点不能升一级");
+            return;
+        }
         if !self.map.can_promote(id) {
             self.set_status(ctx, "根节点或根的直接子节点不能升一级");
             return;
@@ -4733,10 +5775,17 @@ impl FreemindApp {
 
     /// 将选中节点降一级，挂到前一个同级节点下。
     pub(crate) fn demote_selected(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, "降级节点") {
+            return;
+        }
         let Some(id) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
             self.set_status(ctx, "请先选择一个节点");
             return;
         };
+        if self.focus_root == Some(id) {
+            self.set_status(ctx, "专注临时根节点不能降一级");
+            return;
+        }
         if !self.map.can_demote(id) {
             self.set_status(ctx, "根节点或第一个同级节点不能降一级");
             return;
@@ -4757,6 +5806,9 @@ impl FreemindApp {
     ///
     /// 选区同时包含根节点时根节点被忽略，其余可删除节点照常处理。
     pub(crate) fn delete_selected(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, "删除节点") {
+            return;
+        }
         let selection = self.selected_ids();
         if selection.is_empty() {
             return;
@@ -4768,10 +5820,14 @@ impl FreemindApp {
             .iter()
             .copied()
             .filter(|id| !self.map.is_root(*id))
+            .filter(|id| self.focus_root != Some(*id))
             .filter(|id| {
                 let mut cur = self.map.parent_of(*id);
                 while let Some(parent) = cur {
-                    if parent != root && selected_set.contains(&parent) {
+                    if parent != root
+                        && self.focus_root != Some(parent)
+                        && selected_set.contains(&parent)
+                    {
                         return false;
                     }
                     cur = self.map.parent_of(parent);
@@ -4876,10 +5932,17 @@ impl FreemindApp {
     ///
     /// 若存在受影响的箭头或本地链接，先弹出确认窗口；无引用时直接删除。
     pub(crate) fn delete_selected_keep_children(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, "删除节点并保留孩子") {
+            return;
+        }
         let Some(id) = self.selected else {
             self.set_status(ctx, "请先选择一个节点");
             return;
         };
+        if self.focus_root == Some(id) {
+            self.set_status(ctx, "专注临时根节点不能删除");
+            return;
+        }
         let Some(text) = self.map.find(id).map(|n| n.text.clone()) else {
             return;
         };
@@ -4903,6 +5966,9 @@ impl FreemindApp {
 
     /// 确认“删除但保留孩子”（T18），先重新确认节点仍存在且不是根。
     pub(crate) fn confirm_keep_delete(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, "确认删除") {
+            return;
+        }
         let Some(pending) = self.pending_keep_delete.take() else {
             return;
         };
@@ -4957,6 +6023,9 @@ impl FreemindApp {
 
     /// 排序当前主选节点的同级节点（父节点下的直接孩子；T19）。
     pub(crate) fn sort_siblings(&mut self, mode: ChildSort, ctx: &Context) {
+        if !self.ensure_writable(ctx, "排序同级节点") {
+            return;
+        }
         let Some(id) = self.selected else {
             self.set_status(ctx, "请先选择一个节点");
             return;
@@ -4970,6 +6039,9 @@ impl FreemindApp {
 
     /// 排序当前主选节点的直接孩子（T19）；根节点也可作为父节点。
     pub(crate) fn sort_selected_children(&mut self, mode: ChildSort, ctx: &Context) {
+        if !self.ensure_writable(ctx, "排序子节点") {
+            return;
+        }
         let Some(id) = self.selected else {
             self.set_status(ctx, "请先选择一个节点");
             return;
@@ -5009,9 +6081,16 @@ impl FreemindApp {
 
     /// 上移或下移同级兄弟顺序（`delta < 0` 上移，`delta > 0` 下移）。
     pub(crate) fn move_selected_sibling(&mut self, ctx: &Context, delta: isize) {
+        if !self.ensure_writable(ctx, "移动节点顺序") {
+            return;
+        }
         let Some(id) = self.selected else {
             return;
         };
+        if self.focus_root == Some(id) {
+            self.set_status(ctx, "专注临时根节点不能调整同级顺序");
+            return;
+        }
         if self.map.is_root(id) {
             return;
         }
@@ -5062,6 +6141,9 @@ impl FreemindApp {
 
     /// 剪切选中节点及其子树；多选时按顶层目标批量剪切，一次撤销（T21）。
     pub(crate) fn cut_selected(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, "剪切节点") {
+            return;
+        }
         let ids = self.batch_top_level_selected();
         if ids.is_empty() {
             let selected = self.selected_ids();
@@ -5148,10 +6230,17 @@ impl FreemindApp {
     /// 副本经 `insert_subtree` 重新分配运行期 ID 并清除文件内 ID/箭头链接，
     /// 不会产生重复 ID；一次撤销。
     pub(crate) fn duplicate_selected_branch(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, "复制分支") {
+            return;
+        }
         let Some(id) = self.selected else {
             self.set_status(ctx, "请先选择一个节点");
             return;
         };
+        if self.focus_root == Some(id) {
+            self.set_status(ctx, "专注临时根节点不能复制为同级分支");
+            return;
+        }
         if self.map.is_root(id) {
             self.set_status(ctx, "根节点不能复制为同级分支");
             return;
@@ -5185,6 +6274,9 @@ impl FreemindApp {
 
     /// 粘贴到当前选中节点下：优先检测外部剪贴板文本，若与上次内部复制一致则无损粘贴完整子树。
     pub(crate) fn paste_into_selected(&mut self, ctx: &Context, external_text: Option<&str>) {
+        if !self.ensure_writable(ctx, "粘贴节点") {
+            return;
+        }
         let parent = self
             .selected
             .filter(|id| self.map.find(*id).is_some())
@@ -5267,6 +6359,9 @@ impl FreemindApp {
     }
 
     pub(crate) fn toggle_fold(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, "折叠/展开节点") {
+            return;
+        }
         let Some(id) = self.selected else {
             return;
         };
@@ -5289,6 +6384,9 @@ impl FreemindApp {
     }
 
     pub(crate) fn set_all_folded(&mut self, folded: bool, ctx: &Context) {
+        if !self.ensure_writable(ctx, "折叠/展开全部") {
+            return;
+        }
         self.push_undo();
         fn rec(n: &mut Node, folded: bool) {
             if !n.children.is_empty() {
@@ -5314,6 +6412,9 @@ impl FreemindApp {
     }
 
     pub(crate) fn balance_sides(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, "均衡分配分支") {
+            return;
+        }
         self.push_undo();
         for (i, c) in self.map.root.children.iter_mut().enumerate() {
             c.position = Some(if i % 2 == 0 { "right" } else { "left" }.to_string());
@@ -5324,6 +6425,9 @@ impl FreemindApp {
 
     /// 设置根节点一级子节点的方向（`left` / `right`）。
     pub(crate) fn set_branch_side(&mut self, id: NodeId, side: &str, ctx: &Context) {
+        if !self.ensure_writable(ctx, "调整分支方向") {
+            return;
+        }
         if self.map.parent_of(id) != Some(self.map.root.id) {
             return;
         }
@@ -5345,6 +6449,9 @@ impl FreemindApp {
 
     /// 切换节点的内置图标。
     pub(crate) fn toggle_node_icon(&mut self, id: NodeId, icon: &str, ctx: &Context) {
+        if !self.ensure_writable(ctx, "修改节点图标") {
+            return;
+        }
         self.push_undo();
         if let Some(n) = self.map.find_mut(id) {
             if let Some(pos) = n.icons.iter().position(|x| x == icon) {
@@ -5359,6 +6466,9 @@ impl FreemindApp {
 
     /// 清除节点上的全部图标。
     pub(crate) fn clear_node_icons(&mut self, id: NodeId, ctx: &Context) {
+        if !self.ensure_writable(ctx, "清除节点图标") {
+            return;
+        }
         self.push_undo();
         if let Some(n) = self.map.find_mut(id) {
             n.icons.clear();
@@ -5369,6 +6479,9 @@ impl FreemindApp {
 
     /// 设置节点背景色（`None` 恢复主题默认）。
     pub(crate) fn set_node_background(&mut self, id: NodeId, hex: Option<&str>, ctx: &Context) {
+        if !self.ensure_writable(ctx, "修改节点背景") {
+            return;
+        }
         self.push_undo();
         if let Some(n) = self.map.find_mut(id) {
             n.background = hex.map(str::to_string);
@@ -5379,6 +6492,9 @@ impl FreemindApp {
 
     /// 批量设置当前选区所有节点的背景色（`None` 恢复主题默认）；一次撤销记录（T09）。
     pub(crate) fn set_selected_background(&mut self, hex: Option<&str>, ctx: &Context) {
+        if !self.ensure_writable(ctx, "批量修改节点背景") {
+            return;
+        }
         let ids = self.selected_ids();
         if ids.is_empty() {
             self.set_status(ctx, "请先选择节点");
@@ -5400,6 +6516,9 @@ impl FreemindApp {
 
     /// 设置节点文字色（`None` 自动反色）。
     pub(crate) fn set_node_color(&mut self, id: NodeId, hex: Option<&str>, ctx: &Context) {
+        if !self.ensure_writable(ctx, "修改节点文字颜色") {
+            return;
+        }
         self.push_undo();
         if let Some(n) = self.map.find_mut(id) {
             n.color = hex.map(str::to_string);
@@ -5410,6 +6529,9 @@ impl FreemindApp {
 
     /// 开关或修改节点云框。
     pub(crate) fn set_node_cloud(&mut self, id: NodeId, cloud: Option<String>, ctx: &Context) {
+        if !self.ensure_writable(ctx, "修改节点云框") {
+            return;
+        }
         self.push_undo();
         if let Some(n) = self.map.find_mut(id) {
             n.cloud = cloud;
@@ -5425,6 +6547,9 @@ impl FreemindApp {
         f: impl FnOnce(&mut NodeFont),
         ctx: &Context,
     ) {
+        if !self.ensure_writable(ctx, "修改节点字体") {
+            return;
+        }
         self.push_undo();
         if let Some(n) = self.map.find_mut(id) {
             let font = n.font.get_or_insert_with(NodeFont::default);
@@ -5436,6 +6561,9 @@ impl FreemindApp {
 
     /// 重置节点字体样式为默认。
     pub(crate) fn clear_node_font(&mut self, id: NodeId, ctx: &Context) {
+        if !self.ensure_writable(ctx, "清除节点字体") {
+            return;
+        }
         self.push_undo();
         if let Some(n) = self.map.find_mut(id) {
             n.font = None;
@@ -5451,6 +6579,9 @@ impl FreemindApp {
         f: impl FnOnce(&mut EdgeStyle),
         ctx: &Context,
     ) {
+        if !self.ensure_writable(ctx, "修改分支连线样式") {
+            return;
+        }
         self.push_undo();
         if let Some(n) = self.map.find_mut(id) {
             let edge = n.edge.get_or_insert_with(EdgeStyle::default);
@@ -5461,6 +6592,9 @@ impl FreemindApp {
     }
 
     pub(crate) fn clear_node_edge(&mut self, id: NodeId, ctx: &Context) {
+        if !self.ensure_writable(ctx, "清除分支连线样式") {
+            return;
+        }
         self.push_undo();
         if let Some(n) = self.map.find_mut(id) {
             n.edge = None;
@@ -5471,6 +6605,9 @@ impl FreemindApp {
 
     /// 添加一条从 `from` 指向 `to` 的跨分支箭头链接。
     pub(crate) fn add_arrowlink(&mut self, from: NodeId, to: NodeId, ctx: &Context) {
+        if !self.ensure_writable(ctx, "创建箭头链接") {
+            return;
+        }
         if from == to {
             self.set_status(ctx, "不能将节点链接到自身");
             return;
@@ -5500,6 +6637,9 @@ impl FreemindApp {
     }
 
     pub(crate) fn remove_arrowlink(&mut self, from: NodeId, index: usize, ctx: &Context) {
+        if !self.ensure_writable(ctx, "删除箭头链接") {
+            return;
+        }
         self.push_undo();
         if let Some(n) = self.map.find_mut(from) {
             if index < n.arrowlinks.len() {
@@ -5526,6 +6666,9 @@ impl FreemindApp {
         policy: AttributeDuplicatePolicy,
         ctx: &Context,
     ) {
+        if !self.ensure_writable(ctx, "修改节点属性") {
+            return;
+        }
         let key = key.trim();
         if key.is_empty() {
             self.set_status(ctx, "属性名不能为空，未修改");
@@ -5557,6 +6700,9 @@ impl FreemindApp {
         value: &str,
         ctx: &Context,
     ) {
+        if !self.ensure_writable(ctx, "编辑节点属性") {
+            return;
+        }
         let key = key.trim();
         if key.is_empty() {
             self.set_status(ctx, "属性名不能为空，未修改");
@@ -5588,6 +6734,9 @@ impl FreemindApp {
         delta: isize,
         ctx: &Context,
     ) {
+        if !self.ensure_writable(ctx, "调整属性顺序") {
+            return;
+        }
         let Some(node) = self.map.find(id) else {
             self.set_status(ctx, "节点已不存在，未修改属性");
             return;
@@ -5607,6 +6756,9 @@ impl FreemindApp {
 
     /// 删除节点的一行属性（T40；“删”按钮与属性行下标对应）。
     pub(crate) fn remove_node_attribute(&mut self, id: NodeId, index: usize, ctx: &Context) {
+        if !self.ensure_writable(ctx, "删除节点属性") {
+            return;
+        }
         let Some(node) = self.map.find(id) else {
             self.set_status(ctx, "节点已不存在，未修改属性");
             return;
@@ -5627,6 +6779,9 @@ impl FreemindApp {
 
     /// 删除节点的某个属性键的全部同名行（T40；返回删除数量，不改动其它键）。
     pub(crate) fn remove_node_attributes_by_key(&mut self, id: NodeId, key: &str, ctx: &Context) {
+        if !self.ensure_writable(ctx, "删除同名节点属性") {
+            return;
+        }
         let key = key.trim();
         if key.is_empty() {
             self.set_status(ctx, "属性名不能为空，未修改");
@@ -5660,6 +6815,9 @@ impl FreemindApp {
         policy: AttributeDuplicatePolicy,
         ctx: &Context,
     ) {
+        if !self.ensure_writable(ctx, "批量赋值属性") {
+            return;
+        }
         let key = key.trim();
         if key.is_empty() {
             self.set_status(ctx, "属性名不能为空，未修改");
@@ -5708,6 +6866,9 @@ impl FreemindApp {
     }
 
     pub(crate) fn do_undo(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, "撤销") {
+            return;
+        }
         if let Some(prev) = self.undo.pop() {
             // T22：当前地图若含搜索临时展开，进入重做栈前先还原为搜索前折叠状态。
             let mut current = std::mem::replace(&mut self.map, prev);
@@ -5725,6 +6886,9 @@ impl FreemindApp {
     }
 
     pub(crate) fn do_redo(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, "重做") {
+            return;
+        }
         if let Some(next) = self.redo.pop() {
             let mut current = std::mem::replace(&mut self.map, next);
             self.restore_search_folds_in_map(&mut current);
@@ -5739,6 +6903,9 @@ impl FreemindApp {
     }
 
     pub(crate) fn open_note_editor(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, "编辑备注与链接") {
+            return;
+        }
         let Some(id) = self.selected else {
             self.set_status(ctx, "请先选择一个节点");
             return;
@@ -5781,6 +6948,9 @@ impl FreemindApp {
         allow_lossy: bool,
         ctx: &Context,
     ) -> bool {
+        if !self.ensure_writable(ctx, "保存备注与链接") {
+            return false;
+        }
         let Some(node) = self.map.find(id) else {
             self.note_editor = None;
             return true;
@@ -5821,6 +6991,9 @@ impl FreemindApp {
 
     /// 重命名 / F2：富文本节点打开富文本对话框，普通节点走内联编辑。
     pub(crate) fn edit_node(&mut self, id: NodeId, ctx: &Context) {
+        if !self.ensure_writable(ctx, "编辑节点") {
+            return;
+        }
         let is_rich = self
             .map
             .find(id)
@@ -5836,6 +7009,9 @@ impl FreemindApp {
 
     /// 打开富文本编辑对话框。
     pub(crate) fn open_rich_editor(&mut self, id: NodeId, ctx: &Context) {
+        if !self.ensure_writable(ctx, "编辑富文本") {
+            return;
+        }
         let Some(node) = self.map.find(id) else {
             self.set_status(ctx, "节点不存在");
             return;
@@ -5863,6 +7039,9 @@ impl FreemindApp {
 
     /// 应用富文本编辑器内容：有样式/列表/图片则写 `<richcontent TYPE="NODE">`，否则降级纯文本。
     pub(crate) fn apply_rich_edit(&mut self, id: NodeId, markup: &str, ctx: &Context) {
+        if !self.ensure_writable(ctx, "保存富文本") {
+            return;
+        }
         if self.map.find(id).is_none() {
             self.rich_editor = None;
             return;
@@ -5886,6 +7065,9 @@ impl FreemindApp {
 
     /// 把富文本节点转为纯文本（保留文字回退）。
     pub(crate) fn convert_rich_to_plain(&mut self, id: NodeId, ctx: &Context) {
+        if !self.ensure_writable(ctx, "转换富文本节点") {
+            return;
+        }
         let Some(node) = self.map.find(id) else {
             return;
         };
@@ -5924,6 +7106,9 @@ impl FreemindApp {
     /// - 地图已保存：写入 `<地图目录>/images/`（自动避开同名文件）并返回 `images/…` 相对路径；
     /// - 未命名地图：暂存在内存中（返回 `pending-image://…`），保存时生成相对路径。
     pub(crate) fn stage_image_bytes(&self, name: &str, bytes: Vec<u8>) -> Result<String, String> {
+        if self.prefs.read_only {
+            return Err("只读模式：已禁止插入图片或写入图片资源".to_string());
+        }
         if let Some(base) = self.map_base_dir() {
             let images_dir = base.join("images");
             std::fs::create_dir_all(&images_dir)
@@ -5942,6 +7127,9 @@ impl FreemindApp {
     /// - 地图已保存：把图片复制到 `<地图目录>/images/` 并返回相对路径；
     /// - 地图未保存：暂存图片字节，返回 `pending-image://…`（保存时写入 images/ 并改写）。
     pub(crate) fn rich_image_src(&self, path: &Path) -> Result<String, String> {
+        if self.prefs.read_only {
+            return Err("只读模式：已禁止插入图片或写入图片资源".to_string());
+        }
         let original = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -5968,6 +7156,9 @@ impl FreemindApp {
         markup: &str,
         ctx: &Context,
     ) -> bool {
+        if !self.ensure_writable(ctx, "插入图片") {
+            return false;
+        }
         let Some(node) = self.map.find(id) else {
             self.set_status(ctx, "目标节点不存在");
             return false;
@@ -5991,6 +7182,9 @@ impl FreemindApp {
 
     /// 把本地图片文件插入到当前选中节点的富文本中（T29 本地选择/拖入入口）。
     pub(crate) fn insert_image_file_into_selected(&mut self, path: &Path, ctx: &Context) -> bool {
+        if !self.ensure_writable(ctx, "插入图片") {
+            return false;
+        }
         let Some(id) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
             self.set_status(ctx, "请先选择一个节点再插入图片");
             return false;
@@ -6019,6 +7213,9 @@ impl FreemindApp {
         bytes: Vec<u8>,
         ctx: &Context,
     ) -> bool {
+        if !self.ensure_writable(ctx, "粘贴图片") {
+            return false;
+        }
         let Some(id) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
             self.set_status(ctx, "请先选择一个节点再粘贴图片");
             return false;
@@ -6042,6 +7239,9 @@ impl FreemindApp {
 
     /// 尝试把系统剪贴板中的图片插入当前选中节点；没有图片时返回 false（保持文字粘贴路径）。
     pub(crate) fn try_paste_clipboard_image(&mut self, ctx: &Context) -> bool {
+        if !self.ensure_writable(ctx, "粘贴图片") {
+            return true;
+        }
         let Some(bytes) = crate::media::clipboard_image_png() else {
             return false;
         };
@@ -6061,6 +7261,9 @@ impl FreemindApp {
     /// 把图片地址 `old_src` 重新定位到用户选择的本地文件（T30）：
     /// 复制/暂存新文件后改写全图引用，不移动或删除用户选择的外部原件。
     pub(crate) fn relocate_image(&mut self, old_src: &str, new_path: &Path, ctx: &Context) -> bool {
+        if !self.ensure_writable(ctx, "重新定位图片引用") {
+            return false;
+        }
         let referenced = crate::media::collect_image_srcs(&self.map)
             .iter()
             .any(|s| s == old_src)
@@ -6113,6 +7316,9 @@ impl FreemindApp {
 
     /// 弹出文件选择框并重新定位缺失/任意图片（T30）。
     pub(crate) fn relocate_image_dialog(&mut self, old_src: &str, ctx: &Context) {
+        if !self.ensure_writable(ctx, "重新定位图片引用") {
+            return;
+        }
         let Some(path) = crate::platform::pick_file("重新定位图片", crate::media::IMAGE_EXTS)
         else {
             return;
@@ -6145,6 +7351,9 @@ impl FreemindApp {
 
     /// 确认清理预览中的未引用文件：移入备份目录，不永久删除、不触碰外部原件（T31）。
     pub(crate) fn confirm_cleanup_unused(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, "清理未引用资源") {
+            return;
+        }
         let Some(preview) = self.pending_cleanup.take() else {
             return;
         };
@@ -6225,6 +7434,9 @@ impl FreemindApp {
 
     /// 解包用户选择的 ZIP 到新目录，并打开其中第一个 `.mm`（T31）。
     pub(crate) fn unpack_zip_dialog(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, "解包 ZIP") {
+            return;
+        }
         let Some(zip_path) = crate::platform::pick_file("选择要解包的 ZIP", &["zip"]) else {
             return;
         };
@@ -6573,6 +7785,8 @@ impl FreemindApp {
         self.fit_pending = true;
         self.retain_selection_in_filter_matches();
         self.sync_search_selection();
+        // T46/T47：过滤结果变化后同步校正投影/专注/仅路径目标与选区。
+        self.reconcile_view_filters_with_filter();
         let total = self.map.total_nodes();
         self.set_status(
             ctx,
@@ -6595,6 +7809,7 @@ impl FreemindApp {
             self.set_status(ctx, "当前没有生效的过滤");
         }
         self.sync_search_selection();
+        self.reconcile_view_filters_with_filter();
     }
 
     /// 选中当前过滤的全部匹配节点（不含仅作为祖先显示的节点；T23）。
@@ -6621,6 +7836,8 @@ impl FreemindApp {
         self.selection_anchor = Some(first);
         self.multi_selected = ids;
         self.sync_search_selection();
+        self.ensure_selection_in_view();
+        self.refresh_view_projection();
         self.set_status(
             ctx,
             format!("已选中 {count} 个过滤匹配节点（不含仅作为祖先显示的节点）"),
@@ -6843,6 +8060,9 @@ impl FreemindApp {
     /// 若该字段含富文本格式且未确认，则不修改任何内容并请求确认（T02）。
     /// 存在活动节点编辑或有待确认对话框时拒绝替换，避免覆盖未提交的编辑。
     pub(crate) fn replace_current(&mut self, ctx: &Context, allow_lossy: bool) {
+        if !self.ensure_writable(ctx, "替换文本") {
+            return;
+        }
         if self.replace_advanced_disabled() {
             self.search.confirm_lossy = false;
             self.set_status(
@@ -6955,6 +8175,9 @@ impl FreemindApp {
     /// 全部替换：替换当前范围内所有节点、所有字段的全部出现，一次撤销（T06）。
     /// 需要降级富文本标题/备注格式时先确认；未确认时不写入任何内容（T02）。
     pub(crate) fn replace_all(&mut self, ctx: &Context, allow_lossy: bool) {
+        if !self.ensure_writable(ctx, "全部替换") {
+            return;
+        }
         if self.replace_advanced_disabled() {
             self.search.confirm_lossy = false;
             self.set_status(
@@ -7185,18 +8408,24 @@ impl FreemindApp {
         let Some(drop) = self.drop_target.take() else {
             return;
         };
+        if !self.ensure_writable(ctx, "拖动节点") {
+            return;
+        }
         let copy = drag.copy || ctx.input(|i| i.modifiers.command);
         let group = self.drag_group_for(drag.id);
         if group.is_empty() {
             return;
         }
-        if group.iter().any(|id| self.map.is_root(*id)) {
+        if group
+            .iter()
+            .any(|id| self.map.is_root(*id) || self.focus_root == Some(*id))
+        {
             self.set_status(
                 ctx,
                 if copy {
-                    "根节点不能复制为其他分支"
+                    "根节点/专注临时根不能复制为其他分支"
                 } else {
-                    "根节点不能移动"
+                    "根节点/专注临时根不能移动"
                 },
             );
             return;
@@ -7214,14 +8443,33 @@ impl FreemindApp {
             return;
         }
 
+        let view_root = self.view_root_id();
         let (new_parent, base_index, new_pos) = match drop.zone {
             DropZone::RootLeft => {
-                let idx = self.map.root.children.len();
-                (self.map.root.id, idx, Some("left".to_string()))
+                let idx = self
+                    .map
+                    .find(view_root)
+                    .map(|n| n.children.len())
+                    .unwrap_or(0);
+                let pos = if view_root == self.map.root.id {
+                    Some("left".to_string())
+                } else {
+                    None
+                };
+                (view_root, idx, pos)
             }
             DropZone::RootRight => {
-                let idx = self.map.root.children.len();
-                (self.map.root.id, idx, Some("right".to_string()))
+                let idx = self
+                    .map
+                    .find(view_root)
+                    .map(|n| n.children.len())
+                    .unwrap_or(0);
+                let pos = if view_root == self.map.root.id {
+                    Some("right".to_string())
+                } else {
+                    None
+                };
+                (view_root, idx, pos)
             }
             DropZone::Into => {
                 let Some(node) = self.map.find(drop.node_id) else {
@@ -7533,6 +8781,15 @@ impl FreemindApp {
             return;
         }
 
+        if kp(Key::F11) {
+            self.toggle_fullscreen(ctx);
+            return;
+        }
+        if kp(Key::Home) {
+            self.go_home(ctx);
+            return;
+        }
+
         if kp(Key::Tab) || kp(Key::Insert) {
             self.add_child_node(ctx);
         } else if kp(Key::Enter) {
@@ -7561,6 +8818,9 @@ impl FreemindApp {
             } else if self.search.open {
                 // T22：与搜索栏 Esc/× 等退出路径一致：关闭并恢复临时折叠。
                 self.close_search();
+            } else if self.focus_root.is_some() {
+                // T47：专注模式 Esc 退出并还原视图。
+                self.exit_focus(ctx);
             } else {
                 self.clear_selection();
             }
@@ -7738,6 +8998,7 @@ impl FreemindApp {
         self.drop_target = None;
         self.linking_from = None;
         self.touch_gesture_suppress = false;
+        self.clear_view_modes_transient();
     }
 
     /// 标签页对应的磁盘路径（活动标签页读取扁平字段，其余读取快照）。
@@ -8765,6 +10026,58 @@ impl eframe::App for FreemindApp {
                 self.merge_selected_siblings(ctx);
             }
         }
+        // 截图验证辅助：独占大纲编辑（T48，可用 FREEMIND_SCREENSHOT_OUTLINE=1 验证界面）。
+        #[cfg(feature = "screenshot")]
+        if std::env::var_os("FREEMIND_SCREENSHOT_OUTLINE").is_some()
+            && !self.outline_mode
+            && !self.png_need_frame
+        {
+            let target = self
+                .map
+                .root
+                .children
+                .first()
+                .map(|c| c.id)
+                .unwrap_or(self.map.root.id);
+            self.select_only(target);
+            self.set_outline_mode(true, ctx);
+            if self.map.find(target).is_some() {
+                self.outline_begin_edit(target, ctx);
+            }
+        }
+        // 截图验证辅助：专注临时根与面包屑（T47）。
+        #[cfg(feature = "screenshot")]
+        if std::env::var_os("FREEMIND_SCREENSHOT_FOCUS").is_some()
+            && self.focus_root.is_none()
+            && !self.png_need_frame
+        {
+            let target = self
+                .map
+                .root
+                .children
+                .first()
+                .and_then(|c| c.children.first().map(|g| g.id).or(Some(c.id)))
+                .unwrap_or(self.map.root.id);
+            self.select_only(target);
+            self.enter_focus(ctx);
+        }
+        // 截图验证辅助：仅显示路径过滤（T46）。
+        #[cfg(feature = "screenshot")]
+        if std::env::var_os("FREEMIND_SCREENSHOT_PATHONLY").is_some()
+            && self.path_only.is_none()
+            && !self.png_need_frame
+            && self.focus_root.is_none()
+        {
+            let target = self
+                .map
+                .root
+                .children
+                .first()
+                .and_then(|c| c.children.first().map(|g| g.id).or(Some(c.id)))
+                .unwrap_or(self.map.root.id);
+            self.select_only(target);
+            self.show_only_path_cmd(ctx);
+        }
         // 把 .mm / .opml / .md 文件拖进窗口即可打开（覆盖前自动备份）；
         // T29：拖入图片文件则插入富文本编辑器光标处或当前选中节点。
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -8799,9 +10112,14 @@ impl eframe::App for FreemindApp {
         self.handle_screenshot_events(ctx);
         self.handle_close_request(ctx);
         self.update_title(ctx);
+        // T46/T47：在绘制各面板前刷新专注/仅路径视图投影，保证侧栏与画布一致。
+        self.refresh_view_projection();
         self.top_bar(ctx);
+        self.focus_bar(ctx);
+        // 顶栏可能切换专注/大纲模式或打开过滤窗口，面板绘制前再校正一次投影缓存。
+        self.refresh_view_projection();
         self.bottom_bar(ctx);
-        if self.prefs.show_outline && !self.png_need_frame {
+        if self.prefs.show_outline && !self.png_need_frame && !self.outline_mode {
             self.outline_panel(ctx);
         }
         if self.prefs.show_inspector && !self.png_need_frame {
@@ -8810,7 +10128,13 @@ impl eframe::App for FreemindApp {
         let bg = self.prefs.theme.canvas_bg();
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(bg))
-            .show(ctx, |ui| self.canvas_ui(ui, ctx));
+            .show(ctx, |ui| {
+                if self.outline_mode {
+                    self.outline_editor_ui(ui, ctx);
+                } else {
+                    self.canvas_ui(ui, ctx);
+                }
+            });
         // T22：画布/大纲在本次交互中可能改变主选；在绘制搜索栏前同步“当前分支”结果。
         self.sync_search_selection();
         if self.search.open && !self.png_need_frame {
@@ -9682,6 +11006,17 @@ mod tests {
                 ..Tabs::default()
             },
             initial_path: None,
+            focus_root: None,
+            focus_view_backup: None,
+            path_only: None,
+            fold_restore: None,
+            fullscreen: false,
+            view_projection: None,
+            view_projection_key: None,
+            outline_mode: false,
+            outline_pending_focus: None,
+            outline_batch_note_open: false,
+            outline_batch_note: String::new(),
         }
     }
 
@@ -15970,7 +17305,6 @@ mod tests {
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
-
     /// 生成一张纯色 PNG 测试图片（无个人信息）。
     fn test_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
         let img = image::RgbaImage::from_pixel(w, h, image::Rgba(rgba));
@@ -16497,6 +17831,1263 @@ mod tests {
             crate::media::pending_image_bytes(&token).is_some(),
             "导出不得消费未保存文档的暂存图片"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// T46：展开至 N 层、递归展开、折叠其他、仅显示路径与恢复原状态；隐藏节点不丢失。
+    #[test]
+    fn t46_层级折叠仅路径与恢复原状态保留隐藏节点() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let a1 = app.map.add_child(a, "A1", None).unwrap();
+        let a11 = app.map.add_child(a1, "A11", None).unwrap();
+        let a2 = app.map.add_child(a, "A2", None).unwrap();
+        let a21 = app.map.add_child(a2, "A21", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let _b1 = app.map.add_child(b, "B1", None).unwrap();
+        let total = app.map.total_nodes();
+        let before = mm::to_xml(&app.map).unwrap();
+        // T41：加载后建立时间基线；折叠/展开/浏览不改写节点时间戳。
+        app.time_baseline = app.map.clone();
+        app.undo.clear();
+        app.redo.clear();
+        app.dirty = false;
+        app.selected = Some(a1);
+
+        // 展开至 1 层：根展开，一级分支（有孩子）折叠；节点总数与内容不变。
+        app.fold_to_level_cmd(1, &ctx);
+        assert!(!app.map.find(root).unwrap().folded);
+        assert!(app.map.find(a).unwrap().folded);
+        assert!(app.map.find(b).unwrap().folded);
+        assert_eq!(app.map.total_nodes(), total, "折叠不能删除隐藏节点");
+        assert_eq!(app.map.find(a11).unwrap().text, "A11");
+        assert_eq!(app.undo.len(), 1);
+        assert!(app.dirty);
+        // 恢复原状态：折叠状态与视图还原，节点仍在。
+        app.restore_fold_state_cmd(&ctx);
+        assert!(!app.map.find(a).unwrap().folded);
+        assert!(!app.map.find(b).unwrap().folded);
+        assert!(!app.map.find(a2).unwrap().folded);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+        assert!(app.fold_restore.is_none());
+        assert_eq!(app.map.total_nodes(), total);
+
+        // 递归展开当前分支：只影响当前子树。
+        app.undo.clear();
+        app.redo.clear();
+        app.dirty = false;
+        app.map.find_mut(a).unwrap().folded = true;
+        app.map.find_mut(a1).unwrap().folded = true;
+        app.map.find_mut(b).unwrap().folded = true;
+        app.selected = Some(a);
+        app.expand_current_recursive(&ctx);
+        assert!(!app.map.find(a).unwrap().folded);
+        assert!(!app.map.find(a1).unwrap().folded);
+        assert!(app.map.find(b).unwrap().folded, "其他分支保持不变");
+        assert_eq!(app.undo.len(), 1);
+        assert_eq!(app.map.total_nodes(), total);
+        app.restore_fold_state_cmd(&ctx);
+        app.undo.clear();
+        app.redo.clear();
+        app.dirty = false;
+
+        // 折叠其他：保留根路径与当前子树，折叠 A2/B；隐藏节点仍存在。
+        app.map.find_mut(a).unwrap().folded = false;
+        app.map.find_mut(a1).unwrap().folded = false;
+        app.map.find_mut(a2).unwrap().folded = false;
+        app.map.find_mut(b).unwrap().folded = false;
+        app.selected = Some(a11);
+        app.fold_others_cmd(&ctx);
+        assert!(!app.map.find(root).unwrap().folded);
+        assert!(!app.map.find(a).unwrap().folded);
+        assert!(!app.map.find(a1).unwrap().folded);
+        assert!(app.map.find(a2).unwrap().folded);
+        assert!(app.map.find(b).unwrap().folded);
+        assert_eq!(app.map.total_nodes(), total);
+        assert_eq!(app.map.find(a21).unwrap().text, "A21");
+        assert_eq!(app.map.find(a11).unwrap().text, "A11");
+        app.do_undo(&ctx);
+        assert!(!app.map.find(a2).unwrap().folded);
+        assert!(!app.map.find(b).unwrap().folded);
+        app.fold_restore = None;
+        app.undo.clear();
+        app.redo.clear();
+        app.dirty = false;
+
+        // 仅显示路径：视图只包含根→A→A1→A11，原树与折叠状态不变，不产生撤销/脏标记。
+        let folds_snapshot = app.map.collect_fold_states();
+        let view_before = app.view;
+        app.selected = Some(a11);
+        app.show_only_path_cmd(&ctx);
+        assert_eq!(app.path_only, Some(a11));
+        assert!(!app.dirty);
+        assert!(app.undo.is_empty());
+        app.refresh_view_projection();
+        let projected = app.display_map().clone();
+        let mut projected_ids = Vec::new();
+        projected.for_each(|n| projected_ids.push(n.id));
+        assert_eq!(projected_ids, vec![root, a, a1, a11]);
+        assert!(projected.find(b).is_none());
+        assert!(projected.find(a2).is_none());
+        assert_eq!(app.map.total_nodes(), total, "原树隐藏节点不丢失");
+        assert_eq!(app.map.collect_fold_states(), folds_snapshot);
+        // 恢复原状态：清除路径过滤并还原视图；隐藏节点重新可见。
+        app.restore_fold_state_cmd(&ctx);
+        assert!(app.path_only.is_none());
+        assert_eq!(app.view.pan, view_before.pan);
+        assert_eq!(app.view.zoom, view_before.zoom);
+        app.refresh_view_projection();
+        assert!(app.display_map().find(b).is_some());
+        assert_eq!(app.map.total_nodes(), total);
+    }
+
+    /// T47：专注临时根、面包屑、上级/全图、Esc/Home、全屏；退出还原视图且不改原树。
+    #[test]
+    fn t47_专注临时根面包屑上级退出还原视图且不改原树() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let a1 = app.map.add_child(a, "A1", None).unwrap();
+        let _a11 = app.map.add_child(a1, "A11", None).unwrap();
+        let a2 = app.map.add_child(a, "A2", None).unwrap();
+        let _a21 = app.map.add_child(a2, "A21", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let _b1 = app.map.add_child(b, "B1", None).unwrap();
+        app.map.find_mut(a1).unwrap().folded = true;
+        let before = mm::to_xml(&app.map).unwrap();
+        let total = app.map.total_nodes();
+        let saved_view = View {
+            pan: Vec2::new(12.0, -7.0),
+            zoom: 1.7,
+        };
+        app.view = saved_view;
+        app.selected = Some(a1);
+        app.enter_focus(&ctx);
+        assert_eq!(app.focus_root, Some(a1));
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before, "进入专注不改原树");
+        assert!(!app.dirty);
+        assert!(app.undo.is_empty());
+        let crumbs = app.focus_breadcrumb();
+        let crumb_ids: Vec<NodeId> = crumbs.iter().map(|(id, _)| *id).collect();
+        let crumb_labels: Vec<&str> = crumbs.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(crumb_ids, vec![root, a, a1]);
+        assert_eq!(crumb_labels, vec!["根", "A", "A1"]);
+        app.refresh_view_projection();
+        let view_map = app.display_map();
+        assert_eq!(view_map.root.id, a1, "专注视图以临时根为根");
+        assert!(!view_map.root.folded, "临时根强制展开以便看到子节点");
+        assert!(view_map.find(b).is_none());
+        assert!(view_map.find(_a11).is_some());
+        assert!(app.map.find(a1).unwrap().folded, "原折叠状态不被专注修改");
+        assert_eq!(app.map.total_nodes(), total);
+
+        // 专注临时根受根级保护：不能升降级/删除/插父/复制/合并/改同级顺序。
+        app.selected = Some(a1);
+        app.promote_selected(&ctx);
+        app.demote_selected(&ctx);
+        app.delete_selected(&ctx);
+        app.insert_parent_node(&ctx);
+        app.duplicate_selected_branch(&ctx);
+        app.merge_selected_siblings(&ctx);
+        app.move_selected_sibling(&ctx, -1);
+        assert!(app.undo.is_empty());
+        assert!(app.editing.is_none());
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+        // 临时根上“添加兄弟”等价于添加子节点；取消编辑完整回滚。
+        app.add_sibling_node(&ctx);
+        assert!(app.editing.is_some());
+        assert_eq!(app.map.find(a1).unwrap().children.len(), 2);
+        app.cancel_edit(&ctx);
+        assert_eq!(app.map.find(a1).unwrap().children.len(), 1);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+        assert!(app.undo.is_empty());
+
+        // 上级：临时根移到父节点；父节点为根时退出并还原视图。
+        app.focus_to_parent(&ctx);
+        assert_eq!(app.focus_root, Some(a));
+        assert_eq!(app.selected, Some(a));
+        assert_eq!(
+            app.focus_breadcrumb()
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![root, a]
+        );
+        app.refresh_view_projection();
+        assert_eq!(app.display_map().root.id, a);
+        assert!(app.display_map().find(b).is_none());
+        assert!(app.display_map().find(a2).is_some());
+        app.view = View {
+            pan: Vec2::new(90.0, 40.0),
+            zoom: 0.4,
+        };
+        app.focus_to_parent(&ctx);
+        assert!(app.focus_root.is_none());
+        assert_eq!(app.view.pan, saved_view.pan);
+        assert_eq!(app.view.zoom, saved_view.zoom);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+        assert!(!app.dirty);
+        app.refresh_view_projection();
+        assert_eq!(app.display_map().root.id, root);
+
+        // 面包屑跳转 + Esc 退出。
+        app.enter_focus(&ctx);
+        app.focus_jump(a, &ctx);
+        assert_eq!(app.focus_root, Some(a));
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Escape)],
+            eframe::egui::Modifiers::default(),
+        );
+        assert!(app.focus_root.is_none(), "Esc 退出专注");
+        assert_eq!(app.view.pan, saved_view.pan);
+
+        // Home 退出专注并回到根；F11 切换全屏。
+        app.enter_focus(&ctx);
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Home)],
+            eframe::egui::Modifiers::default(),
+        );
+        assert!(app.focus_root.is_none());
+        assert_eq!(app.selected, Some(root));
+        assert!(app.fit_pending);
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::F11)],
+            eframe::egui::Modifiers::default(),
+        );
+        assert!(app.fullscreen);
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::F11)],
+            eframe::egui::Modifiers::default(),
+        );
+        assert!(!app.fullscreen);
+
+        // 专注节点被撤销删除后自动退出并还原视图。
+        app.selected = Some(a);
+        app.undo.clear();
+        app.redo.clear();
+        app.dirty = false;
+        app.add_child_node(&ctx);
+        let temp_id = app.editing.as_ref().unwrap().id;
+        app.editing.as_mut().unwrap().buf = "临时焦点".into();
+        app.commit_edit(&ctx);
+        let saved2 = View {
+            pan: Vec2::new(-3.0, 5.0),
+            zoom: 1.2,
+        };
+        app.view = saved2;
+        assert_eq!(app.selected, Some(temp_id));
+        app.enter_focus(&ctx);
+        assert_eq!(app.focus_root, Some(temp_id));
+        app.do_undo(&ctx);
+        assert!(app.map.find(temp_id).is_none());
+        assert!(app.focus_root.is_none(), "专注目标被撤销后自动退出");
+        assert_eq!(app.view.pan, saved2.pan);
+        assert_eq!(app.view.zoom, saved2.zoom);
+    }
+
+    /// T47：只读禁止修改/撤销/保存/批量操作，保留导航、选择、复制；偏好可持久化往返。
+    #[test]
+    fn t47_只读禁写保留导航复制且偏好往返() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let _a1 = app.map.add_child(a, "A1", None).unwrap();
+        // 先制造一条撤销记录并进入脏状态。
+        app.select_only(a);
+        app.edit_node(a, &ctx);
+        app.editing.as_mut().unwrap().buf = "A改".into();
+        app.commit_edit(&ctx);
+        assert_eq!(app.map.find(a).unwrap().text, "A改");
+        assert_eq!(app.undo.len(), 1);
+        assert!(app.dirty);
+
+        app.prefs.read_only = true;
+        let before = mm::to_xml(&app.map).unwrap();
+        let undo_len = app.undo.len();
+        let dirty_before = app.dirty;
+        let total = app.map.total_nodes();
+        app.select_only(a);
+        app.add_child_node(&ctx);
+        app.add_sibling_node(&ctx);
+        app.add_sibling_before_node(&ctx);
+        app.edit_node(a, &ctx);
+        app.outline_begin_edit(a, &ctx);
+        app.outline_enter_new(&ctx);
+        app.outline_indent(true, &ctx);
+        assert!(app.editing.is_none());
+        app.toggle_fold(&ctx);
+        assert!(!app.map.find(a).unwrap().folded);
+        app.delete_selected(&ctx);
+        app.delete_selected_keep_children(&ctx);
+        app.cut_selected(&ctx);
+        app.paste_into_selected(&ctx, Some("- 外部"));
+        app.insert_current_time(&ctx);
+        app.promote_selected(&ctx);
+        app.demote_selected(&ctx);
+        app.move_selected_sibling(&ctx, -1);
+        app.duplicate_selected_branch(&ctx);
+        app.insert_parent_node(&ctx);
+        app.merge_selected_siblings(&ctx);
+        app.balance_sides(&ctx);
+        app.set_all_folded(true, &ctx);
+        assert!(!app.apply_note_edit(a, "备注", "", true, &ctx));
+        assert!(!app.apply_batch_note(&[a], "批量", &ctx));
+        assert!(!app.move_nodes_relative(&[a], b, false, &ctx));
+        app.do_undo(&ctx);
+        app.do_redo(&ctx);
+        assert!(!app.save_document(&ctx));
+        assert!(!app.save_as(&ctx));
+        app.restore_fold_state_cmd(&ctx);
+        app.go_home(&ctx);
+        assert_eq!(app.selected, Some(root), "导航与选择仍可用");
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+        assert_eq!(app.undo.len(), undo_len);
+        assert_eq!(app.dirty, dirty_before);
+        assert_eq!(app.map.total_nodes(), total);
+
+        // 只读下仍可多选、复制、专注查看。
+        app.select_only(b);
+        app.toggle_select_node(a);
+        assert_eq!(app.selected_ids().len(), 2);
+        app.copy_selected(&ctx);
+        assert_eq!(app.clipboard.len(), 2);
+        app.enter_focus(&ctx);
+        assert_eq!(app.focus_root, Some(a));
+        app.exit_focus(&ctx);
+        assert!(app.focus_root.is_none());
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+
+        // 偏好读写往返。
+        let prefs = AppPrefs {
+            read_only: true,
+            ..AppPrefs::default()
+        };
+        let text = prefs.to_text();
+        assert!(text.contains("read_only=true"));
+        assert!(AppPrefs::from_text(&text).read_only);
+        assert!(!AppPrefs::default().read_only);
+        assert!(!AppPrefs::from_text("read_only=false\n").read_only);
+
+        // 关闭只读后恢复写入与撤销。
+        app.prefs.read_only = false;
+        app.select_only(a);
+        app.add_child_node(&ctx);
+        assert!(app.editing.is_some());
+        app.cancel_edit(&ctx);
+        app.do_undo(&ctx);
+        assert_eq!(app.map.find(a).unwrap().text, "A");
+    }
+
+    /// T48：独占大纲行内改名、Enter 新增、Tab/Shift+Tab 降升；退出后画布 Tab 仍添加孩子。
+    #[test]
+    fn t48_独占大纲改名新增降升与退出后画布_tab() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        app.undo.clear();
+        app.redo.clear();
+        app.dirty = false;
+        app.selected = Some(a);
+        app.set_outline_mode(true, &ctx);
+        assert!(app.outline_mode);
+        assert_eq!(
+            app.outline_visible_ids()
+                .iter()
+                .map(|(id, d)| (*id, *d))
+                .collect::<Vec<_>>(),
+            vec![(root, 0), (a, 1), (b, 1)]
+        );
+
+        // 行内改名。
+        app.outline_begin_edit(a, &ctx);
+        assert_eq!(app.editing.as_ref().map(|e| e.id), Some(a));
+        assert_eq!(app.outline_pending_focus, Some(a));
+        app.editing.as_mut().unwrap().buf = "A改名".into();
+        app.commit_edit(&ctx);
+        assert_eq!(app.map.find(a).unwrap().text, "A改名");
+        assert_eq!(app.undo.len(), 1);
+        assert!(app.editing.is_none());
+
+        // Enter 新增：在当前节点后新增兄弟并保持编辑。
+        app.selected = Some(a);
+        app.outline_enter_new(&ctx);
+        let new_id = app.editing.as_ref().unwrap().id;
+        assert!(app.editing.as_ref().unwrap().is_new);
+        assert_eq!(app.map.parent_of(new_id), Some(root));
+        assert_eq!(app.map.index_of(root, new_id), Some(1));
+        assert_eq!(app.outline_pending_focus, Some(new_id));
+        assert_eq!(app.undo.len(), 2);
+        app.editing.as_mut().unwrap().buf = "新节点".into();
+        app.commit_edit(&ctx);
+        assert_eq!(app.map.find(new_id).unwrap().text, "新节点");
+        assert_eq!(app.undo.len(), 2);
+
+        // Tab 降一级：成为前一个兄弟 A 的孩子，并保持编辑。
+        app.select_only(new_id);
+        app.outline_indent(true, &ctx);
+        assert_eq!(app.map.parent_of(new_id), Some(a));
+        assert_eq!(app.editing.as_ref().map(|e| e.id), Some(new_id));
+        assert_eq!(app.outline_pending_focus, Some(new_id));
+        assert_eq!(app.map.find(new_id).unwrap().text, "新节点");
+        // Shift+Tab 升一级：回到根的兄弟位置。
+        app.outline_indent(false, &ctx);
+        assert_eq!(app.map.parent_of(new_id), Some(root));
+        assert_eq!(app.map.index_of(root, new_id), Some(1));
+        assert_eq!(app.editing.as_ref().map(|e| e.id), Some(new_id));
+        assert_eq!(app.map.find(new_id).unwrap().text, "新节点");
+
+        // 编辑中退出大纲：提交编辑；空的新建节点回滚。
+        app.outline_enter_new(&ctx);
+        let blank = app.editing.as_ref().unwrap().id;
+        let total_before_blank = app.map.total_nodes();
+        app.set_outline_mode(false, &ctx);
+        assert!(!app.outline_mode);
+        assert!(app.editing.is_none());
+        assert!(app.map.find(blank).is_none(), "空白新节点退出时回滚");
+        assert_eq!(app.map.total_nodes(), total_before_blank - 1);
+
+        // 焦点离开大纲后，画布 Tab 仍添加孩子。
+        app.select_only(a);
+        let a_children = app.map.find(a).unwrap().children.len();
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Tab)],
+            eframe::egui::Modifiers::default(),
+        );
+        assert_eq!(app.map.find(a).unwrap().children.len(), a_children + 1);
+        assert!(app.editing.is_some());
+        app.cancel_edit(&ctx);
+        assert_eq!(app.map.find(a).unwrap().children.len(), a_children);
+    }
+
+    /// T49：大纲多行粘贴、拖动排序（含循环/无变化拒绝）、批量备注与共用撤销栈。
+    #[test]
+    fn t49_大纲多行粘贴拖动排序批量备注共享撤销栈() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let a1 = app.map.add_child(a, "A1", None).unwrap();
+        let _a11 = app.map.add_child(a1, "A11", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let c = app.map.add_child(root, "C", None).unwrap();
+        let total = app.map.total_nodes();
+        app.undo.clear();
+        app.redo.clear();
+        app.dirty = false;
+        app.set_outline_mode(true, &ctx);
+
+        // 多行粘贴（缩进大纲）插入到 A 下：一次撤销。
+        app.select_only(a);
+        app.outline_paste_multiline("- 粘贴1\n  - 粘贴1.1\n- 粘贴2", &ctx);
+        {
+            let children = &app.map.find(a).unwrap().children;
+            assert_eq!(children.len(), 3);
+            assert_eq!(children[1].text, "粘贴1");
+            assert_eq!(children[1].children[0].text, "粘贴1.1");
+            assert_eq!(children[2].text, "粘贴2");
+        }
+        assert_eq!(app.undo.len(), 1);
+
+        // 拖动排序：C 移到 B 前 -> A,C,B；一次撤销。
+        assert!(app.move_nodes_relative(&[c], b, false, &ctx));
+        let order = |app: &FreemindApp| -> Vec<String> {
+            app.map
+                .root
+                .children
+                .iter()
+                .map(|n| n.text.clone())
+                .collect()
+        };
+        assert_eq!(order(&app), vec!["A", "C", "B"]);
+        assert_eq!(app.undo.len(), 2);
+        // 多选拖动 [B,C] 移到 A 前，按文档顺序保持 C,B -> C,B,A；一次撤销。
+        assert!(app.move_nodes_relative(&[b, c], a, false, &ctx));
+        assert_eq!(order(&app), vec!["C", "B", "A"]);
+        assert_eq!(app.undo.len(), 3);
+        // 同父顺序未变化：不写文档、不产生撤销、不改变脏标记。
+        let undo_before = app.undo.len();
+        let dirty_before = app.dirty;
+        assert!(!app.move_nodes_relative(&[c], b, false, &ctx));
+        assert_eq!(app.undo.len(), undo_before);
+        assert_eq!(app.dirty, dirty_before);
+        assert_eq!(order(&app), vec!["C", "B", "A"]);
+        // 循环/拖入自身子树拒绝；根节点不可拖动。
+        let xml_before = mm::to_xml(&app.map).unwrap();
+        let undo_before = app.undo.len();
+        assert!(!app.move_nodes_relative(&[a], a1, true, &ctx));
+        assert!(!app.move_nodes_relative(&[root], b, false, &ctx));
+        assert!(!app.move_nodes_relative(&[a], root, false, &ctx));
+        assert_eq!(app.undo.len(), undo_before);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), xml_before);
+
+        // 批量备注：A、B 多选；B 原有带格式备注，写入后保留外框并重建正文。
+        app.select_only(a);
+        app.toggle_select_node(b);
+        app.map.find_mut(b).unwrap().note = Some("旧备注".into());
+        app.map.find_mut(b).unwrap().note_html =
+            Some("<html><head></head><body><p><b>旧备注</b></p></body></html>".into());
+        app.outline_batch_note_open = true;
+        app.outline_batch_note = "新备注".into();
+        let undo_before = app.undo.len();
+        assert!(app.apply_batch_note_selected(&ctx));
+        assert_eq!(app.undo.len(), undo_before + 1);
+        assert_eq!(app.map.find(a).unwrap().note.as_deref(), Some("新备注"));
+        assert_eq!(app.map.find(b).unwrap().note.as_deref(), Some("新备注"));
+        let b_html = app.map.find(b).unwrap().note_html.clone().unwrap();
+        assert!(b_html.contains("<html") && b_html.contains("新备注"));
+        // 一次撤销恢复两个节点的备注与富文本外框。
+        app.do_undo(&ctx);
+        assert_eq!(app.map.find(a).unwrap().note, None);
+        assert_eq!(app.map.find(b).unwrap().note.as_deref(), Some("旧备注"));
+        assert!(app
+            .map
+            .find(b)
+            .unwrap()
+            .note_html
+            .as_deref()
+            .unwrap()
+            .contains("<b>旧备注</b>"));
+        // 继续撤销共用的层级操作：多选移动、单节点移动、多行粘贴依次还原。
+        app.do_undo(&ctx);
+        assert_eq!(order(&app), vec!["A", "C", "B"]);
+        app.do_undo(&ctx);
+        assert_eq!(order(&app), vec!["A", "B", "C"]);
+        app.do_undo(&ctx);
+        assert_eq!(app.map.find(a).unwrap().children.len(), 1);
+        assert_eq!(app.map.find(a).unwrap().children[0].text, "A1");
+        assert_eq!(app.map.total_nodes(), total);
+        assert!(app.undo.is_empty());
+    }
+
+    /// T49：大纲与画布共用选区/折叠/撤销栈；退出大纲后画布 Tab 恢复添加孩子。
+    #[test]
+    fn t49_大纲与画布选择折叠同步且退出大纲后_tab恢复() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let a1 = app.map.add_child(a, "A1", None).unwrap();
+        let _a11 = app.map.add_child(a1, "A11", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        app.undo.clear();
+        app.redo.clear();
+        app.dirty = false;
+        app.set_outline_mode(true, &ctx);
+
+        // 大纲选择与画布共用 selected/multi_selected。
+        app.select_only(a);
+        app.toggle_select_node(b);
+        let selected = app.selected_ids();
+        assert_eq!(selected.len(), 2);
+        assert!(selected.contains(&a) && selected.contains(&b));
+        // 在大纲中折叠 A：大纲可见行与画布使用同一折叠状态。
+        app.select_only(a);
+        app.toggle_fold(&ctx);
+        assert!(app.map.find(a).unwrap().folded);
+        let visible: Vec<NodeId> = app
+            .outline_visible_ids()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(visible, vec![root, a, b]);
+        assert_eq!(app.map.visible_nodes(), 3);
+        app.toggle_fold(&ctx);
+        assert!(!app.map.find(a).unwrap().folded);
+        assert_eq!(app.map.visible_nodes(), 5);
+        let visible: Vec<NodeId> = app
+            .outline_visible_ids()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert!(visible.contains(&a1));
+        assert!(visible.contains(&_a11));
+
+        // 大纲编辑中退出：提交改名并释放焦点；画布 Tab 添加孩子。
+        app.select_only(a);
+        app.outline_begin_edit(a, &ctx);
+        app.editing.as_mut().unwrap().buf = "A同步".into();
+        app.set_outline_mode(false, &ctx);
+        assert!(!app.outline_mode);
+        assert!(app.editing.is_none());
+        assert_eq!(app.map.find(a).unwrap().text, "A同步");
+        let children_before = app.map.find(a).unwrap().children.len();
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Tab)],
+            eframe::egui::Modifiers::default(),
+        );
+        assert_eq!(app.map.find(a).unwrap().children.len(), children_before + 1);
+        assert!(app.editing.is_some());
+        app.cancel_edit(&ctx);
+        assert_eq!(app.map.find(a).unwrap().children.len(), children_before);
+        // 共享撤销栈：撤销最近一次改名。
+        app.do_undo(&ctx);
+        assert_eq!(app.map.find(a).unwrap().text, "A");
+    }
+
+    /// T23+T46/T47：过滤隐藏与专注/仅路径投影协同；过滤变化立即刷新投影与大纲列表。
+    #[test]
+    fn t23_t46_t47_过滤与专注仅路径投影协同并刷新缓存() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let a1 = app.map.add_child(a, "A1", None).unwrap();
+        let a2 = app.map.add_child(a, "A2", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let b1 = app.map.add_child(b, "B1", None).unwrap();
+        app.map.find_mut(a1).unwrap().icons.push("idea".into());
+        app.map.find_mut(b1).unwrap().icons.push("star".into());
+        app.time_baseline = app.map.clone();
+        let before = mm::to_xml(&app.map).unwrap();
+
+        // 专注 A 内选中 A1，再应用 idea 过滤：A 作为匹配祖先保持可见，A2 被过滤隐藏。
+        app.select_only(a1);
+        app.enter_focus(&ctx);
+        app.focus_jump(a, &ctx);
+        app.select_only(a1);
+        app.filter.conditions = vec![FilterCondition::Icon {
+            icon: "idea".into(),
+        }];
+        assert_eq!(app.apply_filter(&ctx), 1);
+        assert_eq!(app.focus_root, Some(a), "专注根 A 是匹配祖先，应保留专注");
+        assert_eq!(app.selected, Some(a1));
+        assert_eq!(app.filter.matches, vec![a1]);
+        assert!(app.map.find(a2).unwrap().filter_hidden);
+        assert!(
+            app.view_projection_key.is_some(),
+            "过滤应用后应立即刷新投影缓存"
+        );
+        {
+            let view = app.display_map();
+            assert_eq!(view.root.id, a);
+            assert!(view.find(a1).is_some());
+            assert!(view.find(a2).map(|n| n.filter_hidden).unwrap_or(false));
+            assert!(view.find(b).is_none(), "专注投影不包含子树外节点");
+        }
+        let ids: Vec<NodeId> = app
+            .outline_visible_ids()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, vec![root, a, a1], "大纲列表跳过被过滤隐藏的节点");
+
+        // 清除过滤：专注仍保留，A2 在投影与大纲中恢复可见。
+        app.clear_filter(&ctx);
+        assert_eq!(app.focus_root, Some(a));
+        assert_eq!(app.selected, Some(a1));
+        app.refresh_view_projection();
+        assert!(app.display_map().find(a2).is_some());
+        assert!(app.display_map().find(b).is_none());
+        let ids: Vec<NodeId> = app
+            .outline_visible_ids()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert!(ids.contains(&a2) && ids.contains(&b1));
+        app.exit_focus(&ctx);
+
+        // 仅显示路径 A1 + idea 过滤：路径目标为匹配节点，过滤器与路径投影并存。
+        app.select_only(a1);
+        app.show_only_path_cmd(&ctx);
+        assert_eq!(app.path_only, Some(a1));
+        app.filter.conditions = vec![FilterCondition::Icon {
+            icon: "idea".into(),
+        }];
+        assert_eq!(app.apply_filter(&ctx), 1);
+        assert_eq!(app.path_only, Some(a1), "路径目标可见时应保留仅路径");
+        app.refresh_view_projection();
+        {
+            let view = app.display_map();
+            assert_eq!(view.root.id, root);
+            let mut ids = Vec::new();
+            view.for_each(|n| ids.push(n.id));
+            assert_eq!(ids, vec![root, a, a1]);
+        }
+        let ids: Vec<NodeId> = app
+            .outline_visible_ids()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, vec![root, a, a1]);
+
+        // 仅路径下插入导图：新节点在路径过滤中不可见，选区可见性规则应退出仅路径。
+        let total_before_insert = app.map.total_nodes();
+        let undo_before_insert = app.undo.len();
+        let inserted = app
+            .insert_external_map(MindMap::with_root_text("插入根"))
+            .expect("非只读模式应可插入导图");
+        assert_eq!(app.map.parent_of(inserted), Some(a1));
+        assert!(
+            app.path_only.is_none(),
+            "选中被路径过滤隐藏的新节点时应退出仅路径"
+        );
+        assert_eq!(app.map.total_nodes(), total_before_insert + 1);
+        assert_eq!(app.undo.len(), undo_before_insert + 1);
+        app.do_undo(&ctx);
+        assert_eq!(app.map.total_nodes(), total_before_insert);
+        assert!(app.map.find(inserted).is_none());
+
+        // 过滤改为 star：路径目标 A1 变为隐藏，仅路径应自动退出；投影只呈现 star 匹配及祖先。
+        app.filter.conditions = vec![FilterCondition::Icon {
+            icon: "star".into(),
+        }];
+        assert_eq!(app.apply_filter(&ctx), 1);
+        assert!(app.path_only.is_none(), "路径目标被过滤隐藏时应退出仅路径");
+        assert!(app.focus_root.is_none());
+        assert_eq!(app.filter.matches, vec![b1]);
+        app.refresh_view_projection();
+        {
+            let view = app.display_map();
+            assert!(view.find(a1).unwrap().filter_hidden);
+            assert!(view.find(b1).is_some());
+        }
+        let ids: Vec<NodeId> = app
+            .outline_visible_ids()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, vec![root, b, b1]);
+
+        // 清除后在 A 上专注，再应用 star：专注根 A 被隐藏，应自动退出专注并还原视图。
+        app.clear_filter(&ctx);
+        let saved_view = View {
+            pan: Vec2::new(17.0, -9.0),
+            zoom: 1.4,
+        };
+        app.view = saved_view;
+        app.select_only(a);
+        app.enter_focus(&ctx);
+        assert_eq!(app.focus_root, Some(a));
+        app.filter.conditions = vec![FilterCondition::Icon {
+            icon: "star".into(),
+        }];
+        assert_eq!(app.apply_filter(&ctx), 1);
+        assert!(app.focus_root.is_none(), "专注根被过滤隐藏时应退出专注");
+        assert_eq!(app.view.pan, saved_view.pan);
+        assert_eq!(app.view.zoom, saved_view.zoom);
+        app.clear_filter(&ctx);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before, "视图过滤不修改原树");
+    }
+
+    /// T23+T46/T47：过滤/投影/专注/大纲批量瞬态在切换、新建、打开、关闭、导入替换时清理或按文档恢复。
+    #[test]
+    fn t23_t46_t47_标签页新建关闭打开与导入替换清理瞬态不串过滤() {
+        let ctx = Context::default();
+        let dir = tabs_dir("outline-filter-transient");
+        let a_path = dir.join("a.mm");
+        let b_path = dir.join("b.mm");
+        let c_path = dir.join("c.mm");
+        std::fs::write(&a_path, t55_tab_xml_a()).unwrap();
+        std::fs::write(&b_path, t55_tab_xml_b()).unwrap();
+        std::fs::write(
+            &c_path,
+            r#"<map version="1.0.1"><node TEXT="C根"><node TEXT="C子"/></node></map>"#,
+        )
+        .unwrap();
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.tabs.session_path_override = Some(dir.join("session.json"));
+        app.open_path_with_backup(&a_path, &ctx);
+        app.open_path_with_backup(&b_path, &ctx);
+        assert_eq!(app.tabs.entries.len(), 2);
+        assert_eq!(app.tabs.active, 1);
+        assert_eq!(app.map.root.text, "B根");
+
+        // B：图标 + star 过滤；专注 B分支 + 独占大纲 + 批量备注草稿。
+        let b_branch = app.map.root.children[0].id;
+        let b_child = app.map.find(b_branch).unwrap().children[0].id;
+        app.select_only(b_branch);
+        app.toggle_node_icon(b_branch, "star", &ctx);
+        app.filter.conditions = vec![FilterCondition::Icon {
+            icon: "star".into(),
+        }];
+        assert_eq!(app.apply_filter(&ctx), 1);
+        assert_eq!(app.filter.matches, vec![b_branch]);
+        assert!(app.map.find(b_child).unwrap().filter_hidden);
+        app.select_only(b_branch);
+        app.enter_focus(&ctx);
+        app.refresh_view_projection();
+        assert_eq!(app.display_map().root.id, b_branch);
+        app.set_outline_mode(true, &ctx);
+        app.outline_batch_note_open = true;
+        app.outline_batch_note = "B草稿".into();
+
+        // 切换到 A：B 的投影/专注/大纲/批量瞬态不得串入 A；A 自身过滤初始为空。
+        app.switch_tab(0, &ctx);
+        assert_eq!(app.map.root.text, "A根");
+        assert!(app.focus_root.is_none() && app.focus_view_backup.is_none());
+        assert!(app.path_only.is_none() && app.fold_restore.is_none());
+        assert!(app.view_projection.is_none() && app.view_projection_key.is_none());
+        assert!(!app.outline_mode && !app.outline_batch_note_open);
+        assert!(app.outline_batch_note.is_empty());
+        assert!(!app.filter.active && app.filter.conditions.is_empty());
+        assert!(app.map.root.children.iter().all(|c| !c.filter_hidden));
+        // A 建立自己的 idea 过滤与隐藏视图。
+        let a_branch = app.map.root.children[0].id;
+        let a_child = app.map.find(a_branch).unwrap().children[0].id;
+        app.select_only(a_branch);
+        app.toggle_node_icon(a_branch, "idea", &ctx);
+        app.filter.conditions = vec![FilterCondition::Icon {
+            icon: "idea".into(),
+        }];
+        assert_eq!(app.apply_filter(&ctx), 1);
+        assert_eq!(app.filter.matches, vec![a_branch]);
+        assert!(app.map.find(a_child).unwrap().filter_hidden);
+
+        // 切回 B：B 的过滤/隐藏按文档恢复，其它视图瞬态保持清理状态。
+        app.switch_tab(1, &ctx);
+        assert_eq!(app.map.root.text, "B根");
+        assert!(app.filter.active);
+        assert_eq!(app.filter.matches, vec![b_branch]);
+        assert!(app.map.find(b_child).unwrap().filter_hidden);
+        assert!(!app.map.find(b_branch).unwrap().filter_hidden);
+        assert!(app.focus_root.is_none() && app.path_only.is_none());
+        assert!(app.view_projection.is_none() && app.view_projection_key.is_none());
+        assert!(!app.outline_mode && !app.outline_batch_note_open);
+        let ids: Vec<NodeId> = app
+            .outline_visible_ids()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, vec![app.map.root.id, b_branch]);
+
+        // 新建标签页：退出专注/大纲/批量并清空新文档过滤；关闭后 B 的过滤保留但瞬态不回流。
+        app.select_only(b_branch);
+        app.enter_focus(&ctx);
+        app.set_outline_mode(true, &ctx);
+        app.outline_batch_note_open = true;
+        app.outline_batch_note = "新建前草稿".into();
+        app.action_new(&ctx);
+        assert_eq!(app.tabs.entries.len(), 3);
+        assert_eq!(app.tabs.active, 2);
+        assert_eq!(app.map.root.text, "中心主题");
+        assert!(app.focus_root.is_none() && app.path_only.is_none());
+        assert!(app.view_projection.is_none() && app.view_projection_key.is_none());
+        assert!(
+            !app.outline_mode && !app.outline_batch_note_open && app.outline_batch_note.is_empty()
+        );
+        assert!(!app.filter.active && app.filter.conditions.is_empty());
+        app.close_tab_request(2, &ctx);
+        assert!(app.tabs.pending_close.is_none());
+        assert_eq!(app.tabs.entries.len(), 2);
+        assert_eq!(app.tabs.active, 1);
+        assert_eq!(app.map.root.text, "B根");
+        assert!(app.filter.active);
+        assert_eq!(app.filter.matches, vec![b_branch]);
+        assert!(app.focus_root.is_none() && app.path_only.is_none());
+        assert!(!app.outline_mode && !app.outline_batch_note_open);
+
+        // 打开文件：新标签页 C 不继承 B 的过滤/投影/大纲状态；切回 B 过滤仍按文档保留。
+        app.select_only(b_branch);
+        app.enter_focus(&ctx);
+        app.set_outline_mode(true, &ctx);
+        app.outline_batch_note_open = true;
+        app.outline_batch_note = "打开前草稿".into();
+        app.open_path_with_backup(&c_path, &ctx);
+        assert_eq!(app.tabs.entries.len(), 3);
+        assert_eq!(app.tabs.active, 2);
+        assert_eq!(app.map.root.text, "C根");
+        assert!(app.focus_root.is_none() && app.path_only.is_none());
+        assert!(app.view_projection.is_none() && app.view_projection_key.is_none());
+        assert!(
+            !app.outline_mode && !app.outline_batch_note_open && app.outline_batch_note.is_empty()
+        );
+        assert!(!app.filter.active && app.filter.conditions.is_empty());
+        assert!(app.map.root.children.iter().all(|c| !c.filter_hidden));
+        app.switch_tab(1, &ctx);
+        assert_eq!(app.map.root.text, "B根");
+        assert!(app.filter.active && app.filter.matches == vec![b_branch]);
+        assert!(app.map.find(b_child).unwrap().filter_hidden);
+        assert!(app.focus_root.is_none() && app.path_only.is_none());
+        assert!(app.view_projection.is_none() && app.view_projection_key.is_none());
+        assert!(!app.outline_mode);
+
+        // 导入替换：清除过滤隐藏/匹配与所有视图瞬态，新树无隐藏标记。
+        app.select_only(b_branch);
+        app.enter_focus(&ctx);
+        app.set_outline_mode(true, &ctx);
+        app.outline_batch_note_open = true;
+        app.outline_batch_note = "导入前草稿".into();
+        app.apply_imported_map(MindMap::with_root_text("替换根"));
+        assert_eq!(app.map.root.text, "替换根");
+        assert!(app.focus_root.is_none() && app.focus_view_backup.is_none());
+        assert!(app.path_only.is_none() && app.fold_restore.is_none());
+        assert!(app.view_projection.is_none() && app.view_projection_key.is_none());
+        assert!(
+            !app.outline_mode && !app.outline_batch_note_open && app.outline_batch_note.is_empty()
+        );
+        assert!(
+            !app.filter.active && app.filter.conditions.is_empty() && app.filter.matches.is_empty()
+        );
+        assert!(!app.map.root.filter_hidden);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T23+T47：只读不阻断过滤/预设/导出，但阻止插入导图与导入确认；偏好往返保留两者。
+    #[test]
+    fn t23_t47_只读不阻断过滤预设导出且阻止插入与导入确认() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A 分支", None).unwrap();
+        let a1 = app.map.add_child(a, "A1 命中", None).unwrap();
+        let a2 = app.map.add_child(a, "A2 普通", None).unwrap();
+        let b = app.map.add_child(root, "B 分支", None).unwrap();
+        let b1 = app.map.add_child(b, "B1 命中", None).unwrap();
+        app.map.find_mut(a1).unwrap().icons.push("idea".into());
+        app.map.find_mut(b1).unwrap().icons.push("star".into());
+        app.time_baseline = app.map.clone();
+        let preset = FilterPreset::new(
+            "只读预设",
+            FilterLogic::Or,
+            vec![FilterCondition::Icon {
+                icon: "star".into(),
+            }],
+        );
+        app.prefs.filter_presets.push(preset.clone());
+        app.prefs.read_only = true;
+        // 只读阻止 T40 属性写入（单节点与批量赋值）。
+        app.select_only(a);
+        app.set_node_attribute(a, "只读键", "值", AttributeDuplicatePolicy::Overwrite, &ctx);
+        app.assign_attribute_to_selected("只读键", "值", AttributeDuplicatePolicy::Overwrite, &ctx);
+        assert!(app.map.find(a).unwrap().attributes.is_empty());
+        assert!(app.undo.is_empty());
+        app.filter.open = true;
+        app.filter.conditions = vec![FilterCondition::Icon {
+            icon: "idea".into(),
+        }];
+        // 只读下仍可应用/清除过滤与加载预设，过滤窗口与只读偏好互不影响。
+        assert_eq!(app.apply_filter(&ctx), 1);
+        assert!(app.filter.active && app.filter.open && app.prefs.read_only);
+        assert_eq!(app.filter.matches, vec![a1]);
+        assert!(app.map.find(a2).unwrap().filter_hidden);
+        app.clear_filter(&ctx);
+        assert!(!app.filter.active && app.filter.open && app.prefs.read_only);
+        assert!(app.load_filter_preset("只读预设", &ctx));
+        assert!(app.filter.active && app.filter.open && app.prefs.read_only);
+        assert_eq!(app.filter.matches, vec![b1]);
+        let text = app.prefs.to_text();
+        assert!(text.contains("read_only=true"));
+        assert!(text.contains("filter_preset="));
+        let loaded = AppPrefs::from_text(&text);
+        assert!(loaded.read_only);
+        assert_eq!(loaded.filter_presets, vec![preset]);
+
+        // 过滤 + 专注可同时存在：B 为匹配祖先，专注投影只覆盖 B 子树；导出仍按整图且忽略过滤隐藏。
+        app.select_only(b);
+        app.enter_focus(&ctx);
+        assert_eq!(app.focus_root, Some(b));
+        app.refresh_view_projection();
+        assert_eq!(app.display_map().root.id, b);
+        let export_state = ExportDialogState::new(ExportKind::Svg);
+        let svg = String::from_utf8(app.export_dialog_bytes(&export_state, None).unwrap()).unwrap();
+        for name in ["A 分支", "A1 命中", "A2 普通", "B 分支", "B1 命中"] {
+            assert!(svg.contains(name), "导出应包含全部节点：{name}");
+        }
+        assert!(app.filter.active && app.prefs.read_only);
+        assert!(app.map.find(a1).unwrap().filter_hidden);
+        assert_eq!(app.focus_root, Some(b), "导出不改过滤/专注/只读状态");
+        let xml = mm::to_xml(&app.map).unwrap();
+        assert!(xml.contains("A1 命中") && xml.contains("A2 普通"));
+        assert!(!xml.contains("filter_hidden"));
+
+        // 只读阻止插入导图（不改地图/撤销栈）。
+        let before_nodes = app.map.total_nodes();
+        let before_undo = app.undo.len();
+        let before_xml = mm::to_xml(&app.map).unwrap();
+        assert!(app
+            .insert_external_map(MindMap::with_root_text("外部插入"))
+            .is_none());
+        assert_eq!(app.map.total_nodes(), before_nodes);
+        assert_eq!(app.undo.len(), before_undo);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before_xml);
+
+        // 只读阻止目录树确认导入与编码失败强制导入；对话框/待处理状态保留、地图不变。
+        let dir = tabs_dir("readonly-filter-dir");
+        std::fs::write(dir.join("leaf.txt"), "root\n  child\n").unwrap();
+        app.open_dir_import(dir.clone(), &ctx);
+        assert!(app.dir_import_dialog(&ctx).is_some());
+        app.confirm_dir_import(&ctx);
+        assert!(
+            app.dir_import_dialog(&ctx).is_some(),
+            "只读确认导入被拒绝后应保留预览对话框"
+        );
+        assert_eq!(app.map.total_nodes(), before_nodes);
+        assert_eq!(app.map.root.text, "根");
+        app.cancel_dir_import(&ctx);
+        app.start_text_import(
+            PathBuf::from("坏.txt"),
+            vec![b'a', 0xFF, b'\n'],
+            ImportKind::Txt,
+            &ctx,
+        );
+        assert!(app.pending_text_decode(&ctx).is_some());
+        app.force_pending_text_decode(import::TextEncoding::Utf8, &ctx);
+        assert!(
+            app.pending_text_decode(&ctx).is_some(),
+            "只读强制导入被拒绝后应保留待处理状态"
+        );
+        assert_eq!(app.map.total_nodes(), before_nodes);
+        app.cancel_pending_text_decode(&ctx);
+        assert!(!app.save_document(&ctx), "只读禁止保存");
+        assert_eq!(app.map.total_nodes(), before_nodes);
+        assert!(app.prefs.read_only);
+
+        app.exit_focus(&ctx);
+        app.clear_filter(&ctx);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T29–T31+T47：只读阻止写入图片/定位/清理/ZIP 解包，允许查看/放大/附件列表与导出。
+    #[test]
+    fn t29_t31_只读阻止媒体写入允许查看且替换清理媒体状态() {
+        let ctx = Context::default();
+        let dir = t15_dir("readonly-media");
+        let map_dir = dir.join("map");
+        std::fs::create_dir_all(&map_dir).unwrap();
+        let map_path = map_dir.join("demo.mm");
+        std::fs::write(
+            &map_path,
+            r#"<map version="1.0.1"><node TEXT="根"><node TEXT="子"/></node></map>"#,
+        )
+        .unwrap();
+        let photo = dir.join("photo.png");
+        let replacement = dir.join("replacement.png");
+        std::fs::write(&photo, test_png(16, 8, [200, 10, 10, 255])).unwrap();
+        std::fs::write(&replacement, test_png(8, 8, [10, 200, 10, 255])).unwrap();
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.open_path_with_backup(&map_path, &ctx);
+        let root = app.map.root.id;
+        app.select_only(root);
+
+        // 非只读：先正常插入图片，产生 images/ 资源与引用。
+        assert!(app.insert_image_file_into_selected(&photo, &ctx));
+        let html_ref = app.map.find(root).unwrap().rich_html.clone().unwrap();
+        assert!(html_ref.contains("images/"));
+        let images_dir = map_dir.join("images");
+        let files_after_insert: Vec<String> = std::fs::read_dir(&images_dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        assert_eq!(files_after_insert.len(), 1);
+        // 增加一个未引用文件，供清理预览/确认测试。
+        std::fs::write(images_dir.join("orphan.png"), [1u8, 2, 3, 4]).unwrap();
+        let xml_before = mm::to_xml(&app.map).unwrap();
+        let undo_before = app.undo.len();
+        let dirty_before = app.dirty;
+
+        app.prefs.read_only = true;
+        app.select_only(root);
+        // 插入图片（本地/字节/直接写入资源）均被阻止，不写文件、不改地图/撤销栈。
+        assert!(!app.insert_image_file_into_selected(&photo, &ctx));
+        assert!(!app.insert_image_bytes_into_selected(
+            "shot.png",
+            test_png(4, 4, [9, 9, 9, 255]),
+            &ctx
+        ));
+        assert!(app
+            .stage_image_bytes("x.png", test_png(2, 2, [0, 0, 0, 255]))
+            .is_err());
+        assert!(app.rich_image_src(&photo).is_err());
+        assert_eq!(mm::to_xml(&app.map).unwrap(), xml_before);
+        assert_eq!(app.undo.len(), undo_before);
+        assert_eq!(app.dirty, dirty_before);
+        let names: Vec<String> = std::fs::read_dir(&images_dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        assert_eq!(names.len(), 2, "只读不得复制新图片文件");
+        assert!(names.contains(&"orphan.png".to_string()));
+
+        // 只读允许查看/放大图片与附件列表，窗口状态保留。
+        app.open_image_viewer("images/photo.png", Some(root));
+        assert!(app.image_viewer.is_some());
+        app.show_resources = true;
+        if let Some(v) = app.image_viewer.as_mut() {
+            v.zoom = 2.0;
+            v.fit = false;
+        }
+        assert_eq!(app.image_viewer.as_ref().unwrap().zoom, 2.0);
+        assert!(app.show_resources);
+
+        // 重新定位/清理/解包等会改引用或写文件的媒体操作被阻止。
+        assert!(!app.relocate_image("images/photo.png", &replacement, &ctx));
+        assert!(app.status.contains("只读模式"), "{}", app.status);
+        app.relocate_image_dialog("images/photo.png", &ctx);
+        assert!(app.status.contains("只读模式"), "{}", app.status);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), xml_before);
+        assert_eq!(app.undo.len(), undo_before);
+        let names: Vec<String> = std::fs::read_dir(&images_dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        assert_eq!(names.len(), 2, "只读重新定位不得复制新图片文件");
+
+        // 清理预览只读可生成，但确认移动文件被拒绝且预览保留。
+        app.preview_unused_resources(&ctx);
+        let preview = app.pending_cleanup.clone().expect("应生成未引用资源预览");
+        assert!(preview.files.iter().any(|f| f.name == "orphan.png"));
+        app.confirm_cleanup_unused(&ctx);
+        assert!(
+            app.pending_cleanup.is_some(),
+            "只读确认清理被拒绝应保留预览"
+        );
+        assert!(images_dir.join("orphan.png").exists());
+        assert!(app.status.contains("只读模式"), "{}", app.status);
+        app.pending_cleanup = None;
+
+        // ZIP 解包（写入新目录并打开地图）在只读下被拒绝，不弹文件选择器。
+        app.unpack_zip_dialog(&ctx);
+        assert!(app.status.contains("只读模式"), "{}", app.status);
+        // 只读导出仍可用（离屏派生输出，不改文档）。
+        let export_state = ExportDialogState::new(ExportKind::Svg);
+        assert!(app.export_dialog_bytes(&export_state, None).is_ok());
+        assert!(app.image_viewer.is_some() && app.show_resources);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), xml_before);
+
+        // 替换文档/重置瞬态会清理媒体查看器/附件/清理预览，但只读全局偏好保留。
+        app.preview_unused_resources(&ctx);
+        assert!(app.pending_cleanup.is_some());
+        app.apply_imported_map(MindMap::with_root_text("替换后"));
+        assert!(app.image_viewer.is_none());
+        assert!(!app.show_resources);
+        assert!(app.pending_cleanup.is_none());
+        assert!(app.prefs.read_only, "只读是全局偏好，替换文档不清除");
+        assert_eq!(app.map.root.text, "替换后");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T29–T31+T23/T46/T47：媒体窗口按文档隔离，专注/仅路径/过滤不破坏图片查看与附件状态。
+    #[test]
+    fn t29_t31_媒体状态随文档隔离且专注路径过滤不互相破坏() {
+        let ctx = Context::default();
+        let dir = tabs_dir("media-view-tabs");
+        let a_path = dir.join("a.mm");
+        let b_path = dir.join("b.mm");
+        std::fs::write(
+            &a_path,
+            r#"<map version="1.0.1"><node TEXT="A根"><node TEXT="A子"/></node></map>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &b_path,
+            r#"<map version="1.0.1"><node TEXT="B根"><node TEXT="B分支"><node TEXT="B子"/></node></node></map>"#,
+        )
+        .unwrap();
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.tabs.session_path_override = Some(dir.join("session.json"));
+        app.open_path_with_backup(&a_path, &ctx);
+        app.open_path_with_backup(&b_path, &ctx);
+        assert_eq!(app.tabs.entries.len(), 2);
+        assert_eq!(app.tabs.active, 1);
+        let b_branch = app.map.root.children[0].id;
+        let b_child = app.map.find(b_branch).unwrap().children[0].id;
+        app.select_only(b_branch);
+        app.toggle_node_icon(b_branch, "star", &ctx);
+        app.filter.conditions = vec![FilterCondition::Icon {
+            icon: "star".into(),
+        }];
+        assert_eq!(app.apply_filter(&ctx), 1);
+        assert_eq!(app.filter.matches, vec![b_branch]);
+        assert!(app.map.find(b_child).unwrap().filter_hidden);
+
+        // B：打开图片查看与附件窗口；专注/仅路径/过滤切换不得清掉或破坏媒体窗口状态。
+        app.open_image_viewer("images/b.png", Some(b_branch));
+        app.show_resources = true;
+        app.select_only(b_branch);
+        app.enter_focus(&ctx);
+        app.refresh_view_projection();
+        assert_eq!(app.display_map().root.id, b_branch);
+        assert_eq!(app.image_viewer.as_ref().unwrap().src, "images/b.png");
+        assert!(app.show_resources);
+        app.exit_focus(&ctx);
+        app.select_only(b_branch);
+        app.show_only_path_cmd(&ctx);
+        assert_eq!(app.path_only, Some(b_branch));
+        app.refresh_view_projection();
+        let mut ids: Vec<NodeId> = Vec::new();
+        app.display_map().for_each(|n| ids.push(n.id));
+        assert_eq!(ids, vec![app.map.root.id, b_branch]);
+        assert_eq!(app.image_viewer.as_ref().unwrap().src, "images/b.png");
+        assert!(app.show_resources);
+        app.clear_filter(&ctx);
+        assert!(app.image_viewer.is_some() && app.show_resources);
+        assert_eq!(app.path_only, Some(b_branch));
+        // 再次应用过滤，用于核对切换标签后按 B 文档恢复过滤/隐藏状态。
+        app.filter.conditions = vec![FilterCondition::Icon {
+            icon: "star".into(),
+        }];
+        assert_eq!(app.apply_filter(&ctx), 1);
+        app.exit_focus(&ctx);
+
+        // 切到 A：A 没有 B 的媒体/过滤状态；不得串文档。
+        app.switch_tab(0, &ctx);
+        assert_eq!(app.map.root.text, "A根");
+        assert!(app.image_viewer.is_none());
+        assert!(!app.show_resources);
+        assert!(app.pending_cleanup.is_none());
+        assert!(!app.filter.active && app.filter.conditions.is_empty());
+        assert!(app.focus_root.is_none() && app.path_only.is_none());
+
+        // 切回 B：媒体窗口与过滤按 B 恢复，但专注/仅路径/投影瞬态保持清理。
+        app.switch_tab(1, &ctx);
+        assert_eq!(app.map.root.text, "B根");
+        assert_eq!(app.image_viewer.as_ref().unwrap().src, "images/b.png");
+        assert!(app.show_resources);
+        assert!(app.filter.active);
+        assert_eq!(app.filter.matches, vec![b_branch]);
+        assert!(app.focus_root.is_none() && app.path_only.is_none());
+        assert!(app.view_projection.is_none() && app.view_projection_key.is_none());
+        let ids: Vec<NodeId> = app
+            .outline_visible_ids()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, vec![app.map.root.id, b_branch]);
+        // 过滤/视图投影不改变图片查看与附件状态。
+        app.clear_filter(&ctx);
+        assert_eq!(app.image_viewer.as_ref().unwrap().src, "images/b.png");
+        assert!(app.show_resources);
+        app.refresh_view_projection();
+        assert!(app.display_map().find(b_child).is_some());
+
+        // 导入替换清空当前文档媒体窗口与过滤，预置的只读偏好仍保留。
+        app.prefs.read_only = true;
+        app.apply_imported_map(MindMap::with_root_text("替换根"));
+        assert!(app.image_viewer.is_none());
+        assert!(!app.show_resources);
+        assert!(app.pending_cleanup.is_none());
+        assert!(!app.filter.active && app.filter.conditions.is_empty());
+        assert!(app.focus_root.is_none() && app.path_only.is_none());
+        assert!(app.prefs.read_only);
+        drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

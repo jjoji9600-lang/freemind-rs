@@ -596,7 +596,7 @@ impl FreemindApp {
             painter.rect_stroke(
                 r,
                 2.0,
-                Stroke::new(1.0, theme::SELECTION),
+                Stroke::new(1.0_f32, theme::SELECTION),
                 StrokeKind::Inside,
             );
         }

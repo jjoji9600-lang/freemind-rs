@@ -1964,7 +1964,7 @@ impl FreemindApp {
                             p.rect_stroke(
                                 rect,
                                 4.0,
-                                Stroke::new(1.0, ui.visuals().weak_text_color()),
+                                Stroke::new(1.0_f32, ui.visuals().weak_text_color()),
                                 StrokeKind::Inside,
                             );
                             let inner = rect.shrink(8.0);
@@ -2652,7 +2652,7 @@ pub(crate) fn icon_palette_ui(ui: &mut Ui, selected: &[String], cell: f32) -> Op
                     ui.painter().rect_stroke(
                         rect.shrink(1.0),
                         4.0,
-                        Stroke::new(1.2, theme::SELECTION),
+                        Stroke::new(1.2_f32, theme::SELECTION),
                         StrokeKind::Inside,
                     );
                 }
@@ -2695,7 +2695,7 @@ pub(crate) fn icon_row_ui(
                 ui.painter().rect_stroke(
                     rect.shrink(1.0),
                     4.0,
-                    Stroke::new(1.2, theme::SELECTION),
+                    Stroke::new(1.2_f32, theme::SELECTION),
                     StrokeKind::Inside,
                 );
             }

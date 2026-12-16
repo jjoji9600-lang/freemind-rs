@@ -96,8 +96,9 @@
 | Windows x64 | `freemind-rs-windows-x86_64.zip` | 单文件 `freemind-rs.exe`；未签名，首次运行可能出现 SmartScreen 提示 |
 | Linux x64 | `freemind-rs-linux-x86_64.tar.gz` | 需要系统自带 X11/Wayland 与 OpenGL 环境 |
 | macOS (Apple Silicon) | `freemind-rs-macos-arm64.zip` | 未签名，首次运行前执行 `xattr -dr com.apple.quarantine freemind-rs` |
+| Android（调试 APK） | `freemind-rs-<版本>-android-debug.apk` | 实验性；debug 签名，可直接安装；适配触屏与软键盘；最低 Android 7.0 (API 24) |
 
-压缩包内含程序、示例导图 `demo.mm`、README 和 LICENSE。
+桌面压缩包内含程序、示例导图 `demo.mm`、README 和 LICENSE；Android 调试 APK 与桌面压缩包由同一个 Release workflow 构建并上传。
 
 ## 构建与运行
 

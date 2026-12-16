@@ -1316,12 +1316,12 @@ fn build_text_job(
             FontId::proportional(size)
         };
         let underline = if style.underline || style.link.is_some() {
-            Stroke::new(1.0, color)
+            Stroke::new(1.0_f32, color)
         } else {
             Stroke::NONE
         };
         let strikethrough = if style.strike {
-            Stroke::new(1.0, color)
+            Stroke::new(1.0_f32, color)
         } else {
             Stroke::NONE
         };

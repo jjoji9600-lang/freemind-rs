@@ -98,8 +98,9 @@ Download the archive for your platform from [Releases](https://github.com/jjoji9
 | Windows x64 | `freemind-rs-windows-x86_64.zip` | Single-file `freemind-rs.exe`; unsigned, so Windows SmartScreen may warn on first run |
 | Linux x64 | `freemind-rs-linux-x86_64.tar.gz` | Requires the system's X11/Wayland and OpenGL environment |
 | macOS (Apple Silicon) | `freemind-rs-macos-arm64.zip` | Unsigned; run `xattr -dr com.apple.quarantine freemind-rs` before first launch |
+| Android (debug APK) | `freemind-rs-<version>-android-debug.apk` | Experimental; debug-signed and ready to sideload; touch and soft-keyboard support; requires Android 7.0 (API 24) |
 
-The archive contains the executable, the example map `demo.mm`, the README, and the LICENSE.
+Each desktop archive contains the executable, the example map `demo.mm`, the README, and the LICENSE; the Android debug APK and the desktop archives are built and uploaded by the same release workflow.
 
 ## Build and run
 

@@ -33,6 +33,7 @@ cd ..
 
 - Linux / macOS：`./gradlew assembleDebug`。
 - 产物：`android/app/build/outputs/apk/debug/app-debug.apk`。
+- GitHub 上推送 `v*` 标签时，`.github/workflows/release.yml` 也会在 Ubuntu 上构建 Android 调试 APK，并作为 Release 资产上传（`freemind-rs-<版本>-android-debug.apk`）。
 - 首次 Gradle 构建会下载 Gradle、AGP 与 AndroidX 依赖；首次 Android Rust 构建会下载 crates 依赖。
 - `android/rust` 是独立 Cargo workspace，自带 `Cargo.lock`。核心库 `freemind-rs` 的 `android` feature 由包装层的 path 依赖自动启用，无需 `--features`；桌面构建不启用该 feature。
 - `android/rust/vendor/winit` 是仓库内 vendored 的 winit 0.30.13（Apache-2.0，详见 `android/rust/vendor/README.md`），包装层通过 `[patch.crates-io]` 指向它；桌面根包不受影响。
@@ -108,6 +109,7 @@ cd ..
 
 - On Linux / macOS use `./gradlew assembleDebug`.
 - Output: `android/app/build/outputs/apk/debug/app-debug.apk`.
+- When a `v*` tag is pushed to GitHub, `.github/workflows/release.yml` also builds the Android debug APK on Ubuntu and uploads it as a release asset (`freemind-rs-<version>-android-debug.apk`).
 - The first Gradle build downloads Gradle, AGP, and AndroidX dependencies; the first Android Rust build downloads crates.
 - `android/rust` is a standalone Cargo workspace with its own `Cargo.lock`. The core library's `android` feature is enabled by the wrapper's path dependency; desktop builds do not enable it. No `--features` flag is needed in the cargo-ndk command.
 - `android/rust/vendor/winit` is winit 0.30.13 (Apache-2.0) with the Android IME patch; the wrapper points `[patch.crates-io]` at it. The desktop root package is unaffected.

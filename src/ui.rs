@@ -4,7 +4,8 @@ use crate::app::{node_time_label, ExportKind, FreemindApp, ImportKind, TextImpor
 use crate::icons;
 use crate::layout::LayoutMode;
 use crate::model::{
-    node_title_plain, AttributeDuplicatePolicy, ChildSort, Node, NodeId, SearchRange, SearchScope,
+    node_title_plain, AttributeDuplicatePolicy, ChildSort, FilterColorField, FilterCondition,
+    FilterLogic, FilterTimeField, FilterTimeOp, Node, NodeId, SearchRange, SearchScope,
 };
 use crate::theme::{self, ThemeMode};
 use eframe::egui::{self, Align2, Color32, Context, Key, Sense, Stroke, StrokeKind, Ui, Vec2};
@@ -61,6 +62,16 @@ enum AttrPanelAction {
         value: String,
         policy: AttributeDuplicatePolicy,
     },
+}
+
+/// 条件过滤窗口动作（T23；在窗口绘制结束后执行，避免借用冲突）。
+enum FilterPanelAction {
+    Apply,
+    Clear,
+    SelectMatches,
+    SavePreset(String),
+    LoadPreset(String),
+    DeletePreset(String),
 }
 
 impl FreemindApp {
@@ -152,6 +163,19 @@ impl FreemindApp {
                         } else {
                             self.open_search();
                         }
+                    }
+                    // T23：条件过滤入口（窗口内可编辑条件、AND/OR、保存/加载预设与清除）
+                    let filter_label = if self.filter.active {
+                        format!("筛选·{}", self.filter.matches.len())
+                    } else {
+                        "筛选".to_string()
+                    };
+                    if ui
+                        .selectable_label(self.filter.open, filter_label)
+                        .on_hover_text("条件过滤：图标 / 颜色 / 时间 / 属性（AND/OR）")
+                        .clicked()
+                    {
+                        self.filter.open = !self.filter.open;
                     }
                     if ui
                         .selectable_label(self.prefs.show_outline, "大纲")
@@ -1301,6 +1325,305 @@ impl FreemindApp {
                     }
                 });
             });
+    }
+
+    // -----------------------------------------------------------------------
+    // 条件过滤窗口（T23）
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn filter_window(&mut self, ctx: &Context) {
+        let muted = self.prefs.theme.text_muted();
+        let mut open = self.filter.open;
+        let mut action: Option<FilterPanelAction> = None;
+        egui::Window::new("条件过滤")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "按图标、颜色、时间或属性筛选；应用后仅显示匹配项及其祖先，清除后恢复完整视图。",
+                    )
+                    .small()
+                    .color(muted),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("组合逻辑：");
+                    ui.selectable_value(
+                        &mut self.filter.logic,
+                        FilterLogic::And,
+                        "AND（全部满足）",
+                    );
+                    ui.selectable_value(&mut self.filter.logic, FilterLogic::Or, "OR（任一满足）");
+                });
+                ui.separator();
+                ui.label(
+                    egui::RichText::new(format!("条件（{} 项）", self.filter.conditions.len()))
+                        .strong(),
+                );
+                let cond_len = self.filter.conditions.len();
+                let mut remove_index: Option<usize> = None;
+                for i in 0..cond_len {
+                    let condition = &mut self.filter.conditions[i];
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("{} · {}", i + 1, condition.kind_label()));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("删除").clicked() {
+                                        remove_index = Some(i);
+                                    }
+                                },
+                            );
+                        });
+                        match condition {
+                            FilterCondition::Icon { icon } => {
+                                let selected = if icon.trim() == "*" {
+                                    "任意图标".to_string()
+                                } else if icon.trim().is_empty() {
+                                    "选择图标…".to_string()
+                                } else {
+                                    icon.clone()
+                                };
+                                egui::ComboBox::from_id_salt(("filter_icon", i))
+                                    .selected_text(selected)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(icon, "*".to_string(), "任意图标");
+                                        for def in icons::CATALOG {
+                                            ui.selectable_value(
+                                                icon,
+                                                def.code.to_string(),
+                                                format!("{} ({})", def.label, def.code),
+                                            );
+                                        }
+                                    });
+                            }
+                            FilterCondition::Color { field, hex } => {
+                                ui.horizontal(|ui| {
+                                    egui::ComboBox::from_id_salt(("filter_color_field", i))
+                                        .selected_text(field.label())
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                field,
+                                                FilterColorField::Text,
+                                                "文字色",
+                                            );
+                                            ui.selectable_value(
+                                                field,
+                                                FilterColorField::Background,
+                                                "背景色",
+                                            );
+                                            ui.selectable_value(
+                                                field,
+                                                FilterColorField::Any,
+                                                "文字或背景色",
+                                            );
+                                        });
+                                    ui.add(
+                                        egui::TextEdit::singleline(hex)
+                                            .desired_width(120.0)
+                                            .hint_text("#ff0000 或颜色名"),
+                                    );
+                                });
+                            }
+                            FilterCondition::Time { field, op, days } => {
+                                ui.horizontal(|ui| {
+                                    egui::ComboBox::from_id_salt(("filter_time_field", i))
+                                        .selected_text(field.label())
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                field,
+                                                FilterTimeField::Modified,
+                                                "修改时间",
+                                            );
+                                            ui.selectable_value(
+                                                field,
+                                                FilterTimeField::Created,
+                                                "创建时间",
+                                            );
+                                        });
+                                    egui::ComboBox::from_id_salt(("filter_time_op", i))
+                                        .selected_text(op.label())
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                op,
+                                                FilterTimeOp::WithinDays,
+                                                "最近 N 天内",
+                                            );
+                                            ui.selectable_value(
+                                                op,
+                                                FilterTimeOp::OlderThanDays,
+                                                "早于 N 天前",
+                                            );
+                                        });
+                                    ui.add(
+                                        egui::DragValue::new(days)
+                                            .range(0..=36500)
+                                            .suffix(" 天"),
+                                    );
+                                });
+                            }
+                            FilterCondition::Attribute { key, value } => {
+                                ui.horizontal(|ui| {
+                                    ui.label("键");
+                                    ui.add(
+                                        egui::TextEdit::singleline(key)
+                                            .desired_width(90.0)
+                                            .hint_text("属性名"),
+                                    );
+                                    ui.label("值");
+                                    let mut text = value.clone().unwrap_or_default();
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(&mut text)
+                                            .desired_width(100.0)
+                                            .hint_text("留空=仅要求存在"),
+                                    );
+                                    if resp.changed() {
+                                        *value = if text.is_empty() { None } else { Some(text) };
+                                    }
+                                });
+                            }
+                        }
+                    });
+                }
+                if let Some(index) = remove_index {
+                    if index < self.filter.conditions.len() {
+                        self.filter.conditions.remove(index);
+                    }
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("＋ 图标条件").clicked() {
+                        self.filter.conditions.push(FilterCondition::Icon {
+                            icon: "idea".to_string(),
+                        });
+                    }
+                    if ui.button("＋ 颜色条件").clicked() {
+                        self.filter.conditions.push(FilterCondition::Color {
+                            field: FilterColorField::Text,
+                            hex: "#ff0000".to_string(),
+                        });
+                    }
+                    if ui.button("＋ 时间条件").clicked() {
+                        self.filter.conditions.push(FilterCondition::Time {
+                            field: FilterTimeField::Modified,
+                            op: FilterTimeOp::WithinDays,
+                            days: 7,
+                        });
+                    }
+                    if ui.button("＋ 属性条件").clicked() {
+                        self.filter.conditions.push(FilterCondition::Attribute {
+                            key: String::new(),
+                            value: None,
+                        });
+                    }
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("应用过滤").clicked() {
+                        action = Some(FilterPanelAction::Apply);
+                    }
+                    if ui
+                        .add_enabled(self.filter.active, egui::Button::new("清除过滤"))
+                        .clicked()
+                    {
+                        action = Some(FilterPanelAction::Clear);
+                    }
+                    if ui
+                        .add_enabled(
+                            self.filter.active && !self.filter.matches.is_empty(),
+                            egui::Button::new("选中全部匹配"),
+                        )
+                        .clicked()
+                    {
+                        action = Some(FilterPanelAction::SelectMatches);
+                    }
+                });
+                let status = if self.filter.active {
+                    if self.filter.matches.is_empty() {
+                        "已生效：没有匹配节点（仅显示根节点）；可调整条件后重新应用或清除。"
+                            .to_string()
+                    } else {
+                        format!(
+                            "已生效：{} 个匹配节点（批处理只作用于当前明确选中的节点）。",
+                            self.filter.matches.len()
+                        )
+                    }
+                } else {
+                    "未应用过滤（编辑条件后点击“应用过滤”）。".to_string()
+                };
+                ui.label(egui::RichText::new(status).small().color(muted));
+                ui.separator();
+                ui.label(egui::RichText::new("保存预设").strong());
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.filter.preset_name)
+                            .desired_width(150.0)
+                            .hint_text("预设名称"),
+                    );
+                    let name = self.filter.preset_name.trim().to_string();
+                    let can_save = !name.is_empty() && !self.filter.conditions.is_empty();
+                    if ui
+                        .add_enabled(can_save, egui::Button::new("保存预设"))
+                        .clicked()
+                    {
+                        action = Some(FilterPanelAction::SavePreset(name));
+                    }
+                });
+                if self.prefs.filter_presets.is_empty() {
+                    ui.label(egui::RichText::new("暂无保存的预设").small().color(muted));
+                } else {
+                    let presets: Vec<(String, String)> = self
+                        .prefs
+                        .filter_presets
+                        .iter()
+                        .map(|preset| {
+                            let summary: Vec<String> =
+                                preset.conditions.iter().map(|c| c.summary()).collect();
+                            (
+                                preset.name.clone(),
+                                format!(
+                                    "{} · {} · {}",
+                                    preset.logic.label(),
+                                    preset.conditions.len(),
+                                    summary.join("；")
+                                ),
+                            )
+                        })
+                        .collect();
+                    for (name, summary) in presets {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{name}：{summary}")).small(),
+                            );
+                            if ui.small_button("加载").clicked() {
+                                action = Some(FilterPanelAction::LoadPreset(name.clone()));
+                            }
+                            if ui.small_button("删除").clicked() {
+                                action = Some(FilterPanelAction::DeletePreset(name.clone()));
+                            }
+                        });
+                    }
+                }
+            });
+        self.filter.open = open;
+        match action {
+            Some(FilterPanelAction::Apply) => {
+                self.apply_filter(ctx);
+            }
+            Some(FilterPanelAction::Clear) => self.clear_filter(ctx),
+            Some(FilterPanelAction::SelectMatches) => self.select_all_filter_matches(ctx),
+            Some(FilterPanelAction::SavePreset(name)) => {
+                self.save_filter_preset(&name, ctx);
+            }
+            Some(FilterPanelAction::LoadPreset(name)) => {
+                self.load_filter_preset(&name, ctx);
+            }
+            Some(FilterPanelAction::DeletePreset(name)) => {
+                self.delete_filter_preset(&name, ctx);
+            }
+            None => {}
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -3738,7 +4061,9 @@ fn draw_outline_tree(
 ) {
     ui.horizontal(|ui| {
         ui.add_space(depth as f32 * 14.0);
-        if !node.children.is_empty() {
+        // T23：条件过滤隐藏的子树不显示在大纲中。
+        let has_visible_children = node.children.iter().any(|c| !c.filter_hidden);
+        if has_visible_children {
             let arrow = if node.folded { "▸" } else { "▾" };
             if ui.small_button(arrow).clicked() {
                 *toggle_fold = Some(node.id);
@@ -3759,6 +4084,9 @@ fn draw_outline_tree(
     });
     if !node.folded {
         for c in &node.children {
+            if c.filter_hidden {
+                continue;
+            }
             draw_outline_tree(
                 ui,
                 c,

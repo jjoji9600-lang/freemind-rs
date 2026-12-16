@@ -281,6 +281,8 @@ pub struct Node {
     pub created: Option<String>,
     /// 修改时间属性原始值（`MODIFIED`；通常为 UTC 毫秒时间戳，T41）
     pub modified: Option<String>,
+    /// 条件过滤视图的临时隐藏标记（不写入文件、不参与时间/内容比较；T23）
+    pub(crate) filter_hidden: bool,
     /// 根节点子节点的分支方向：`left` / `right`（`POSITION`）
     pub position: Option<String>,
     /// 文字颜色 `COLOR`
@@ -328,6 +330,7 @@ impl Node {
             folded: false,
             created: None,
             modified: None,
+            filter_hidden: false,
             position: None,
             color: None,
             background: None,
@@ -578,6 +581,342 @@ impl Node {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 条件过滤（T23）
+// ---------------------------------------------------------------------------
+
+/// 条件组合逻辑（T23）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FilterLogic {
+    /// 所有条件都满足（AND）
+    #[default]
+    And,
+    /// 任一条件满足（OR）
+    Or,
+}
+
+impl FilterLogic {
+    /// 界面显示与预设序列化用的短标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            FilterLogic::And => "AND",
+            FilterLogic::Or => "OR",
+        }
+    }
+}
+
+/// 颜色条件针对的字段（T23）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FilterColorField {
+    /// 节点文字颜色 `COLOR`
+    #[default]
+    Text,
+    /// 节点背景色 `BACKGROUND_COLOR`
+    Background,
+    /// 文字色或背景色任一匹配
+    Any,
+}
+
+impl FilterColorField {
+    /// 界面显示与预设序列化用的标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            FilterColorField::Text => "文字色",
+            FilterColorField::Background => "背景色",
+            FilterColorField::Any => "文字或背景色",
+        }
+    }
+}
+
+/// 时间条件针对的时间字段（T23/T41）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FilterTimeField {
+    /// 创建时间 `CREATED`
+    Created,
+    /// 修改时间 `MODIFIED`
+    #[default]
+    Modified,
+}
+
+impl FilterTimeField {
+    /// 界面显示与预设序列化用的标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            FilterTimeField::Created => "创建时间",
+            FilterTimeField::Modified => "修改时间",
+        }
+    }
+}
+
+/// 相对当前时间的比较方式（T23）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FilterTimeOp {
+    /// 最近 `days` 天内（时间戳不早于当前时间减 `days` 天）
+    #[default]
+    WithinDays,
+    /// 早于 `days` 天前（时间戳早于当前时间减 `days` 天）
+    OlderThanDays,
+}
+
+impl FilterTimeOp {
+    /// 界面显示与预设序列化用的标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            FilterTimeOp::WithinDays => "最近 N 天内",
+            FilterTimeOp::OlderThanDays => "早于 N 天前",
+        }
+    }
+}
+
+/// 单个条件过滤的条件（T23）：图标、颜色、时间、属性。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FilterCondition {
+    /// 含指定内置图标；`*` 表示任意图标
+    Icon { icon: String },
+    /// 文字色/背景色匹配指定值（比较忽略大小写与首尾空白）
+    Color {
+        field: FilterColorField,
+        hex: String,
+    },
+    /// 相对当前时间的创建/修改时间条件
+    Time {
+        field: FilterTimeField,
+        op: FilterTimeOp,
+        days: u32,
+    },
+    /// 含指定属性键；`value` 为 `Some` 时要求值完全相等，`None` 仅要求键存在
+    Attribute { key: String, value: Option<String> },
+}
+
+impl FilterCondition {
+    /// 条件类型的中文名（UI/状态提示）。
+    pub fn kind_label(&self) -> &'static str {
+        match self {
+            FilterCondition::Icon { .. } => "图标",
+            FilterCondition::Color { .. } => "颜色",
+            FilterCondition::Time { .. } => "时间",
+            FilterCondition::Attribute { .. } => "属性",
+        }
+    }
+
+    /// 判断节点是否满足本条件；`now_ms` 为当前 UTC 毫秒（便于测试注入）。
+    pub fn matches(&self, node: &Node, now_ms: i64) -> bool {
+        match self {
+            FilterCondition::Icon { icon } => {
+                let icon = icon.trim();
+                if icon == "*" {
+                    !node.icons.is_empty()
+                } else if icon.is_empty() {
+                    false
+                } else {
+                    node.icons.iter().any(|code| code == icon)
+                }
+            }
+            FilterCondition::Color { field, hex } => {
+                let target = hex.trim();
+                if target.is_empty() {
+                    return false;
+                }
+                let matches = |value: &Option<String>| {
+                    value
+                        .as_deref()
+                        .map(|v| v.trim().eq_ignore_ascii_case(target))
+                        .unwrap_or(false)
+                };
+                match field {
+                    FilterColorField::Text => matches(&node.color),
+                    FilterColorField::Background => matches(&node.background),
+                    FilterColorField::Any => matches(&node.color) || matches(&node.background),
+                }
+            }
+            FilterCondition::Time { field, op, days } => {
+                let raw = match field {
+                    FilterTimeField::Created => node.created.as_deref(),
+                    FilterTimeField::Modified => node.modified.as_deref(),
+                };
+                let Some(stamp) = raw.and_then(parse_node_timestamp) else {
+                    return false;
+                };
+                let window = i64::from(*days).saturating_mul(86_400_000);
+                let threshold = now_ms.saturating_sub(window);
+                match op {
+                    FilterTimeOp::WithinDays => stamp >= threshold,
+                    FilterTimeOp::OlderThanDays => stamp < threshold,
+                }
+            }
+            FilterCondition::Attribute { key, value } => {
+                let key = key.trim();
+                if key.is_empty() {
+                    return false;
+                }
+                node.attributes.iter().any(|(k, v)| {
+                    k == key && value.as_deref().map(|want| v == want).unwrap_or(true)
+                })
+            }
+        }
+    }
+
+    /// 一行中文摘要（预设列表/状态显示）。
+    pub fn summary(&self) -> String {
+        match self {
+            FilterCondition::Icon { icon } => {
+                if icon.trim() == "*" {
+                    "含任意图标".to_string()
+                } else {
+                    format!("图标 = {}", icon.trim())
+                }
+            }
+            FilterCondition::Color { field, hex } => {
+                format!("{} = {}", field.label(), hex.trim())
+            }
+            FilterCondition::Time { field, op, days } => {
+                format!(
+                    "{} {}",
+                    field.label(),
+                    op.label().replace('N', &days.to_string())
+                )
+            }
+            FilterCondition::Attribute { key, value } => match value {
+                Some(v) => format!("属性 {} = {v}", key.trim()),
+                None => format!("存在属性 {}", key.trim()),
+            },
+        }
+    }
+}
+
+/// 保存的过滤预设（T23）；JSON 单行用于偏好文件持久化。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilterPreset {
+    pub name: String,
+    pub logic: FilterLogic,
+    pub conditions: Vec<FilterCondition>,
+}
+
+impl FilterPreset {
+    /// 构造一个预设。
+    pub fn new(
+        name: impl Into<String>,
+        logic: FilterLogic,
+        conditions: Vec<FilterCondition>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            logic,
+            conditions,
+        }
+    }
+
+    /// 序列化为单行 JSON（不包含换行；供偏好 `filter_preset=` 行使用；T23）。
+    pub fn to_json(&self) -> String {
+        let conditions: Vec<serde_json::Value> = self
+            .conditions
+            .iter()
+            .map(|condition| match condition {
+                FilterCondition::Icon { icon } => {
+                    serde_json::json!({"kind": "icon", "icon": icon})
+                }
+                FilterCondition::Color { field, hex } => {
+                    let field = match field {
+                        FilterColorField::Text => "text",
+                        FilterColorField::Background => "background",
+                        FilterColorField::Any => "any",
+                    };
+                    serde_json::json!({"kind": "color", "field": field, "hex": hex})
+                }
+                FilterCondition::Time { field, op, days } => {
+                    let field = match field {
+                        FilterTimeField::Created => "created",
+                        FilterTimeField::Modified => "modified",
+                    };
+                    let op = match op {
+                        FilterTimeOp::WithinDays => "within",
+                        FilterTimeOp::OlderThanDays => "older",
+                    };
+                    serde_json::json!({"kind": "time", "field": field, "op": op, "days": days})
+                }
+                FilterCondition::Attribute { key, value } => {
+                    serde_json::json!({"kind": "attr", "key": key, "value": value})
+                }
+            })
+            .collect();
+        serde_json::json!({
+            "name": self.name,
+            "logic": match self.logic {
+                FilterLogic::And => "and",
+                FilterLogic::Or => "or",
+            },
+            "conditions": conditions,
+        })
+        .to_string()
+    }
+
+    /// 从单行 JSON 解析预设；格式错误或字段缺失返回 `None`（不 panic，T23）。
+    pub fn from_json(text: &str) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
+        let object = value.as_object()?;
+        let name = object.get("name")?.as_str()?.trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
+        let logic = match object.get("logic").and_then(|v| v.as_str()) {
+            Some("or") => FilterLogic::Or,
+            Some("and") | None => FilterLogic::And,
+            _ => return None,
+        };
+        let raw_conditions = object.get("conditions")?.as_array()?;
+        let mut conditions = Vec::with_capacity(raw_conditions.len());
+        for item in raw_conditions {
+            let obj = item.as_object()?;
+            let condition = match obj.get("kind")?.as_str()? {
+                "icon" => FilterCondition::Icon {
+                    icon: obj.get("icon")?.as_str()?.to_string(),
+                },
+                "color" => {
+                    let field = match obj.get("field")?.as_str()? {
+                        "text" => FilterColorField::Text,
+                        "background" => FilterColorField::Background,
+                        "any" => FilterColorField::Any,
+                        _ => return None,
+                    };
+                    FilterCondition::Color {
+                        field,
+                        hex: obj.get("hex")?.as_str()?.to_string(),
+                    }
+                }
+                "time" => {
+                    let field = match obj.get("field")?.as_str()? {
+                        "created" => FilterTimeField::Created,
+                        "modified" => FilterTimeField::Modified,
+                        _ => return None,
+                    };
+                    let op = match obj.get("op")?.as_str()? {
+                        "within" => FilterTimeOp::WithinDays,
+                        "older" => FilterTimeOp::OlderThanDays,
+                        _ => return None,
+                    };
+                    let days = obj.get("days")?.as_u64()?.min(u64::from(u32::MAX)) as u32;
+                    FilterCondition::Time { field, op, days }
+                }
+                "attr" => {
+                    let key = obj.get("key")?.as_str()?.to_string();
+                    let value = match obj.get("value") {
+                        None | Some(serde_json::Value::Null) => None,
+                        Some(v) => Some(v.as_str()?.to_string()),
+                    };
+                    FilterCondition::Attribute { key, value }
+                }
+                _ => return None,
+            };
+            conditions.push(condition);
+        }
+        Some(FilterPreset {
+            name,
+            logic,
+            conditions,
+        })
+    }
+}
+
 /// 整张思维导图。
 #[derive(Clone, Debug)]
 pub struct MindMap {
@@ -716,6 +1055,10 @@ impl MindMap {
     /// 当前可见节点数（处于折叠节点之下的不计入）。
     pub fn visible_nodes(&self) -> usize {
         fn count(n: &Node) -> usize {
+            // T23：条件过滤视图隐藏的节点不计入可见数量。
+            if n.filter_hidden {
+                return 0;
+            }
             if n.folded {
                 1
             } else {
@@ -1328,6 +1671,73 @@ impl MindMap {
         } else {
             Vec::new()
         }
+    }
+
+    /// 计算满足条件过滤的节点 id（先序文档顺序；T23）。
+    ///
+    /// - `logic = And`：所有条件都满足；`Or`：任一条件满足；
+    /// - 条件为空返回空列表（由调用方提示添加条件）；
+    /// - 只读取节点内容/时间/属性，不修改地图，也不受折叠或过滤隐藏标记影响。
+    pub fn filter_matches(
+        &self,
+        conditions: &[FilterCondition],
+        logic: FilterLogic,
+        now_ms: i64,
+    ) -> Vec<NodeId> {
+        if conditions.is_empty() {
+            return Vec::new();
+        }
+        let mut matches = Vec::new();
+        self.for_each(|node| {
+            let hit = match logic {
+                FilterLogic::And => conditions.iter().all(|c| c.matches(node, now_ms)),
+                FilterLogic::Or => conditions.iter().any(|c| c.matches(node, now_ms)),
+            };
+            if hit {
+                matches.push(node.id);
+            }
+        });
+        matches
+    }
+
+    /// 应用过滤视图可见性（T23）：仅匹配节点及其全部祖先可见，其余节点临时隐藏。
+    ///
+    /// 根节点始终可见；无匹配时只保留根节点。仅设置运行期 `filter_hidden` 临时标记，
+    /// 不修改文档内容、时间戳、折叠或撤销栈。返回可见节点数。
+    pub fn apply_filter_visibility(&mut self, matches: &[NodeId]) -> usize {
+        let matched: HashSet<NodeId> = matches.iter().copied().collect();
+        fn rec(node: &mut Node, matched: &HashSet<NodeId>, is_root: bool) -> (bool, usize) {
+            let mut has_match = matched.contains(&node.id);
+            let mut visible = 0usize;
+            for child in &mut node.children {
+                let (child_has, child_visible) = rec(child, matched, false);
+                if child_has {
+                    has_match = true;
+                    visible += child_visible;
+                }
+            }
+            node.filter_hidden = !has_match && !is_root;
+            if !node.filter_hidden {
+                visible += 1;
+            }
+            (has_match, visible)
+        }
+        rec(&mut self.root, &matched, true).1
+    }
+
+    /// 清除所有条件过滤临时隐藏标记；返回此前是否存在隐藏节点（T23）。
+    pub fn clear_filter_visibility(&mut self) -> bool {
+        fn rec(node: &mut Node) -> bool {
+            let mut had = node.filter_hidden;
+            node.filter_hidden = false;
+            for child in &mut node.children {
+                if rec(child) {
+                    had = true;
+                }
+            }
+            had
+        }
+        rec(&mut self.root)
     }
 
     /// 把单个节点及其子树格式化为缩进大纲文本（用于同步写入系统剪贴板）。
@@ -2342,5 +2752,273 @@ mod tests {
         let mut with_child = same.clone();
         with_child.children.push(Node::new(5, "子"));
         assert!(node.same_own_content(&with_child));
+    }
+
+    /// T23：图标/颜色/时间/属性条件、AND/OR、匹配项及祖先可见与清除还原。
+    #[test]
+    fn t23_模型过滤条件与and_or() {
+        let now = 1_700_000_000_000i64;
+        let day = 86_400_000i64;
+        let mut map = MindMap::with_root_text("根");
+        let root = map.root.id;
+        {
+            let n = map.find_mut(root).unwrap();
+            n.icons.push("idea".into());
+            n.color = Some("#FF0000".into());
+            n.background = Some("#dbeafe".into());
+            n.attributes.push(("优先级".into(), "高".into()));
+            n.modified = Some((now - 2 * day).to_string());
+        }
+        let a = map.add_child(root, "A", None).unwrap();
+        {
+            let n = map.find_mut(a).unwrap();
+            n.icons.push("warning".into());
+            n.background = Some("#DBEAFE".into());
+            n.modified = Some((now - 10 * day).to_string());
+            // 旧文件秒级时间戳
+            n.created = Some(((now - 10 * day) / 1000).to_string());
+        }
+        let a1 = map.add_child(a, "A1", None).unwrap();
+        map.find_mut(a1)
+            .unwrap()
+            .attributes
+            .push(("优先级".into(), "低".into()));
+        let b = map.add_child(root, "B", None).unwrap();
+        {
+            let n = map.find_mut(b).unwrap();
+            n.icons.push("star".into());
+            n.created = Some((now - day).to_string());
+            n.modified = Some(now.to_string());
+        }
+
+        let ids = |condition: FilterCondition| -> Vec<NodeId> {
+            map.filter_matches(&[condition], FilterLogic::And, now)
+        };
+        // 图标：精确、任意图标、未知图标
+        assert_eq!(
+            ids(FilterCondition::Icon {
+                icon: "idea".into()
+            }),
+            vec![root]
+        );
+        assert_eq!(
+            ids(FilterCondition::Icon { icon: "*".into() }),
+            vec![root, a, b]
+        );
+        assert_eq!(
+            ids(FilterCondition::Icon {
+                icon: "warning".into()
+            }),
+            vec![a]
+        );
+        assert!(ids(FilterCondition::Icon {
+            icon: "missing".into()
+        })
+        .is_empty());
+        // 颜色：不区分大小写；文字色/背景色/任一
+        assert_eq!(
+            ids(FilterCondition::Color {
+                field: FilterColorField::Text,
+                hex: "#ff0000".into(),
+            }),
+            vec![root]
+        );
+        assert_eq!(
+            ids(FilterCondition::Color {
+                field: FilterColorField::Background,
+                hex: "#dbeafe".into(),
+            }),
+            vec![root, a]
+        );
+        assert_eq!(
+            ids(FilterCondition::Color {
+                field: FilterColorField::Any,
+                hex: "#ff0000".into(),
+            }),
+            vec![root]
+        );
+        assert!(ids(FilterCondition::Color {
+            field: FilterColorField::Background,
+            hex: "   ".into(),
+        })
+        .is_empty());
+        // 时间：毫秒/旧秒级均可比较；缺失时间戳不匹配
+        assert_eq!(
+            ids(FilterCondition::Time {
+                field: FilterTimeField::Modified,
+                op: FilterTimeOp::WithinDays,
+                days: 7,
+            }),
+            vec![root, b]
+        );
+        assert_eq!(
+            ids(FilterCondition::Time {
+                field: FilterTimeField::Modified,
+                op: FilterTimeOp::OlderThanDays,
+                days: 7,
+            }),
+            vec![a]
+        );
+        assert_eq!(
+            ids(FilterCondition::Time {
+                field: FilterTimeField::Created,
+                op: FilterTimeOp::WithinDays,
+                days: 7,
+            }),
+            vec![b]
+        );
+        assert_eq!(
+            ids(FilterCondition::Time {
+                field: FilterTimeField::Created,
+                op: FilterTimeOp::OlderThanDays,
+                days: 7,
+            }),
+            vec![a]
+        );
+        // 属性：仅键存在 / 键值精确匹配
+        assert_eq!(
+            ids(FilterCondition::Attribute {
+                key: "优先级".into(),
+                value: None,
+            }),
+            vec![root, a1]
+        );
+        assert_eq!(
+            ids(FilterCondition::Attribute {
+                key: "优先级".into(),
+                value: Some("高".into()),
+            }),
+            vec![root]
+        );
+        assert!(ids(FilterCondition::Attribute {
+            key: "优先级".into(),
+            value: Some("中".into()),
+        })
+        .is_empty());
+        assert!(ids(FilterCondition::Attribute {
+            key: " ".into(),
+            value: None,
+        })
+        .is_empty());
+
+        // AND / OR 组合
+        let and = map.filter_matches(
+            &[
+                FilterCondition::Icon { icon: "*".into() },
+                FilterCondition::Attribute {
+                    key: "优先级".into(),
+                    value: Some("高".into()),
+                },
+            ],
+            FilterLogic::And,
+            now,
+        );
+        assert_eq!(and, vec![root]);
+        let or = map.filter_matches(
+            &[
+                FilterCondition::Icon {
+                    icon: "idea".into(),
+                },
+                FilterCondition::Icon {
+                    icon: "star".into(),
+                },
+            ],
+            FilterLogic::Or,
+            now,
+        );
+        assert_eq!(or, vec![root, b]);
+        assert!(map.filter_matches(&[], FilterLogic::And, now).is_empty());
+
+        // 显示匹配项及祖先：仅 A1 匹配时根、A、A1 可见，A2/B 隐藏
+        let a2 = map.add_child(a, "A2", None).unwrap();
+        let visible = map.apply_filter_visibility(&[a1]);
+        assert_eq!(visible, 3);
+        assert!(!map.find(root).unwrap().filter_hidden);
+        assert!(!map.find(a).unwrap().filter_hidden);
+        assert!(!map.find(a1).unwrap().filter_hidden);
+        assert!(map.find(a2).unwrap().filter_hidden);
+        assert!(map.find(b).unwrap().filter_hidden);
+        assert_eq!(map.visible_nodes(), 3);
+        assert_eq!(map.total_nodes(), 5, "隐藏不改变文档节点总数");
+
+        // 无匹配：只保留根节点可见
+        let visible = map.apply_filter_visibility(&[]);
+        assert_eq!(visible, 1);
+        assert!(!map.find(root).unwrap().filter_hidden);
+        assert!(map.find(a).unwrap().filter_hidden);
+        assert_eq!(map.visible_nodes(), 1);
+
+        // 清除：全部恢复可见
+        assert!(map.clear_filter_visibility());
+        assert!(!map.clear_filter_visibility());
+        assert_eq!(map.visible_nodes(), map.total_nodes());
+        assert!(map.root.children.iter().all(|c| !c.filter_hidden));
+    }
+
+    /// T23：过滤条件摘要与预设 JSON 往返/非法输入容错。
+    #[test]
+    fn t23_模型过滤预设json往返() {
+        let preset = FilterPreset::new(
+            "我的 \"预设\"\n第二行",
+            FilterLogic::Or,
+            vec![
+                FilterCondition::Icon { icon: "*".into() },
+                FilterCondition::Color {
+                    field: FilterColorField::Any,
+                    hex: "#ff0000".into(),
+                },
+                FilterCondition::Time {
+                    field: FilterTimeField::Created,
+                    op: FilterTimeOp::OlderThanDays,
+                    days: 30,
+                },
+                FilterCondition::Attribute {
+                    key: "优先级".into(),
+                    value: Some("高".into()),
+                },
+                FilterCondition::Attribute {
+                    key: "标签".into(),
+                    value: None,
+                },
+            ],
+        );
+        let json = preset.to_json();
+        assert!(!json.contains('\n'), "预设必须为单行 JSON");
+        assert_eq!(FilterPreset::from_json(&json), Some(preset.clone()));
+        assert_eq!(FilterPreset::from_json("not json"), None);
+        assert_eq!(
+            FilterPreset::from_json(r#"{"name":"x","logic":"xor","conditions":[]}"#),
+            None
+        );
+        assert_eq!(
+            FilterPreset::from_json(r#"{"name":"x","logic":"and","conditions":[{"kind":"icon"}]}"#),
+            None
+        );
+        assert_eq!(
+            FilterPreset::from_json(r#"{"name":"x","logic":"and"}"#),
+            None
+        );
+        let empty = FilterPreset::new("空条件", FilterLogic::And, Vec::new());
+        assert_eq!(FilterPreset::from_json(&empty.to_json()), Some(empty));
+        // 摘要与类型标签
+        assert_eq!(
+            FilterCondition::Icon { icon: "*".into() }.summary(),
+            "含任意图标"
+        );
+        assert!(FilterCondition::Time {
+            field: FilterTimeField::Modified,
+            op: FilterTimeOp::WithinDays,
+            days: 7,
+        }
+        .summary()
+        .contains('7'));
+        assert_eq!(
+            FilterCondition::Attribute {
+                key: "k".into(),
+                value: None,
+            }
+            .kind_label(),
+            "属性"
+        );
     }
 }

@@ -220,6 +220,10 @@ struct Builder<'a, F> {
 impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
     /// 递归测量所有可见节点的尺寸。
     fn measure_node(&mut self, n: &Node, depth: usize) {
+        // T23：条件过滤视图隐藏的节点不参与布局。
+        if n.filter_hidden {
+            return;
+        }
         let font = self.style.node_font_size(n, depth);
         let text_size = (self.measure)(n, font);
         let badges = LayoutStyle::badge_count(n);
@@ -231,6 +235,9 @@ impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
             return;
         }
         for c in &n.children {
+            if c.filter_hidden {
+                continue;
+            }
             self.measure_node(c, depth + 1);
         }
     }
@@ -238,16 +245,22 @@ impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
     /// 递归计算每个节点所属"子树块"的高度。
     fn calc_block(&mut self, n: &Node) {
         let own_h = self.sizes[&n.id].y;
-        if n.folded || n.children.is_empty() {
+        // T23：过滤隐藏的兄弟不占据高度，也不产生间距。
+        if n.folded || !n.children.iter().any(|c| !c.filter_hidden) {
             self.block_h.insert(n.id, own_h);
             return;
         }
         let mut total = 0.0;
-        for (i, c) in n.children.iter().enumerate() {
+        let mut first_visible = true;
+        for c in &n.children {
+            if c.filter_hidden {
+                continue;
+            }
             self.calc_block(c);
-            if i > 0 {
+            if !first_visible {
                 total += self.style.v_gap;
             }
+            first_visible = false;
             total += self.block_h[&c.id];
         }
         self.block_h.insert(n.id, total.max(own_h));
@@ -257,7 +270,11 @@ impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
     fn place_root(&mut self, root: &Node) {
         let size = self.sizes[&root.id];
         let rect = Rect::from_center_size(Pos2::ZERO, size);
-        let hidden = if root.folded { root.children.len() } else { 0 };
+        let hidden = if root.folded {
+            root.children.iter().filter(|c| !c.filter_hidden).count()
+        } else {
+            0
+        };
         self.boxes.insert(
             root.id,
             NodeBox {
@@ -279,19 +296,23 @@ impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
         // 逻辑图模式所有分支统一向右；思维导图模式按 POSITION 分为左右两组
         let (right, left) = match self.style.mode {
             LayoutMode::LogicRight => (
-                root.children.iter().enumerate().collect::<Vec<_>>(),
+                root.children
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| !c.filter_hidden)
+                    .collect::<Vec<_>>(),
                 Vec::new(),
             ),
             LayoutMode::MindMap => (
                 root.children
                     .iter()
                     .enumerate()
-                    .filter(|(_, c)| c.position.as_deref() != Some("left"))
+                    .filter(|(_, c)| !c.filter_hidden && c.position.as_deref() != Some("left"))
                     .collect::<Vec<_>>(),
                 root.children
                     .iter()
                     .enumerate()
-                    .filter(|(_, c)| c.position.as_deref() == Some("left"))
+                    .filter(|(_, c)| !c.filter_hidden && c.position.as_deref() == Some("left"))
                     .collect::<Vec<_>>(),
             ),
         };
@@ -349,7 +370,11 @@ impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
     ) -> Rect {
         let size = self.sizes[&n.id];
         let rect = Rect::from_center_size(pos2(cx, cy), size);
-        let hidden = if n.folded { n.children.len() } else { 0 };
+        let hidden = if n.folded {
+            n.children.iter().filter(|c| !c.filter_hidden).count()
+        } else {
+            0
+        };
         self.boxes.insert(
             n.id,
             NodeBox {
@@ -362,13 +387,16 @@ impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
             },
         );
         let mut subtree = rect;
-        if n.folded || n.children.is_empty() {
+        if n.folded || !n.children.iter().any(|c| !c.filter_hidden) {
             return subtree;
         }
 
         let block_top = cy - self.block_h[&n.id] / 2.0;
         let mut y = block_top;
         for c in &n.children {
+            if c.filter_hidden {
+                continue;
+            }
             let cs = self.sizes[&c.id];
             let ccy = y + self.block_h[&c.id] / 2.0;
             let ccx = match side {
@@ -563,5 +591,47 @@ mod tests {
         assert!(root_sub.contains_rect(closed.rect_of(b).unwrap()));
         assert_eq!(root_sub.min, closed.bounds.min);
         assert_eq!(root_sub.max, closed.bounds.max);
+    }
+
+    /// T23：条件过滤隐藏的节点不参与布局；清除后恢复完整布局。
+    #[test]
+    fn t23_布局忽略过滤隐藏节点() {
+        let mut map = MindMap::with_root_text("根");
+        let a = map.add_child(1, "A", None).unwrap();
+        let a1 = map.add_child(a, "A1", None).unwrap();
+        let a2 = map.add_child(a, "A2", None).unwrap();
+        let b = map.add_child(1, "B", None).unwrap();
+        let all = layout(&map, &LayoutStyle::default(), fake_measure);
+        assert_eq!(all.boxes.len(), 5);
+
+        // 仅 A1 匹配：根、A、A1 参与布局；A2 与 B 不占位。
+        map.apply_filter_visibility(&[a1]);
+        let filtered = layout(&map, &LayoutStyle::default(), fake_measure);
+        assert_eq!(filtered.boxes.len(), 3);
+        assert!(filtered.boxes.contains_key(&1));
+        assert!(filtered.boxes.contains_key(&a));
+        assert!(filtered.boxes.contains_key(&a1));
+        assert!(!filtered.boxes.contains_key(&a2));
+        assert!(!filtered.boxes.contains_key(&b));
+        assert_eq!(map.visible_nodes(), 3);
+        assert_eq!(filtered.bounds, {
+            let mut bounds = Rect::NOTHING;
+            for nb in filtered.boxes.values() {
+                bounds = bounds.union(nb.rect);
+            }
+            bounds
+        });
+
+        // 仅根匹配：只剩根节点布局，不 panic。
+        map.apply_filter_visibility(&[1]);
+        let root_only = layout(&map, &LayoutStyle::default(), fake_measure);
+        assert_eq!(root_only.boxes.len(), 1);
+        assert!(root_only.boxes.contains_key(&1));
+
+        // 清除过滤后恢复全部节点布局。
+        assert!(map.clear_filter_visibility());
+        let restored = layout(&map, &LayoutStyle::default(), fake_measure);
+        assert_eq!(restored.boxes.len(), all.boxes.len());
+        assert_eq!(restored.bounds, all.bounds);
     }
 }

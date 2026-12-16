@@ -16,7 +16,8 @@ use crate::model::{
     apply_attribute_move, apply_attribute_remove_at, apply_attribute_remove_key,
     apply_attribute_set, apply_attribute_update_at, ci_match_ranges, node_title_plain,
     parse_node_timestamp, ArrowLink, AttributeDuplicatePolicy, ChildSort, EdgeStyle, ExtraXml,
-    MindMap, Node, NodeFont, NodeId, SaveRisk, SearchOptions, SearchRange, SearchScope,
+    FilterCondition, FilterLogic, FilterPreset, MindMap, Node, NodeFont, NodeId, SaveRisk,
+    SearchOptions, SearchRange, SearchScope,
 };
 use crate::text;
 use crate::theme::ThemeMode;
@@ -130,6 +131,23 @@ pub(crate) struct AttributeEditor {
     pub(crate) batch_key: String,
     pub(crate) batch_value: String,
     pub(crate) batch_policy: AttributeDuplicatePolicy,
+}
+
+/// 条件过滤面板与当前生效状态（T23）。
+#[derive(Default)]
+pub(crate) struct FilterState {
+    /// 过滤窗口是否打开
+    pub(crate) open: bool,
+    /// 是否已应用过滤（仅显示匹配项及祖先）
+    pub(crate) active: bool,
+    /// 条件组合逻辑（AND / OR）
+    pub(crate) logic: FilterLogic,
+    /// 待应用/已应用的条件列表
+    pub(crate) conditions: Vec<FilterCondition>,
+    /// 最近一次应用的匹配节点（先序文档顺序）
+    pub(crate) matches: Vec<NodeId>,
+    /// 预设名称输入框
+    pub(crate) preset_name: String,
 }
 
 /// 有损保存待确认状态：保存前展示风险，默认不覆盖原文件。
@@ -573,6 +591,8 @@ pub(crate) struct AppPrefs {
     pub(crate) recent_files: Vec<PathBuf>,
     /// 收藏的文件路径（T25：收藏最近文件）。与最近列表分开保存，不受最近记录清理影响。
     pub(crate) favorite_files: Vec<PathBuf>,
+    /// 保存的条件过滤预设（T23）
+    pub(crate) filter_presets: Vec<FilterPreset>,
 }
 
 impl Default for AppPrefs {
@@ -588,6 +608,7 @@ impl Default for AppPrefs {
             history_limit: 30,
             recent_files: Vec::new(),
             favorite_files: Vec::new(),
+            filter_presets: Vec::new(),
         }
     }
 }
@@ -671,6 +692,20 @@ impl AppPrefs {
                         prefs.favorite_files.push(p);
                     }
                 }
+                "filter_preset" => {
+                    // T23：单行 JSON 预设；损坏/旧格式行忽略，不影响其它偏好。
+                    if let Some(preset) = FilterPreset::from_json(v.trim()) {
+                        if let Some(existing) = prefs
+                            .filter_presets
+                            .iter_mut()
+                            .find(|p| p.name == preset.name)
+                        {
+                            *existing = preset;
+                        } else {
+                            prefs.filter_presets.push(preset);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -722,6 +757,10 @@ impl AppPrefs {
         for p in self.favorite_files.iter().take(20) {
             out.push_str(&format!("favorite={}\n", p.display()));
         }
+        // T23：过滤预设按保存顺序写入，单行 JSON 避免破坏键值文本格式。
+        for preset in &self.filter_presets {
+            out.push_str(&format!("filter_preset={}\n", preset.to_json()));
+        }
         out
     }
 
@@ -747,6 +786,21 @@ impl AppPrefs {
             self.favorite_files.insert(0, path.to_path_buf());
             self.favorite_files.truncate(20);
             true
+        }
+    }
+
+    /// 新增或按名称覆盖过滤预设（T23）；返回是否覆盖已有同名预设。
+    pub(crate) fn upsert_filter_preset(&mut self, preset: FilterPreset) -> bool {
+        if let Some(existing) = self
+            .filter_presets
+            .iter_mut()
+            .find(|p| p.name == preset.name)
+        {
+            *existing = preset;
+            true
+        } else {
+            self.filter_presets.push(preset);
+            false
         }
     }
 }
@@ -991,6 +1045,8 @@ pub struct FreemindApp {
     /// 本进程是否已完成启动草稿扫描（避免关闭窗口后再次弹出）
     pub(crate) drafts_scanned: bool,
     pub(crate) search: SearchState,
+    /// 条件过滤面板与生效状态（T23）
+    pub(crate) filter: FilterState,
     pub(crate) prefs: AppPrefs,
     pub(crate) canvas: Rect,
     pub(crate) fit_pending: bool,
@@ -1091,6 +1147,7 @@ impl FreemindApp {
             pending_keep_delete: None,
             pending_merge: None,
             search: SearchState::default(),
+            filter: FilterState::default(),
             prefs,
             canvas: Rect::NOTHING,
             fit_pending: true,
@@ -1133,6 +1190,8 @@ impl FreemindApp {
     fn map_snapshot_without_search_folds(&self) -> MindMap {
         let mut snapshot = self.map.clone();
         self.restore_search_folds_in_map(&mut snapshot);
+        // T23：过滤视图的临时隐藏标记不进入撤销/备份/历史快照。
+        let _ = snapshot.clear_filter_visibility();
         snapshot
     }
 
@@ -1277,6 +1336,11 @@ impl FreemindApp {
     fn finish_tree_change(&mut self) {
         self.map_rev += 1;
         self.dirty = true;
+        // T23：地图内容变化后刷新过滤匹配与可见性（仅视图状态）。
+        self.reapply_filter_visibility();
+        if self.filter.active {
+            self.prune_hidden_selection();
+        }
         if self.search.open {
             self.refresh_search(false);
         }
@@ -1768,6 +1832,8 @@ impl FreemindApp {
         self.close_search();
         // T55：当前文档被加载/新建/替换时关闭导出设置窗口，避免对话框引用旧文档。
         self.export_dialog = None;
+        // T23：视图过滤属于当前文档；切换/新建文档时关闭并清空条件（已保存预设仍保留）。
+        self.reset_filter_state_for_document();
         self.editing = None;
         self.note_editor = None;
         self.rich_editor = None;
@@ -3706,6 +3772,11 @@ impl FreemindApp {
             self.map.remove_node(ed.id);
             self.map_rev += 1;
         }
+        // T23：撤销新建节点后同步过滤视图与选区。
+        self.reapply_filter_visibility();
+        if self.filter.active {
+            self.prune_hidden_selection();
+        }
         // T41：回滚也恢复时间基线，避免把被取消的新建算作后续编辑。
         self.time_baseline = self.map.clone();
         let next = parent
@@ -5489,6 +5560,7 @@ impl FreemindApp {
             // T22：当前地图若含搜索临时展开，进入重做栈前先还原为搜索前折叠状态。
             let mut current = std::mem::replace(&mut self.map, prev);
             self.restore_search_folds_in_map(&mut current);
+            let _ = current.clear_filter_visibility();
             self.redo.push(current);
             // 搜索仍开启时保持当前搜索命中的临时展开显示。
             self.reapply_search_folds();
@@ -5504,6 +5576,7 @@ impl FreemindApp {
         if let Some(next) = self.redo.pop() {
             let mut current = std::mem::replace(&mut self.map, next);
             self.restore_search_folds_in_map(&mut current);
+            let _ = current.clear_filter_visibility();
             self.undo.push(current);
             self.reapply_search_folds();
             self.touch_without_time_sync();
@@ -5970,6 +6043,244 @@ impl FreemindApp {
     /// 会出现按钮可用但替换内容与当前命中不一致的误导，因此直接禁用并在界面提示。
     pub(crate) fn replace_advanced_disabled(&self) -> bool {
         self.search.regex || self.search.case_sensitive || self.search.range == SearchRange::Branch
+    }
+
+    // -----------------------------------------------------------------------
+    // 条件过滤（T23）
+    // -----------------------------------------------------------------------
+
+    /// 应用条件过滤：计算匹配项，并仅显示匹配项及其祖先（T23）。
+    ///
+    /// 只改变视图临时隐藏标记与选区；不修改文档、不更新时间、不产生撤销。
+    /// 返回匹配节点数。应用后选区只保留匹配节点中的显式选择，避免批处理误作用于祖先。
+    pub(crate) fn apply_filter(&mut self, ctx: &Context) -> usize {
+        if self.filter.conditions.is_empty() {
+            self.set_status(ctx, "请先添加至少一个过滤条件");
+            return 0;
+        }
+        let now = Self::current_utc_millis();
+        let matches = self
+            .map
+            .filter_matches(&self.filter.conditions, self.filter.logic, now);
+        let count = matches.len();
+        let visible = self.map.apply_filter_visibility(&matches);
+        self.filter.matches = matches;
+        self.filter.active = true;
+        self.map_rev += 1;
+        self.fit_pending = true;
+        self.retain_selection_in_filter_matches();
+        self.sync_search_selection();
+        let total = self.map.total_nodes();
+        self.set_status(
+            ctx,
+            format!("已应用过滤：{count} 个匹配节点，显示匹配项及祖先共 {visible}/{total}"),
+        );
+        count
+    }
+
+    /// 清除条件过滤并恢复完整视图（T23）；不修改文档、不产生撤销。
+    pub(crate) fn clear_filter(&mut self, ctx: &Context) {
+        let had_active = self.filter.active;
+        let had_hidden = self.map.clear_filter_visibility();
+        self.filter.active = false;
+        self.filter.matches.clear();
+        if had_active || had_hidden {
+            self.map_rev += 1;
+            self.fit_pending = true;
+            self.set_status(ctx, "已清除过滤，恢复完整视图");
+        } else {
+            self.set_status(ctx, "当前没有生效的过滤");
+        }
+        self.sync_search_selection();
+    }
+
+    /// 选中当前过滤的全部匹配节点（不含仅作为祖先显示的节点；T23）。
+    ///
+    /// 批处理仍只作用于 `selected_ids()`；不会因为过滤而自动批量修改所有结果。
+    pub(crate) fn select_all_filter_matches(&mut self, ctx: &Context) {
+        if !self.filter.active {
+            self.set_status(ctx, "请先应用过滤");
+            return;
+        }
+        let ids: Vec<NodeId> = self
+            .filter
+            .matches
+            .iter()
+            .copied()
+            .filter(|id| self.map.find(*id).is_some())
+            .collect();
+        let Some(&first) = ids.first() else {
+            self.set_status(ctx, "当前过滤没有匹配节点");
+            return;
+        };
+        let count = ids.len();
+        self.selected = Some(first);
+        self.selection_anchor = Some(first);
+        self.multi_selected = ids;
+        self.sync_search_selection();
+        self.set_status(
+            ctx,
+            format!("已选中 {count} 个过滤匹配节点（不含仅作为祖先显示的节点）"),
+        );
+    }
+
+    /// 保存当前过滤条件为命名预设（T23）；同名预设覆盖。
+    pub(crate) fn save_filter_preset(&mut self, name: &str, ctx: &Context) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            self.set_status(ctx, "预设名称不能为空");
+            return false;
+        }
+        if self.filter.conditions.is_empty() {
+            self.set_status(ctx, "没有可保存的过滤条件");
+            return false;
+        }
+        let preset = FilterPreset::new(name, self.filter.logic, self.filter.conditions.clone());
+        let replaced = self.prefs.upsert_filter_preset(preset);
+        self.prefs.save();
+        self.set_status(
+            ctx,
+            if replaced {
+                format!("已更新过滤预设「{name}」")
+            } else {
+                format!("已保存过滤预设「{name}」")
+            },
+        );
+        true
+    }
+
+    /// 加载命名过滤预设并立即应用（T23）；预设不存在或无条件的版本不做修改。
+    pub(crate) fn load_filter_preset(&mut self, name: &str, ctx: &Context) -> bool {
+        let Some(preset) = self
+            .prefs
+            .filter_presets
+            .iter()
+            .find(|p| p.name == name)
+            .cloned()
+        else {
+            self.set_status(ctx, format!("未找到过滤预设「{name}」"));
+            return false;
+        };
+        if preset.conditions.is_empty() {
+            self.set_status(ctx, "该预设没有过滤条件");
+            return false;
+        }
+        self.filter.logic = preset.logic;
+        self.filter.conditions = preset.conditions;
+        self.filter.preset_name = preset.name.clone();
+        let count = self.apply_filter(ctx);
+        self.set_status(ctx, format!("已加载过滤预设「{name}」：{count} 个匹配节点"));
+        true
+    }
+
+    /// 删除命名过滤预设（T23）。
+    pub(crate) fn delete_filter_preset(&mut self, name: &str, ctx: &Context) -> bool {
+        let before = self.prefs.filter_presets.len();
+        self.prefs.filter_presets.retain(|p| p.name != name);
+        if self.prefs.filter_presets.len() == before {
+            self.set_status(ctx, format!("未找到过滤预设「{name}」"));
+            return false;
+        }
+        self.prefs.save();
+        self.set_status(ctx, format!("已删除过滤预设「{name}」"));
+        true
+    }
+
+    /// 过滤生效时仅保留匹配节点中的选区；主选不在匹配中则改选其它匹配或清空。
+    fn retain_selection_in_filter_matches(&mut self) {
+        let matched: HashSet<NodeId> = self.filter.matches.iter().copied().collect();
+        self.multi_selected
+            .retain(|id| matched.contains(id) && self.map.find(*id).is_some());
+        if let Some(selected) = self.selected {
+            if !matched.contains(&selected) {
+                self.selected = self.multi_selected.first().copied();
+            }
+        }
+        if self.selected.is_none() {
+            self.selected = self.multi_selected.first().copied();
+        }
+        if let Some(selected) = self.selected {
+            if !self.multi_selected.contains(&selected) {
+                self.multi_selected.insert(0, selected);
+            }
+        }
+        if self
+            .selection_anchor
+            .map(|id| !self.multi_selected.contains(&id))
+            .unwrap_or(false)
+        {
+            self.selection_anchor = self.selected;
+        }
+    }
+
+    /// 过滤视图刷新后移除被隐藏节点上的选区（T23）。
+    fn prune_hidden_selection(&mut self) {
+        let visible: Vec<NodeId> = self
+            .multi_selected
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.map
+                    .find(*id)
+                    .map(|node| !node.filter_hidden)
+                    .unwrap_or(false)
+            })
+            .collect();
+        self.multi_selected = visible;
+        if let Some(selected) = self.selected {
+            if self
+                .map
+                .find(selected)
+                .map(|node| node.filter_hidden)
+                .unwrap_or(true)
+            {
+                self.selected = self.multi_selected.first().copied();
+            }
+        }
+        if self.selected.is_none() {
+            self.selected = self.multi_selected.first().copied();
+        }
+        if let Some(selected) = self.selected {
+            if !self.multi_selected.contains(&selected) {
+                self.multi_selected.insert(0, selected);
+            }
+        }
+        if self
+            .selection_anchor
+            .map(|id| !self.multi_selected.contains(&id))
+            .unwrap_or(false)
+        {
+            self.selection_anchor = self.selected;
+        }
+    }
+
+    /// 重新计算过滤匹配与视图隐藏标记（仅视图状态，T23）。
+    fn reapply_filter_visibility(&mut self) {
+        if self.filter.active && !self.filter.conditions.is_empty() {
+            let now = Self::current_utc_millis();
+            let matches = self
+                .map
+                .filter_matches(&self.filter.conditions, self.filter.logic, now);
+            self.map.apply_filter_visibility(&matches);
+            self.filter.matches = matches;
+        } else {
+            let _ = self.map.clear_filter_visibility();
+            if self.filter.active {
+                self.filter.active = false;
+            }
+            self.filter.matches.clear();
+        }
+    }
+
+    /// 切换/新建文档时清理视图过滤状态（预设仍保留在偏好中；T23）。
+    fn reset_filter_state_for_document(&mut self) {
+        let _ = self.map.clear_filter_visibility();
+        self.filter.open = false;
+        self.filter.active = false;
+        self.filter.logic = FilterLogic::And;
+        self.filter.conditions.clear();
+        self.filter.matches.clear();
+        self.filter.preset_name.clear();
     }
 
     /// 生成“全部替换”计划：只包含实际发生变化的字段，并统计会丢失格式的
@@ -7928,6 +8239,10 @@ impl eframe::App for FreemindApp {
         if self.search.open && !self.png_need_frame {
             self.search_bar(ctx);
         }
+        // T23：条件过滤窗口（视图状态；不写入文档）。
+        if self.filter.open && !self.png_need_frame {
+            self.filter_window(ctx);
+        }
         self.refresh_history_diff_if_stale();
         self.show_windows(ctx);
         // T25：视图/标签页布局变化且指针空闲时把会话落盘；截图/无头验证不覆盖用户真实会话。
@@ -8777,6 +9092,7 @@ mod tests {
             pending_keep_delete: None,
             pending_merge: None,
             search: SearchState::default(),
+            filter: FilterState::default(),
             prefs: AppPrefs::default(),
             canvas: Rect::NOTHING,
             fit_pending: false,
@@ -14389,5 +14705,203 @@ mod tests {
             "2023-11-14 22:13:20 UTC"
         );
         assert_eq!(node_time_label(Some("abc")), "无法解析（abc）");
+    }
+
+    /// T23：应用过滤仅显示匹配项及祖先；清除还原；批处理只作用于明确选中的结果。
+    #[test]
+    fn t23_过滤显示匹配项及祖先并清除还原() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A 分支", None).unwrap();
+        let a1 = app.map.add_child(a, "A1 命中", None).unwrap();
+        let a2 = app.map.add_child(a, "A2 普通", None).unwrap();
+        let b = app.map.add_child(root, "B 分支", None).unwrap();
+        let b1 = app.map.add_child(b, "B1 命中", None).unwrap();
+        let c = app.map.add_child(root, "C 普通", None).unwrap();
+        for id in [a1, b1] {
+            app.map.find_mut(id).unwrap().icons.push("idea".into());
+        }
+        app.time_baseline = app.map.clone();
+        let before = mm::to_xml(&app.map).unwrap();
+        let dirty_before = app.dirty;
+        assert_eq!(app.selected, Some(root));
+
+        app.filter.logic = FilterLogic::And;
+        app.filter.conditions = vec![FilterCondition::Icon {
+            icon: "idea".into(),
+        }];
+        let count = app.apply_filter(&ctx);
+        assert_eq!(count, 2);
+        assert!(app.filter.active);
+        assert_eq!(app.filter.matches, vec![a1, b1]);
+        assert_eq!(app.map.visible_nodes(), 5);
+        for id in [root, a, a1, b, b1] {
+            assert!(!app.map.find(id).unwrap().filter_hidden, "节点 {id} 应可见");
+        }
+        for id in [a2, c] {
+            assert!(
+                app.map.find(id).unwrap().filter_hidden,
+                "节点 {id} 应被过滤隐藏"
+            );
+        }
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before, "应用过滤不修改文档");
+        assert_eq!(app.dirty, dirty_before);
+        assert!(app.undo.is_empty());
+        assert_eq!(app.selected, None, "非匹配的旧选区应清空");
+
+        // 未明确选中任何结果时，批处理不生效，也不会自动作用于全部匹配
+        app.set_selected_background(Some("#00ff00"), &ctx);
+        assert!(app.undo.is_empty());
+        assert!(app.map.find(a1).unwrap().background.is_none());
+        assert!(app.map.find(b1).unwrap().background.is_none());
+        assert!(app.status.contains("请先选择"));
+
+        // 选中全部匹配：只选匹配节点，不选仅作为祖先显示的节点
+        app.select_all_filter_matches(&ctx);
+        assert_eq!(app.selected_ids(), vec![a1, b1]);
+        assert_eq!(app.selected, Some(a1));
+        // 取消 b1，只批量修改 a1：其它匹配与祖先不得被修改
+        app.toggle_select_node(b1);
+        assert_eq!(app.selected_ids(), vec![a1]);
+        app.set_selected_background(Some("#ff0000"), &ctx);
+        assert_eq!(
+            app.map.find(a1).unwrap().background.as_deref(),
+            Some("#ff0000")
+        );
+        assert_eq!(app.map.find(b1).unwrap().background, None);
+        assert_eq!(app.map.find(a).unwrap().background, None);
+        assert_eq!(app.filter.matches, vec![a1, b1], "批处理后过滤结果保持");
+        assert_eq!(app.map.visible_nodes(), 5);
+
+        // 撤销：过滤视图仍生效，隐藏节点保持隐藏
+        app.do_undo(&ctx);
+        assert_eq!(app.map.find(a1).unwrap().background, None);
+        assert!(app.filter.active);
+        assert_eq!(app.filter.matches, vec![a1, b1]);
+        assert_eq!(app.map.visible_nodes(), 5);
+        assert!(app.map.find(a2).unwrap().filter_hidden);
+
+        // 清除过滤：恢复完整视图，不修改文档/撤销栈
+        let undo_len = app.undo.len();
+        app.clear_filter(&ctx);
+        assert!(!app.filter.active);
+        assert!(app.filter.matches.is_empty());
+        for id in [root, a, a1, a2, b, b1, c] {
+            assert!(!app.map.find(id).unwrap().filter_hidden);
+        }
+        assert_eq!(app.map.visible_nodes(), app.map.total_nodes());
+        assert_eq!(app.undo.len(), undo_len);
+        assert!(app.status.contains("恢复完整视图"));
+
+        // 无匹配时仅根节点可见（视图不崩溃）
+        app.filter.conditions = vec![FilterCondition::Icon {
+            icon: "missing".into(),
+        }];
+        let count = app.apply_filter(&ctx);
+        assert_eq!(count, 0);
+        assert_eq!(app.map.visible_nodes(), 1);
+        assert!(!app.map.find(root).unwrap().filter_hidden);
+        assert!(app.map.find(a).unwrap().filter_hidden);
+        app.clear_filter(&ctx);
+
+        // 编辑改变条件属性后，生效中的过滤应随地图变化刷新匹配与可见性
+        let d = app.map.add_child(root, "D 新节点", None).unwrap();
+        app.filter.conditions = vec![FilterCondition::Attribute {
+            key: "状态".into(),
+            value: Some("完成".into()),
+        }];
+        let count = app.apply_filter(&ctx);
+        assert_eq!(count, 0);
+        assert!(app.map.find(d).unwrap().filter_hidden);
+        app.set_node_attribute(d, "状态", "完成", AttributeDuplicatePolicy::Overwrite, &ctx);
+        assert_eq!(app.filter.matches, vec![d], "编辑属性后过滤匹配应刷新");
+        assert!(!app.map.find(d).unwrap().filter_hidden);
+        assert!(app.map.find(b).unwrap().filter_hidden);
+        assert_eq!(app.map.visible_nodes(), 2, "仅根节点与新命中的 D 可见");
+        app.clear_filter(&ctx);
+    }
+
+    /// T23：过滤预设保存/覆盖/加载、偏好文本往返与切换文档清理视图状态。
+    #[test]
+    fn t23_过滤预设保存加载与偏好往返() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let a1 = app.map.add_child(a, "A1", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let c = app.map.add_child(root, "C", None).unwrap();
+        app.map.find_mut(a1).unwrap().icons.push("idea".into());
+        app.map
+            .find_mut(b)
+            .unwrap()
+            .attributes
+            .push(("优先级".into(), "高".into()));
+        app.map.find_mut(c).unwrap().icons.push("warning".into());
+        let conditions = vec![
+            FilterCondition::Icon {
+                icon: "idea".into(),
+            },
+            FilterCondition::Attribute {
+                key: "优先级".into(),
+                value: Some("高".into()),
+            },
+        ];
+
+        // 预设保存（通过偏好 upsert + 文本往返验证，避免测试写用户偏好文件）
+        let preset = FilterPreset::new("组合预设", FilterLogic::Or, conditions.clone());
+        assert!(!app.prefs.upsert_filter_preset(preset.clone()));
+        assert_eq!(app.prefs.filter_presets.len(), 1);
+        let text = app.prefs.to_text();
+        assert!(text.contains("filter_preset="));
+        let back = AppPrefs::from_text(&text);
+        assert_eq!(back.filter_presets, vec![preset.clone()]);
+        assert!(back.recent_files.is_empty());
+        // 损坏/缺字段的预设行被忽略，不影响合法预设
+        let bad = AppPrefs::from_text(
+            "filter_preset=not-json\n\
+             filter_preset={\"name\":\"x\",\"logic\":\"xor\",\"conditions\":[]}\n\
+             filter_preset={\"name\":\"y\",\"logic\":\"and\",\"conditions\":[{\"kind\":\"icon\"}]}\n\
+             filter_preset={\"name\":\"z\",\"logic\":\"and\",\"conditions\":[]}\n",
+        );
+        assert_eq!(bad.filter_presets.len(), 1, "仅合法预设行被解析");
+        assert_eq!(bad.filter_presets[0].name, "z");
+        // 同名预设覆盖
+        let replacement = FilterPreset::new(
+            "组合预设",
+            FilterLogic::And,
+            vec![FilterCondition::Icon { icon: "*".into() }],
+        );
+        assert!(app.prefs.upsert_filter_preset(replacement.clone()));
+        assert_eq!(app.prefs.filter_presets, vec![replacement]);
+
+        // 加载预设：写回条件/逻辑并立即应用；OR 命中 a1 与 b
+        app.prefs.filter_presets = vec![preset.clone()];
+        assert!(app.load_filter_preset("组合预设", &ctx));
+        assert!(app.filter.active);
+        assert_eq!(app.filter.logic, FilterLogic::Or);
+        assert_eq!(app.filter.conditions, conditions);
+        assert_eq!(app.filter.matches, vec![a1, b]);
+        assert_eq!(app.map.visible_nodes(), 4);
+        assert!(app.map.find(c).unwrap().filter_hidden);
+        assert!(!app.map.find(b).unwrap().filter_hidden);
+
+        // 加载不存在预设：返回 false 且不改变当前条件
+        let before_conditions = app.filter.conditions.clone();
+        assert!(!app.load_filter_preset("不存在", &ctx));
+        assert_eq!(app.filter.conditions, before_conditions);
+        assert!(app.status.contains("未找到"));
+
+        // 切换文档清理视图过滤条件/窗口/隐藏标记，但已保存预设仍保留在偏好中
+        app.filter.open = true;
+        let presets_before = app.prefs.filter_presets.clone();
+        app.reset_transient_state();
+        assert!(!app.filter.open);
+        assert!(!app.filter.active);
+        assert!(app.filter.conditions.is_empty());
+        assert!(app.filter.matches.is_empty());
+        assert_eq!(app.prefs.filter_presets, presets_before);
+        assert!(!app.map.find(c).unwrap().filter_hidden);
     }
 }

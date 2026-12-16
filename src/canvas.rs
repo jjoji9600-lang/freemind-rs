@@ -1876,6 +1876,7 @@ mod tests {
             pending_keep_delete: None,
             pending_merge: None,
             search: SearchState::default(),
+            filter: crate::app::FilterState::default(),
             prefs: AppPrefs::default(),
             canvas: Rect::NOTHING,
             fit_pending: false,

@@ -154,6 +154,162 @@ impl FreemindApp {
                     });
                 });
             });
+
+        // T25：标签页栏紧贴工具栏下方，显示全部已打开文档、固定标记与未保存星号。
+        let mut tab_frame = egui::Frame::side_top_panel(&ctx.style());
+        crate::platform::apply_safe_area(
+            &mut tab_frame,
+            crate::platform::safe_area_insets(ctx),
+            false,
+            false,
+        );
+        egui::TopBottomPanel::top("tabbar")
+            .frame(tab_frame)
+            .show(ctx, |ui| self.tab_bar(ui, ctx));
+    }
+
+    /// 标签页栏（T25）：点击切换、拖拽排序、右键固定/关闭、× 关闭、＋ 新建、
+    /// ↺ 恢复关闭的标签页。标签显示文件名（未命名为“未命名”）、固定图标与未保存星号。
+    pub(crate) fn tab_bar(&mut self, ui: &mut Ui, ctx: &Context) {
+        #[derive(Clone)]
+        struct TabView {
+            title: String,
+            tooltip: String,
+            pinned: bool,
+            selected: bool,
+        }
+        /// 拖拽排序载荷：来源标签页索引。
+        #[derive(Clone, Copy)]
+        struct TabDrag {
+            from: usize,
+        }
+        // 绘制前收集显示信息；闭包内只操作局部变量，动作在闭包结束后统一执行。
+        let views: Vec<TabView> = (0..self.tabs.entries.len())
+            .map(|i| {
+                let pinned = self.tabs.entries[i].pinned;
+                let dirty = self.tab_dirty(i);
+                TabView {
+                    title: format!(
+                        "{}{}{}",
+                        if pinned { "📌 " } else { "" },
+                        self.tab_display_name(i),
+                        if dirty { " *" } else { "" }
+                    ),
+                    tooltip: self.tab_tooltip(i),
+                    pinned,
+                    selected: i == self.tabs.active,
+                }
+            })
+            .collect();
+        let has_closed = !self.tabs.closed.is_empty();
+        let mut clicked: Option<usize> = None;
+        let mut close: Option<usize> = None;
+        let mut pin_toggle: Option<usize> = None;
+        let mut new_tab = false;
+        let mut reopen = false;
+        let mut moved: Option<(usize, usize, bool)> = None;
+        let mut rects: Vec<egui::Rect> = Vec::new();
+        egui::ScrollArea::horizontal()
+            .id_salt("tabbar_scroll")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for (i, view) in views.iter().enumerate() {
+                        let drag_id = egui::Id::new(("tab_drag", i));
+                        let resp = ui.dnd_drag_source(drag_id, TabDrag { from: i }, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                let label = ui
+                                    .selectable_label(view.selected, &view.title)
+                                    .on_hover_text(&view.tooltip);
+                                if label.clicked() {
+                                    clicked = Some(i);
+                                }
+                                // 右键菜单：固定/取消固定、关闭（固定标签页仍可通过菜单关闭？
+                                // 否：固定标签页不提供关闭，需先取消固定）。
+                                let _ = label.context_menu(|ui| {
+                                    let pin_label = if view.pinned {
+                                        "取消固定标签页"
+                                    } else {
+                                        "固定标签页"
+                                    };
+                                    if ui.button(pin_label).clicked() {
+                                        pin_toggle = Some(i);
+                                        ui.close_menu();
+                                    }
+                                    if !view.pinned && ui.button("关闭标签页 (Ctrl+W)").clicked()
+                                    {
+                                        close = Some(i);
+                                        ui.close_menu();
+                                    }
+                                });
+                                if view.pinned {
+                                    ui.label("📌")
+                                        .on_hover_text("已固定：不会随 Ctrl+W 关闭，排在最前");
+                                } else if ui
+                                    .small_button("×")
+                                    .on_hover_text("关闭标签页 (Ctrl+W)")
+                                    .clicked()
+                                {
+                                    close = Some(i);
+                                }
+                            });
+                        });
+                        rects.push(resp.response.rect);
+                    }
+                    if ui
+                        .button("＋")
+                        .on_hover_text("新建标签页 (Ctrl+N)")
+                        .clicked()
+                    {
+                        new_tab = true;
+                    }
+                    if has_closed
+                        && ui
+                            .button("↺")
+                            .on_hover_text("恢复关闭的标签页 (Ctrl+Shift+T)")
+                            .clicked()
+                    {
+                        reopen = true;
+                    }
+                });
+            });
+        // 拖拽释放：指针位于标签栏内时按各标签页中心决定插入位置；拖到栏外忽略。
+        if ctx.input(|i| i.pointer.any_released()) {
+            if let Some(payload) = egui::DragAndDrop::take_payload::<TabDrag>(ctx) {
+                if let Some(pos) = ctx.pointer_interact_pos() {
+                    if rects.iter().any(|r| r.contains(pos)) {
+                        if let Some((to, _)) =
+                            rects.iter().enumerate().find(|(_, r)| pos.x < r.center().x)
+                        {
+                            moved = Some((payload.from, to, false));
+                        } else if let Some(to) = rects.len().checked_sub(1) {
+                            moved = Some((payload.from, to, true));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((from, to, after)) = moved {
+            self.move_tab(from, to, after, ctx);
+        }
+        if let Some(i) = pin_toggle {
+            let new_pin = !views.get(i).map(|v| v.pinned).unwrap_or(false);
+            self.set_tab_pinned(i, new_pin, ctx);
+        }
+        if let Some(i) = clicked {
+            self.switch_tab(i, ctx);
+        }
+        if let Some(i) = close {
+            self.close_tab_request(i, ctx);
+        }
+        if new_tab {
+            self.action_new(ctx);
+        }
+        if reopen {
+            self.reopen_closed_tab(ctx);
+        }
     }
 
     fn file_menu(&mut self, ui: &mut Ui, ctx: &Context) {
@@ -165,6 +321,47 @@ impl FreemindApp {
             self.action_open(ctx);
             ui.close_menu();
         }
+        ui.separator();
+        // T25：标签页命令
+        if ui
+            .button("关闭标签页 (Ctrl+W)")
+            .on_hover_text("关闭当前标签页；有未保存修改时先确认，固定标签页需先取消固定")
+            .clicked()
+        {
+            self.close_active_tab(ctx);
+            ui.close_menu();
+        }
+        let has_closed = !self.tabs.closed.is_empty();
+        if ui
+            .add_enabled(
+                has_closed,
+                egui::Button::new("恢复关闭的标签页 (Ctrl+Shift+T)"),
+            )
+            .on_hover_text("重新打开最近关闭的标签页")
+            .clicked()
+        {
+            self.reopen_closed_tab(ctx);
+            ui.close_menu();
+        }
+        let active_pinned = self
+            .tabs
+            .entries
+            .get(self.tabs.active)
+            .map(|t| t.pinned)
+            .unwrap_or(false);
+        if ui
+            .button(if active_pinned {
+                "取消固定当前标签页"
+            } else {
+                "固定当前标签页"
+            })
+            .on_hover_text("固定标签页排在最前，且不会被 Ctrl+W 直接关闭")
+            .clicked()
+        {
+            self.toggle_pin_active_tab(ctx);
+            ui.close_menu();
+        }
+        ui.separator();
         let recent = self.prefs.recent_files.clone();
         ui.menu_button("最近打开", |ui| {
             if recent.is_empty() {
@@ -196,6 +393,53 @@ impl FreemindApp {
                 }
             }
         });
+        // T25：收藏夹（与最近列表分开保存，不受最近记录清空影响）
+        let favorites = self.prefs.favorite_files.clone();
+        ui.menu_button("收藏夹", |ui| {
+            if favorites.is_empty() {
+                ui.label(
+                    egui::RichText::new("（暂无收藏；可在下方收藏当前文件）")
+                        .color(self.prefs.theme.text_muted())
+                        .small(),
+                );
+            } else {
+                for path in &favorites {
+                    let label = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.display().to_string());
+                    if ui
+                        .button(format!("★ {label}"))
+                        .on_hover_text(path.display().to_string())
+                        .clicked()
+                    {
+                        self.open_path_with_backup(path, ctx);
+                        ui.close_menu();
+                    }
+                }
+                ui.separator();
+                if ui.button("清空收藏").clicked() {
+                    self.prefs.favorite_files.clear();
+                    self.prefs.save();
+                    ui.close_menu();
+                }
+            }
+        });
+        if let Some(current) = self.file_path.clone() {
+            let favorite = self.prefs.is_favorite(&current);
+            if ui
+                .button(if favorite {
+                    "取消收藏当前文件"
+                } else {
+                    "收藏当前文件"
+                })
+                .on_hover_text(current.display().to_string())
+                .clicked()
+            {
+                self.toggle_favorite_current(ctx);
+                ui.close_menu();
+            }
+        }
         ui.separator();
         if ui.button("恢复草稿…").clicked() {
             if !self.reopen_draft_recovery() {
@@ -1562,6 +1806,19 @@ impl FreemindApp {
                     ui.separator();
                     ui.strong("文件");
                     ui.label("Ctrl+N / O / S：新建 / 打开 / 保存；Ctrl+Shift+S：另存为");
+                    ui.label(
+                        "标签页：Ctrl+Tab / Ctrl+Shift+Tab 循环切换；Ctrl+W 关闭当前标签页；Ctrl+Shift+T 恢复关闭的标签页",
+                    );
+                    ui.label(
+                        "标签页栏：点击切换，拖动排序，× 关闭，右键固定/取消固定；固定标签页排在最前且不会随 Ctrl+W 关闭",
+                    );
+                    ui.label(
+                        "多标签：每个标签页独立保存文件路径、未保存标记、撤销/重做、选区、搜索、缩放与平移；退出或关闭标签页前会逐个确认未保存修改，可取消",
+                    );
+                    ui.label(
+                        "会话还原：退出时保存标签页顺序、固定状态、活动标签页与各页缩放/平移，下次启动自动还原（文件缺失或损坏会跳过并提示）",
+                    );
+                    ui.label("文件 → 收藏夹：收藏/取消收藏当前文件，或打开已收藏文件；文件 → 最近打开：最近使用的文件");
                     ui.label("Ctrl+Z / Ctrl+Y：撤销 / 重做；拖入 .mm / .opml / .md 直接打开");
                     ui.label("文件 → 恢复草稿…：列出备份草稿；按副本恢复，不覆盖原文件");
                     ui.label("文件 → 历史版本…：按 ID 对比历史快照，可恢复单分支；可配置间隔与保留上限");
@@ -1700,20 +1957,32 @@ impl FreemindApp {
 
         if self.show_close_dialog {
             let mut open = true;
+            let dirty_names = self.dirty_tab_names();
             egui::Window::new("退出确认")
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
-                    ui.label("文档有未保存的修改，退出前要保存吗？");
+                    if dirty_names.len() > 1 {
+                        ui.label(format!(
+                            "有 {} 个标签页存在未保存的修改，退出前要全部保存吗？",
+                            dirty_names.len()
+                        ));
+                        ui.label(
+                            egui::RichText::new(dirty_names.join("、"))
+                                .color(muted)
+                                .small(),
+                        );
+                    } else {
+                        ui.label("文档有未保存的修改，退出前要保存吗？");
+                    }
                     ui.horizontal(|ui| {
                         if ui.button("保存并退出").clicked() && self.close_after_save(ctx) {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         if ui.button("不保存退出").clicked() {
-                            self.allow_close = true;
-                            self.show_close_dialog = false;
+                            self.discard_and_close();
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         if ui.button("取消").clicked() {
@@ -1723,6 +1992,39 @@ impl FreemindApp {
                 });
             if !open {
                 self.cancel_close_dialog(ctx);
+            }
+        }
+
+        // T25：关闭标签页前的保存确认（固定标签页不会进入此确认，先取消固定）。
+        if self.tabs.pending_close.is_some() {
+            if let Some(idx) = self.pending_close_tab_index() {
+                let name = self.tab_display_name(idx);
+                let mut open = true;
+                egui::Window::new("关闭标签页")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .show(ctx, |ui| {
+                        ui.label(format!("标签页“{name}”有未保存的修改，关闭前要保存吗？"));
+                        ui.horizontal(|ui| {
+                            if ui.button("保存并关闭").clicked() {
+                                self.confirm_close_tab_save(ctx);
+                            }
+                            if ui.button("不保存并关闭").clicked() {
+                                self.confirm_close_tab_discard(ctx);
+                            }
+                            if ui.button("取消").clicked() {
+                                self.cancel_close_tab(ctx);
+                            }
+                        });
+                    });
+                if !open {
+                    self.cancel_close_tab(ctx);
+                }
+            } else {
+                // 目标标签页已不存在：关闭确认窗口。
+                self.tabs.pending_close = None;
             }
         }
 

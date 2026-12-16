@@ -421,6 +421,8 @@ pub(crate) struct AppPrefs {
     /// 每个来源文件保留的历史版本上限（T14）
     pub(crate) history_limit: usize,
     pub(crate) recent_files: Vec<PathBuf>,
+    /// 收藏的文件路径（T25：收藏最近文件）。与最近列表分开保存，不受最近记录清理影响。
+    pub(crate) favorite_files: Vec<PathBuf>,
 }
 
 impl Default for AppPrefs {
@@ -435,19 +437,30 @@ impl Default for AppPrefs {
             history_interval_secs: 300,
             history_limit: 30,
             recent_files: Vec::new(),
+            favorite_files: Vec::new(),
         }
     }
 }
 
 impl AppPrefs {
-    fn config_path() -> Option<PathBuf> {
+    /// 配置目录：Windows 为 `%APPDATA%\freemind-rs`，其它平台为 `$XDG_CONFIG_HOME` 或 `~/.config`。
+    pub(crate) fn config_dir() -> Option<PathBuf> {
         #[cfg(windows)]
         let base = std::env::var_os("APPDATA").map(PathBuf::from);
         #[cfg(not(windows))]
         let base = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
-        base.map(|b| b.join("freemind-rs").join("prefs.txt"))
+        base.map(|b| b.join("freemind-rs"))
+    }
+
+    fn config_path() -> Option<PathBuf> {
+        Self::config_dir().map(|d| d.join("prefs.txt"))
+    }
+
+    /// 会话文件路径（T25）：记录标签页顺序、固定状态、活动标签页与各页视图。
+    fn session_path() -> Option<PathBuf> {
+        Self::config_dir().map(|d| d.join("session.json"))
     }
 
     pub(crate) fn load() -> Self {
@@ -502,10 +515,17 @@ impl AppPrefs {
                         prefs.recent_files.push(p);
                     }
                 }
+                "favorite" => {
+                    let p = PathBuf::from(v.trim());
+                    if !v.trim().is_empty() && !prefs.favorite_files.contains(&p) {
+                        prefs.favorite_files.push(p);
+                    }
+                }
                 _ => {}
             }
         }
         prefs.recent_files.truncate(10);
+        prefs.favorite_files.truncate(20);
         prefs
     }
 
@@ -549,6 +569,9 @@ impl AppPrefs {
         for p in self.recent_files.iter().take(10) {
             out.push_str(&format!("recent={}\n", p.display()));
         }
+        for p in self.favorite_files.iter().take(20) {
+            out.push_str(&format!("favorite={}\n", p.display()));
+        }
         out
     }
 
@@ -558,6 +581,186 @@ impl AppPrefs {
         self.recent_files.insert(0, pb);
         self.recent_files.truncate(10);
         self.save();
+    }
+
+    /// 文件是否已收藏（T25：按路径比较，Windows 下忽略大小写与分隔符差异）。
+    pub(crate) fn is_favorite(&self, path: &Path) -> bool {
+        self.favorite_files.iter().any(|p| paths_same(p, path))
+    }
+
+    /// 切换收藏状态（纯内存操作，调用方负责 `save()`）；返回切换后是否为已收藏（T25）。
+    pub(crate) fn toggle_favorite(&mut self, path: &Path) -> bool {
+        if self.is_favorite(path) {
+            self.favorite_files.retain(|p| !paths_same(p, path));
+            false
+        } else {
+            self.favorite_files.insert(0, path.to_path_buf());
+            self.favorite_files.truncate(20);
+            true
+        }
+    }
+}
+
+/// 单个文档（标签页）独立持有的全部状态（T24）。
+///
+/// 活动标签页的状态保存在 [`FreemindApp`] 的扁平字段中（保持既有单文档代码与测试不变），
+/// 切换标签页时通过 `stow_active_doc` / `load_active_doc` 整体移入/移出本结构，
+/// 因此路径、脏标记、撤销栈、选区、搜索、草稿时间戳、缩放与平移都不会在标签页之间串用。
+pub(crate) struct Document {
+    pub(crate) map: MindMap,
+    pub(crate) layout: Layout,
+    pub(crate) layout_rev: u64,
+    pub(crate) map_rev: u64,
+    pub(crate) layout_editing: Option<NodeId>,
+    pub(crate) view: View,
+    pub(crate) selected: Option<NodeId>,
+    pub(crate) multi_selected: Vec<NodeId>,
+    pub(crate) selection_anchor: Option<NodeId>,
+    pub(crate) editing: Option<Editing>,
+    pub(crate) undo: Vec<MindMap>,
+    pub(crate) redo: Vec<MindMap>,
+    pub(crate) file_path: Option<PathBuf>,
+    pub(crate) dirty: bool,
+    pub(crate) note_editor: Option<NoteEditor>,
+    pub(crate) rich_editor: Option<RichEditor>,
+    pub(crate) pending_save: Option<PendingSave>,
+    pub(crate) disk_state: Option<DiskState>,
+    pub(crate) doc_lock: Option<(PathBuf, std::fs::File)>,
+    pub(crate) other_instance: bool,
+    pub(crate) pending_conflict: Option<PendingConflict>,
+    pub(crate) pending_keep_delete: Option<PendingKeepDelete>,
+    pub(crate) pending_merge: Option<MergePlan>,
+    pub(crate) history_view: Option<HistoryView>,
+    pub(crate) search: SearchState,
+    pub(crate) fit_pending: bool,
+    pub(crate) ensure_visible_pending: Option<NodeId>,
+    pub(crate) center_node_pending: Option<NodeId>,
+    pub(crate) cached_total_nodes: usize,
+    pub(crate) cached_visible_nodes: usize,
+    pub(crate) last_autosave_time: f64,
+    pub(crate) last_autosave_rev: u64,
+    pub(crate) last_history_time: f64,
+    pub(crate) last_history_rev: u64,
+}
+
+impl Document {
+    /// 新建一个空白未命名文档（与 `FreemindApp::new` 的初始文档一致）。
+    fn fresh() -> Self {
+        let map = MindMap::new();
+        let root = map.root.id;
+        Self {
+            cached_total_nodes: map.total_nodes(),
+            cached_visible_nodes: map.visible_nodes(),
+            map,
+            layout: Layout::default(),
+            layout_rev: 0,
+            map_rev: 1,
+            layout_editing: None,
+            view: View {
+                pan: Vec2::ZERO,
+                zoom: 1.0,
+            },
+            selected: Some(root),
+            multi_selected: vec![root],
+            selection_anchor: Some(root),
+            editing: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            file_path: None,
+            dirty: false,
+            note_editor: None,
+            rich_editor: None,
+            pending_save: None,
+            disk_state: None,
+            doc_lock: None,
+            other_instance: false,
+            pending_conflict: None,
+            pending_keep_delete: None,
+            pending_merge: None,
+            history_view: None,
+            search: SearchState::default(),
+            fit_pending: true,
+            ensure_visible_pending: None,
+            center_node_pending: None,
+            last_autosave_time: 0.0,
+            last_autosave_rev: 1,
+            last_history_time: 0.0,
+            last_history_rev: 1,
+        }
+    }
+}
+
+impl Default for Document {
+    fn default() -> Self {
+        Self::fresh()
+    }
+}
+
+/// 标签页条目：稳定 id（用于关闭确认等跨帧引用）、固定标记与文档快照（T25）。
+pub(crate) struct TabEntry {
+    pub(crate) uid: u64,
+    pub(crate) pinned: bool,
+    pub(crate) doc: Document,
+}
+
+/// 已关闭标签页的恢复快照（T25）：保留内容与视图，重新打开时无需重新输入。
+pub(crate) struct ClosedTab {
+    pub(crate) doc: Document,
+}
+
+/// 标签页容器与会话状态（T25）。
+///
+/// 不变量：`active` 指向当前标签页；活动标签页的实时状态在 [`FreemindApp`] 扁平字段中，
+/// `entries[active].doc` 只是切换时暂存处，只有在调用 `stow_active_doc` 后才保证是最新快照。
+/// 固定标签页始终排在非固定标签页之前（`entries` 按“固定组 + 普通组”排序）。
+pub(crate) struct Tabs {
+    pub(crate) entries: Vec<TabEntry>,
+    pub(crate) active: usize,
+    pub(crate) closed: Vec<ClosedTab>,
+    /// 等待确认关闭的标签页 uid（脏标签页关闭确认窗口）
+    pub(crate) pending_close: Option<u64>,
+    pub(crate) next_uid: u64,
+    pub(crate) session_dirty: bool,
+    pub(crate) last_session_sig: String,
+    /// 启动后是否还需要尝试还原上次会话
+    pub(crate) restore_pending: bool,
+    /// 测试用会话文件路径覆盖（None 时使用用户配置目录）
+    pub(crate) session_path_override: Option<PathBuf>,
+}
+
+impl Default for Tabs {
+    fn default() -> Self {
+        Self {
+            entries: vec![TabEntry {
+                uid: 1,
+                pinned: false,
+                doc: Document::fresh(),
+            }],
+            active: 0,
+            closed: Vec::new(),
+            pending_close: None,
+            next_uid: 2,
+            session_dirty: false,
+            last_session_sig: String::new(),
+            restore_pending: false,
+            session_path_override: None,
+        }
+    }
+}
+
+impl Tabs {
+    /// 真实启动使用的标签页容器：首帧会尝试还原上次会话。
+    fn for_startup() -> Self {
+        Self {
+            restore_pending: true,
+            ..Self::default()
+        }
+    }
+
+    fn alloc_uid(&mut self) -> u64 {
+        let uid = self.next_uid;
+        self.next_uid += 1;
+        uid
     }
 }
 
@@ -652,6 +855,8 @@ pub struct FreemindApp {
     pub(crate) last_history_time: f64,
     /// 上一次定时历史快照时的 map_rev（T14）
     pub(crate) last_history_rev: u64,
+    /// 标签页与会话状态（T24/T25）；活动标签页的实时状态仍保存在本结构上方字段中
+    pub(crate) tabs: Tabs,
     /// 启动时命令行传入的文件
     pub(crate) initial_path: Option<PathBuf>,
 }
@@ -739,6 +944,7 @@ impl FreemindApp {
             last_autosave_rev: 1,
             last_history_time: now,
             last_history_rev: 1,
+            tabs: Tabs::for_startup(),
             initial_path,
         }
     }
@@ -1996,21 +2202,31 @@ impl FreemindApp {
     }
 
     pub(crate) fn action_new(&mut self, ctx: &Context) {
-        let backup = self.backup_current(ctx);
-        self.reset_transient_state();
-        self.map = MindMap::new();
-        self.undo.clear();
-        self.redo.clear();
-        self.select_only(self.map.root.id);
-        self.file_path = None;
-        self.dirty = false;
-        self.map_rev += 1;
-        self.fit_pending = true;
-        let msg = match backup {
-            Some(p) => format!("已新建思维导图（旧内容备份到 {}）", p.display()),
-            None => "已新建思维导图".to_string(),
-        };
-        self.set_status(ctx, msg);
+        if self.tabs.pending_close.is_some() {
+            self.set_status(ctx, "请先处理标签页关闭确认");
+            return;
+        }
+        // T25：当前就是空白未命名标签页时直接复用（保持“新建即清空”的单文档体验）；
+        // 否则新开一个标签页，原文档保留在原标签页中，不会被覆盖。
+        if self.current_tab_is_pristine_blank() {
+            self.reset_transient_state();
+            self.map = MindMap::new();
+            self.undo.clear();
+            self.redo.clear();
+            self.select_only(self.map.root.id);
+            self.file_path = None;
+            self.dirty = false;
+            self.map_rev += 1;
+            self.fit_pending = true;
+            self.set_status(ctx, "已新建思维导图");
+        } else {
+            if self.editing.is_some() {
+                self.commit_edit(ctx);
+            }
+            self.append_fresh_tab(false);
+            self.set_status(ctx, "已新建思维导图（新标签页）");
+        }
+        self.tabs.session_dirty = true;
     }
 
     pub(crate) fn action_open(&mut self, ctx: &Context) {
@@ -2024,12 +2240,30 @@ impl FreemindApp {
 
     /// 打开外部文件（自动识别 `.mm` / `.opml` / `.md`），覆盖前自动备份。
     pub(crate) fn open_path_with_backup(&mut self, path: &Path, ctx: &Context) {
-        // T12：目标文件已经打开时沿用当前文档，避免重复打开/误覆盖未保存修改。
-        if self.same_path_as_current(path) {
+        if self.tabs.pending_close.is_some() {
+            self.set_status(ctx, "请先处理标签页关闭确认");
+            return;
+        }
+        // T12/T25：文件已在某个标签页中打开时切换到该标签页并沿用当前文档，
+        // 避免重复加载/误覆盖未保存修改。
+        if let Some(idx) = self.find_tab_by_path(path) {
+            if idx != self.tabs.active {
+                self.switch_tab(idx, ctx);
+            }
             self.set_status(ctx, format!("{} 已打开，沿用当前文档", path.display()));
             return;
         }
+        if self.editing.is_some() {
+            self.commit_edit(ctx);
+        }
         let backup = self.backup_current(ctx);
+        // T25：当前是空白未命名标签页时直接在其中打开（保持既有单文档体验）；
+        // 否则新开标签页，未保存修改留在原标签页中不会被覆盖。
+        let reuse = self.current_tab_is_pristine_blank();
+        let prev = self.tabs.active;
+        if !reuse {
+            self.append_fresh_tab(false);
+        }
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -2041,13 +2275,18 @@ impl FreemindApp {
             _ => self.load_file(path, ctx),
         };
         if ok {
+            let mut msg = format!("已打开 {}", path.display());
             if let Some(p) = backup {
-                let mut msg = format!("已打开 {}（旧内容备份到 {}）", path.display(), p.display());
-                if self.other_instance {
-                    msg.push_str("；另一实例正在编辑，保存时将提示冲突");
-                }
-                self.set_status(ctx, msg);
+                msg.push_str(&format!("（旧内容备份到 {}）", p.display()));
             }
+            if self.other_instance {
+                msg.push_str("；另一实例正在编辑，保存时将提示冲突");
+            }
+            self.set_status(ctx, msg);
+            self.tabs.session_dirty = true;
+        } else if !reuse {
+            // 加载失败：移除刚开的空白标签页并回到原标签页，原文档与磁盘文件不变。
+            self.drop_fresh_active_tab(prev);
         }
     }
 
@@ -5330,6 +5569,7 @@ impl FreemindApp {
             && self.pending_merge.is_none()
             && self.history_view.is_none()
             && !self.show_close_dialog
+            && self.tabs.pending_close.is_none()
         {
             if ctx.input(|i| i.key_pressed(Key::H)) {
                 self.open_replace();
@@ -5350,6 +5590,7 @@ impl FreemindApp {
             || self.pending_merge.is_some()
             || self.history_view.is_some()
             || self.show_close_dialog
+            || self.tabs.pending_close.is_some()
             || self.show_help
             || self.show_about
             || ctx.wants_keyboard_input()
@@ -5380,7 +5621,15 @@ impl FreemindApp {
         let kp = |k: Key| ctx.input(|i| i.key_pressed(k));
 
         if ctrl {
-            if kp(Key::A) && !shift {
+            // T25：标签页快捷键。Ctrl+Tab / Ctrl+Shift+Tab 循环切换，Ctrl+W 关闭，
+            // Ctrl+Shift+T 恢复最近关闭的标签页。
+            if kp(Key::Tab) {
+                self.cycle_tab(!shift, ctx);
+            } else if kp(Key::W) {
+                self.close_active_tab(ctx);
+            } else if kp(Key::T) && shift {
+                self.reopen_closed_tab(ctx);
+            } else if kp(Key::A) && !shift {
                 self.select_all_nodes(ctx);
             } else if kp(Key::N) {
                 self.action_new(ctx);
@@ -5483,6 +5732,854 @@ impl FreemindApp {
     }
 
     // -----------------------------------------------------------------------
+    // 多文档标签页与会话（T24/T25）
+    // -----------------------------------------------------------------------
+
+    /// 把活动标签页的扁平状态整体移入 `tabs.entries[active].doc`（移动，不克隆地图）。
+    fn stow_active_doc(&mut self) {
+        let doc = self.take_active_doc();
+        self.tabs.entries[self.tabs.active].doc = doc;
+    }
+
+    /// 从扁平字段取出当前文档状态，并把扁平字段重置为空白占位值。
+    fn take_active_doc(&mut self) -> Document {
+        Document {
+            map: std::mem::take(&mut self.map),
+            layout: std::mem::take(&mut self.layout),
+            layout_rev: std::mem::replace(&mut self.layout_rev, 0),
+            map_rev: std::mem::replace(&mut self.map_rev, 1),
+            layout_editing: self.layout_editing.take(),
+            view: std::mem::replace(
+                &mut self.view,
+                View {
+                    pan: Vec2::ZERO,
+                    zoom: 1.0,
+                },
+            ),
+            selected: self.selected.take(),
+            multi_selected: std::mem::take(&mut self.multi_selected),
+            selection_anchor: self.selection_anchor.take(),
+            editing: self.editing.take(),
+            undo: std::mem::take(&mut self.undo),
+            redo: std::mem::take(&mut self.redo),
+            file_path: self.file_path.take(),
+            dirty: std::mem::replace(&mut self.dirty, false),
+            note_editor: self.note_editor.take(),
+            rich_editor: self.rich_editor.take(),
+            pending_save: self.pending_save.take(),
+            disk_state: self.disk_state.take(),
+            doc_lock: self.doc_lock.take(),
+            other_instance: std::mem::replace(&mut self.other_instance, false),
+            pending_conflict: self.pending_conflict.take(),
+            pending_keep_delete: self.pending_keep_delete.take(),
+            pending_merge: self.pending_merge.take(),
+            history_view: self.history_view.take(),
+            search: std::mem::take(&mut self.search),
+            fit_pending: std::mem::replace(&mut self.fit_pending, false),
+            ensure_visible_pending: self.ensure_visible_pending.take(),
+            center_node_pending: self.center_node_pending.take(),
+            cached_total_nodes: std::mem::replace(&mut self.cached_total_nodes, 1),
+            cached_visible_nodes: std::mem::replace(&mut self.cached_visible_nodes, 1),
+            last_autosave_time: std::mem::replace(&mut self.last_autosave_time, 0.0),
+            last_autosave_rev: std::mem::replace(&mut self.last_autosave_rev, 1),
+            last_history_time: std::mem::replace(&mut self.last_history_time, 0.0),
+            last_history_rev: std::mem::replace(&mut self.last_history_rev, 1),
+        }
+    }
+
+    /// 把给定文档状态写入扁平字段（覆盖当前占位值）。
+    fn put_active_doc(&mut self, doc: Document) {
+        let Document {
+            map,
+            layout,
+            layout_rev,
+            map_rev,
+            layout_editing,
+            view,
+            selected,
+            multi_selected,
+            selection_anchor,
+            editing,
+            undo,
+            redo,
+            file_path,
+            dirty,
+            note_editor,
+            rich_editor,
+            pending_save,
+            disk_state,
+            doc_lock,
+            other_instance,
+            pending_conflict,
+            pending_keep_delete,
+            pending_merge,
+            history_view,
+            search,
+            fit_pending,
+            ensure_visible_pending,
+            center_node_pending,
+            cached_total_nodes,
+            cached_visible_nodes,
+            last_autosave_time,
+            last_autosave_rev,
+            last_history_time,
+            last_history_rev,
+        } = doc;
+        self.map = map;
+        self.layout = layout;
+        self.layout_rev = layout_rev;
+        self.map_rev = map_rev;
+        self.layout_editing = layout_editing;
+        self.view = view;
+        self.selected = selected;
+        self.multi_selected = multi_selected;
+        self.selection_anchor = selection_anchor;
+        self.editing = editing;
+        self.undo = undo;
+        self.redo = redo;
+        self.file_path = file_path;
+        self.dirty = dirty;
+        self.note_editor = note_editor;
+        self.rich_editor = rich_editor;
+        self.pending_save = pending_save;
+        self.disk_state = disk_state;
+        self.doc_lock = doc_lock;
+        self.other_instance = other_instance;
+        self.pending_conflict = pending_conflict;
+        self.pending_keep_delete = pending_keep_delete;
+        self.pending_merge = pending_merge;
+        self.history_view = history_view;
+        self.search = search;
+        self.fit_pending = fit_pending;
+        self.ensure_visible_pending = ensure_visible_pending;
+        self.center_node_pending = center_node_pending;
+        self.cached_total_nodes = cached_total_nodes;
+        self.cached_visible_nodes = cached_visible_nodes;
+        self.last_autosave_time = last_autosave_time;
+        self.last_autosave_rev = last_autosave_rev;
+        self.last_history_time = last_history_time;
+        self.last_history_rev = last_history_rev;
+    }
+
+    /// 从 `tabs.entries[active].doc` 载入活动标签页（调用前须已正确 stow 或切换 active）。
+    fn load_active_doc(&mut self) {
+        let doc = std::mem::take(&mut self.tabs.entries[self.tabs.active].doc);
+        self.put_active_doc(doc);
+    }
+
+    /// 清除只属于当前交互的瞬态（拖动、框选、连线起点），避免切换标签页后串到另一张图。
+    fn clear_interaction_transient(&mut self) {
+        self.drag = None;
+        self.marquee = None;
+        self.drop_target = None;
+        self.linking_from = None;
+        self.touch_gesture_suppress = false;
+    }
+
+    /// 标签页对应的磁盘路径（活动标签页读取扁平字段，其余读取快照）。
+    pub(crate) fn tab_path(&self, idx: usize) -> Option<&Path> {
+        if idx >= self.tabs.entries.len() {
+            return None;
+        }
+        if idx == self.tabs.active {
+            self.file_path.as_deref()
+        } else {
+            self.tabs.entries[idx].doc.file_path.as_deref()
+        }
+    }
+
+    /// 标签页是否有未保存修改（活动标签页读取扁平字段）。
+    pub(crate) fn tab_dirty(&self, idx: usize) -> bool {
+        if idx >= self.tabs.entries.len() {
+            return false;
+        }
+        if idx == self.tabs.active {
+            self.dirty
+        } else {
+            self.tabs.entries[idx].doc.dirty
+        }
+    }
+
+    /// 标签页显示名：文件名，未命名时显示“未命名”。
+    pub(crate) fn tab_display_name(&self, idx: usize) -> String {
+        self.tab_path(idx)
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "未命名".to_string())
+    }
+
+    /// 标签页悬浮提示：完整路径与未保存状态。
+    pub(crate) fn tab_tooltip(&self, idx: usize) -> String {
+        match self.tab_path(idx) {
+            Some(p) => format!(
+                "{}{}",
+                p.display(),
+                if self.tab_dirty(idx) {
+                    "（有未保存修改）"
+                } else {
+                    ""
+                }
+            ),
+            None => "未命名文档（尚未保存到文件）".to_string(),
+        }
+    }
+
+    /// 当前标签页是否是尚未使用的空白未命名文档（新建/打开时可直接复用该标签页）。
+    fn current_tab_is_pristine_blank(&self) -> bool {
+        self.file_path.is_none()
+            && !self.dirty
+            && self.undo.is_empty()
+            && self.redo.is_empty()
+            && self.editing.is_none()
+            && self.pending_save.is_none()
+            && self.pending_conflict.is_none()
+    }
+
+    /// 查找已打开指定路径的标签页（同路径再次打开时切换到已有标签页）。
+    fn find_tab_by_path(&self, path: &Path) -> Option<usize> {
+        (0..self.tabs.entries.len()).find(|&i| {
+            self.tab_path(i)
+                .map(|p| paths_same(p, path))
+                .unwrap_or(false)
+        })
+    }
+
+    /// 底层标签页切换：不提交编辑、不改状态栏、不标会话脏（供会话恢复复用）。
+    fn activate_tab_index(&mut self, idx: usize) {
+        if idx >= self.tabs.entries.len() {
+            return;
+        }
+        self.stow_active_doc();
+        self.tabs.active = idx;
+        self.load_active_doc();
+        self.clear_interaction_transient();
+        self.cached_title.clear();
+    }
+
+    /// 切换到指定标签页：各文档的路径、脏标记、撤销栈、选区、搜索与视图保持独立（T24）。
+    pub(crate) fn switch_tab(&mut self, idx: usize, ctx: &Context) {
+        if idx >= self.tabs.entries.len() || idx == self.tabs.active {
+            return;
+        }
+        if self.tabs.pending_close.is_some() {
+            self.set_status(ctx, "请先处理标签页关闭确认");
+            return;
+        }
+        // 切换前提交正在进行的行内编辑，避免编辑缓冲丢失或写错文档。
+        if self.editing.is_some() {
+            self.commit_edit(ctx);
+        }
+        self.activate_tab_index(idx);
+        let label = self.tab_display_name(idx);
+        self.set_status(ctx, format!("已切换到标签页：{label}"));
+        self.tabs.session_dirty = true;
+        ctx.request_repaint();
+    }
+
+    /// 在当前标签页后追加一个空白标签页并切换过去，返回新标签页索引。
+    fn append_fresh_tab(&mut self, pinned: bool) -> usize {
+        self.stow_active_doc();
+        self.clear_interaction_transient();
+        let uid = self.tabs.alloc_uid();
+        self.tabs.entries.push(TabEntry {
+            uid,
+            pinned,
+            doc: Document::fresh(),
+        });
+        self.tabs.active = self.tabs.entries.len() - 1;
+        self.load_active_doc();
+        self.clear_interaction_transient();
+        self.cached_title.clear();
+        self.tabs.session_dirty = true;
+        self.tabs.active
+    }
+
+    /// 放弃刚追加的空白活动标签页并切回 `fallback`（仅用于打开失败后的回退）。
+    fn drop_fresh_active_tab(&mut self, fallback: usize) {
+        if self.tabs.entries.len() <= 1 {
+            return;
+        }
+        let idx = self.tabs.active;
+        self.tabs.entries.remove(idx);
+        self.tabs.active = fallback.min(self.tabs.entries.len() - 1);
+        self.load_active_doc();
+        self.clear_interaction_transient();
+        self.cached_title.clear();
+    }
+
+    /// 请求关闭指定标签页（T25）：固定标签页拒绝关闭；脏标签页先弹出保存确认。
+    pub(crate) fn close_tab_request(&mut self, idx: usize, ctx: &Context) {
+        if idx >= self.tabs.entries.len() {
+            return;
+        }
+        if self.tabs.pending_close.is_some() {
+            self.set_status(ctx, "请先处理标签页关闭确认");
+            return;
+        }
+        if self.tabs.entries[idx].pinned {
+            self.set_status(ctx, "标签页已固定，请先取消固定再关闭");
+            return;
+        }
+        if idx != self.tabs.active {
+            if self.tab_dirty(idx) {
+                // 切到有未保存修改的标签页再确认，使保存/备份作用在该文档上。
+                if self.editing.is_some() {
+                    self.commit_edit(ctx);
+                }
+                self.activate_tab_index(idx);
+                self.tabs.session_dirty = true;
+            } else {
+                self.close_tab_now(idx);
+                self.set_status(ctx, "已关闭标签页");
+                return;
+            }
+        }
+        if self.dirty {
+            let uid = self.tabs.entries[self.tabs.active].uid;
+            self.tabs.pending_close = Some(uid);
+            ctx.request_repaint();
+        } else {
+            self.close_tab_now(self.tabs.active);
+            self.set_status(ctx, "已关闭标签页");
+        }
+    }
+
+    /// 关闭当前活动标签页（Ctrl+W / 菜单入口）。
+    pub(crate) fn close_active_tab(&mut self, ctx: &Context) {
+        let idx = self.tabs.active;
+        self.close_tab_request(idx, ctx);
+    }
+
+    /// 等待确认关闭的标签页索引；uid 失效或不再是活动标签页时返回 None。
+    pub(crate) fn pending_close_tab_index(&self) -> Option<usize> {
+        let uid = self.tabs.pending_close?;
+        self.tabs.entries.iter().position(|t| t.uid == uid)
+    }
+
+    /// 关闭确认窗口“保存并关闭”：保存成功才关闭；保存失败/取消时保留窗口与脏状态。
+    pub(crate) fn confirm_close_tab_save(&mut self, ctx: &Context) -> bool {
+        let Some(idx) = self.pending_close_tab_index() else {
+            self.tabs.pending_close = None;
+            return false;
+        };
+        if idx != self.tabs.active {
+            self.tabs.pending_close = None;
+            return false;
+        }
+        if !self.save_document(ctx) {
+            return false;
+        }
+        self.tabs.pending_close = None;
+        self.close_tab_now(idx);
+        self.set_status(ctx, "已保存并关闭标签页");
+        true
+    }
+
+    /// 关闭确认窗口“不保存并关闭”：先尽力备份未保存内容，再关闭；关闭后可 Ctrl+Shift+T 恢复。
+    pub(crate) fn confirm_close_tab_discard(&mut self, ctx: &Context) {
+        let Some(idx) = self.pending_close_tab_index() else {
+            self.tabs.pending_close = None;
+            return;
+        };
+        if idx != self.tabs.active {
+            self.tabs.pending_close = None;
+            return;
+        }
+        let backup = self.backup_current(ctx);
+        self.tabs.pending_close = None;
+        self.close_tab_now(idx);
+        let msg = match backup {
+            Some(p) => format!("已关闭标签页，未保存内容已备份到 {}", p.display()),
+            None => "已关闭标签页（未保存修改已丢弃）".to_string(),
+        };
+        self.set_status(ctx, msg);
+    }
+
+    /// 关闭确认窗口“取消”：标签页、内容与脏状态保持不变。
+    pub(crate) fn cancel_close_tab(&mut self, ctx: &Context) {
+        if self.tabs.pending_close.take().is_some() {
+            self.set_status(ctx, "已取消关闭标签页，未保存修改仍在");
+        }
+    }
+
+    /// 立即移除标签页（不弹确认）：保存恢复快照、释放编辑锁，并在必要时切换活动标签页。
+    fn close_tab_now(&mut self, idx: usize) {
+        if idx >= self.tabs.entries.len() {
+            return;
+        }
+        let was_active = idx == self.tabs.active;
+        if was_active {
+            // 先把活动标签页的实时状态写入条目，再移除，确保恢复快照是最新内容。
+            self.stow_active_doc();
+        }
+        let mut entry = self.tabs.entries.remove(idx);
+        // 关闭即释放该文档的跨实例编辑锁，避免占用其它实例的编辑机会。
+        entry.doc.doc_lock = None;
+        entry.doc.other_instance = false;
+        self.tabs.closed.push(ClosedTab { doc: entry.doc });
+        if self.tabs.closed.len() > 10 {
+            self.tabs.closed.remove(0);
+        }
+        if self.tabs.entries.is_empty() {
+            let uid = self.tabs.alloc_uid();
+            self.tabs.entries.push(TabEntry {
+                uid,
+                pinned: false,
+                doc: Document::fresh(),
+            });
+        }
+        if was_active {
+            self.tabs.active = idx.min(self.tabs.entries.len() - 1);
+            self.load_active_doc();
+            self.clear_interaction_transient();
+            self.cached_title.clear();
+        } else if idx < self.tabs.active {
+            self.tabs.active -= 1;
+        }
+        self.tabs.session_dirty = true;
+    }
+
+    /// 恢复最近关闭的标签页（Ctrl+Shift+T / 菜单入口，T25）。
+    pub(crate) fn reopen_closed_tab(&mut self, ctx: &Context) -> bool {
+        if self.tabs.pending_close.is_some() {
+            self.set_status(ctx, "请先处理标签页关闭确认");
+            return false;
+        }
+        let Some(closed) = self.tabs.closed.pop() else {
+            self.set_status(ctx, "没有可恢复的已关闭标签页");
+            return false;
+        };
+        let label = closed
+            .doc
+            .file_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "未命名".to_string());
+        // 干净的已保存文档优先从磁盘重新读取最新内容；失败则回退为内存快照。
+        if !closed.doc.dirty {
+            if let Some(path) = closed.doc.file_path.clone() {
+                if let Some(existing) = self.find_tab_by_path(&path) {
+                    self.switch_tab(existing, ctx);
+                    self.set_status(ctx, format!("{label} 已在标签页中打开"));
+                    return true;
+                }
+                if path.is_file() {
+                    if self.editing.is_some() {
+                        self.commit_edit(ctx);
+                    }
+                    let view = closed.doc.view;
+                    let prev = self.tabs.active;
+                    self.append_fresh_tab(false);
+                    if self.load_file(&path, ctx) {
+                        self.view = view;
+                        self.fit_pending = false;
+                        self.tabs.session_dirty = true;
+                        self.set_status(ctx, format!("已恢复关闭的标签页：{label}"));
+                        return true;
+                    }
+                    self.drop_fresh_active_tab(prev);
+                }
+            }
+        }
+        // 未保存或未命名文档：直接恢复内存快照（内容、撤销栈、选区与视图均保留）。
+        self.stow_active_doc();
+        self.clear_interaction_transient();
+        let uid = self.tabs.alloc_uid();
+        self.tabs.entries.push(TabEntry {
+            uid,
+            pinned: false,
+            doc: closed.doc,
+        });
+        self.tabs.active = self.tabs.entries.len() - 1;
+        self.load_active_doc();
+        self.clear_interaction_transient();
+        self.cached_title.clear();
+        self.tabs.session_dirty = true;
+        self.set_status(ctx, format!("已恢复关闭的标签页：{label}"));
+        true
+    }
+
+    /// 设置标签页固定状态（T25）：固定标签页排到最前、禁止 Ctrl+W 关闭，只能在固定组内排序。
+    pub(crate) fn set_tab_pinned(&mut self, idx: usize, pinned: bool, ctx: &Context) {
+        if idx >= self.tabs.entries.len() {
+            return;
+        }
+        if self.tabs.pending_close.is_some() {
+            self.set_status(ctx, "请先处理标签页关闭确认");
+            return;
+        }
+        if self.tabs.entries[idx].pinned == pinned {
+            return;
+        }
+        let name = self.tab_display_name(idx);
+        let active_uid = self.tabs.entries[self.tabs.active].uid;
+        let was_active = idx == self.tabs.active;
+        if was_active {
+            // 先把活动标签页实时状态写入条目，避免移动时带走过期快照。
+            self.stow_active_doc();
+        }
+        let mut entry = self.tabs.entries.remove(idx);
+        entry.pinned = pinned;
+        // 固定组始终在前：固定的插到固定组末尾，取消固定的插到普通组开头。
+        let pinned_count = self.tabs.entries.iter().filter(|t| t.pinned).count();
+        self.tabs.entries.insert(pinned_count, entry);
+        self.tabs.active = self
+            .tabs
+            .entries
+            .iter()
+            .position(|t| t.uid == active_uid)
+            .unwrap_or(0);
+        if was_active {
+            // stow 后扁平字段已是占位值：从移动后的条目重新载入活动文档。
+            self.load_active_doc();
+            self.clear_interaction_transient();
+            self.cached_title.clear();
+        }
+        self.tabs.session_dirty = true;
+        self.set_status(
+            ctx,
+            if pinned {
+                format!("已固定标签页：{name}")
+            } else {
+                format!("已取消固定标签页：{name}")
+            },
+        );
+    }
+
+    /// 固定/取消固定当前标签页（菜单与右键入口）。
+    pub(crate) fn toggle_pin_active_tab(&mut self, ctx: &Context) {
+        let idx = self.tabs.active;
+        let pinned = self
+            .tabs
+            .entries
+            .get(idx)
+            .map(|t| t.pinned)
+            .unwrap_or(false);
+        self.set_tab_pinned(idx, !pinned, ctx);
+    }
+
+    /// 拖动排序标签页（T25）：`after` 为 true 时插入到 `to` 之后。
+    ///
+    /// 固定标签页只能在固定组内移动，普通标签页不能插到固定组之前，保证固定组始终在前。
+    pub(crate) fn move_tab(&mut self, from: usize, to: usize, after: bool, ctx: &Context) {
+        let n = self.tabs.entries.len();
+        if from >= n || to >= n || from == to {
+            return;
+        }
+        if self.tabs.pending_close.is_some() {
+            self.set_status(ctx, "请先处理标签页关闭确认");
+            return;
+        }
+        let pinned = self.tabs.entries[from].pinned;
+        let pinned_count = self.tabs.entries.iter().filter(|t| t.pinned).count();
+        // 先把“插到 to 之前/之后”换算成移除 from 后的插入位置。
+        let mut dest = if after { to + 1 } else { to };
+        if from < dest {
+            dest -= 1;
+        }
+        let (lo, hi) = if pinned {
+            (0, pinned_count.saturating_sub(1))
+        } else {
+            (pinned_count, n - 1)
+        };
+        let dest = dest.clamp(lo, hi);
+        if dest == from {
+            return;
+        }
+        let active_uid = self.tabs.entries[self.tabs.active].uid;
+        let entry = self.tabs.entries.remove(from);
+        self.tabs.entries.insert(dest, entry);
+        self.tabs.active = self
+            .tabs
+            .entries
+            .iter()
+            .position(|t| t.uid == active_uid)
+            .unwrap_or(0);
+        self.tabs.session_dirty = true;
+        self.set_status(ctx, "已调整标签页顺序");
+    }
+
+    /// Ctrl+Tab / Ctrl+Shift+Tab 循环切换标签页。
+    pub(crate) fn cycle_tab(&mut self, forward: bool, ctx: &Context) {
+        let n = self.tabs.entries.len();
+        if n <= 1 || self.tabs.pending_close.is_some() {
+            return;
+        }
+        let next = if forward {
+            (self.tabs.active + 1) % n
+        } else {
+            (self.tabs.active + n - 1) % n
+        };
+        self.switch_tab(next, ctx);
+    }
+
+    /// 有未保存修改的标签页名称列表（退出确认窗口展示）。
+    pub(crate) fn dirty_tab_names(&self) -> Vec<String> {
+        (0..self.tabs.entries.len())
+            .filter(|&i| self.tab_dirty(i))
+            .map(|i| self.tab_display_name(i))
+            .collect()
+    }
+
+    /// 收藏/取消收藏当前已命名文件并给出状态提示（T25）。
+    pub(crate) fn toggle_favorite_current(&mut self, ctx: &Context) {
+        let Some(path) = self.file_path.clone() else {
+            self.set_status(ctx, "当前文档尚未保存到文件，保存后才能收藏");
+            return;
+        };
+        let now_favorite = self.prefs.toggle_favorite(&path);
+        self.prefs.save();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.display().to_string());
+        self.set_status(
+            ctx,
+            if now_favorite {
+                format!("已收藏 {name}")
+            } else {
+                format!("已取消收藏 {name}")
+            },
+        );
+    }
+
+    /// 退出确认“不保存退出”：保存会话后允许关闭窗口（不写任何文档文件）。
+    pub(crate) fn discard_and_close(&mut self) {
+        self.tabs.pending_close = None;
+        self.save_session();
+        self.allow_close = true;
+        self.show_close_dialog = false;
+    }
+
+    /// 会话文件路径（优先测试覆盖，其次用户配置目录）。
+    fn session_path(&self) -> Option<PathBuf> {
+        self.tabs
+            .session_path_override
+            .clone()
+            .or_else(AppPrefs::session_path)
+    }
+
+    /// 会话签名：标签页顺序、固定状态、路径、活动标签页与各页视图。用于判断是否需要落盘。
+    fn session_signature(&self) -> String {
+        let mut sig = format!("active={};", self.tabs.active);
+        for (i, t) in self.tabs.entries.iter().enumerate() {
+            let (path, view) = if i == self.tabs.active {
+                (&self.file_path, self.view)
+            } else {
+                (&t.doc.file_path, t.doc.view)
+            };
+            sig.push_str(&format!(
+                "{}|{}|{}|{:.4}|{:.3}|{:.3};",
+                t.uid,
+                u8::from(t.pinned),
+                path.as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+                view.zoom,
+                view.pan.x,
+                view.pan.y
+            ));
+        }
+        sig
+    }
+
+    /// 保存会话（标签页顺序、固定状态、活动标签页与各页缩放/平移；T25）。
+    pub(crate) fn save_session(&mut self) {
+        // 截图/无头验证运行不改写用户真实会话文件（测试可用 session_path_override 显式指定）。
+        if self.tabs.session_path_override.is_none()
+            && std::env::var_os("EFRAME_SCREENSHOT_TO").is_some()
+        {
+            return;
+        }
+        let Some(path) = self.session_path() else {
+            return;
+        };
+        let mut items = Vec::new();
+        for (i, t) in self.tabs.entries.iter().enumerate() {
+            let (file_path, view) = if i == self.tabs.active {
+                (&self.file_path, self.view)
+            } else {
+                (&t.doc.file_path, t.doc.view)
+            };
+            items.push(serde_json::json!({
+                "path": file_path.as_ref().map(|p| p.display().to_string()),
+                "pinned": t.pinned,
+                "zoom": view.zoom,
+                "pan": [view.pan.x, view.pan.y],
+            }));
+        }
+        let doc = serde_json::json!({
+            "version": 1,
+            "active": self.tabs.active,
+            "tabs": items,
+        });
+        let Ok(text) = serde_json::to_string_pretty(&doc) else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if write_file_atomic(&path, text.as_bytes()).is_ok() {
+            self.tabs.session_dirty = false;
+            self.tabs.last_session_sig = self.session_signature();
+        }
+    }
+
+    /// 视图/标签页布局变化且指针空闲时把会话落盘（拖动过程中延后，避免逐帧写文件）。
+    fn maybe_save_session(&mut self, ctx: &Context) {
+        let sig = self.session_signature();
+        if sig == self.tabs.last_session_sig {
+            self.tabs.session_dirty = false;
+            return;
+        }
+        if ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed()) {
+            return;
+        }
+        self.save_session();
+    }
+
+    /// 从会话文件还原上次的标签页顺序、固定状态与各页视图（T25）。
+    ///
+    /// 缺失或损坏的文件跳过并在状态栏提示，不会把坏文件静默还原成空白图；
+    /// 未命名标签页按原位置还原为空白未命名标签页（未保存内容依赖草稿恢复）。
+    pub(crate) fn restore_session(&mut self, ctx: &Context) -> bool {
+        let Some(path) = self.session_path() else {
+            return false;
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return false;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return false;
+        };
+        let Some(items) = value.get("tabs").and_then(|v| v.as_array()) else {
+            return false;
+        };
+        if items.is_empty() {
+            return false;
+        }
+        struct SavedTab {
+            path: Option<PathBuf>,
+            pinned: bool,
+            view: View,
+        }
+        let mut saved: Vec<SavedTab> = Vec::new();
+        let mut skipped = 0usize;
+        for item in items {
+            let path = item
+                .get("path")
+                .and_then(|p| p.as_str())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            if let Some(p) = &path {
+                // 预校验：读取并解析成功才还原；损坏或缺失的文件不生成空标签页。
+                match std::fs::read(p).map(|bytes| mm::parse(&bytes)) {
+                    Ok(Ok(_)) => {}
+                    _ => {
+                        skipped += 1;
+                        continue;
+                    }
+                }
+            }
+            let zoom = item
+                .get("zoom")
+                .and_then(|z| z.as_f64())
+                .filter(|z| z.is_finite() && *z > 0.0)
+                .map(|z| z as f32)
+                .unwrap_or(1.0)
+                .clamp(0.15, 4.0);
+            let pan = item
+                .get("pan")
+                .and_then(|p| p.as_array())
+                .filter(|a| a.len() == 2)
+                .map(|a| {
+                    Vec2::new(
+                        a[0].as_f64().unwrap_or(0.0) as f32,
+                        a[1].as_f64().unwrap_or(0.0) as f32,
+                    )
+                })
+                .unwrap_or(Vec2::ZERO);
+            saved.push(SavedTab {
+                path,
+                pinned: item
+                    .get("pinned")
+                    .and_then(|p| p.as_bool())
+                    .unwrap_or(false),
+                view: View { pan, zoom },
+            });
+        }
+        if saved.is_empty() {
+            return false;
+        }
+        let saved_active = value.get("active").and_then(|a| a.as_u64()).unwrap_or(0) as usize;
+        let saved_active = saved_active.min(saved.len() - 1);
+        // 固定组在前（稳定排序），并同步追踪活动标签页的新位置。
+        let mut order: Vec<usize> = (0..saved.len()).collect();
+        order.sort_by_key(|&i| !saved[i].pinned);
+        let active_idx = order.iter().position(|&i| i == saved_active).unwrap_or(0);
+        let ordered: Vec<SavedTab> = order
+            .iter()
+            .map(|&i| SavedTab {
+                path: saved[i].path.clone(),
+                pinned: saved[i].pinned,
+                view: saved[i].view,
+            })
+            .collect();
+
+        // 重建标签页容器：当前空白文档被替换为第 0 个恢复标签页。
+        self.tabs.entries.clear();
+        self.tabs.closed.clear();
+        self.tabs.pending_close = None;
+        let uid = self.tabs.alloc_uid();
+        let first_pinned = ordered[0].pinned;
+        self.tabs.entries.push(TabEntry {
+            uid,
+            pinned: first_pinned,
+            doc: Document::fresh(),
+        });
+        self.tabs.active = 0;
+        self.put_active_doc(Document::fresh());
+        self.clear_interaction_transient();
+        self.cached_title.clear();
+        for (i, s) in ordered.iter().enumerate() {
+            if i > 0 {
+                self.stow_active_doc();
+                let uid = self.tabs.alloc_uid();
+                self.tabs.entries.push(TabEntry {
+                    uid,
+                    pinned: s.pinned,
+                    doc: Document::fresh(),
+                });
+                self.tabs.active = i;
+                self.load_active_doc();
+                self.clear_interaction_transient();
+            }
+            if let Some(p) = &s.path {
+                let _ = self.load_file(p, ctx);
+            }
+            self.view = s.view;
+            self.fit_pending = false;
+        }
+        // 最后一个载入的标签页先入栈，再切回会话保存时的活动标签页。
+        self.stow_active_doc();
+        self.tabs.active = active_idx.min(self.tabs.entries.len() - 1);
+        self.load_active_doc();
+        self.clear_interaction_transient();
+        self.cached_title.clear();
+        self.tabs.session_dirty = false;
+        self.tabs.last_session_sig = self.session_signature();
+        let count = self.tabs.entries.len();
+        let msg = if skipped > 0 {
+            format!("已还原上次的 {count} 个标签页（{skipped} 个文件缺失或损坏已跳过）")
+        } else {
+            format!("已还原上次的 {count} 个标签页")
+        };
+        self.set_status(ctx, msg);
+        true
+    }
+
+    // -----------------------------------------------------------------------
     // 窗口事件
     // -----------------------------------------------------------------------
 
@@ -5517,22 +6614,46 @@ impl FreemindApp {
         }
     }
 
-    /// 退出确认中点击“保存并退出”：只有保存成功才允许关闭窗口（T15）。
+    /// 退出确认中点击“保存并退出”：逐个保存所有未保存标签页，全部成功才允许关闭窗口（T15/T25）。
     ///
-    /// 保存失败（路径不可写、另存为取消、保存风险待确认等）时保留确认窗口与脏状态。
+    /// 任一标签页保存失败（路径不可写、另存为取消、保存风险待确认等）都会中止退出，
+    /// 保留确认窗口与各文档脏状态，并把活动标签页停在保存失败的那一页方便处理。
+    /// 用户随后可再次点击“保存并退出”继续，或点“取消”保留未保存修改。
     pub(crate) fn close_after_save(&mut self, ctx: &Context) -> bool {
-        if !self.save_document(ctx) {
-            return false;
+        let n = self.tabs.entries.len();
+        for i in 0..n {
+            if !self.tab_dirty(i) {
+                continue;
+            }
+            // 切到该标签页，使保存对话框/风险与冲突提示对应正确文档。
+            if i != self.tabs.active {
+                if self.editing.is_some() {
+                    self.commit_edit(ctx);
+                }
+                self.activate_tab_index(i);
+            }
+            if !self.save_document(ctx) {
+                return false;
+            }
         }
+        // 全部保存成功：退出前落盘会话（顺序与视图）。
+        self.save_session();
         self.allow_close = true;
         self.show_close_dialog = false;
         true
     }
 
     fn handle_close_request(&mut self, ctx: &Context) {
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.dirty {
-            self.show_close_dialog = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        if ctx.input(|i| i.viewport().close_requested()) {
+            let any_dirty = (0..self.tabs.entries.len()).any(|i| self.tab_dirty(i));
+            if !self.allow_close && any_dirty {
+                // 任意标签页有未保存修改：取消本次关闭并弹出确认窗口（可取消，不丢数据）。
+                self.show_close_dialog = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            } else {
+                // 干净退出或用户已确认：保存会话（标签页顺序、固定与视图）。
+                self.save_session();
+            }
         }
     }
 
@@ -5556,8 +6677,30 @@ impl eframe::App for FreemindApp {
         if std::env::var_os("EFRAME_SCREENSHOT_TO").is_some() {
             ctx.request_repaint();
         }
+        // T25：启动时优先打开命令行指定的文件；没有时尝试还原上次会话的标签页顺序、固定与视图。
+        if self.tabs.restore_pending {
+            self.tabs.restore_pending = false;
+            if let Some(path) = self.initial_path.take() {
+                self.open_path_with_backup(&path, ctx);
+            } else if std::env::var_os("EFRAME_SCREENSHOT_TO").is_none() {
+                self.restore_session(ctx);
+            }
+        }
         if let Some(path) = self.initial_path.take() {
+            // 兜底：未置位 restore_pending 的构造（例如测试）仍按原逻辑打开命令行文件。
             self.open_path_with_backup(&path, ctx);
+        }
+        // 截图验证辅助：标签页栏（T25）。设置 FREEMIND_SCREENSHOT_EXTRA_TAB=第二个文件路径，
+        // 在首个文件打开后再开第二个标签页；可选 FREEMIND_SCREENSHOT_PIN_FIRST 固定首个标签页。
+        #[cfg(feature = "screenshot")]
+        if let Some(extra) = std::env::var_os("FREEMIND_SCREENSHOT_EXTRA_TAB") {
+            if self.tabs.entries.len() == 1 && self.file_path.is_some() {
+                let p = PathBuf::from(extra);
+                self.open_path_with_backup(&p, ctx);
+                if std::env::var_os("FREEMIND_SCREENSHOT_PIN_FIRST").is_some() {
+                    self.set_tab_pinned(0, true, ctx);
+                }
+            }
         }
         // 截图验证辅助：指定草稿目录并触发启动扫描（仅 screenshot feature 构建）
         #[cfg(feature = "screenshot")]
@@ -5760,6 +6903,8 @@ impl eframe::App for FreemindApp {
         }
         self.refresh_history_diff_if_stale();
         self.show_windows(ctx);
+        // T25：视图/标签页布局变化且指针空闲时把会话落盘；截图/无头验证不覆盖用户真实会话。
+        self.maybe_save_session(ctx);
     }
 }
 
@@ -6568,6 +7713,15 @@ mod tests {
             last_autosave_rev: 1,
             last_history_time: 0.0,
             last_history_rev: 1,
+            // 测试默认把会话文件写到 target 目录，避免覆盖真实用户会话。
+            tabs: Tabs {
+                session_path_override: Some(
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("target")
+                        .join(format!("session-test-{}.json", std::process::id())),
+                ),
+                ..Tabs::default()
+            },
             initial_path: None,
         }
     }

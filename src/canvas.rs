@@ -1735,7 +1735,7 @@ fn paint_quad_dashed(painter: &egui::Painter, p0: Pos2, p1: Pos2, p2: Pos2, stro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{AppPrefs, SearchState};
+    use crate::app::{AppPrefs, SearchState, Tabs};
     use crate::layout::LayoutStyle;
     use crate::model::MindMap;
     use eframe::egui::Vec2;
@@ -1886,6 +1886,7 @@ mod tests {
             last_autosave_rev: 1,
             last_history_time: 0.0,
             last_history_rev: 1,
+            tabs: Tabs::default(),
             initial_path: None,
         }
     }

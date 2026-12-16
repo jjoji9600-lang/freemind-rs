@@ -1590,13 +1590,14 @@ impl PdfCanvas {
                     alloc_ref(&mut next),
                 ));
             } else {
-                // 未使用字体占位（索引与字体面数组保持一致，便于资源名 /F{i} 对应）。
+                // 未使用字体不注册到资源字典，但索引仍需与字体面数组对齐；
+                // pdf_writer 不接受 Ref(0)，分配未写入对象的合法编号占位（PDF 允许对象编号不连续）。
                 font_ids.push((
-                    Ref::new(0),
-                    Ref::new(0),
-                    Ref::new(0),
-                    Ref::new(0),
-                    Ref::new(0),
+                    alloc_ref(&mut next),
+                    alloc_ref(&mut next),
+                    alloc_ref(&mut next),
+                    alloc_ref(&mut next),
+                    alloc_ref(&mut next),
                 ));
             }
         }
@@ -2474,9 +2475,7 @@ mod tests {
         );
 
         // 缺字回退：GB2312 之外的繁体字（體/測/試）。本机有允许嵌入的系统 CJK 字体时
-        // 应以第二个 Type0 字体嵌入并保持文字可提取；没有时至少不失败且已包含常用字。
-        let mut trad = MindMap::with_root_text("繁體中文 測試");
-        trad.add_child(1, "简体也支持", None);
+        // 应以第二个 Type0 字体嵌入并保持文字可提取；没有时不应失败且随包字体内的常用字仍可提取。
         let has_fallback = crate::text::pdf_fallback_font_paths().iter().any(|path| {
             let Ok(data) = std::fs::read(path) else {
                 return false;
@@ -2488,15 +2487,22 @@ mod tests {
                 })
             })
         });
+        // 基础节点仅使用随包 GB2312 子集内汉字，可跨平台无条件断言；
+        // 只有确实存在可嵌入回退字体时，才加入超出随包子集的繁体字。
+        let mut trad = MindMap::with_root_text("繁体中文 测试");
+        trad.add_child(1, "简体也支持", None);
+        if has_fallback {
+            trad.add_child(1, "繁體", None);
+        }
         let pdf = export(&trad, &ExportOptions::default(), None);
         let extracted = debug_extract_text(&pdf);
         assert!(
-            extracted.contains("繁體中文"),
-            "常用繁体字应可提取：{extracted}"
+            extracted.contains("繁体中文") && extracted.contains("简体也支持"),
+            "GB2312 子集内常用字应可提取：{extracted}"
         );
         if has_fallback {
             assert!(
-                extracted.contains("體"),
+                extracted.contains("繁體"),
                 "缺字应回退到允许嵌入的系统字体：{extracted}"
             );
             assert!(

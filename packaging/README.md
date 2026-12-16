@@ -1,0 +1,186 @@
+# 打包与安装验证（T80 / T81）
+
+本目录是 freemind-rs 发布打包的可复现脚本与验证说明，不修改共享的 README / CHANGELOG / TODO。
+当前切片只覆盖 **Windows 可选安装包**、**三平台便携包的干净环境冒烟** 与 **SHA256SUMS 校验和**；
+Linux / macOS 还没有安装包，Android 仍沿用原有 debug APK 构建。
+
+## 1. 现状与交付范围
+
+| 项目 | 状态 | 说明 |
+| --- | --- | --- |
+| 现有四个发布资产 | 保留 | Windows x64 zip、Linux x64 tar.gz、macOS ARM zip、Android debug APK，名称不变 |
+| Windows 便携 zip | 保留并补充许可证 | `freemind-rs-windows-x86_64.zip`；解压即用，未签名；新增随包字体 OFL 许可文本 |
+| Windows 安装包（新增，可选） | 已实现（未签名） | `freemind-rs-<版本>-windows-x86_64-setup.exe`，按当前用户安装，版本取自 `Cargo.toml` |
+| SHA256SUMS（新增） | 已实现 | 发布 job 统一生成并上传，覆盖当次全部发布资产 |
+| Linux / macOS 安装包 | **未做** | 本次只交付 Windows 安装切片，不声称全平台安装器完成 |
+| Android APK | 不变 | 仍为 debug 签名、实验性构建；本切片不改 Android 构建 |
+| 代码签名 | 未做 | `freemind-rs.exe` 与 Windows 安装包都未做 Authenticode 签名；不伪造签名状态 |
+| 现有代码测试 | 不变 | 打包改动不涉及 `src/`、不改变现有功能；既有测试按原样通过 |
+
+T57 起程序内嵌 Noto Sans SC 字体（SIL OFL 1.1，见 `assets/fonts/README.md`）。
+为避免发布包缺失字体许可声明，三平台便携包与 Windows 安装包都额外携带
+`licenses/OFL-NotoSansSC.txt`（Android APK 的打包不在本切片内，未改）。
+
+安装包文件名中的 `<版本>` 由 `packaging/windows/build-installer.ps1` 从仓库根 `Cargo.toml` 的
+`[package] version` 读取后传给 Inno Setup 编译器，脚本与工作流中不硬编码发布版本。
+`-TestVersionOverride` 只供本地/CI 的升级路径测试临时构建高版本安装包，不会回写 `Cargo.toml`，
+CI 正式产物不使用该参数。
+
+## 2. 发布资产与校验和
+
+发布资产（`release.yml` 的 release job 汇总后上传）：
+
+- `freemind-rs-windows-x86_64.zip`（既有，便携；含 `licenses/OFL-NotoSansSC.txt`）
+- `freemind-rs-<版本>-windows-x86_64-setup.exe`（新增，Windows 安装包）
+- `freemind-rs-linux-x86_64.tar.gz`（既有，便携；含 `licenses/OFL-NotoSansSC.txt`）
+- `freemind-rs-macos-arm64.zip`（既有，便携；含 `licenses/OFL-NotoSansSC.txt`）
+- `freemind-rs-<版本>-android-debug.apk`（既有，Android debug，未改）
+- `SHA256SUMS`（新增，`<sha256>  <文件名>`，LF 换行，按文件名排序）
+
+校验方式：
+
+```bash
+# Linux / macOS（发布 job 已自动执行一次）
+sha256sum -c SHA256SUMS
+# 或
+shasum -a 256 -c SHA256SUMS
+
+# 跨平台（脚本自带 --check，不需要 sha256sum）
+python packaging/generate_checksums.py <资产目录> --check
+```
+
+生成脚本 `packaging/generate_checksums.py` 用 Python 分块计算 SHA-256，三平台一致；
+生成时不会把 `SHA256SUMS` 自身计入，`--check` 会同时检查缺失文件、哈希不符与未列入校验和的多余文件。
+本地重新生成：`python packaging/generate_checksums.py <资产目录>`。
+
+## 3. Windows 安装包行为（T81）
+
+脚本：`packaging/windows/freemind-rs.iss`（要求 Inno Setup 6.3+；安装脚本优先复用已安装版本，
+否则下载固定 6.7.3 并校验 SHA-256）；构建脚本：`packaging/windows/build-installer.ps1`；
+工具安装：`packaging/windows/install-inno-setup.ps1`。
+
+- **按用户安装**：`PrivilegesRequired=lowest`，默认安装到 `%LOCALAPPDATA%\Programs\freemind-rs`，
+  只写 HKCU 与当前用户目录，不请求管理员权限、不写 HKLM。
+- **安装内容**：`freemind-rs.exe`、示例 `demo.mm`、`README.md`、`LICENSE` 与
+  `licenses\OFL-NotoSansSC.txt`（便携 zip 内容一致 + 字体许可）。
+  安装向导界面为英文（官方 Inno Setup 6.7.3 未附简体中文语言文件），任务说明为中文；不影响应用界面语言。
+- **可选任务（均默认不勾选）**：
+  - `创建桌面快捷方式`：默认不创建；开始菜单快捷方式始终创建，卸载时删除。
+  - `.mm` 关联：仅当用户勾选时才登记。
+- **`.mm` 关联与回退规则**：
+  - 在 HKCU 下登记 ProgID `FreemindRs.mm`（打开命令 `"<安装目录>\freemind-rs.exe" "%1"`）与
+    `Software\Classes\.mm\OpenWithProgids\FreemindRs.mm`，让资源管理器“打开方式”出现本程序。
+  - **不覆盖已有默认程序**：仅当 HKCU 没有 `.mm` 的 `UserChoice`、且系统（`HKCR\.mm` 合并视图）
+    没有其他默认程序时，才把 `HKCU\Software\Classes\.mm` 的默认值写为 `FreemindRs.mm`；
+    已有默认程序时只登记“打开方式”，原默认程序保持不变。
+  - **可取消**：再次运行安装器/升级时取消勾选该任务，安装器会主动撤销本程序此前留下的 ProgID、
+    `OpenWithProgids` 值与“仅指向本程序”的默认值（Inno 6.7 对同一 AppId 采用原地更新并追加卸载日志，
+    不会先运行旧卸载器，因此取消关联由安装器代码显式清理）；不触碰其他程序登记与 `UserChoice`。
+  - **卸载回退**：卸载器只移除本程序自己的 ProgID、`OpenWithProgids` 值和仍指向本程序的 `.mm` 默认值，
+    其他程序的关联、Windows 设置中由用户选择的默认程序都不动。
+- **升级保留数据**：固定 `AppId` 与 `UsePreviousAppDir/UsePreviousGroup/UsePreviousTasks`；
+  升级沿用原安装目录，不读写 `%APPDATA%\freemind-rs\`（`prefs.txt`、`session.json`，见 `src/app.rs` 的
+  `config_dir`）与用户地图文档。Inno 安装器不管理这些用户数据。
+- **卸载只删程序文件**：删除安装目录中由安装器安装的文件/目录、开始菜单快捷方式（及可选桌面快捷方式）、
+  卸载项与本程序关联登记；不删除 `%APPDATA%\freemind-rs`、用户地图/备份与其他用户文件。
+- **签名状态**：`freemind-rs.exe` 与安装包均**未签名**。Windows 首次运行可能出现 SmartScreen 提示；
+  安装包内写入的 `VersionInfo` 只是版本元数据，不是数字签名。
+- **进程/权限**：`CloseApplications=yes` 在覆盖升级时请求关闭正在运行的本程序，`RestartApplications=no`；
+  安装器向导中的“运行 freemind-rs”选项在静默安装（`/VERYSILENT`）下跳过，不会阻塞自动化。
+
+## 4. 本地可重复验证
+
+环境要求：Windows 10/11 x64、PowerShell 7+（Windows PowerShell 5.1 亦可，脚本文件为 UTF-8 BOM）、
+Rust 工具链、Python 3.9+；构建安装包需要 Inno Setup 6.3+（脚本可自动下载固定 6.7.3 并按用户安装）。
+
+```powershell
+# 1) 构建 release 可执行文件
+cargo build --release --locked
+
+# 2) 构建 Windows 便携 zip（与 release.yml 一致；也可手工解压已下载 zip 后用 verify_package.py 验证）
+New-Item -ItemType Directory -Force package/licenses | Out-Null
+Copy-Item target/release/freemind-rs.exe, assets/demo.mm, README.md, LICENSE package/
+Copy-Item assets/fonts/OFL-NotoSansSC.txt package/licenses/
+Compress-Archive -Path package/* -DestinationPath freemind-rs-windows-x86_64.zip -Force
+python packaging/verify_package.py freemind-rs-windows-x86_64.zip --work-root <临时目录>
+
+# 3) 准备 Inno Setup（若已装 6.3+ 会跳过下载）并构建安装包（输出在仓库根目录）
+./packaging/windows/install-inno-setup.ps1
+./packaging/windows/build-installer.ps1
+# 产物：freemind-rs-<Cargo.toml 版本>-windows-x86_64-setup.exe
+
+# 4) 端到端验证安装 / 关联 / 升级 / 取消关联 / 卸载（只操作临时目录与当前用户自己的 HKCU 项）
+./packaging/windows/test-installer.ps1 `
+  -Installer (Get-ChildItem freemind-rs-*-windows-x86_64-setup.exe | Select-Object -First 1).FullName `
+  -WorkRoot <临时目录> -Keep
+
+# 5) 校验和（对任意发布资产目录）
+python packaging/generate_checksums.py <资产目录>
+python packaging/generate_checksums.py <资产目录> --check
+```
+
+说明：
+
+- `verify_package.py` 也可验证已解压/已安装目录：`python packaging/verify_package.py --dir <目录>`。
+  它在干净临时目录内的中文空格路径下解压，检查唯一可执行文件、`demo.mm`（FreeMind XML）、`README.md`、
+  `LICENSE`（MIT）、`OFL-NotoSansSC.txt`（SIL Open Font License）非空且内容匹配，运行 `--help`
+  （退出码 0，输出含 `freemind-rs` 与 `--export`），再以 `--export html` 从包内示例导出到中文文件名/路径
+  并检查 HTML 非空；全程超时保护、不启动 GUI。
+- `test-installer.ps1` 的步骤与断言：
+  1. 把安装包复制到中文/空格临时路径，静默安装到中文路径（勾选 `associate_mm`）；校验程序文件
+     （含字体许可文本）、卸载项 `DisplayVersion`、`--help`/`--export` 冒烟、开始菜单快捷方式、
+     ProgID/打开方式登记，以及既有 `.mm` 默认程序未被覆盖（或原本没有默认程序时写入了本程序）；
+  2. 构建并用高版本测试安装包（默认 `99.0.0`）原地升级，校验版本更新、用户数据与关联保留；
+  3. 再次运行安装器并用 `/TASKS=""` 取消关联，校验本程序登记被移除、默认关联回退、用户数据保留；
+  4. 重新勾选关联，确认登记恢复；
+  5. 静默卸载，校验程序文件/安装目录/快捷方式/卸载项/关联登记全部移除，
+     而模拟的 `%APPDATA%\freemind-rs\prefs.txt`、`session.json` 与地图文档哈希不变。
+  结束时自动兜底卸载并清理本测试创建的 HKCU 登记与开始菜单快捷方式；如测试前已存在同名快捷方式会先备份后恢复。
+- 受限/沙箱环境下，启动安装器与写临时文件可能受宿主策略限制；把 `-WorkRoot` / `--work-root` 指到
+  允许执行与写入的临时目录即可（脚本不依赖固定盘符或作者机器路径）。
+
+## 5. CI 验证（release.yml）
+
+`release.yml` 保留原有 `push: tags: v*` 与 `workflow_dispatch` 触发方式及 `contents` 权限结构，
+在原三平台 `build` job 中追加：
+
+1. `actions/setup-python@v5`（3.12）；原 `cargo test --locked` 与 `cargo build --release --locked` 不变。
+2. Windows：`install-inno-setup.ps1`（优先复用已安装 Inno Setup 6.3+，GitHub windows runner 当前预装
+   6.7.1；缺失时下载固定 6.7.3 并校验 SHA-256）→ `build-installer.ps1` 构建安装包。
+3. 各平台打包后运行 `verify_package.py` 对相应便携包（含 `licenses/OFL-NotoSansSC.txt`）做干净中文路径冒烟。
+4. Windows：`test-installer.ps1` 执行完整安装/关联/升级/取消关联/卸载生命周期验证。
+5. Windows artifact 同时上传便携 zip 与安装包；Linux/macOS/Android artifact 与名称不变。
+6. `release` job 增加 checkout 与 Python 后，先 `generate_checksums.py dist` 再 `--check` 与
+   `sha256sum -c` 复核，最后仍由 `softprops/action-gh-release@v2` 上传 `dist/*`（含 `SHA256SUMS`）。
+
+**本地无法完整执行、由 CI 验证的部分**：
+
+- Linux x64 与 macOS ARM 便携包在对应 runner 上的解压、运行与导出冒烟；
+- release job 中全部资产汇总后的 SHA256SUMS 生成、校验与发布上传；
+- 全新 GitHub runner 上 `.mm` 原本**没有**默认程序时，安装器写入本程序默认值、取消关联/卸载后恢复的分支
+  （本机 `.mm` 已有默认程序 `Freemind`，本地只实测了“保留既有默认程序”分支）；
+- 真实跨发布版本升级（本地用 `99.0.0` 测试版本构建验证同一 `AppId` 原地升级路径，`Cargo.toml` 版本不变）。
+
+## 6. 实测记录（2026-12-17，本地 Windows）
+
+基于最新 main（`95cf252`，含 T57 矢量 PDF 与随包字体），版本仍为 `0.4.0`：
+
+- 工具：Rust/cargo 1.100.1（稳定版）、Inno Setup 6.7.3（本机按用户安装）、Python 3.12.4。
+- 测试与检查：`cargo test --locked` → **448 passed / 0 failed / 3 ignored**
+  （= T57 合入后 439 + 9 项新测试；T80/T81 未新增 Rust 测试）；
+  `cargo clippy --locked --all-targets -- -D warnings` 通过（1.100.1）；
+  `cargo build --release --locked` 通过（1.100.1）。
+- 产物大小（本地构建）：`freemind-rs.exe` 8,269,312 字节；便携 zip 4,949,719 字节；
+  安装包 6,130,370 字节（均未签名）。
+- `verify_package.py` 对本机按 CI 步骤重建的 `freemind-rs-windows-x86_64.zip` 通过：干净中文路径解压、
+  `--help`、中文路径 `--export html` 导出 33,122 字节非空 HTML、示例/README/LICENSE/字体许可存在性检查。
+- `test-installer.ps1` 全流程通过（6 个步骤全部成功）：安装到中文路径、既有 `.mm` 默认程序 `Freemind`
+  保持不变且打开方式登记生效、升级到测试版本 `99.0.0` 保留用户数据、取消关联后登记移除、
+  重新关联后卸载清理程序文件/目录/快捷方式/卸载项/关联登记，模拟用户偏好与地图文档哈希不变；
+  测试后宿主 `.mm` 默认、ProgID、卸载项、开始菜单快捷方式均恢复/清理干净。
+- `generate_checksums.py` 生成、`--check` 与 Git `sha256sum -c SHA256SUMS` 三方一致；篡改检测返回非零；
+  `actionlint 1.7.12` 对 `release.yml` 与 `ci.yml` 检查通过。
+- 由于本机 `.mm` 原本已有默认程序，上述运行覆盖“不覆盖既有默认关联”分支；
+  “原本无默认程序时写入并清理”分支与 Linux/macOS 冒烟、release 汇总由 GitHub Actions 验证。
+- **尚未执行/未实现**：GitHub Actions 本次分支运行（需 lead 推送触发；本分支不 push、不发布）；
+  Authenticode 代码签名；Linux/macOS 安装包；Android APK 内字体 OFL 许可文件（未改 Android 打包）。

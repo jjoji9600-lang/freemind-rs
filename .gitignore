@@ -1,1 +1,8 @@
 /target
+# 打包/校验产生的本地发布产物（T80/T81），不提交进仓库。
+/package/
+/dist/
+/freemind-rs-windows-x86_64.zip
+/freemind-rs-linux-x86_64.tar.gz
+/freemind-rs-macos-*.zip
+/freemind-rs-*-windows-x86_64-setup.exe

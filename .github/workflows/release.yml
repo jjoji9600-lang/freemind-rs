@@ -15,6 +15,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Python 打包/校验脚本统一用 UTF-8 输出，避免 CI 英文代码页下中文日志乱码或抛编码错误。
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: utf-8
 
 jobs:
   build:
@@ -46,6 +49,10 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - name: Test
         run: cargo test --locked
 
@@ -57,33 +64,77 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force package | Out-Null
+          New-Item -ItemType Directory -Force package/licenses | Out-Null
           Copy-Item target/release/freemind-rs.exe package/
           Copy-Item assets/demo.mm, README.md, LICENSE package/
+          # 随包嵌入的 Noto Sans SC 字体采用 SIL OFL 1.1，发布包同时携带其许可文本（T57/T80）。
+          Copy-Item assets/fonts/OFL-NotoSansSC.txt package/licenses/
           Compress-Archive -Path package/* -DestinationPath freemind-rs-windows-x86_64.zip -Force
+
+      - name: Install Inno Setup (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./packaging/windows/install-inno-setup.ps1
+
+      - name: Build Windows installer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        # T81：额外构建按用户可选的安装包；版本由脚本从 Cargo.toml 读取，产物与便携 zip 并列。
+        run: ./packaging/windows/build-installer.ps1
 
       - name: Package (Linux)
         if: runner.os == 'Linux'
         run: |
-          mkdir -p package
+          mkdir -p package/licenses
           cp target/release/freemind-rs package/
           cp assets/demo.mm README.md LICENSE package/
+          cp assets/fonts/OFL-NotoSansSC.txt package/licenses/
           tar -czf freemind-rs-linux-x86_64.tar.gz package
 
       - name: Package (macOS)
         if: runner.os == 'macOS'
         run: |
-          mkdir -p package
+          mkdir -p package/licenses
           cp target/release/freemind-rs package/
           cp assets/demo.mm README.md LICENSE package/
+          cp assets/fonts/OFL-NotoSansSC.txt package/licenses/
           ARCH="$(uname -m)"
           zip -r "freemind-rs-macos-${ARCH}.zip" package
+
+      - name: Smoke-test portable package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        # T80：干净中文路径解压 + --help/示例导出冒烟 + README/LICENSE/demo.mm 存在性检查。
+        run: python packaging/verify_package.py freemind-rs-windows-x86_64.zip
+
+      - name: Smoke-test portable package (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: python packaging/verify_package.py freemind-rs-linux-x86_64.tar.gz
+
+      - name: Smoke-test portable package (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: python packaging/verify_package.py freemind-rs-macos-*.zip
+
+      - name: Verify Windows installer lifecycle (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        # T81：静默安装到中文临时目录、可选 .mm 关联与不覆盖既有默认程序、高版本测试安装包升级、
+        # 取消关联回退、卸载只删程序文件并保留模拟用户设置/地图文档；不修改 Cargo.toml。
+        run: |
+          $setup = Get-ChildItem -Filter 'freemind-rs-*-windows-x86_64-setup.exe' | Select-Object -First 1
+          if (-not $setup) { throw '未找到 Windows 安装包产物' }
+          ./packaging/windows/test-installer.ps1 -Installer $setup.FullName
 
       - name: Upload artifact (Windows)
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
           name: windows-x86_64
-          path: freemind-rs-windows-x86_64.zip
+          path: |
+            freemind-rs-windows-x86_64.zip
+            freemind-rs-*-windows-x86_64-setup.exe
           if-no-files-found: error
 
       - name: Upload artifact (Linux)
@@ -172,10 +223,25 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        # 跨平台统一由 Python 计算，覆盖便携包、Android APK 与 Windows 安装包。
+        run: python packaging/generate_checksums.py dist
+
+      - name: Verify SHA256SUMS
+        run: |
+          python packaging/generate_checksums.py dist --check
+          (cd dist && sha256sum -c SHA256SUMS)
 
       - name: List artifacts
         run: ls -R dist

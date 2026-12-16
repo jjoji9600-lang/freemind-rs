@@ -14,9 +14,9 @@ use crate::layout::{Layout, LayoutMode, LayoutStyle};
 use crate::mm;
 use crate::model::{
     apply_attribute_move, apply_attribute_remove_at, apply_attribute_remove_key,
-    apply_attribute_set, apply_attribute_update_at, ci_match_ranges, node_title_plain, ArrowLink,
-    AttributeDuplicatePolicy, ChildSort, EdgeStyle, ExtraXml, MindMap, Node, NodeFont, NodeId,
-    SaveRisk, SearchOptions, SearchRange, SearchScope,
+    apply_attribute_set, apply_attribute_update_at, ci_match_ranges, node_title_plain,
+    parse_node_timestamp, ArrowLink, AttributeDuplicatePolicy, ChildSort, EdgeStyle, ExtraXml,
+    MindMap, Node, NodeFont, NodeId, SaveRisk, SearchOptions, SearchRange, SearchScope,
 };
 use crate::text;
 use crate::theme::ThemeMode;
@@ -966,6 +966,8 @@ pub struct FreemindApp {
     pub(crate) rich_editor: Option<RichEditor>,
     /// 属性编辑器界面状态（T40）
     pub(crate) attr_editor: AttributeEditor,
+    /// 上次编辑同步后的内容基线：用于只更新真正受影响节点的时间戳（T41）
+    pub(crate) time_baseline: MindMap,
     /// 有损保存待确认（T04）
     pub(crate) pending_save: Option<PendingSave>,
     /// 当前文件在磁盘上的已知内容指纹（T12）
@@ -1032,6 +1034,7 @@ impl FreemindApp {
         let map = MindMap::new();
         let cached_total_nodes = map.total_nodes();
         let cached_visible_nodes = map.visible_nodes();
+        let time_baseline = map.clone();
         let style = LayoutStyle {
             mode: prefs.layout_mode,
             max_text_w: if prefs.auto_wrap { Some(280.0) } else { None },
@@ -1075,6 +1078,7 @@ impl FreemindApp {
             note_editor: None,
             rich_editor: None,
             attr_editor: AttributeEditor::default(),
+            time_baseline,
             pending_save: None,
             backup_root: None,
             draft_recovery: None,
@@ -1161,12 +1165,123 @@ impl FreemindApp {
         }
     }
 
+    /// 计算当前 UTC 毫秒时间戳（写入 `CREATED`/`MODIFIED`；T41）。
+    fn current_utc_millis() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    }
+
+    /// 比较 `time_baseline` 与当前地图，只更新真正受影响节点的时间戳（T41）。
+    ///
+    /// - 节点自身内容变化、被移动（父节点变化）或直接孩子增删/重排：更新该节点 `MODIFIED`；
+    /// - 新增节点（按运行期 id 判断）：仅在缺少时间戳时补 `CREATED`/`MODIFIED`，已有时间戳保留
+    ///   （复制/历史恢复/导入旧时间戳不覆盖）；
+    /// - 单纯折叠、展开、选择、浏览不计为内容编辑；子节点文字变化不波及父节点。
+    fn update_node_timestamps_after_edit(&mut self) {
+        let now_raw = Self::current_utc_millis().to_string();
+        let mut base_nodes: HashMap<NodeId, &Node> = HashMap::new();
+        let mut base_parents: HashMap<NodeId, Option<NodeId>> = HashMap::new();
+        fn collect_base<'a>(
+            node: &'a Node,
+            parent: Option<NodeId>,
+            nodes: &mut HashMap<NodeId, &'a Node>,
+            parents: &mut HashMap<NodeId, Option<NodeId>>,
+        ) {
+            nodes.insert(node.id, node);
+            parents.insert(node.id, parent);
+            for child in &node.children {
+                collect_base(child, Some(node.id), nodes, parents);
+            }
+        }
+        collect_base(
+            &self.time_baseline.root,
+            None,
+            &mut base_nodes,
+            &mut base_parents,
+        );
+
+        let mut changed: Vec<NodeId> = Vec::new();
+        let mut new_nodes: Vec<NodeId> = Vec::new();
+        fn walk(
+            node: &Node,
+            parent: Option<NodeId>,
+            base_nodes: &HashMap<NodeId, &Node>,
+            base_parents: &HashMap<NodeId, Option<NodeId>>,
+            changed: &mut Vec<NodeId>,
+            new_nodes: &mut Vec<NodeId>,
+        ) {
+            match base_nodes.get(&node.id) {
+                None => new_nodes.push(node.id),
+                Some(base) => {
+                    let moved = base_parents.get(&node.id).copied().flatten() != parent;
+                    let children_changed = base.children.len() != node.children.len()
+                        || base
+                            .children
+                            .iter()
+                            .zip(&node.children)
+                            .any(|(old, new)| old.id != new.id);
+                    if !node.same_own_content(base) || moved || children_changed {
+                        changed.push(node.id);
+                    }
+                }
+            }
+            for child in &node.children {
+                walk(
+                    child,
+                    Some(node.id),
+                    base_nodes,
+                    base_parents,
+                    changed,
+                    new_nodes,
+                );
+            }
+        }
+        walk(
+            &self.map.root,
+            None,
+            &base_nodes,
+            &base_parents,
+            &mut changed,
+            &mut new_nodes,
+        );
+        for id in changed {
+            if let Some(node) = self.map.find_mut(id) {
+                node.modified = Some(now_raw.clone());
+            }
+        }
+        for id in new_nodes {
+            if let Some(node) = self.map.find_mut(id) {
+                if node.created.is_none() {
+                    node.created = Some(now_raw.clone());
+                }
+                if node.modified.is_none() {
+                    node.modified = Some(now_raw.clone());
+                }
+            }
+        }
+    }
+
+    /// 编辑后统一收尾：更新时间戳、刷新布局/搜索并同步时间基线（T41）。
     pub(crate) fn touch(&mut self) {
+        self.update_node_timestamps_after_edit();
+        self.finish_tree_change();
+    }
+
+    /// 不更新时间戳的收尾：撤销/重做恢复快照时使用（T41）。
+    fn touch_without_time_sync(&mut self) {
+        self.finish_tree_change();
+    }
+
+    fn finish_tree_change(&mut self) {
         self.map_rev += 1;
         self.dirty = true;
         if self.search.open {
             self.refresh_search(false);
         }
+        // 同步内容基线：下一次编辑只比较本次之后发生的变化（含已写入的时间戳）。
+        self.time_baseline = self.map.clone();
     }
 
     /// 取得当前完整选区：主选区在最前，去重并过滤已不存在的节点（T08）。
@@ -2340,6 +2455,7 @@ impl FreemindApp {
         self.reset_transient_state();
         self.map = map;
         self.map_rev += 1;
+        self.time_baseline = self.map.clone();
         self.undo.clear();
         self.redo.clear();
         self.select_only(self.map.root.id);
@@ -2370,6 +2486,7 @@ impl FreemindApp {
         if self.current_tab_is_pristine_blank() {
             self.reset_transient_state();
             self.map = MindMap::new();
+            self.time_baseline = self.map.clone();
             self.undo.clear();
             self.redo.clear();
             self.select_only(self.map.root.id);
@@ -2458,6 +2575,7 @@ impl FreemindApp {
                     self.reset_transient_state();
                     self.map = map;
                     self.map_rev += 1;
+                    self.time_baseline = self.map.clone();
                     self.undo.clear();
                     self.redo.clear();
                     self.select_only(self.map.root.id);
@@ -2987,6 +3105,7 @@ impl FreemindApp {
         self.reset_transient_state();
         self.map = map;
         self.map_rev += 1;
+        self.time_baseline = self.map.clone();
         self.undo.clear();
         self.redo.clear();
         self.select_only(self.map.root.id);
@@ -3587,6 +3706,8 @@ impl FreemindApp {
             self.map.remove_node(ed.id);
             self.map_rev += 1;
         }
+        // T41：回滚也恢复时间基线，避免把被取消的新建算作后续编辑。
+        self.time_baseline = self.map.clone();
         let next = parent
             .filter(|id| self.map.find(*id).is_some())
             .or(Some(self.map.root.id));
@@ -5371,7 +5492,8 @@ impl FreemindApp {
             self.redo.push(current);
             // 搜索仍开启时保持当前搜索命中的临时展开显示。
             self.reapply_search_folds();
-            self.touch();
+            // T41：撤销恢复旧快照时不得改写时间戳，只同步基线。
+            self.touch_without_time_sync();
             self.editing = None;
             self.fix_selection();
             self.set_status(ctx, "已撤销");
@@ -5384,7 +5506,7 @@ impl FreemindApp {
             self.restore_search_folds_in_map(&mut current);
             self.undo.push(current);
             self.reapply_search_folds();
-            self.touch();
+            self.touch_without_time_sync();
             self.editing = None;
             self.fix_selection();
             self.set_status(ctx, "已重做");
@@ -8208,6 +8330,34 @@ fn format_system_time_utc(time: SystemTime) -> String {
     )
 }
 
+/// 将 UTC 毫秒时间戳格式化为 `YYYY-MM-DD HH:MM:SS UTC`（T41）。
+pub(crate) fn format_epoch_millis_utc(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        sod / 3_600,
+        (sod % 3_600) / 60,
+        sod % 60
+    )
+}
+
+/// 节点 `CREATED`/`MODIFIED` 原始值的显示文本（T41）。
+///
+/// 未记录显示“未记录”；可解析（毫秒或旧秒级）显示 UTC 时间；其它值原样提示无法解析，
+/// 但不会丢弃或改写原属性。
+pub(crate) fn node_time_label(raw: Option<&str>) -> String {
+    match raw.map(str::trim) {
+        None | Some("") => "未记录".to_string(),
+        Some(text) => match parse_node_timestamp(text) {
+            Some(ms) => format_epoch_millis_utc(ms),
+            None => format!("无法解析（{text}）"),
+        },
+    }
+}
+
 /// 写入历史版本侧车元数据（`kind=history` + 来源路径）；失败返回 false（T14）。
 fn write_history_meta(snapshot: &Path, source: &Path) -> bool {
     let content = format!(
@@ -8577,6 +8727,7 @@ mod tests {
         let total = map.total_nodes();
         let visible = map.visible_nodes();
         FreemindApp {
+            time_baseline: map.clone(),
             map,
             style: LayoutStyle::default(),
             layout: Layout::default(),
@@ -14093,5 +14244,150 @@ mod tests {
             app.map.find(old).unwrap().attributes,
             vec![("a".to_string(), "1".to_string())]
         );
+    }
+
+    /// T41：编辑只更新受影响节点；浏览/搜索/导出/折叠不改时间；撤销重做恢复；新节点补时间戳。
+    #[test]
+    fn t41_编辑仅更新受影响节点时间且浏览不变() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let a1 = app.map.add_child(a, "A1", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let b1 = app.map.add_child(b, "B1", None).unwrap();
+        const OLD_MS: &str = "1000000000000";
+        const OLD_SEC: &str = "1000000000";
+        for id in [root, a, a1, b, b1] {
+            let node = app.map.find_mut(id).unwrap();
+            node.created = Some(OLD_SEC.to_string());
+            node.modified = Some(OLD_MS.to_string());
+        }
+        // 模拟加载旧文件后建立基线
+        app.time_baseline = app.map.clone();
+        let unchanged = |app: &FreemindApp, ids: &[NodeId]| {
+            for id in ids {
+                let node = app.map.find(*id).unwrap();
+                assert_eq!(
+                    node.modified.as_deref(),
+                    Some(OLD_MS),
+                    "节点 {id} 的修改时间不应被非编辑操作改写"
+                );
+            }
+        };
+
+        // 选择、折叠/展开、浏览不改变任何节点时间
+        app.select_only(a);
+        app.toggle_fold(&ctx);
+        assert!(app.map.find(a).unwrap().folded);
+        unchanged(&app, &[root, a, a1, b, b1]);
+        app.toggle_fold(&ctx);
+        assert!(!app.map.find(a).unwrap().folded);
+        unchanged(&app, &[root, a, a1, b, b1]);
+
+        // 搜索与跳转不改变时间
+        app.open_search();
+        app.search.query = "B1".into();
+        app.refresh_search(true);
+        app.search_step(true);
+        unchanged(&app, &[root, a, a1, b, b1]);
+        app.close_search();
+
+        // 导出不改时间
+        let markdown = crate::export::to_markdown(&app.map);
+        let opml = crate::export::to_opml(&app.map);
+        let html = crate::export::to_html(&app.map);
+        assert!(!markdown.is_empty() && !opml.is_empty() && !html.is_empty());
+        for id in [root, a, a1, b, b1] {
+            let node = app.map.find(id).unwrap();
+            assert_eq!(node.created.as_deref(), Some(OLD_SEC));
+            assert_eq!(node.modified.as_deref(), Some(OLD_MS));
+        }
+
+        // 编辑单个节点：仅该节点 MODIFIED 更新；CREATED 保留（旧秒级原值不动），父/子/兄弟不变
+        app.select_only(a);
+        app.set_node_background(a, Some("#ff0000"), &ctx);
+        let a_modified = app.map.find(a).unwrap().modified.clone().unwrap();
+        assert_ne!(a_modified, OLD_MS);
+        assert!(crate::model::parse_node_timestamp(&a_modified).unwrap() > 1_000_000_000_000);
+        assert_eq!(
+            app.map.find(a).unwrap().created.as_deref(),
+            Some(OLD_SEC),
+            "编辑不应改写创建时间或把旧秒级值格式化"
+        );
+        unchanged(&app, &[root, a1, b, b1]);
+
+        // 撤销恢复旧时间；重做恢复编辑后的时间
+        app.do_undo(&ctx);
+        assert_eq!(app.map.find(a).unwrap().background, None);
+        assert_eq!(app.map.find(a).unwrap().modified.as_deref(), Some(OLD_MS));
+        app.do_redo(&ctx);
+        assert_eq!(
+            app.map.find(a).unwrap().background.as_deref(),
+            Some("#ff0000")
+        );
+        assert_eq!(
+            app.map.find(a).unwrap().modified.as_deref(),
+            Some(a_modified.as_str())
+        );
+
+        // 子节点文字变化只更新子节点自身，不波及父节点
+        let b_modified_before = app.map.find(b).unwrap().modified.clone();
+        app.map.find_mut(b1).unwrap().text = "B1 修改".into();
+        app.touch();
+        let b1_modified = app.map.find(b1).unwrap().modified.clone().unwrap();
+        assert_ne!(b1_modified, OLD_MS);
+        assert_eq!(
+            app.map.find(b).unwrap().modified,
+            b_modified_before,
+            "子节点内容变化不更新父节点时间"
+        );
+
+        // 新建子节点：新节点补 CREATED/MODIFIED；父节点因直接孩子变化更新；其它节点不变
+        app.select_only(b);
+        let before_nodes = app.map.total_nodes();
+        app.add_child_node(&ctx);
+        app.editing = None;
+        assert_eq!(app.map.total_nodes(), before_nodes + 1);
+        let new_id = app.selected.expect("新建子节点应被选中");
+        let new_node = app.map.find(new_id).unwrap();
+        assert!(
+            new_node
+                .created
+                .as_deref()
+                .and_then(crate::model::parse_node_timestamp)
+                .is_some(),
+            "新节点应记录创建时间"
+        );
+        assert!(
+            new_node
+                .modified
+                .as_deref()
+                .and_then(crate::model::parse_node_timestamp)
+                .is_some(),
+            "新节点应记录修改时间"
+        );
+        assert_eq!(app.map.find(b).unwrap().created.as_deref(), Some(OLD_SEC));
+        assert_ne!(
+            app.map.find(b).unwrap().modified.as_deref(),
+            Some(OLD_MS),
+            "直接孩子变化应更新父节点修改时间"
+        );
+        assert_eq!(
+            app.map.find(root).unwrap().modified.as_deref(),
+            Some(OLD_MS)
+        );
+
+        // 时间显示：毫秒/旧秒级同一 UTC 文本；未记录与无法解析有明确提示
+        assert_eq!(node_time_label(None), "未记录");
+        assert_eq!(
+            node_time_label(Some("1700000000000")),
+            "2023-11-14 22:13:20 UTC"
+        );
+        assert_eq!(
+            node_time_label(Some("1700000000")),
+            "2023-11-14 22:13:20 UTC"
+        );
+        assert_eq!(node_time_label(Some("abc")), "无法解析（abc）");
     }
 }

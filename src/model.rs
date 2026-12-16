@@ -277,6 +277,10 @@ pub struct Node {
     pub children: Vec<Node>,
     /// 是否折叠（`FOLDED="true"`）
     pub folded: bool,
+    /// 创建时间属性原始值（`CREATED`；通常为 UTC 毫秒时间戳，旧文件秒级值原样保留；T41）
+    pub created: Option<String>,
+    /// 修改时间属性原始值（`MODIFIED`；通常为 UTC 毫秒时间戳，T41）
+    pub modified: Option<String>,
     /// 根节点子节点的分支方向：`left` / `right`（`POSITION`）
     pub position: Option<String>,
     /// 文字颜色 `COLOR`
@@ -322,6 +326,8 @@ impl Node {
             text: text.into(),
             children: Vec::new(),
             folded: false,
+            created: None,
+            modified: None,
             position: None,
             color: None,
             background: None,
@@ -512,6 +518,64 @@ pub fn apply_attribute_remove_key(attributes: &mut Vec<(String, String)>, key: &
     let before = attributes.len();
     attributes.retain(|(k, _)| k != key);
     before - attributes.len()
+}
+
+// ---------------------------------------------------------------------------
+// 节点时间戳（T41）
+// ---------------------------------------------------------------------------
+
+/// 解析节点 `CREATED`/`MODIFIED` 属性为 UTC 毫秒时间戳（T41）。
+///
+/// Freeplane 使用毫秒级 Unix 时间戳（约 13 位）；为兼容旧文件，明显小于
+/// 毫秒量级的正数（< 1000 亿）按秒级时间戳换算为毫秒。空值、非数字或非正数返回 `None`。
+pub fn parse_node_timestamp(raw: &str) -> Option<i64> {
+    let value = raw.trim().parse::<i64>().ok()?;
+    if value <= 0 {
+        return None;
+    }
+    if value < 100_000_000_000 {
+        Some(value.saturating_mul(1000))
+    } else {
+        Some(value)
+    }
+}
+
+impl Node {
+    /// 节点创建时间的 UTC 毫秒值；未记录或无法解析返回 `None`（T41）。
+    #[allow(dead_code)] // T41 模型读取接口（过滤/测试使用）
+    pub fn created_millis(&self) -> Option<i64> {
+        self.created.as_deref().and_then(parse_node_timestamp)
+    }
+
+    /// 节点修改时间的 UTC 毫秒值；未记录或无法解析返回 `None`（T41）。
+    #[allow(dead_code)]
+    pub fn modified_millis(&self) -> Option<i64> {
+        self.modified.as_deref().and_then(parse_node_timestamp)
+    }
+
+    /// 节点自身内容是否一致（排除运行期 id、父子结构、折叠、文件 ID、保存风险与时间戳）。
+    ///
+    /// 用于 T41 判断一次编辑真正影响了哪些节点：子节点文字变化不会算到父节点头上，
+    /// 单纯折叠/展开也不算内容编辑。
+    pub fn same_own_content(&self, other: &Node) -> bool {
+        self.text == other.text
+            && self.position == other.position
+            && self.color == other.color
+            && self.background == other.background
+            && self.link == other.link
+            && self.style == other.style
+            && self.font == other.font
+            && self.icons == other.icons
+            && self.cloud == other.cloud
+            && self.edge == other.edge
+            && self.note == other.note
+            && self.note_html == other.note_html
+            && self.rich_html == other.rich_html
+            && self.attributes == other.attributes
+            && self.arrowlinks == other.arrowlinks
+            && self.extra_attrs == other.extra_attrs
+            && self.extra_xml == other.extra_xml
+    }
 }
 
 /// 整张思维导图。
@@ -2228,5 +2292,55 @@ mod tests {
         assert_eq!(node.remove_attributes_by_key("标签"), 1);
         assert!(node.attribute_values("标签").is_empty());
         assert_eq!(node.remove_attributes_by_key("不存在"), 0);
+    }
+
+    /// T41：时间戳解析（毫秒/旧秒级/非法）、节点自身内容比较与时间字段。
+    #[test]
+    fn t41_模型时间戳解析与自身内容比较() {
+        // 毫秒级与旧秒级都归一化为 UTC 毫秒
+        assert_eq!(
+            parse_node_timestamp("1700000000000"),
+            Some(1_700_000_000_000)
+        );
+        assert_eq!(parse_node_timestamp("1700000000"), Some(1_700_000_000_000));
+        assert_eq!(
+            parse_node_timestamp(" 1700000000123 "),
+            Some(1_700_000_000_123)
+        );
+        assert_eq!(parse_node_timestamp(""), None);
+        assert_eq!(parse_node_timestamp("abc"), None);
+        assert_eq!(parse_node_timestamp("0"), None);
+        assert_eq!(parse_node_timestamp("-5"), None);
+
+        let mut node = Node::new(1, "A");
+        node.created = Some("1700000000".into());
+        node.modified = Some("1700000001000".into());
+        assert_eq!(node.created_millis(), Some(1_700_000_000_000));
+        assert_eq!(node.modified_millis(), Some(1_700_000_001_000));
+        let mut same = node.clone();
+        // 折叠、时间戳、运行期 id、文件 ID 不属于“自身内容编辑”
+        same.folded = true;
+        same.created = Some("1800000000000".into());
+        same.modified = Some("1800000001000".into());
+        same.id = 99;
+        same.file_id = Some("ID_x".into());
+        assert!(node.same_own_content(&same));
+        // 文本、样式、属性、备注、子节点列表（仅自身内容不含孩子内容）
+        let mut changed = same.clone();
+        changed.text = "B".into();
+        assert!(!node.same_own_content(&changed));
+        let mut changed = same.clone();
+        changed.background = Some("#ff0000".into());
+        assert!(!node.same_own_content(&changed));
+        let mut changed = same.clone();
+        changed.attributes.push(("k".into(), "v".into()));
+        assert!(!node.same_own_content(&changed));
+        let mut changed = same.clone();
+        changed.note = Some("备注".into());
+        assert!(!node.same_own_content(&changed));
+        // 子节点的内容/存在与否都不影响节点自身内容比较（T41 不波及父节点）
+        let mut with_child = same.clone();
+        with_child.children.push(Node::new(5, "子"));
+        assert!(node.same_own_content(&with_child));
     }
 }

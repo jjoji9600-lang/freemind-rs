@@ -1,6 +1,6 @@
 //! 顶部菜单与工具栏、搜索条、左侧大纲面板、右侧样式属性面板、底部状态栏与弹窗。
 
-use crate::app::{ExportKind, FreemindApp, ImportKind, TextImportKind};
+use crate::app::{node_time_label, ExportKind, FreemindApp, ImportKind, TextImportKind};
 use crate::icons;
 use crate::layout::LayoutMode;
 use crate::model::{
@@ -1450,6 +1450,23 @@ impl FreemindApp {
                         node.text.lines().next().unwrap_or("").to_string()
                     };
                     ui.label(egui::RichText::new(preview).strong());
+                    // T41：显示创建/修改时间（未记录则显示“未记录”，兼容旧时间戳）。
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "创建：{}",
+                            node_time_label(node.created.as_deref())
+                        ))
+                        .small()
+                        .color(muted),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "修改：{}",
+                            node_time_label(node.modified.as_deref())
+                        ))
+                        .small()
+                        .color(muted),
+                    );
                     ui.add_space(6.0);
 
                     // 分支方向（仅一级节点）

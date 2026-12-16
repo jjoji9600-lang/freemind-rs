@@ -30,6 +30,8 @@ const KNOWN_NODE_ATTRS: &[&str] = &[
     "BACKGROUND_COLOR",
     "LINK",
     "STYLE",
+    "CREATED",
+    "MODIFIED",
 ];
 
 /// 已知子元素上已映射到模型字段的属性；其余属性会记入保存风险。
@@ -525,6 +527,9 @@ fn node_from_attrs(raw: &[(String, String)], id: NodeId) -> Node {
     node.background = upper.get("BACKGROUND_COLOR").cloned();
     node.link = upper.get("LINK").cloned();
     node.style = upper.get("STYLE").cloned();
+    // T41：创建/修改时间单独保存原始字符串，兼容旧文件中的秒级或其它数值。
+    node.created = upper.get("CREATED").cloned();
+    node.modified = upper.get("MODIFIED").cloned();
     for (k, v) in raw {
         let ku = k.to_uppercase();
         if !KNOWN_NODE_ATTRS.contains(&ku.as_str()) {
@@ -991,6 +996,13 @@ fn write_node(
     }
     if let Some(s) = &n.style {
         attrs.push_str(&format!(" STYLE=\"{}\"", esc_xml_attr(s)));
+    }
+    // T41：时间属性写回原值（读入时原样保留，编辑后由应用写入 UTC 毫秒）。
+    if let Some(created) = &n.created {
+        attrs.push_str(&format!(" CREATED=\"{}\"", esc_xml_attr(created)));
+    }
+    if let Some(modified) = &n.modified {
+        attrs.push_str(&format!(" MODIFIED=\"{}\"", esc_xml_attr(modified)));
     }
     for (k, v) in &n.extra_attrs {
         if is_valid_xml_name(k) {
@@ -1768,5 +1780,64 @@ mod tests {
         // 单纯读取/写回不新增或丢弃属性节点
         assert_eq!(out.matches("<attribute ").count(), 4);
         assert!(out.contains("NAME=\"空值\" VALUE=\"\""));
+    }
+
+    /// T41：CREATED/MODIFIED 读写保留原值；兼容旧秒级/无法解析值；无时间戳不凭空写入。
+    #[test]
+    fn t41_读写保留时间戳与旧秒级() {
+        let xml = r##"<map version="1.0.1"><node TEXT="根" CREATED="1700000000000" MODIFIED="1700000001000"><node TEXT="旧秒级" CREATED="1700000000" MODIFIED="1700000005"/><node TEXT="非法值" CREATED="abc" MODIFIED=""/><node TEXT="无时间"/></node></map>"##;
+        let map = parse(xml.as_bytes()).unwrap();
+        let root = &map.root;
+        assert_eq!(root.created.as_deref(), Some("1700000000000"));
+        assert_eq!(root.modified.as_deref(), Some("1700000001000"));
+        assert_eq!(root.created_millis(), Some(1_700_000_000_000));
+        assert_eq!(root.modified_millis(), Some(1_700_000_001_000));
+        // 已映射到专用字段，不再重复留在 extra_attrs
+        assert!(!root
+            .extra_attrs
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("CREATED") || k.eq_ignore_ascii_case("MODIFIED")));
+
+        let old_sec = &root.children[0];
+        assert_eq!(old_sec.created.as_deref(), Some("1700000000"));
+        assert_eq!(old_sec.modified.as_deref(), Some("1700000005"));
+        assert_eq!(old_sec.created_millis(), Some(1_700_000_000_000));
+        assert_eq!(old_sec.modified_millis(), Some(1_700_000_005_000));
+
+        let invalid = &root.children[1];
+        assert_eq!(invalid.created.as_deref(), Some("abc"));
+        assert_eq!(invalid.modified.as_deref(), Some(""));
+        assert_eq!(invalid.created_millis(), None);
+        assert_eq!(invalid.modified_millis(), None);
+
+        let plain = &root.children[2];
+        assert!(plain.created.is_none() && plain.modified.is_none());
+
+        // 写回保留原始字符串（秒级不擅自改成毫秒；非法值原样保留不丢）
+        let out = to_xml(&map).unwrap();
+        assert!(out.contains("CREATED=\"1700000000000\""));
+        assert!(out.contains("MODIFIED=\"1700000001000\""));
+        assert!(out.contains("CREATED=\"1700000000\""));
+        assert!(out.contains("CREATED=\"abc\""));
+        assert!(out.contains("MODIFIED=\"\""));
+        let again = parse(out.as_bytes()).unwrap();
+        assert_eq!(again.root.created, root.created);
+        assert_eq!(again.root.modified, root.modified);
+        assert_eq!(
+            again
+                .root
+                .children
+                .iter()
+                .map(|n| (n.created.clone(), n.modified.clone()))
+                .collect::<Vec<_>>(),
+            root.children
+                .iter()
+                .map(|n| (n.created.clone(), n.modified.clone()))
+                .collect::<Vec<_>>()
+        );
+        // 无时间戳的节点不会凭空写入 CREATED/MODIFIED
+        let clean = to_xml(&MindMap::with_root_text("干净")).unwrap();
+        assert!(!clean.contains("CREATED="));
+        assert!(!clean.contains("MODIFIED="));
     }
 }

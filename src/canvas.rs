@@ -1826,6 +1826,7 @@ mod tests {
         let total = map.total_nodes();
         let visible = map.visible_nodes();
         FreemindApp {
+            time_baseline: map.clone(),
             map,
             style: LayoutStyle::default(),
             layout,

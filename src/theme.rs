@@ -593,6 +593,119 @@ pub fn to_hex(c: Color32) -> String {
     format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
 }
 
+// ---------------------------------------------------------------------------
+// 节点外观快照（T33：格式刷 / 按层级套用 / 批量清除）
+// ---------------------------------------------------------------------------
+
+/// 一个节点的完整外观快照。
+///
+/// 只包含 T32/T35 的可视样式字段，不包含文字、链接、备注、富文本、属性、图标、
+/// 箭头链接与 CREATED/MODIFIED，因此格式刷不会改动节点内容或内容时间戳。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NodeAppearance {
+    pub style: Option<String>,
+    pub color: Option<String>,
+    pub background: Option<String>,
+    pub max_width: Option<f32>,
+    pub wrap: Option<bool>,
+    pub padding_x: Option<f32>,
+    pub padding_y: Option<f32>,
+    pub border_color: Option<String>,
+    pub border_width: Option<f32>,
+    pub border_dash: Option<String>,
+    pub font: Option<crate::model::NodeFont>,
+    pub cloud: Option<String>,
+    pub cloud_shape: Option<String>,
+    pub edge: Option<crate::model::EdgeStyle>,
+}
+
+impl NodeAppearance {
+    /// 读取节点当前外观（克隆样式字段）。
+    pub fn capture(node: &Node) -> Self {
+        Self {
+            style: node.style.clone(),
+            color: node.color.clone(),
+            background: node.background.clone(),
+            max_width: node.max_width,
+            wrap: node.wrap,
+            padding_x: node.padding_x,
+            padding_y: node.padding_y,
+            border_color: node.border_color.clone(),
+            border_width: node.border_width,
+            border_dash: node.border_dash.clone(),
+            font: node.font.clone(),
+            cloud: node.cloud.clone(),
+            cloud_shape: node.cloud_shape.clone(),
+            edge: node.edge.clone(),
+        }
+    }
+
+    /// 把快照完整写入节点；返回外观是否真的发生变化。
+    ///
+    /// 采用“整体替换”语义：来源未设置的字段在目标上也会恢复默认，
+    /// 这样格式刷的结果与来源节点完全一致，不会残留目标节点原有的旧样式。
+    pub fn apply_to(&self, node: &mut Node) -> bool {
+        if Self::capture(node) == *self {
+            return false;
+        }
+        node.style = self.style.clone();
+        node.color = self.color.clone();
+        node.background = self.background.clone();
+        node.max_width = self.max_width;
+        node.wrap = self.wrap;
+        node.padding_x = self.padding_x;
+        node.padding_y = self.padding_y;
+        node.border_color = self.border_color.clone();
+        node.border_width = self.border_width;
+        node.border_dash = self.border_dash.clone();
+        node.font = self.font.clone();
+        node.cloud = self.cloud.clone();
+        node.cloud_shape = self.cloud_shape.clone();
+        node.edge = self.edge.clone();
+        true
+    }
+}
+
+/// 清空节点的全部自定义外观；返回是否发生变化（T32/T33 共用）。
+pub fn clear_node_appearance(node: &mut Node) -> bool {
+    if !node_has_custom_appearance(node) {
+        return false;
+    }
+    node.style = None;
+    node.color = None;
+    node.background = None;
+    node.max_width = None;
+    node.wrap = None;
+    node.padding_x = None;
+    node.padding_y = None;
+    node.border_color = None;
+    node.border_width = None;
+    node.border_dash = None;
+    node.font = None;
+    node.cloud = None;
+    node.cloud_shape = None;
+    node.edge = None;
+    true
+}
+
+/// 节点是否存在可被“重置外观 / 批量清除”清除的自定义外观字段（T32/T33）。
+pub fn node_has_custom_appearance(n: &Node) -> bool {
+    n.style.is_some()
+        || n.color.is_some()
+        || n.background.is_some()
+        || n.max_width.is_some()
+        || n.wrap.is_some()
+        || n.padding_x.is_some()
+        || n.padding_y.is_some()
+        || n.border_color.is_some()
+        || n.border_width.is_some()
+        || n.border_dash.is_some()
+        || n.font.is_some()
+        || n.cloud.is_some()
+        || n.cloud_shape.is_some()
+        || n.edge.is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -782,5 +895,54 @@ mod tests {
             node_visual_themed(&fork, 0, 1, ThemeMode::Light).text,
             Color32::from_rgb(0xAB, 0xCD, 0xEF)
         );
+    }
+
+    #[test]
+    fn 外观快照只读写样式字段并保留节点内容() {
+        let mut src = crate::model::Node::new(1, "来源");
+        src.text = "来源".into();
+        src.style = Some("bubble".into());
+        src.background = Some("#eef2ff".into());
+        src.border_width = Some(2.0);
+        src.cloud = Some("#60a5fa".into());
+        src.cloud_shape = Some("STAR".into());
+        src.edge = Some(crate::model::EdgeStyle {
+            style: Some("horizontal".into()),
+            width: Some(3.0),
+            ..Default::default()
+        });
+        let appearance = NodeAppearance::capture(&src);
+        let mut dst = crate::model::Node::new(2, "目标");
+        dst.text = "目标".into();
+        dst.link = Some("https://example.com".into());
+        dst.note = Some("备注".into());
+        dst.icons = vec!["idea".into()];
+        dst.attributes.push(("k".into(), "v".into()));
+        dst.background = Some("#000000".into());
+        dst.style = Some("fork".into());
+        dst.edge = Some(crate::model::EdgeStyle {
+            style: Some("linear".into()),
+            ..Default::default()
+        });
+        assert!(appearance.apply_to(&mut dst));
+        assert_eq!(NodeAppearance::capture(&dst), appearance);
+        // 外观被整体替换（旧目标独有的边线样式不残留），内容字段保持原样。
+        assert_eq!(
+            dst.edge.as_ref().and_then(|e| e.style.as_deref()),
+            Some("horizontal")
+        );
+        assert_eq!(dst.text, "目标");
+        assert_eq!(dst.link.as_deref(), Some("https://example.com"));
+        assert_eq!(dst.note.as_deref(), Some("备注"));
+        assert_eq!(dst.icons, vec!["idea".to_string()]);
+        assert_eq!(dst.attributes, vec![("k".to_string(), "v".to_string())]);
+        // 再次套用无变化
+        assert!(!appearance.apply_to(&mut dst));
+        // 批量清除只清外观并保留内容
+        assert!(clear_node_appearance(&mut dst));
+        assert!(!node_has_custom_appearance(&dst));
+        assert_eq!(NodeAppearance::capture(&dst), NodeAppearance::default());
+        assert_eq!(dst.link.as_deref(), Some("https://example.com"));
+        assert!(!clear_node_appearance(&mut dst));
     }
 }

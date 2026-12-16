@@ -1154,6 +1154,64 @@ impl FreemindApp {
                 }
             });
         }
+        // T33：格式刷与按层级规则入口（与右侧样式面板共用同一领域方法）。
+        ui.menu_button("格式刷", |ui| {
+            let source = self.selected;
+            if ui
+                .add_enabled(source.is_some(), egui::Button::new("复制选中节点样式"))
+                .clicked()
+            {
+                if let Some(id) = source {
+                    self.copy_node_style(id, ctx);
+                }
+                ui.close_menu();
+            }
+            if let Some(brush) = self.style_brush.as_ref() {
+                let label = brush.source_label.clone();
+                let depth = brush.source_depth + 1;
+                ui.label(egui::RichText::new(format!("来源：{label}（第 {depth} 层）")).small());
+                let targets = self.style_brush_targets(false).len();
+                let level_targets = self.style_brush_targets(true).len();
+                if ui
+                    .add_enabled(
+                        targets > 0,
+                        egui::Button::new(format!("套用到选中（{targets}）")),
+                    )
+                    .clicked()
+                {
+                    self.apply_style_to_selected(ctx, false);
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(
+                        level_targets > 0,
+                        egui::Button::new(format!("按层级套用到选中（{level_targets}）")),
+                    )
+                    .on_hover_text("只作用于当前明确选区中与来源同层级的节点")
+                    .clicked()
+                {
+                    self.apply_style_to_selected(ctx, true);
+                    ui.close_menu();
+                }
+                if ui.button("取消格式刷").clicked() {
+                    self.clear_style_brush(ctx);
+                    ui.close_menu();
+                }
+                ui.separator();
+            }
+            let selected_count = self.selected_ids().len();
+            if ui
+                .add_enabled(
+                    selected_count > 0,
+                    egui::Button::new(format!("批量清除选中外观（{selected_count} 个）")),
+                )
+                .on_hover_text("只清除当前明确选区的自定义外观，一次撤销")
+                .clicked()
+            {
+                self.clear_selected_appearance(ctx);
+                ui.close_menu();
+            }
+        });
         ui.separator();
         if ui.button(tr(lang, "查找节点 (Ctrl+F)")).clicked() {
             self.open_search();
@@ -2724,6 +2782,18 @@ impl FreemindApp {
         // 节点外观修改闭包：同一帧多次点击合并为一条撤销记录
         let mut look_changes: Vec<NodeLookChange> = Vec::new();
         let mut reset_appearance = false;
+        // T33：格式刷动作在同一帧内先收集，再在面板闭包外统一执行。
+        let mut copy_style = false;
+        let mut apply_style = false;
+        let mut apply_style_level = false;
+        let mut clear_selected_style = false;
+        let mut cancel_style_brush = false;
+        let brush_info: Option<(String, usize)> = self
+            .style_brush
+            .as_ref()
+            .map(|b| (b.source_label.clone(), b.source_depth + 1));
+        let brush_targets = self.style_brush_targets(false).len();
+        let brush_level_targets = self.style_brush_targets(true).len();
         let mut start_link = false;
         let mut del_arrow: Option<usize> = None;
         let mut edit_note = false;
@@ -2859,6 +2929,78 @@ impl FreemindApp {
                             .clicked()
                         {
                             reset_appearance = true;
+                        }
+                    });
+                    // T33：格式刷（复制样式 / 套用到明确选区 / 按层级规则 / 批量清除）
+                    ui.label(egui::RichText::new("格式刷（T33）").small().color(muted));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .small_button("复制样式")
+                            .on_hover_text(
+                                "复制当前节点的外观（字体、颜色、背景、形状、边框、宽度/折行、内边距、云框、连线）；\n不复制文字、链接、备注、图标、属性与箭头",
+                            )
+                            .clicked()
+                        {
+                            copy_style = true;
+                        }
+                        if let Some((label, depth)) = &brush_info {
+                            ui.label(
+                                egui::RichText::new(format!("来源：{label}（第 {depth} 层）"))
+                                    .small()
+                                    .color(muted),
+                            );
+                            if ui.small_button("取消").on_hover_text("取消已复制的样式").clicked()
+                            {
+                                cancel_style_brush = true;
+                            }
+                        }
+                    });
+                    if brush_info.is_some() {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(
+                                    brush_targets > 0,
+                                    egui::Button::new(format!(
+                                        "套用到选中（{brush_targets}）"
+                                    )),
+                                )
+                                .on_hover_text(
+                                    "只作用于当前明确选中的节点；一次撤销；不改文字/链接/备注",
+                                )
+                                .clicked()
+                            {
+                                apply_style = true;
+                            }
+                            if ui
+                                .add_enabled(
+                                    brush_level_targets > 0,
+                                    egui::Button::new(format!(
+                                        "按层级套用（{brush_level_targets}）"
+                                    )),
+                                )
+                                .on_hover_text(
+                                    "只把样式套用到当前明确选区中与来源同层级的节点；不会触及未选中的兄弟/后代或过滤隐藏节点",
+                                )
+                                .clicked()
+                            {
+                                apply_style_level = true;
+                            }
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                selected_count > 0,
+                                egui::Button::new(format!(
+                                    "批量清除选中外观（{selected_count}）"
+                                )),
+                            )
+                            .on_hover_text(
+                                "清除当前明确选区的字体、颜色、背景、形状、边框、宽度/折行、内边距、云框与连线样式；\n保留文字、链接、备注、属性、图标与箭头；一次撤销",
+                            )
+                            .clicked()
+                        {
+                            clear_selected_style = true;
                         }
                     });
 
@@ -3799,6 +3941,22 @@ impl FreemindApp {
         }
         if reset_appearance {
             self.reset_node_appearance(id, ctx);
+        }
+        // T33：执行格式刷动作（每个动作至多一次撤销；无变化不写撤销）。
+        if copy_style {
+            self.copy_node_style(id, ctx);
+        }
+        if apply_style {
+            self.apply_style_to_selected(ctx, false);
+        }
+        if apply_style_level {
+            self.apply_style_to_selected(ctx, true);
+        }
+        if clear_selected_style {
+            self.clear_selected_appearance(ctx);
+        }
+        if cancel_style_brush {
+            self.clear_style_brush(ctx);
         }
         // T40：应用属性编辑器动作（一次动作一次撤销；与其它样式修改共用撤销栈）。
         if let Some(action) = attr_action {

@@ -21,7 +21,7 @@ use crate::model::{
     SearchOptions, SearchRange, SearchScope,
 };
 use crate::text;
-use crate::theme::ThemeMode;
+use crate::theme::{self, NodeAppearance, ThemeMode};
 use eframe::egui::{self, Context, Key, Pos2, Rect, Vec2};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1119,6 +1119,18 @@ pub(crate) struct StyleColorInputs {
     edge_src: String,
 }
 
+/// 格式刷状态（T33）：记录来源节点、来源层级与复制下来的外观快照。
+///
+/// 快照只包含 T32/T35 外观字段；来源节点被删除后仍可把已复制的样式套用到其它
+/// 明确选中的节点。格式刷属于当前文档的临时交互状态，切换/新建文档时清除。
+#[derive(Clone, Debug)]
+pub(crate) struct StyleBrush {
+    pub(crate) source_label: String,
+    /// 来源节点在整图中的深度（用于“按层级套用”筛选同层级目标）
+    pub(crate) source_depth: usize,
+    pub(crate) appearance: NodeAppearance,
+}
+
 impl StyleColorInputs {
     /// 选中节点变化时用节点当前值初始化输入框；同一节点值发生变化（如点击色板、
     /// 撤销、重做）时同步刷新输入框，正在输入但尚未提交的文本不会被覆盖。
@@ -1268,6 +1280,8 @@ pub struct FreemindApp {
     pub(crate) prefs: AppPrefs,
     /// 样式面板颜色输入缓冲（T32）
     pub(crate) color_inputs: StyleColorInputs,
+    /// 格式刷状态（T33）：复制的节点外观快照；None 表示尚未复制
+    pub(crate) style_brush: Option<StyleBrush>,
     pub(crate) canvas: Rect,
     pub(crate) fit_pending: bool,
     /// 下帧布局后需自动滚动使该节点可见
@@ -1438,6 +1452,7 @@ impl FreemindApp {
             filter: FilterState::default(),
             prefs,
             color_inputs: StyleColorInputs::default(),
+            style_brush: None,
             canvas: Rect::NOTHING,
             fit_pending: true,
             ensure_visible_pending: None,
@@ -3083,6 +3098,8 @@ impl FreemindApp {
         self.image_viewer = None;
         self.show_resources = false;
         self.pending_cleanup = None;
+        // T33：格式刷快照属于当前文档交互，替换文档时清除，避免把旧图样式套到新图。
+        self.style_brush = None;
         self.clear_view_modes_transient();
     }
 
@@ -7066,23 +7083,179 @@ impl FreemindApp {
         }
         self.push_undo();
         if let Some(n) = self.map.find_mut(id) {
-            n.color = None;
-            n.background = None;
-            n.style = None;
-            n.max_width = None;
-            n.wrap = None;
-            n.padding_x = None;
-            n.padding_y = None;
-            n.border_color = None;
-            n.border_width = None;
-            n.border_dash = None;
-            n.font = None;
-            n.cloud = None;
-            n.cloud_shape = None;
-            n.edge = None;
+            theme::clear_node_appearance(n);
         }
         self.touch();
         self.set_status(ctx, "已重置节点外观");
+    }
+
+    // -----------------------------------------------------------------------
+    // 格式刷与按层级规则（T33）
+    // -----------------------------------------------------------------------
+
+    /// 复制指定节点的外观到格式刷（T33）。
+    ///
+    /// 只读取节点外观快照，不修改文档，因此只读模式下仍可复制；
+    /// 不包含文字、链接、备注、图标、属性与箭头，也不会清空撤销/重做栈。
+    pub(crate) fn copy_node_style(&mut self, id: NodeId, ctx: &Context) -> bool {
+        let Some(node) = self.map.find(id) else {
+            self.set_status(ctx, "节点已不存在，未复制样式");
+            return false;
+        };
+        let appearance = NodeAppearance::capture(node);
+        let source_depth = self.map.depth_of(id).unwrap_or(0);
+        let title = node
+            .text
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(16)
+            .collect::<String>();
+        let source_label = if title.is_empty() {
+            "（空节点）".to_string()
+        } else {
+            title
+        };
+        self.style_brush = Some(StyleBrush {
+            source_label: source_label.clone(),
+            source_depth,
+            appearance,
+        });
+        self.set_status(
+            ctx,
+            format!("已复制样式：{source_label}（选择目标节点后套用；不影响文字/链接/备注）"),
+        );
+        true
+    }
+
+    /// 清除已复制的格式刷（T33）；不影响文档。
+    pub(crate) fn clear_style_brush(&mut self, ctx: &Context) {
+        if self.style_brush.take().is_some() {
+            self.set_status(ctx, "已取消格式刷");
+        }
+    }
+
+    /// 当前格式刷可作用的目标节点（T33）。
+    ///
+    /// 目标严格来自当前明确选区：`level_only` 为 true 时再按来源节点所在层级筛选，
+    /// 不会扩展到未选中的兄弟、后代或过滤隐藏节点。
+    pub(crate) fn style_brush_targets(&self, level_only: bool) -> Vec<NodeId> {
+        let Some(brush) = &self.style_brush else {
+            return Vec::new();
+        };
+        self.selected_ids()
+            .into_iter()
+            .filter(|id| {
+                if self.map.find(*id).is_none() {
+                    return false;
+                }
+                !level_only || self.map.depth_of(*id) == Some(brush.source_depth)
+            })
+            .collect()
+    }
+
+    /// 把已复制的样式套用到当前明确选区（T33）；`level_only` 时只套用同层级。
+    ///
+    /// 一次操作最多产生一条撤销记录；没有真实变化时不写撤销、不更新时间戳；
+    /// 只读模式由 `ensure_writable` 拦截。只修改 T32/T35 外观字段，
+    /// 文字、链接、备注、富文本、属性、图标、箭头与 CREATED 均保持不变。
+    pub(crate) fn apply_style_to_selected(&mut self, ctx: &Context, level_only: bool) -> usize {
+        let what = if level_only {
+            "按层级套用格式刷"
+        } else {
+            "套用格式刷"
+        };
+        if !self.ensure_writable(ctx, what) {
+            return 0;
+        }
+        let Some(brush) = self.style_brush.clone() else {
+            self.set_status(ctx, "尚未复制样式：请先在样式面板点击“复制样式”");
+            return 0;
+        };
+        let targets = self.style_brush_targets(level_only);
+        if targets.is_empty() {
+            self.set_status(
+                ctx,
+                if level_only {
+                    format!(
+                        "当前选区中没有与来源同层级（第 {} 层）的节点，未修改",
+                        brush.source_depth + 1
+                    )
+                } else {
+                    "请先明确选中要套用样式的节点".to_string()
+                },
+            );
+            return 0;
+        }
+        // 先计算真正会变化的节点：样式已一致时不产生撤销/时间戳更新。
+        let mut changed: Vec<NodeId> = Vec::new();
+        for id in targets {
+            if let Some(node) = self.map.find(id) {
+                if NodeAppearance::capture(node) != brush.appearance {
+                    changed.push(id);
+                }
+            }
+        }
+        if changed.is_empty() {
+            self.set_status(ctx, "样式未变化：目标节点与格式刷样式一致");
+            return 0;
+        }
+        self.push_undo();
+        for id in &changed {
+            if let Some(node) = self.map.find_mut(*id) {
+                brush.appearance.apply_to(node);
+            }
+        }
+        self.touch();
+        let n = changed.len();
+        self.set_status(
+            ctx,
+            format!(
+                "已将样式套用到 {n} 个节点{}（可撤销）",
+                if level_only { "（按层级）" } else { "" }
+            ),
+        );
+        n
+    }
+
+    /// 批量清除当前明确选区中所有节点的自定义外观（T33）。
+    ///
+    /// 只作用于当前选中的节点，不扩展到兄弟/后代或过滤隐藏节点；一次撤销；
+    /// 保留文字、链接、备注、富文本、属性、图标与箭头；只读模式拒绝；没有变化时不写撤销。
+    pub(crate) fn clear_selected_appearance(&mut self, ctx: &Context) -> usize {
+        if !self.ensure_writable(ctx, "批量清除节点外观") {
+            return 0;
+        }
+        let targets = self.selected_ids();
+        if targets.is_empty() {
+            self.set_status(ctx, "请先明确选中要清除外观的节点");
+            return 0;
+        }
+        let changed: Vec<NodeId> = targets
+            .into_iter()
+            .filter(|id| {
+                self.map
+                    .find(*id)
+                    .map(theme::node_has_custom_appearance)
+                    .unwrap_or(false)
+            })
+            .collect();
+        if changed.is_empty() {
+            self.set_status(ctx, "选中节点的外观已是默认，无需清除");
+            return 0;
+        }
+        self.push_undo();
+        for id in &changed {
+            if let Some(node) = self.map.find_mut(*id) {
+                theme::clear_node_appearance(node);
+            }
+        }
+        self.touch();
+        let n = changed.len();
+        self.set_status(ctx, format!("已清除 {n} 个选中节点的自定义外观（可撤销）"));
+        n
     }
 
     /// 添加一条从 `from` 指向 `to` 的跨分支箭头链接。
@@ -9669,6 +9842,8 @@ impl FreemindApp {
         self.marquee = None;
         self.drop_target = None;
         self.linking_from = None;
+        // T33：格式刷不跨标签页/文档复用，切换标签即清除已复制的样式。
+        self.style_brush = None;
         self.touch_gesture_suppress = false;
         self.clear_view_modes_transient();
     }
@@ -11728,6 +11903,7 @@ mod tests {
             filter: FilterState::default(),
             prefs: AppPrefs::default(),
             color_inputs: StyleColorInputs::default(),
+            style_brush: None,
             canvas: Rect::NOTHING,
             fit_pending: false,
             ensure_visible_pending: None,
@@ -13086,6 +13262,239 @@ mod tests {
         }
         app.do_redo(&ctx);
         assert_eq!(app.map.find(a).unwrap().style, None);
+    }
+
+    /// 构造带完整外观与内容字段的节点，供 T33 格式刷测试使用。
+    fn styled_style_node(app: &mut FreemindApp, id: NodeId) {
+        let node = app.map.find_mut(id).unwrap();
+        node.style = Some("bubble".into());
+        node.color = Some("#112233".into());
+        node.background = Some("#eef2ff".into());
+        node.max_width = Some(160.0);
+        node.wrap = Some(false);
+        node.padding_x = Some(18.0);
+        node.padding_y = Some(9.0);
+        node.border_color = Some("#ff0000".into());
+        node.border_width = Some(2.5);
+        node.border_dash = Some("DASHES".into());
+        node.font = Some(NodeFont {
+            name: Some("Microsoft YaHei".into()),
+            size: Some(16.0),
+            bold: true,
+            italic: true,
+        });
+        node.cloud = Some("#60a5fa".into());
+        node.cloud_shape = Some("STAR".into());
+        node.edge = Some(EdgeStyle {
+            color: Some("#00aa00".into()),
+            style: Some("horizontal".into()),
+            width: Some(3.0),
+            dash: Some("DASHES".into()),
+        });
+    }
+
+    #[test]
+    fn t33_格式刷复制套用按层级与批量清除均一步撤销且不改内容() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "来源", None).unwrap();
+        let b = app.map.add_child(root, "目标B", None).unwrap();
+        let c = app.map.add_child(root, "目标C", None).unwrap();
+        let a1 = app.map.add_child(a, "来源子节点", None).unwrap();
+        let b1 = app.map.add_child(b, "目标B子节点", None).unwrap();
+        styled_style_node(&mut app, a);
+        app.map.find_mut(b).unwrap().background = Some("#ffffff".into());
+        app.map.find_mut(c).unwrap().text = "保留文字".into();
+        app.map.find_mut(c).unwrap().link = Some("https://example.com/c".into());
+        app.map.find_mut(c).unwrap().note = Some("保留备注".into());
+        app.map.find_mut(c).unwrap().note_html = Some("<html><body>保留备注</body></html>".into());
+        app.map.find_mut(c).unwrap().icons = vec!["idea".into(), "custom-x".into()];
+        app.map.find_mut(c).unwrap().attributes = vec![("键".into(), "值".into())];
+        app.time_baseline = app.map.clone();
+        // 来源与未选中节点使用旧时间戳，便于验证只更新时间戳真正变化的节点。
+        for id in [root, a, b, c, a1, b1] {
+            if let Some(n) = app.map.find_mut(id) {
+                n.created = Some("100".into());
+                n.modified = Some("200".into());
+            }
+        }
+        app.time_baseline = app.map.clone();
+
+        // 1) 复制样式：不修改文档、不产生撤销；只读下也允许。
+        app.prefs.read_only = true;
+        app.select_only(a);
+        assert!(app.copy_node_style(a, &ctx));
+        assert!(app.style_brush.is_some());
+        assert!(app.undo.is_empty());
+        app.prefs.read_only = false;
+        assert_eq!(app.style_brush_targets(false), vec![a]);
+
+        // 2) 套用到明确选区（b、c），一次撤销；a 自己未被修改。
+        app.select_only(b);
+        app.toggle_select_node(c);
+        // 选区不含来源 a，也不含未选中的 a1/b1/root。
+        let mut targets = app.style_brush_targets(false);
+        targets.sort();
+        assert_eq!(targets, vec![b, c]);
+        assert_eq!(app.apply_style_to_selected(&ctx, false), 2);
+        assert_eq!(app.undo.len(), 1, "一次批量套用只产生一条撤销记录");
+        let source_appearance = NodeAppearance::capture(app.map.find(a).unwrap());
+        for id in [b, c] {
+            assert_eq!(
+                NodeAppearance::capture(app.map.find(id).unwrap()),
+                source_appearance,
+                "目标节点外观应与来源完全一致（包括覆盖旧样式）"
+            );
+        }
+        // 内容、链接、备注、富文本、属性、图标、创建时间不变；修改时间更新。
+        {
+            let n = app.map.find(c).unwrap();
+            assert_eq!(n.text, "保留文字");
+            assert_eq!(n.link.as_deref(), Some("https://example.com/c"));
+            assert_eq!(n.note.as_deref(), Some("保留备注"));
+            assert_eq!(
+                n.note_html.as_deref(),
+                Some("<html><body>保留备注</body></html>")
+            );
+            assert_eq!(n.attributes, vec![("键".to_string(), "值".to_string())]);
+            assert_eq!(n.icons, vec!["idea".to_string(), "custom-x".to_string()]);
+            assert_eq!(n.created.as_deref(), Some("100"));
+            assert_ne!(
+                n.modified.as_deref(),
+                Some("200"),
+                "外观修改应更新 MODIFIED"
+            );
+        }
+        // 未选中节点与来源的时间戳/外观保持不变。
+        for id in [root, a, a1, b1] {
+            let n = app.map.find(id).unwrap();
+            assert_eq!(n.modified.as_deref(), Some("200"), "未编辑节点不应更新时间");
+        }
+        assert_eq!(app.map.find(a1).unwrap().background, None);
+        assert_eq!(app.map.find(b1).unwrap().background, None);
+        // 撤销恢复 b/c 的旧外观与时间戳；来源不变。
+        app.do_undo(&ctx);
+        assert_eq!(
+            app.map.find(b).unwrap().background.as_deref(),
+            Some("#ffffff")
+        );
+        assert_eq!(app.map.find(c).unwrap().style, None);
+        assert_eq!(app.map.find(c).unwrap().modified.as_deref(), Some("200"));
+        assert_eq!(app.map.find(b).unwrap().modified.as_deref(), Some("200"));
+        app.do_redo(&ctx);
+        assert_eq!(app.map.find(b).unwrap().style.as_deref(), Some("bubble"));
+
+        // 3) 按层级套用：只作用于选中节点中与来源同层（depth=1）的节点。
+        app.select_only(root);
+        app.toggle_select_node(c);
+        app.toggle_select_node(b1);
+        // root=0、c=1、b1=2；来源 a 为第 1 层（depth=1）。
+        assert_eq!(app.style_brush_targets(true), vec![c]);
+        let undo_before = app.undo.len();
+        // c 已与来源一致，因此没有真实变化：不写撤销、不改时间。
+        assert_eq!(app.apply_style_to_selected(&ctx, true), 0);
+        assert_eq!(app.undo.len(), undo_before);
+        // 让 c 的外观不同再测试真实变化。
+        app.map.find_mut(c).unwrap().background = Some("#123456".into());
+        let c_before = NodeAppearance::capture(app.map.find(c).unwrap());
+        app.time_baseline = app.map.clone();
+        app.select_only(root);
+        app.toggle_select_node(c);
+        app.toggle_select_node(b1);
+        assert_eq!(app.apply_style_to_selected(&ctx, true), 1);
+        assert_eq!(app.undo.len(), undo_before + 1);
+        assert_ne!(NodeAppearance::capture(app.map.find(c).unwrap()), c_before);
+        assert_eq!(
+            NodeAppearance::capture(app.map.find(c).unwrap()),
+            source_appearance
+        );
+        assert_eq!(
+            app.map.find(root).unwrap().style,
+            None,
+            "根节点层级不同不应被套用"
+        );
+        assert_eq!(
+            app.map.find(b1).unwrap().style,
+            None,
+            "后代层级不同不应被套用"
+        );
+
+        // 4) 批量清除选中外观：只清选中节点，保留内容；一步撤销。
+        app.map.find_mut(c).unwrap().link = Some("https://example.com/keep".into());
+        app.select_only(b);
+        app.toggle_select_node(c);
+        let undo_before = app.undo.len();
+        assert_eq!(app.clear_selected_appearance(&ctx), 2);
+        assert_eq!(app.undo.len(), undo_before + 1);
+        for id in [b, c] {
+            assert_eq!(
+                NodeAppearance::capture(app.map.find(id).unwrap()),
+                NodeAppearance::default()
+            );
+        }
+        assert_eq!(app.map.find(c).unwrap().text, "保留文字");
+        assert_eq!(
+            app.map.find(c).unwrap().link.as_deref(),
+            Some("https://example.com/keep")
+        );
+        assert_eq!(
+            app.map.find(c).unwrap().icons,
+            vec!["idea".to_string(), "custom-x".to_string()]
+        );
+        assert_eq!(app.map.find(a).unwrap().style.as_deref(), Some("bubble"));
+        app.do_undo(&ctx);
+        assert_eq!(app.map.find(b).unwrap().style.as_deref(), Some("bubble"));
+        assert_eq!(
+            app.map.find(c).unwrap().background.as_deref(),
+            Some("#eef2ff")
+        );
+
+        // 5) 已清理后再次清除：无变化不写撤销。
+        app.select_only(b);
+        app.toggle_select_node(c);
+        app.clear_selected_appearance(&ctx);
+        let undo_before = app.undo.len();
+        assert_eq!(app.clear_selected_appearance(&ctx), 0);
+        assert_eq!(app.undo.len(), undo_before);
+    }
+
+    #[test]
+    fn t33_只读阻止格式刷与批量清除且取消格式刷不改文档() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        styled_style_node(&mut app, a);
+        app.select_only(a);
+        assert!(app.copy_node_style(a, &ctx));
+        app.prefs.read_only = true;
+        app.select_only(b);
+        let before = mm::to_xml(&app.map).unwrap();
+        assert_eq!(app.apply_style_to_selected(&ctx, false), 0);
+        assert_eq!(app.apply_style_to_selected(&ctx, true), 0);
+        assert_eq!(app.clear_selected_appearance(&ctx), 0);
+        assert!(app.undo.is_empty(), "只读拒绝不应产生撤销记录");
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before, "只读拒绝不应改文档");
+        assert!(
+            app.status.contains("只读模式"),
+            "应告知只读拦截：{}",
+            app.status
+        );
+        // 取消格式刷只清临时状态，不改文档、不产生撤销。
+        app.prefs.read_only = false;
+        app.clear_style_brush(&ctx);
+        assert!(app.style_brush.is_none());
+        assert!(app.undo.is_empty());
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+        // 无格式刷时套用：提示且不改文档。
+        assert_eq!(app.apply_style_to_selected(&ctx, false), 0);
+        assert!(app.undo.is_empty());
+        // 批量清除没有选中节点时同样不写撤销。
+        app.clear_selection();
+        assert_eq!(app.clear_selected_appearance(&ctx), 0);
+        assert!(app.undo.is_empty());
     }
 
     #[test]

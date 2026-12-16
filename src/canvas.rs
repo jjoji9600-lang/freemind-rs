@@ -2104,6 +2104,7 @@ mod tests {
             filter: crate::app::FilterState::default(),
             prefs: AppPrefs::default(),
             color_inputs: crate::app::StyleColorInputs::default(),
+            style_brush: None,
             canvas: Rect::NOTHING,
             fit_pending: false,
             ensure_visible_pending: None,

@@ -83,6 +83,12 @@ pub struct SearchOptions {
     pub case_sensitive: bool,
     /// 按正则表达式匹配；默认按字面量（保持 T06 行为）
     pub regex: bool,
+    /// T72：按拼音匹配（全拼 + 首字母）；仅字面量模式生效，需在界面/调用方显式开启
+    pub pinyin: bool,
+    /// T72：可选简繁匹配：两侧统一按简体比较，不修改原文
+    pub traditional: bool,
+    /// T72：结果按标题自然排序（拼音序 + 数字段按数值），默认保持文档顺序
+    pub natural_sort: bool,
 }
 
 /// 高级查找结果（T22）：节点 id、总命中处数以及结果列表所需的展示信息。
@@ -1794,22 +1800,65 @@ impl MindMap {
         }
         // 正则只在这里编译一次，整次搜索复用（T22 性能要求）。
         let pattern = SearchPattern::compile(query, options.case_sensitive, options.regex)?;
+        // T72：简繁匹配在“原查询无命中”时回退到统一简体后的比较；不修改节点文本。
+        let traditional_pattern = if options.traditional {
+            let simplified = crate::zh::to_simplified(query);
+            Some(SearchPattern::compile(
+                &simplified,
+                options.case_sensitive,
+                options.regex,
+            )?)
+        } else {
+            None
+        };
+        // T72：拼音只用于字面量模式的 ASCII 字母数字查询（全拼或首字母）。
+        let pinyin_query = if options.pinyin && !options.regex && crate::zh::is_pinyin_query(query)
+        {
+            Some(query.to_ascii_lowercase())
+        } else {
+            None
+        };
         let root = branch_root
             .and_then(|id| self.find(id))
             .unwrap_or(&self.root);
 
+        /// 单个字段的命中处数：原文优先；无命中时依次尝试简繁归一会话与拼音。
+        fn field_count(
+            text: &str,
+            pattern: &SearchPattern,
+            traditional: Option<&SearchPattern>,
+            pinyin: Option<&str>,
+        ) -> usize {
+            let mut count = pattern.count(text);
+            if count == 0 {
+                if let Some(trad) = traditional {
+                    count = trad.count(&crate::zh::to_simplified(text));
+                }
+            }
+            if count == 0 {
+                if let Some(needle) = pinyin {
+                    count = crate::zh::pinyin_match_count(text, needle);
+                }
+            }
+            count
+        }
+
+        #[allow(clippy::too_many_arguments)]
         fn rec(
             n: &Node,
             pattern: &SearchPattern,
+            traditional: Option<&SearchPattern>,
+            pinyin: Option<&str>,
             options: SearchOptions,
             ancestors: &mut Vec<String>,
             result: &mut SearchResult,
+            titles: &mut Vec<String>,
         ) {
             let title = node_title_plain(n);
             let mut title_hit = false;
             let mut note_hit = false;
             if matches!(options.scope, SearchScope::Title | SearchScope::Both) {
-                let count = pattern.count(&title);
+                let count = field_count(&title, pattern, traditional, pinyin);
                 if count > 0 {
                     result.occurrences += count;
                     title_hit = true;
@@ -1817,7 +1866,7 @@ impl MindMap {
             }
             if matches!(options.scope, SearchScope::Note | SearchScope::Both) {
                 if let Some(note) = n.note.as_deref() {
-                    let count = pattern.count(note);
+                    let count = field_count(note, pattern, traditional, pinyin);
                     if count > 0 {
                         result.occurrences += count;
                         note_hit = true;
@@ -1831,16 +1880,52 @@ impl MindMap {
                 result
                     .labels
                     .push(search_result_label(&title, ancestors, note_only));
+                titles.push(title.clone());
             }
             ancestors.push(title);
             for child in &n.children {
-                rec(child, pattern, options, ancestors, result);
+                rec(
+                    child,
+                    pattern,
+                    traditional,
+                    pinyin,
+                    options,
+                    ancestors,
+                    result,
+                    titles,
+                );
             }
             ancestors.pop();
         }
 
         let mut ancestors: Vec<String> = Vec::new();
-        rec(root, &pattern, options, &mut ancestors, &mut result);
+        let mut titles: Vec<String> = Vec::new();
+        rec(
+            root,
+            &pattern,
+            traditional_pattern.as_ref(),
+            pinyin_query.as_deref(),
+            options,
+            &mut ancestors,
+            &mut result,
+            &mut titles,
+        );
+        // T72：可选的标题自然排序（拼音序 + 数字段按数值）；稳定排序，同标题保持文档顺序。
+        if options.natural_sort && result.matches.len() > 1 {
+            let mut order: Vec<usize> = (0..result.matches.len()).collect();
+            order.sort_by(|&a, &b| natural_title_cmp(&titles[a], &titles[b]));
+            let mut matches = Vec::with_capacity(order.len());
+            let mut note_only = Vec::with_capacity(order.len());
+            let mut labels = Vec::with_capacity(order.len());
+            for &index in &order {
+                matches.push(result.matches[index]);
+                note_only.push(result.note_only[index]);
+                labels.push(result.labels[index].clone());
+            }
+            result.matches = matches;
+            result.note_only = note_only;
+            result.labels = labels;
+        }
         Ok(result)
     }
 
@@ -2047,6 +2132,14 @@ fn natural_cmp(a: &str, b: &str) -> Ordering {
         }
     }
     (a_chars.len() - i).cmp(&(b_chars.len() - j))
+}
+
+/// T72：标题自然排序键：优先按拼音全拼比较（中文可读顺序），
+/// 再按原文字面自然序列消除同音歧义；数字段在两种比较中均按数值大小。
+fn natural_title_cmp(a: &str, b: &str) -> Ordering {
+    let pa = crate::zh::pinyin_full(a.trim());
+    let pb = crate::zh::pinyin_full(b.trim());
+    natural_cmp(&pa, &pb).then_with(|| natural_cmp(a.trim(), b.trim()))
 }
 
 /// 从节点文字中查找日期：`YYYY-MM-DD` / `YYYY/MM/DD` / `YYYY.MM.DD` / `YYYY年M月D日`（T19）。
@@ -2728,6 +2821,7 @@ mod tests {
                     scope: SearchScope::Both,
                     case_sensitive: true,
                     regex: false,
+                    ..Default::default()
                 },
                 None,
             )
@@ -2839,6 +2933,200 @@ mod tests {
             res2.labels[0], res2.labels[1],
             "同名节点应能通过祖先路径区分"
         );
+    }
+
+    /// T72：模型级拼音检索——全拼/首字母、标题与备注、可选开关、匹配不改原文。
+    #[test]
+    fn t72_模型拼音检索全拼首字母不改原文() {
+        let mut map = MindMap::with_root_text("根");
+        let a = map.add_child(1, "项目管理", None).unwrap();
+        let b = map.add_child(1, "FreeMind 项目管理", None).unwrap();
+        let c = map.add_child(1, "会议纪要", None).unwrap();
+        map.find_mut(c).unwrap().note = Some("项目里程碑与风险".into());
+        let before = crate::mm::to_xml(&map).unwrap();
+
+        let pinyin_opts = |scope: SearchScope| SearchOptions {
+            scope,
+            pinyin: true,
+            ..Default::default()
+        };
+        // 首字母 xmgl：标题命中“项目管理”“FreeMind 项目管理”
+        let title_hits = map
+            .search_advanced("xmgl", pinyin_opts(SearchScope::Title), None)
+            .unwrap();
+        assert_eq!(title_hits.matches, vec![a, b]);
+        assert_eq!(title_hits.occurrences, 2);
+        // 全拼 xiangmu：同样命中标题，且不区分大小写
+        let full = map
+            .search_advanced("XIANGMU", pinyin_opts(SearchScope::Title), None)
+            .unwrap();
+        assert_eq!(full.matches, vec![a, b]);
+        // 备注中的拼音也可命中；范围仅备注时只返回备注节点且标注仅备注
+        let note_only = map
+            .search_advanced("xmlc", pinyin_opts(SearchScope::Note), None)
+            .unwrap();
+        assert_eq!(note_only.matches, vec![c]);
+        assert_eq!(note_only.note_only, vec![true]);
+        assert!(note_only.labels[0].starts_with("〔备注〕"));
+        // 默认关闭拼音：xmgl 不命中任何中文节点
+        let off = map
+            .search_advanced("xmgl", SearchOptions::default(), None)
+            .unwrap();
+        assert!(off.matches.is_empty());
+        // 正则模式不做拼音转写（避免改变正则语义）
+        let regex_off = map
+            .search_advanced(
+                "xmgl",
+                SearchOptions {
+                    regex: true,
+                    pinyin: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert!(regex_off.matches.is_empty());
+        // 单字母查询不触发拼音匹配，避免噪声
+        let single = map
+            .search_advanced("x", pinyin_opts(SearchScope::Both), None)
+            .unwrap();
+        assert!(single.matches.is_empty());
+        // 匹配不修改原文（节点文字、备注与序列化结果保持一致）
+        assert_eq!(map.find(a).unwrap().text, "项目管理");
+        assert_eq!(
+            map.find(c).unwrap().note.as_deref(),
+            Some("项目里程碑与风险")
+        );
+        assert_eq!(crate::mm::to_xml(&map).unwrap(), before);
+        // 与分支范围兼容：仅 c 分支
+        let branch = map
+            .search_advanced("xmgl", pinyin_opts(SearchScope::Title), Some(b))
+            .unwrap();
+        assert_eq!(branch.matches, vec![b]);
+    }
+
+    /// T72：可选简繁匹配（两侧统一转简体比较）；默认行为不变，原文不改。
+    #[test]
+    fn t72_模型可选简繁匹配不改原文() {
+        let mut map = MindMap::with_root_text("根");
+        let a = map.add_child(1, "项目管理", None).unwrap();
+        let b = map.add_child(1, "項目管理", None).unwrap();
+        let c = map.add_child(1, "這是繁體文檔", None).unwrap();
+        let before = crate::mm::to_xml(&map).unwrap();
+
+        // 默认不启用简繁：查询“項目”只命中原文含“項目”的节点
+        let plain = map
+            .search_advanced("項目", SearchOptions::default(), None)
+            .unwrap();
+        assert_eq!(plain.matches, vec![b]);
+        // 开启简繁：查询“項目”同时命中简体“项目管理”与繁体“項目管理”
+        let trad_opts = SearchOptions {
+            traditional: true,
+            ..Default::default()
+        };
+        let both = map.search_advanced("項目", trad_opts, None).unwrap();
+        assert_eq!(both.matches, vec![a, b]);
+        assert_eq!(both.occurrences, 2);
+        // 反向：简体查询命中繁体节点；且只替换比较串，不写回原文
+        let simplified_query = map.search_advanced("这是繁体", trad_opts, None).unwrap();
+        assert_eq!(simplified_query.matches, vec![c]);
+        assert_eq!(map.find(b).unwrap().text, "項目管理");
+        assert_eq!(map.find(c).unwrap().text, "這是繁體文檔");
+        assert_eq!(crate::mm::to_xml(&map).unwrap(), before);
+        // 简繁 + 正则：统一简体后按正则匹配
+        let regex = map
+            .search_advanced(
+                "^項目\\d+$",
+                SearchOptions {
+                    traditional: true,
+                    regex: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert!(regex.matches.is_empty());
+        let d = map.add_child(1, "項目2", None).unwrap();
+        let regex_hit = map
+            .search_advanced(
+                "^項目\\d+$",
+                SearchOptions {
+                    traditional: true,
+                    regex: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(regex_hit.matches, vec![d]);
+    }
+
+    /// T72：结果自然排序（数字段按数值、拼音序），默认保持文档顺序且同键稳定。
+    #[test]
+    fn t72_模型结果自然排序与文档顺序兼容() {
+        let mut map = MindMap::with_root_text("根");
+        let ten = map.add_child(1, "项目10", None).unwrap();
+        let two = map.add_child(1, "项目2", None).unwrap();
+        let one = map.add_child(1, "项目1", None).unwrap();
+        let ten_a = map.add_child(1, "Alpha 10", None).unwrap();
+        let two_a = map.add_child(1, "alpha 2", None).unwrap();
+
+        // 默认文档顺序（T22 兼容）
+        let doc_order = map
+            .search_advanced(
+                "项目",
+                SearchOptions {
+                    pinyin: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(doc_order.matches, vec![ten, two, one]);
+        // 自然排序：项目1 < 项目2 < 项目10
+        let sorted = map
+            .search_advanced(
+                "项目",
+                SearchOptions {
+                    pinyin: true,
+                    natural_sort: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(sorted.matches, vec![one, two, ten]);
+        assert_eq!(sorted.occurrences, 3);
+        assert_eq!(sorted.labels.len(), 3);
+        assert!(sorted.labels[0].contains("项目1"));
+        // 英文大小写与数字段同样自然排序
+        let sorted_ascii = map
+            .search_advanced(
+                "alpha",
+                SearchOptions {
+                    natural_sort: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(sorted_ascii.matches, vec![two_a, ten_a]);
+        // 相同标题保持文档顺序（稳定排序）
+        let mut stable = MindMap::with_root_text("根");
+        let s1 = stable.add_child(1, "同名2", None).unwrap();
+        let s2 = stable.add_child(1, "同名1", None).unwrap();
+        let s3 = stable.add_child(1, "同名2", None).unwrap();
+        let sorted_stable = stable
+            .search_advanced(
+                "同名",
+                SearchOptions {
+                    natural_sort: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(sorted_stable.matches, vec![s2, s1, s3]);
     }
 
     /// T40：属性键值增删改、顺序与重名策略（覆盖/追加）。

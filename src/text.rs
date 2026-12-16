@@ -209,54 +209,12 @@ pub fn bold_family() -> FontFamily {
 /// 加载中文字体，返回实际加载的字体路径（失败返回 None）。
 pub fn install_fonts(ctx: &Context) -> Option<String> {
     let mut fonts = FontDefinitions::default();
-    let mut loaded = None;
-    for path in CJK_CANDIDATES {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("cjk".to_owned(), Arc::new(FontData::from_owned(bytes)));
-            // 作为首选字体，保证界面与导图文字一致；同时补进等宽字体族做兜底
-            for family in [FontFamily::Proportional, FontFamily::Monospace] {
-                fonts
-                    .families
-                    .entry(family)
-                    .or_default()
-                    .insert(0, "cjk".to_owned());
-            }
-            loaded = Some((*path).to_string());
-            break;
-        }
-    }
-    // 粗体字体族（富文本用）：加载失败时退化为常规字体族
-    let mut bold_loaded = false;
-    for path in BOLD_CANDIDATES {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("cjk-bold".to_owned(), Arc::new(FontData::from_owned(bytes)));
-            let mut list = vec!["cjk-bold".to_owned()];
-            if let Some(base) = fonts.families.get(&FontFamily::Proportional) {
-                list.extend(base.iter().cloned());
-            }
-            fonts
-                .families
-                .insert(FontFamily::Name(Arc::from(BOLD_FAMILY)), list);
-            bold_loaded = true;
-            break;
-        }
-    }
-    if !bold_loaded {
-        let list = fonts
-            .families
-            .get(&FontFamily::Proportional)
-            .cloned()
-            .unwrap_or_default();
-        fonts
-            .families
-            .insert(FontFamily::Name(Arc::from(BOLD_FAMILY)), list);
-    }
-    // T27：局部字体族（宋体/楷体）。即使系统没有对应字体文件也注册为比例字体别名，
+    let (loaded, _) = apply_cjk_fonts(&mut fonts, CJK_CANDIDATES, BOLD_CANDIDATES, &|path| {
+        std::fs::read(path).ok()
+    });
+    // T27：局部字体族（宋体/楷体/雅黑）。即使系统没有对应字体文件也注册为比例字体别名，
     // 这样渲染器可以统一使用命名族，不会因族缺失导致文字不可见。
+    // T71：基链现在包含 cjk、cjk-fallback 与默认回退字体，局部族同样继承完整回退链。
     let base_list = fonts
         .families
         .get(&FontFamily::Proportional)
@@ -284,6 +242,93 @@ pub fn install_fonts(ctx: &Context) -> Option<String> {
     }
     ctx.set_fonts(fonts);
     loaded
+}
+/// 把候选中文字体装入字体定义并建立回退链（T71 字体回退）。
+///
+/// - 首选首个可读候选作为 `cjk`，额外最多再加载一个可读候选作为 `cjk-fallback`，
+///   两者都排进比例/等宽字体族最前（顺序：cjk、cjk-fallback、egui 默认字体含 emoji）；
+///   保留默认字体作为后续回退，缺字形（如 emoji、生僻字、拉丁符号）继续回退到系统字体与
+///   egui 自带 emoji 字体；
+/// - 粗体族 `freemind-bold` 优先粗体字体，失败时与比例族共用同一回退链；
+/// - 返回（实际加载的首选路径，是否加载粗体）。抽成纯函数便于无真实字体环境下测试回退顺序。
+fn apply_cjk_fonts(
+    fonts: &mut FontDefinitions,
+    candidates: &[&str],
+    bold_candidates: &[&str],
+    read: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> (Option<String>, bool) {
+    let mut loaded_primary: Option<String> = None;
+    let mut loaded_fallback = false;
+    for path in candidates {
+        if loaded_primary.as_deref() == Some(*path) {
+            continue;
+        }
+        let Some(bytes) = read(path) else {
+            continue;
+        };
+        if loaded_primary.is_none() {
+            fonts
+                .font_data
+                .insert("cjk".to_owned(), Arc::new(FontData::from_owned(bytes)));
+            for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                fonts
+                    .families
+                    .entry(family)
+                    .or_default()
+                    .insert(0, "cjk".to_owned());
+            }
+            loaded_primary = Some((*path).to_string());
+        } else if !loaded_fallback {
+            // 只额外加载一款回退中文字体：在常见缺字场景（繁体/生僻字）补充覆盖，
+            // 同时限制额外内存占用。
+            fonts.font_data.insert(
+                "cjk-fallback".to_owned(),
+                Arc::new(FontData::from_owned(bytes)),
+            );
+            for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                let list = fonts.families.entry(family).or_default();
+                let at = list
+                    .iter()
+                    .position(|name| name == "cjk")
+                    .map(|i| i + 1)
+                    .unwrap_or(0);
+                list.insert(at, "cjk-fallback".to_owned());
+            }
+            loaded_fallback = true;
+        } else {
+            break;
+        }
+    }
+    // 粗体字体族（富文本用）：加载失败时退化为常规字体族（含回退链）。
+    let mut bold_loaded = false;
+    for path in bold_candidates {
+        let Some(bytes) = read(path) else {
+            continue;
+        };
+        fonts
+            .font_data
+            .insert("cjk-bold".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        let mut list = vec!["cjk-bold".to_owned()];
+        if let Some(base) = fonts.families.get(&FontFamily::Proportional) {
+            list.extend(base.iter().cloned());
+        }
+        fonts
+            .families
+            .insert(FontFamily::Name(Arc::from(BOLD_FAMILY)), list);
+        bold_loaded = true;
+        break;
+    }
+    if !bold_loaded {
+        let list = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        fonts
+            .families
+            .insert(FontFamily::Name(Arc::from(BOLD_FAMILY)), list);
+    }
+    (loaded_primary, bold_loaded)
 }
 
 /// 按指定字体族/字号测量文本（`max_width` 为 `Some` 时按最大宽度折行）。
@@ -375,7 +420,127 @@ pub fn measure_node_text(
     measure_text_with_font(ctx, &node.text, font, max_width)
 }
 
+/// 近似字素簇切分（不引入额外 Unicode 依赖）：组合记号、变体选择符、emoji 修饰符、
+/// ZWJ 连接序列与区域指示符成对组合保持在同一簇中，折行时不截断（T71 emoji/组合字符）。
+fn approx_graphemes(text: &str) -> Vec<&str> {
+    fn is_extend(ch: char) -> bool {
+        matches!(
+            ch,
+            '\u{200D}'
+                | '\u{20E3}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{0300}'..='\u{036F}'
+                | '\u{1AB0}'..='\u{1AFF}'
+                | '\u{1DC0}'..='\u{1DFF}'
+                | '\u{20D0}'..='\u{20FF}'
+                | '\u{FE20}'..='\u{FE2F}'
+                | '\u{1F3FB}'..='\u{1F3FF}'
+                | '\u{E0020}'..='\u{E007F}'
+        )
+    }
+    fn is_regional_indicator(ch: char) -> bool {
+        ('\u{1F1E6}'..='\u{1F1FF}').contains(&ch)
+    }
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut prev_zwj = false;
+    let mut pending_regional = false;
+    for (idx, ch) in text.char_indices() {
+        let join_zwj = prev_zwj || is_extend(ch);
+        let join_regional = is_regional_indicator(ch) && pending_regional;
+        let join = idx > start && (join_zwj || join_regional);
+        if !join && idx > start {
+            out.push(&text[start..idx]);
+            start = idx;
+            pending_regional = false;
+        }
+        if is_regional_indicator(ch) {
+            pending_regional = !join_regional;
+        } else if !join_zwj && !join_regional {
+            pending_regional = false;
+        }
+        prev_zwj = ch == '\u{200D}';
+    }
+    if start < text.len() {
+        out.push(&text[start..]);
+    }
+    out
+}
+
+/// 单个近似字素簇的估算宽度：ASCII 约 0.56 em，其它（中文、标点、emoji）约 1 em；
+/// 纯组合记号（无独立基字符）宽度按 0 处理。
+fn cluster_width(cluster: &str, font_size: f32) -> f32 {
+    let mut chars = cluster.chars();
+    let Some(first) = chars.next() else {
+        return 0.0;
+    };
+    if matches!(
+        first,
+        '\u{200D}'
+            | '\u{20E3}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+            | '\u{1F3FB}'..='\u{1F3FF}'
+            | '\u{E0020}'..='\u{E007F}'
+    ) {
+        return 0.0;
+    }
+    if first.is_ascii() {
+        font_size * 0.56
+    } else {
+        font_size
+    }
+}
+
+/// 避头点：不能出现在行首的标点（折行时宁可略微溢出挂在上一行末尾）。
+fn no_line_start(ch: char) -> bool {
+    matches!(
+        ch,
+        '，' | '。'
+            | '、'
+            | '；'
+            | '：'
+            | '！'
+            | '？'
+            | '）'
+            | '》'
+            | '」'
+            | '』'
+            | '】'
+            | '〉'
+            | '…'
+            | '—'
+            | ','
+            | '.'
+            | ';'
+            | ':'
+            | '!'
+            | '?'
+            | ')'
+            | ']'
+            | '}'
+            | '%'
+            | '”'
+            | '’'
+    )
+}
+
+/// 避尾点：不能单独留在行尾的开始标点（折行时移到下一行行首）。
+fn no_line_end(ch: char) -> bool {
+    matches!(
+        ch,
+        '（' | '《' | '「' | '『' | '【' | '〈' | '(' | '[' | '{' | '“' | '‘'
+    )
+}
+
 /// 按最大像素宽度把文本折成多行（供 SVG 导出与画布排版保持一致；不依赖 egui 上下文时按字符估算）。
+///
+/// T71：按近似字素簇折行（不截断 emoji ZWJ 序列/组合字符），并应用基础避头尾规则：
+/// 句读等不出现在行首、开引号/括号不单独留在行尾；中英混排按各自估算宽度混排折行。
 pub fn wrap_text_approx(text: &str, font_size: f32, max_width: Option<f32>) -> Vec<String> {
     let Some(max_w) = max_width.filter(|w| w.is_finite() && *w > font_size) else {
         return if text.is_empty() {
@@ -390,22 +555,38 @@ pub fn wrap_text_approx(text: &str, font_size: f32, max_width: Option<f32>) -> V
             lines.push(String::new());
             continue;
         }
-        let mut cur = String::new();
-        let mut cur_w = 0.0f32;
-        for ch in para.chars() {
-            let cw = if ch.is_ascii() {
-                font_size * 0.56
-            } else {
-                font_size
-            };
-            if !cur.is_empty() && cur_w + cw > max_w {
-                lines.push(std::mem::take(&mut cur));
-                cur_w = 0.0;
+        let clusters = approx_graphemes(para);
+        let mut idx = 0usize;
+        while idx < clusters.len() {
+            let mut line: Vec<&str> = Vec::new();
+            let mut line_w = 0.0f32;
+            while idx < clusters.len() {
+                let cluster = clusters[idx];
+                let cw = cluster_width(cluster, font_size);
+                if !line.is_empty() && line_w + cw > max_w {
+                    let first = cluster.chars().next().unwrap_or(' ');
+                    if no_line_start(first) {
+                        // 避头点：标点挂在上一行末尾（允许略超宽），避免下一行以标点开头。
+                        line.push(cluster);
+                        idx += 1;
+                    }
+                    break;
+                }
+                line.push(cluster);
+                line_w += cw;
+                idx += 1;
             }
-            cur.push(ch);
-            cur_w += cw;
+            // 避尾点：行尾是开括号/开引号且后面还有内容时，把它移到下一行行首。
+            if idx < clusters.len() && line.len() > 1 {
+                if let Some(last) = line.last().copied() {
+                    if no_line_end(last.chars().next().unwrap_or(' ')) {
+                        line.pop();
+                        idx -= 1;
+                    }
+                }
+            }
+            lines.push(line.concat());
         }
-        lines.push(cur);
     }
     if lines.is_empty() {
         lines.push(String::new());
@@ -486,5 +667,125 @@ mod tests {
         );
         assert_eq!(rich_font_family(None), FontFamily::Proportional);
         assert_eq!(rich_font_family(Some("Arial")), FontFamily::Proportional);
+    }
+
+    /// T71：标点折行（避头尾）、中英混排、emoji/组合字符不被截断。
+    #[test]
+    fn t71_标点折行中英混排与emoji不截断() {
+        // 避头：宽度只能容纳约 2 个汉字时，逗号/句号不得出现在行首，且拼接内容不变。
+        let text = "你好，世界。这是测试。";
+        let lines = wrap_text_approx(text, 10.0, Some(22.0));
+        assert!(lines.len() >= 3, "{lines:?}");
+        assert_eq!(lines.concat(), text, "折行不得丢字或改字");
+        for line in &lines {
+            let first = line.chars().next().unwrap_or(' ');
+            assert!(
+                !matches!(first, '，' | '。'),
+                "标点不得出现在行首：{lines:?}"
+            );
+        }
+        // 避尾：开括号不单独留在行尾（后面还有内容时应移到下一行）。
+        let bracket = "甲乙（丙丁）戊";
+        let lines = wrap_text_approx(bracket, 10.0, Some(24.0));
+        assert_eq!(lines.concat(), bracket);
+        for line in &lines {
+            let last = line.chars().last().unwrap_or(' ');
+            assert_ne!(last, '（', "开括号不得留在行尾：{lines:?}");
+        }
+        // 中英混排：ASCII 较窄，按估算宽度在同一行混排且不拆英文单词（按字符簇仅估算）。
+        let mixed = "使用 Rust 写报告 2026 中文混排";
+        let lines = wrap_text_approx(mixed, 12.0, Some(90.0));
+        assert_eq!(lines.concat(), mixed);
+        assert!(lines.len() >= 2, "混排长文本应折行：{lines:?}");
+        // emoji ZWJ 家庭序列与肤色修饰符不可在折行处被拆开。
+        let family = "👨‍👩‍👧‍👦";
+        let skin = "👍🏽";
+        assert_eq!(approx_graphemes(family).len(), 1, "ZWJ 家庭应为单个字素簇");
+        assert_eq!(approx_graphemes(skin).len(), 1, "肤色修饰符应附着在基字符");
+        let regional = "🇨🇳🇯🇵";
+        let regions = approx_graphemes(regional);
+        assert_eq!(regions, vec!["🇨🇳", "🇯🇵"], "区域指示符两两成簇");
+        let emoji_text = format!("开始{family}中间{skin}结束");
+        let lines = wrap_text_approx(&emoji_text, 10.0, Some(16.0));
+        assert_eq!(lines.concat(), emoji_text);
+        for cluster in [family, skin] {
+            assert!(
+                lines.iter().any(|line| line.contains(cluster)),
+                "emoji 序列被折行截断：{lines:?}"
+            );
+        }
+    }
+
+    /// T71：字体回退链——首选 + 一款回退中文字体置前，默认字体（含 emoji）保留在后；
+    /// 无候选字体时回退到默认字体族；粗体失败时复用比例族回退链。
+    #[test]
+    fn t71_字体回退链保留默认与emoji字体() {
+        let mut fonts = FontDefinitions::default();
+        let default_prop = fonts.families[&FontFamily::Proportional].clone();
+        assert!(
+            default_prop.iter().any(|name| name == "NotoEmoji-Regular"),
+            "egui 默认应自带 emoji 回退字体：{default_prop:?}"
+        );
+        let read = |path: &str| match path {
+            "/fake/primary.ttf" => Some(vec![1]),
+            "/fake/fallback.ttf" => Some(vec![2]),
+            "/fake/third.ttf" => Some(vec![3]),
+            "/fake/bold.ttf" => Some(vec![4]),
+            _ => None,
+        };
+        let (loaded, bold) = apply_cjk_fonts(
+            &mut fonts,
+            &[
+                "/fake/missing.ttf",
+                "/fake/primary.ttf",
+                "/fake/fallback.ttf",
+                "/fake/third.ttf",
+            ],
+            &["/fake/missing-bold.ttf", "/fake/bold.ttf"],
+            &read,
+        );
+        assert_eq!(loaded.as_deref(), Some("/fake/primary.ttf"));
+        assert!(bold);
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            let list = &fonts.families[&family];
+            assert_eq!(list[0], "cjk", "{family:?} 首选中文字体应在最前");
+            assert_eq!(list[1], "cjk-fallback", "{family:?} 回退中文字体应紧随其后");
+            assert!(
+                !list.iter().any(|name| name == "cjk-third"),
+                "只加载一款回退中文字体以控制内存"
+            );
+            // 默认拉丁与 emoji 字体仍保留在后续回退位置
+            for name in &default_prop {
+                assert!(
+                    list.contains(name),
+                    "默认字体 {name} 应保留在回退链中：{list:?}"
+                );
+            }
+        }
+        let bold_family = FontFamily::Name(Arc::from(BOLD_FAMILY));
+        let bold_list = &fonts.families[&bold_family];
+        assert_eq!(bold_list[0], "cjk-bold");
+        assert!(bold_list.iter().any(|name| name == "cjk"));
+        assert!(bold_list.iter().any(|name| name == "cjk-fallback"));
+
+        // 没有可用中文字体：不改动默认字体族；粗体族回退为比例族。
+        let mut empty = FontDefinitions::default();
+        let before = empty.families.clone();
+        let (loaded, bold) = apply_cjk_fonts(
+            &mut empty,
+            &["/fake/none.ttf"],
+            &["/fake/none.ttf"],
+            &|_| None,
+        );
+        assert!(loaded.is_none());
+        assert!(!bold);
+        assert_eq!(
+            empty.families[&FontFamily::Proportional],
+            before[&FontFamily::Proportional]
+        );
+        assert_eq!(
+            empty.families[&FontFamily::Name(Arc::from(BOLD_FAMILY))],
+            before[&FontFamily::Proportional]
+        );
     }
 }

@@ -1435,9 +1435,18 @@ impl FreemindApp {
             .map(|n| text::node_font_id(font_size, n, text::node_is_bold(n, nb.depth)))
             .unwrap_or_else(|| FontId::proportional(font_size));
 
-        let enter_without_shift =
-            !just_opened && ctx.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
-        let esc_pressed = !just_opened && ctx.input(|i| i.key_pressed(Key::Escape));
+        // T71：输入法组合/候选确认帧内，Enter（选候选）与 Esc（取消候选）属于 IME，
+        // 不能当作节点提交/取消；此时由 egui TextEdit 处理 IME 事件，下一帧再响应 Enter/Esc。
+        let ime_composing = ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|event| matches!(event, egui::Event::Ime(_)))
+        });
+        let enter_without_shift = !just_opened
+            && !ime_composing
+            && ctx.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
+        let esc_pressed =
+            !just_opened && !ime_composing && ctx.input(|i| i.key_pressed(Key::Escape));
 
         if esc_pressed {
             self.cancel_edit(ctx);
@@ -1469,6 +1478,11 @@ impl FreemindApp {
             }
             return;
         }
+        // T71：IME 组合期间 egui TextEdit 可能因候选操作暂时失焦；
+        // 不清空编辑状态并重新请求焦点，保证组合与节点编辑状态连续。
+        if ime_composing && resp.lost_focus() {
+            resp.request_focus();
+        }
 
         // T17：编辑中 Ctrl+Shift+K 按光标拆分；先读取 TextEdit 在本帧更新后的光标位置。
         if ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::K)) {
@@ -1496,7 +1510,7 @@ impl FreemindApp {
             return;
         }
 
-        if resp.lost_focus() {
+        if resp.lost_focus() && !ime_composing {
             if let Some(e) = self.editing.as_mut() {
                 e.buf = buf;
             }
@@ -2810,5 +2824,157 @@ mod tests {
             !app.touch_gesture_suppress,
             "所有触点抬起后应解除单指交互抑制"
         );
+    }
+
+    /// T71：内联编辑中 IME 组合/候选确认帧的 Enter/Esc 不得提交或取消节点；
+    /// 普通 Enter 仍提交节点，IME 事件不改变原文。
+    #[test]
+    fn t71_内联编辑输入法候选确认不误提交或取消() {
+        let mut map = MindMap::with_root_text("根");
+        let a = map.add_child(1, "旧", None).unwrap();
+        let mut app = test_app(map);
+        let ctx = egui::Context::default();
+        // T32 起根/一级节点默认使用加粗命名族，测试上下文需先注册字体族回退。
+        crate::text::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0));
+        let raw = |time: f64, events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let render = |ctx: &egui::Context, app: &mut FreemindApp| {
+            egui::CentralPanel::default().show(ctx, |ui| app.canvas_ui(ui, ctx));
+        };
+        let key = |key: Key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        // 预热布局，然后选中并进入内联编辑（首帧 just_opened 只请求焦点）。
+        let _ = ctx.run(raw(0.0, Vec::new()), |ctx| render(ctx, &mut app));
+        app.select_only(a);
+        app.start_edit(a, false, app.dirty);
+        let _ = ctx.run(raw(1.0, Vec::new()), |ctx| render(ctx, &mut app));
+        assert!(app.editing.is_some());
+
+        // 输入法组合中按 Enter（确认候选）：仅由 TextEdit 处理 IME，不能提交节点。
+        let _ = ctx.run(
+            raw(
+                2.0,
+                vec![
+                    egui::Event::Ime(egui::ImeEvent::Preedit("hou".into())),
+                    key(Key::Enter),
+                ],
+            ),
+            |ctx| render(ctx, &mut app),
+        );
+        assert!(
+            app.editing.is_some(),
+            "IME 候选确认的 Enter 不得提交节点编辑"
+        );
+        assert_eq!(app.map.find(a).unwrap().text, "旧");
+        assert!(app.undo.is_empty(), "候选确认不应产生撤销记录或提交修改");
+
+        // 组合中按 Esc（取消候选）：不得取消节点编辑。
+        let _ = ctx.run(
+            raw(
+                3.0,
+                vec![
+                    egui::Event::Ime(egui::ImeEvent::Preedit("hou".into())),
+                    key(Key::Escape),
+                ],
+            ),
+            |ctx| render(ctx, &mut app),
+        );
+        assert!(
+            app.editing.is_some(),
+            "IME 组合中的 Esc 仅取消候选，不得取消节点编辑"
+        );
+
+        // 非 IME 帧的 Enter 恢复原有提交行为。
+        let _ = ctx.run(raw(4.0, vec![key(Key::Enter)]), |ctx| render(ctx, &mut app));
+        assert!(app.editing.is_none(), "普通 Enter 应提交节点编辑");
+        assert_eq!(app.map.find(a).unwrap().text, "旧");
+    }
+
+    /// T71：125% / 150% / 200% 缩放下节点命中检测与直接键入输入一致准确。
+    #[test]
+    fn t71_缩放125_150_200下命中与输入准确() {
+        let mut map = MindMap::with_root_text("根");
+        let a = map.add_child(1, "项目", None).unwrap();
+        let _b = map.add_child(1, "任务", None).unwrap();
+        let _a1 = map.add_child(a, "子项", None).unwrap();
+        let mut app = test_app(map);
+        let ctx = egui::Context::default();
+        crate::text::install_fonts(&ctx);
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 640.0));
+        let raw = |time: f64, events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(canvas),
+            time: Some(time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let render = |ctx: &egui::Context, app: &mut FreemindApp| {
+            egui::CentralPanel::default().show(ctx, |ui| app.canvas_ui(ui, ctx));
+        };
+        // 真实字体测量首帧布局。
+        let _ = ctx.run(raw(0.0, Vec::new()), |ctx| render(ctx, &mut app));
+        for (index, zoom) in [1.25f32, 1.5, 2.0].into_iter().enumerate() {
+            app.view = View {
+                pan: vec2(-40.0 + index as f32 * 25.0, 25.0),
+                zoom,
+            };
+            // 所有可见节点的中心与四角内缩点均应命中；外扩一点不命中。
+            for nb in app.layout.boxes.values() {
+                let scr = app.view.rect_to_screen(canvas, nb.rect);
+                let probes = [
+                    scr.center(),
+                    scr.min + vec2(1.5, 1.5),
+                    scr.max - vec2(1.5, 1.5),
+                    pos2(scr.center().x, scr.top() + 1.5),
+                ];
+                for pos in probes {
+                    assert!(
+                        app.node_at_screen(canvas, pos),
+                        "zoom={zoom} 节点内点应命中：pos={pos:?}"
+                    );
+                }
+                let outside = [
+                    pos2(scr.left() - 2.0, scr.center().y),
+                    pos2(scr.right() + 2.0, scr.center().y),
+                    pos2(scr.center().x, scr.top() - 2.0),
+                    pos2(scr.center().x, scr.bottom() + 2.0),
+                ];
+                for pos in outside {
+                    let expected = app
+                        .layout
+                        .boxes
+                        .values()
+                        .any(|other| app.view.rect_to_screen(canvas, other.rect).contains(pos));
+                    assert_eq!(
+                        app.node_at_screen(canvas, pos),
+                        expected,
+                        "zoom={zoom} 节点外点与全量命中应一致：pos={pos:?}"
+                    );
+                }
+            }
+            // 直接键入在当前缩放下准确追加到主选节点缓冲，不写原文直到提交/取消。
+            app.select_only(a);
+            app.editing = None;
+            let _ = ctx.run(
+                raw(1.0 + index as f64, vec![egui::Event::Text("中".into())]),
+                |ctx| render(ctx, &mut app),
+            );
+            let ed = app.editing.as_ref().expect("直接键入应进入编辑");
+            assert_eq!(ed.id, a);
+            assert_eq!(ed.buf, "项目中", "zoom={zoom} 输入字符应准确追加入口");
+            app.cancel_edit(&ctx);
+            assert_eq!(app.map.find(a).unwrap().text, "项目");
+        }
     }
 }

@@ -13,6 +13,7 @@
 mod app;
 mod canvas;
 mod export;
+mod i18n;
 mod icons;
 mod import;
 mod layout;
@@ -27,6 +28,7 @@ mod rich;
 mod text;
 mod theme;
 mod ui;
+mod zh;
 
 use std::path::{Path, PathBuf};
 

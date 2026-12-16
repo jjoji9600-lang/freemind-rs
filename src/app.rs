@@ -9,6 +9,7 @@ use crate::export;
 use crate::export::{
     BitmapFormat, BitmapOptions, BitmapSize, ExportFold, ExportOptions, ExportScope,
 };
+use crate::i18n::{self, Language, UiLocale};
 use crate::import;
 use crate::layout::{Layout, LayoutMode, LayoutStyle};
 use crate::mm;
@@ -416,6 +417,12 @@ struct SearchKey {
     range: SearchRange,
     case_sensitive: bool,
     regex: bool,
+    /// T72：拼音匹配开关
+    pinyin: bool,
+    /// T72：简繁匹配开关
+    traditional: bool,
+    /// T72：结果自然排序开关
+    natural_sort: bool,
     /// 实际生效的分支根（仅当前分支范围有效）
     branch_root: Option<NodeId>,
 }
@@ -443,6 +450,12 @@ pub(crate) struct SearchState {
     pub(crate) case_sensitive: bool,
     /// 是否按正则表达式匹配（T22）
     pub(crate) regex: bool,
+    /// T72：是否启用拼音（全拼 + 首字母）匹配；默认开启
+    pub(crate) pinyin: bool,
+    /// T72：是否启用可选简繁匹配；默认关闭
+    pub(crate) traditional: bool,
+    /// T72：是否按标题自然排序结果；默认关闭（保持文档顺序）
+    pub(crate) natural_sort: bool,
     /// 当前结果对应的分支根（仅当前分支范围有效；T22）
     pub(crate) branch_root: Option<NodeId>,
     /// 非法正则等查找错误提示（T22）
@@ -479,6 +492,9 @@ impl Default for SearchState {
             range: SearchRange::default(),
             case_sensitive: false,
             regex: false,
+            pinyin: true,
+            traditional: false,
+            natural_sort: false,
             branch_root: None,
             error: None,
             show_results: true,
@@ -668,6 +684,8 @@ pub(crate) struct AppPrefs {
     pub(crate) filter_presets: Vec<FilterPreset>,
     /// 只读模式（T47）：开启后禁止修改文档、撤销重做与保存，视图/搜索/导航仍可用。
     pub(crate) read_only: bool,
+    /// 界面语言（T73）：跟随系统 / 简体中文 / English；只影响界面文本，不进入文档。
+    pub(crate) language: Language,
 }
 
 impl Default for AppPrefs {
@@ -686,6 +704,7 @@ impl Default for AppPrefs {
             favorite_files: Vec::new(),
             filter_presets: Vec::new(),
             read_only: false,
+            language: Language::System,
         }
     }
 }
@@ -749,6 +768,7 @@ impl AppPrefs {
                 "show_minimap" => prefs.show_minimap = v.trim() != "false",
                 "read_only" => prefs.read_only = v.trim() == "true",
                 "show_notes_panel" => prefs.show_notes_panel = v.trim() == "true",
+                "language" => prefs.language = Language::parse(v.trim()),
                 "history_interval_secs" => {
                     if let Ok(secs) = v.trim().parse::<u64>() {
                         prefs.history_interval_secs = secs.clamp(1, 86_400);
@@ -827,6 +847,7 @@ impl AppPrefs {
         out.push_str(&format!("show_minimap={}\n", self.show_minimap));
         out.push_str(&format!("read_only={}\n", self.read_only));
         out.push_str(&format!("show_notes_panel={}\n", self.show_notes_panel));
+        out.push_str(&format!("language={}\n", self.language.tag()));
         out.push_str(&format!(
             "history_interval_secs={}\n",
             self.history_interval_secs
@@ -1448,6 +1469,19 @@ impl FreemindApp {
     // -----------------------------------------------------------------------
     // 状态、撤销与主题/布局切换
     // -----------------------------------------------------------------------
+
+    /// T73：当前界面实际渲染语言（用户偏好优先，否则跟随系统语言并回退）。
+    pub(crate) fn ui_lang(&self) -> UiLocale {
+        self.prefs.language.resolve(i18n::system_locale())
+    }
+
+    /// T73：切换界面语言：只更新偏好字段（由调用方决定何时落盘），
+    /// 不修改文档、选区、撤销栈或脏标记。
+    pub(crate) fn set_ui_language(&mut self, language: Language) {
+        if self.prefs.language != language {
+            self.prefs.language = language;
+        }
+    }
 
     pub(crate) fn set_status(&mut self, ctx: &Context, msg: impl Into<String>) {
         self.status = msg.into();
@@ -5135,6 +5169,10 @@ impl FreemindApp {
         let Some(ed) = self.editing.take() else {
             return;
         };
+        // T71：提交后释放内联编辑框焦点，避免紧接着的键入被焦点状态吞掉。
+        ctx.memory_mut(|m| {
+            m.surrender_focus(egui::Id::new(("inline_node_editor", ed.id)));
+        });
         if self.prefs.read_only {
             return;
         }
@@ -5163,10 +5201,15 @@ impl FreemindApp {
         self.ensure_visible_pending = Some(ed.id);
     }
 
-    pub(crate) fn cancel_edit(&mut self, _ctx: &Context) {
+    pub(crate) fn cancel_edit(&mut self, ctx: &Context) {
         let Some(ed) = self.editing.take() else {
             return;
         };
+        // T71：内联编辑框已移除，立即释放其焦点，避免下一帧直接键入被
+        // `wants_keyboard_input` 误判拦截而丢字。
+        ctx.memory_mut(|m| {
+            m.surrender_focus(egui::Id::new(("inline_node_editor", ed.id)));
+        });
         if ed.is_new {
             self.rollback_new_edit(ed);
         } else {
@@ -8237,6 +8280,9 @@ impl FreemindApp {
             range: self.search.range,
             case_sensitive: self.search.case_sensitive,
             regex: self.search.regex,
+            pinyin: self.search.pinyin,
+            traditional: self.search.traditional,
+            natural_sort: self.search.natural_sort,
             branch_root,
         };
         let criteria_changed = self.search.applied.as_ref() != Some(&key);
@@ -8250,6 +8296,9 @@ impl FreemindApp {
             scope: self.search.scope,
             case_sensitive: self.search.case_sensitive,
             regex: self.search.regex,
+            pinyin: self.search.pinyin,
+            traditional: self.search.traditional,
+            natural_sort: self.search.natural_sort,
         };
         match self.map.search_advanced(&query, options, branch_root) {
             Ok(result) => {
@@ -21815,5 +21864,266 @@ mod tests {
         );
         assert_eq!(app.map.find(a).unwrap().rich_html, rich_before_reset);
         assert_eq!(app.map.find(a).unwrap().note_html, note_before_reset);
+    }
+
+    /// T72：应用层拼音/简繁检索与替换安全、自然排序、T22 正则/分支兼容，搜索不改原文。
+    #[test]
+    fn t72_应用拼音简繁自然排序与匹配不改原文() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "项目管理", None).unwrap();
+        app.map.find_mut(a).unwrap().note = Some("项目里程碑".into());
+        let b = app.map.add_child(root, "任務10", None).unwrap();
+        let c = app.map.add_child(root, "任務2", None).unwrap();
+        let d = app.map.add_child(root, "任務1", None).unwrap();
+        let before = mm::to_xml(&app.map).unwrap();
+        let dirty_before = app.dirty;
+
+        app.open_search();
+        // 默认开启拼音：xmgl 命中“项目管理”，全拼、大小写不敏感、备注也可命中。
+        assert!(app.search.pinyin);
+        app.search.query = "xmgl".into();
+        app.refresh_search(false);
+        assert_eq!(app.search.matches, vec![a]);
+        assert_eq!(app.search.occurrences, 1);
+        assert!(app.search.error.is_none());
+        app.search.query = "XIANGMU".into();
+        app.refresh_search(false);
+        assert_eq!(app.search.matches, vec![a]);
+        // 拼音命中不提供可替换的字面量：替换操作不得修改原文或产生撤销。
+        app.search.query = "xmgl".into();
+        app.search.replace = "X".into();
+        app.refresh_search(false);
+        app.replace_current(&ctx, false);
+        app.replace_all(&ctx, false);
+        assert_eq!(
+            mm::to_xml(&app.map).unwrap(),
+            before,
+            "拼音匹配不得修改原文"
+        );
+        assert!(app.undo.is_empty());
+        assert_eq!(app.dirty, dirty_before);
+        assert!(!app.status.contains("已替换"));
+
+        // 关闭拼音后 xmgl 不再命中。
+        app.search.pinyin = false;
+        app.refresh_search(false);
+        assert!(app.search.matches.is_empty());
+        app.search.pinyin = true;
+
+        // 可选简繁匹配：默认“項目”不命中简体节点；开启后命中且不修改原文。
+        app.search.query = "項目".into();
+        app.search.traditional = false;
+        app.refresh_search(false);
+        assert!(app.search.matches.is_empty());
+        app.search.traditional = true;
+        app.refresh_search(false);
+        assert_eq!(app.search.matches, vec![a]);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+
+        // 自然排序：默认文档顺序，开启后按标题数字段自然排序（1 < 2 < 10）。
+        app.search.traditional = false;
+        app.search.query = "任務".into();
+        app.search.natural_sort = false;
+        app.refresh_search(false);
+        assert_eq!(app.search.matches, vec![b, c, d]);
+        app.search.natural_sort = true;
+        app.refresh_search(false);
+        assert_eq!(app.search.matches, vec![d, c, b]);
+        assert_eq!(app.search.occurrences, 3);
+        assert!(app.search.labels[0].contains("任務1"));
+        // 自然排序不改变文档顺序与原文
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+
+        // T22 兼容：正则模式忽略拼音转写、仍按原文匹配。
+        app.search.natural_sort = false;
+        app.search.regex = true;
+        app.search.pinyin = true;
+        app.search.query = "^任務\\d+$".into();
+        app.refresh_search(false);
+        assert!(app.search.error.is_none());
+        assert_eq!(app.search.matches, vec![b, c, d]);
+        app.search.query = "^項目.*$".into();
+        app.search.traditional = true;
+        app.refresh_search(false);
+        assert_eq!(app.search.matches, vec![a], "简繁 + 正则可匹配简体节点");
+
+        // 当前分支范围：仅返回分支内命中，且切换主选后跟随。
+        app.search.regex = false;
+        app.search.traditional = false;
+        app.search.range = SearchRange::Branch;
+        app.select_only(c);
+        app.search.query = "任務".into();
+        app.refresh_search(false);
+        assert_eq!(app.search.matches, vec![c]);
+        app.select_only(d);
+        assert_eq!(app.search.matches, vec![d]);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+        assert!(app.undo.is_empty());
+        assert_eq!(app.dirty, dirty_before);
+    }
+
+    /// T72：拼音/简繁检索与 T23 条件过滤互不篡改，清除过滤后搜索仍可用。
+    #[test]
+    fn t72_与条件过滤正交互不串用() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "项目管理", None).unwrap();
+        let b = app.map.add_child(root, "项目风险", None).unwrap();
+        app.map.find_mut(b).unwrap().icons.push("flag".into());
+        app.time_baseline = app.map.clone();
+        let before = mm::to_xml(&app.map).unwrap();
+
+        app.open_search();
+        app.search.query = "xm".into();
+        app.refresh_search(false);
+        assert_eq!(app.search.matches, vec![a, b]);
+
+        // 条件过滤只看图标：仅 b 命中，应用过滤不修改文档也不改动搜索条件。
+        app.filter.logic = FilterLogic::And;
+        app.filter.conditions = vec![FilterCondition::Icon {
+            icon: "flag".into(),
+        }];
+        assert_eq!(app.apply_filter(&ctx), 1);
+        assert_eq!(app.filter.matches, vec![b]);
+        assert_eq!(app.search.query, "xm");
+        assert_eq!(app.search.matches, vec![a, b]);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+        app.clear_filter(&ctx);
+        assert!(!app.filter.active);
+        // 过滤清除后拼音检索继续可用，仍命中两处；文档未改动。
+        app.select_only(a);
+        app.refresh_search(false);
+        assert_eq!(app.search.matches, vec![a, b]);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+        assert!(app.undo.is_empty());
+    }
+
+    /// T73：切换界面语言只影响界面文本，不翻译/改写用户内容；偏好往返持久化。
+    #[test]
+    fn t73_切换界面语言不改用户内容且偏好往返() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "项目管理", None).unwrap();
+        app.map.find_mut(a).unwrap().note = Some("用户备注内容".into());
+        app.select_only(a);
+        app.push_undo();
+        app.map.find_mut(a).unwrap().text = "项目管理 已编辑".into();
+        app.touch();
+        app.clipboard = vec![app.map.find(a).unwrap().clone()];
+        let before = mm::to_xml(&app.map).unwrap();
+        let undo_len = app.undo.len();
+        let dirty_before = app.dirty;
+
+        app.set_ui_language(Language::En);
+        assert_eq!(app.ui_lang(), UiLocale::En);
+        assert_eq!(i18n::tr(app.ui_lang(), "文件"), "File");
+        assert_eq!(
+            i18n::tr(app.ui_lang(), "尚未翻译的菜单项"),
+            "尚未翻译的菜单项"
+        );
+        // 用户内容、选区、撤销栈、剪贴板与脏标记均不受语言切换影响。
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+        assert_eq!(app.map.find(a).unwrap().text, "项目管理 已编辑");
+        assert_eq!(
+            app.map.find(a).unwrap().note.as_deref(),
+            Some("用户备注内容")
+        );
+        assert_eq!(app.selected, Some(a));
+        assert_eq!(app.undo.len(), undo_len);
+        assert_eq!(app.dirty, dirty_before);
+        assert_eq!(app.clipboard.len(), 1);
+        assert_eq!(app.clipboard[0].text, "项目管理 已编辑");
+
+        app.set_ui_language(Language::ZhCn);
+        assert_eq!(app.ui_lang(), UiLocale::ZhCn);
+        assert_eq!(i18n::tr(app.ui_lang(), "文件"), "文件");
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before, "切回中文不改内容");
+
+        // 偏好序列化往返：语言标签写入并可恢复；未知值回退跟随系统。
+        let prefs = AppPrefs {
+            language: Language::En,
+            ..AppPrefs::default()
+        };
+        let text = prefs.to_text();
+        assert!(text.contains("language=en"));
+        assert_eq!(AppPrefs::from_text(&text).language, Language::En);
+        assert_eq!(
+            AppPrefs::from_text("language=zh\n").language,
+            Language::ZhCn
+        );
+        assert_eq!(
+            AppPrefs::from_text("language=garbage\n").language,
+            Language::System
+        );
+        let _ = ctx;
+    }
+
+    /// T71：中文目录/文件名下打开 GBK 旧文件、保存为 UTF-8 并可重新解析；
+    /// 备份与路径记录均按真实中文路径工作。
+    #[test]
+    fn t71_中文路径打开gbk保存utf8并可重开() {
+        let ctx = Context::default();
+        let root_dir = tabs_dir("t71-chinese-path");
+        let dir = root_dir.join("项目 文档");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("年度计划.mm");
+        let xml = r#"<map version="1.0.1"><node TEXT="项目根"><node TEXT="子节点"/><node TEXT="中文备注"/></node></map>"#;
+        // 用 GBK 编码写入（非 UTF-8 字节），模拟国内旧文件。
+        let (gbk_bytes, _, had_errors) = encoding_rs::GBK.encode(xml);
+        assert!(!had_errors);
+        assert!(
+            std::str::from_utf8(&gbk_bytes).is_err(),
+            "测试样本应为非 UTF-8 的 GBK 字节"
+        );
+        std::fs::write(&path, &gbk_bytes).unwrap();
+
+        let mut app = test_app();
+        app.backup_root = Some(root_dir.join("backups"));
+        app.tabs.session_path_override = Some(root_dir.join("session.json"));
+        app.open_path_with_backup(&path, &ctx);
+        assert_eq!(app.file_path.as_deref(), Some(path.as_path()));
+        assert_eq!(app.map.root.text, "项目根");
+        assert_eq!(
+            app.map
+                .root
+                .children
+                .iter()
+                .map(|n| n.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["子节点", "中文备注"]
+        );
+        assert!(!app.dirty);
+        assert!(
+            app.pending_save.is_none(),
+            "可解码 GBK 不应触发保存风险确认"
+        );
+
+        // 中文检索仍可定位原节点（拼音首字母），且不改动文档。
+        app.open_search();
+        app.search.query = "zjd".into();
+        app.refresh_search(false);
+        let child = app.map.root.children[0].id;
+        assert_eq!(app.search.matches, vec![child]);
+        app.search.query.clear();
+        app.close_search();
+
+        // 修改并保存：写回同一中文路径，编码升级为 UTF-8（无 BOM）。
+        app.map.find_mut(child).unwrap().text = "项目子节点".into();
+        app.touch();
+        assert!(app.save_document(&ctx));
+        let saved = std::fs::read(&path).unwrap();
+        assert!(std::str::from_utf8(&saved).is_ok(), "保存后应为合法 UTF-8");
+        assert!(!saved.starts_with(&[0xEF, 0xBB, 0xBF]), "不应附加 BOM");
+        let reparsed = mm::parse(&saved).expect("保存结果应可重新解析");
+        assert_eq!(reparsed.root.text, "项目根");
+        assert_eq!(reparsed.root.children[0].text, "项目子节点");
+        assert_eq!(reparsed.root.children[1].text, "中文备注");
+        assert!(!app.dirty);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root_dir);
     }
 }

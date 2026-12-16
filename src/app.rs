@@ -21188,6 +21188,13 @@ mod tests {
         let png = app.export_dialog_bytes(&png_state, None).unwrap();
         assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
         assert!(png.len() > 1024);
+        // T56：JPEG 离屏导出同样包含富文本标题/表格/备注且不改文档状态。
+        let mut jpeg_state = ExportDialogState::new(ExportKind::Jpeg);
+        jpeg_state.width_px = Some(640);
+        jpeg_state.include_notes = true;
+        let jpeg = app.export_dialog_bytes(&jpeg_state, None).unwrap();
+        assert!(jpeg.starts_with(&[0xFF, 0xD8]));
+        assert!(jpeg.len() > 1024);
         // 导出与过滤/取消均不更新时间或撤销栈
         assert_eq!(app.map.find(a).unwrap().modified, a_modified);
         assert_eq!(app.undo.len(), undo_len);
@@ -21333,6 +21340,26 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("A标题"));
+        // T47：只读同样阻止 T32/T35/T36 的样式、字体、云框、连线与图标写入。
+        let style_before = mm::to_xml(&app.map).unwrap();
+        app.update_node_look(a, "只读样式", &ctx, |n| {
+            n.style = Some("bubble".into());
+            n.background = Some("#ff0000".into());
+        });
+        app.set_node_background(a, Some("#00ff00"), &ctx);
+        app.set_node_color(a, Some("#0000ff"), &ctx);
+        app.set_node_cloud(a, Some("#123456".into()), &ctx);
+        app.update_node_font(a, |f| f.bold = true, &ctx);
+        app.clear_node_font(a, &ctx);
+        app.update_node_edge(a, |e| e.color = Some("#111111".into()), &ctx);
+        app.clear_node_edge(a, &ctx);
+        app.toggle_node_icon(a, "idea", &ctx);
+        app.remove_node_icon_at(a, 0, &ctx);
+        app.move_node_icon(a, 0, 1, &ctx);
+        app.clear_node_icons(a, &ctx);
+        app.reset_node_appearance(a, &ctx);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), style_before);
+        assert_eq!(app.undo.len(), undo_before);
 
         // 只读下仍允许查看、选择、搜索、专注与切换大纲/过滤。
         app.select_only(b);
@@ -21509,5 +21536,284 @@ mod tests {
         assert!(app.apply_batch_note(&[a], "批量新备注", &ctx));
         assert_eq!(app.map.find(a).unwrap().note.as_deref(), Some("批量新备注"));
         assert!(!app.note_panel.drafts.contains_key(&a));
+    }
+
+    #[test]
+    fn t27_t28_外观字段未知属性与富文本备注共存往返() {
+        use crate::model::{EdgeStyle, ExtraXml, FilterColorField, NodeFont};
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let old_note = "<html><head></head><body><p>旧备注</p></body></html>";
+        {
+            let n = app.map.find_mut(a).unwrap();
+            n.text = "旧标题".into();
+            n.style = Some("bubble".into());
+            n.color = Some("#112233".into());
+            n.background = Some("#eef2ff".into());
+            n.max_width = Some(160.0);
+            n.wrap = Some(false);
+            n.padding_x = Some(18.0);
+            n.padding_y = Some(9.0);
+            n.border_color = Some("#ff0000".into());
+            n.border_width = Some(2.5);
+            n.border_dash = Some("DASHES".into());
+            n.font = Some(NodeFont {
+                name: Some("Microsoft YaHei".into()),
+                size: Some(16.0),
+                bold: true,
+                italic: true,
+            });
+            n.cloud = Some("#60a5fa".into());
+            n.cloud_shape = Some("STAR".into());
+            n.edge = Some(EdgeStyle {
+                color: Some("#00aa00".into()),
+                style: Some("horizontal".into()),
+                width: Some(3.0),
+                dash: Some("DASHES".into()),
+            });
+            n.icons = vec![
+                "idea".to_string(),
+                "custom-unknown".to_string(),
+                "star".to_string(),
+            ];
+            n.attributes = vec![("k".into(), "v".into())];
+            n.extra_attrs = vec![("FMR_EXTRA".into(), "值".into())];
+            n.extra_xml = vec![ExtraXml {
+                after_children: 0,
+                raw: "<custom-node data-x=\"1\"/>".into(),
+            }];
+            n.link = Some("https://example.com".into());
+            n.note = Some("旧备注".into());
+            n.note_html = Some(old_note.into());
+            n.rich_html = Some(
+                "<html><head><style>p{color:red}</style></head><body><p><b>旧标题</b></p></body></html>"
+                    .into(),
+            );
+            n.created = Some("1000000000".into());
+            n.modified = Some("1000000000000".into());
+        }
+        app.time_baseline = app.map.clone();
+        let assert_look = |app: &FreemindApp| {
+            let n = app.map.find(a).unwrap();
+            assert_eq!(n.style.as_deref(), Some("bubble"));
+            assert_eq!(n.color.as_deref(), Some("#112233"));
+            assert_eq!(n.max_width, Some(160.0));
+            assert_eq!(n.wrap, Some(false));
+            assert_eq!(n.padding_x, Some(18.0));
+            assert_eq!(n.padding_y, Some(9.0));
+            assert_eq!(n.border_color.as_deref(), Some("#ff0000"));
+            assert_eq!(n.border_width, Some(2.5));
+            assert_eq!(n.border_dash.as_deref(), Some("DASHES"));
+            let f = n.font.as_ref().unwrap();
+            assert_eq!(f.name.as_deref(), Some("Microsoft YaHei"));
+            assert_eq!(f.size, Some(16.0));
+            assert!(f.bold && f.italic);
+            assert_eq!(n.cloud.as_deref(), Some("#60a5fa"));
+            assert_eq!(n.cloud_shape.as_deref(), Some("STAR"));
+            let e = n.edge.as_ref().unwrap();
+            assert_eq!(e.color.as_deref(), Some("#00aa00"));
+            assert_eq!(e.style.as_deref(), Some("horizontal"));
+            assert_eq!(e.width, Some(3.0));
+            assert_eq!(e.dash.as_deref(), Some("DASHES"));
+            assert_eq!(n.icons, vec!["idea", "custom-unknown", "star"]);
+            assert_eq!(n.attributes, vec![("k".to_string(), "v".to_string())]);
+            assert_eq!(
+                n.extra_attrs,
+                vec![("FMR_EXTRA".to_string(), "值".to_string())]
+            );
+            assert_eq!(n.extra_xml.len(), 1);
+            assert!(n.extra_xml[0].raw.contains("custom-node"));
+            assert_eq!(n.link.as_deref(), Some("https://example.com"));
+        };
+
+        // T23 颜色过滤：初始背景匹配 A。
+        app.filter.conditions = vec![FilterCondition::Color {
+            field: FilterColorField::Background,
+            hex: "#eef2ff".into(),
+        }];
+        assert_eq!(app.apply_filter(&ctx), 1);
+        assert_eq!(app.filter.matches, vec![a]);
+
+        // 编辑富文本标题：局部字体/链接/有序列表/表格/未知片段，外观与其它字段不变。
+        app.apply_rich_edit(
+            a,
+            "<p><font face=\"KaiTi\">标题</font> <a href=\"https://example.com/?a=1&amp;b=2\">链接</a></p><ol><li>一</li></ol><table><tr><td>格甲</td></tr></table><custom data-x=\"1\">保留</custom>",
+            &ctx,
+        );
+        assert_look(&app);
+        assert_eq!(
+            app.map.find(a).unwrap().background.as_deref(),
+            Some("#eef2ff")
+        );
+        let rich = app.map.find(a).unwrap().rich_html.clone().unwrap();
+        assert!(rich.contains("<head><style>p{color:red}</style></head>"));
+        assert!(rich.contains("<font face=\"KaiTi\">"));
+        assert!(rich.contains("<a href=\"https://example.com/?a=1&amp;b=2\">链接</a>"));
+        assert!(rich.contains("<ol><li>一</li></ol>"));
+        assert!(rich.contains("<table><tr><td>格甲</td></tr></table>"));
+        assert!(rich.contains("<custom data-x=\"1\">保留</custom>"));
+        assert_eq!(
+            app.map.find(a).unwrap().note_html.as_deref(),
+            Some(old_note)
+        );
+        assert!(app.filter.active);
+        assert_eq!(app.filter.matches, vec![a]);
+
+        // 常驻备注面板编辑：字体/表格/未知片段，保留标题、外观、图标、属性与未知元素。
+        let note_markup = "<p>新备注 <font face=\"KaiTi\">楷</font></p><table><tr><td>甲</td><td>乙</td></tr></table><custom data-y=\"2\">未知</custom>";
+        assert!(app.set_note_panel_draft(a, note_markup));
+        let undo_before = app.undo.len();
+        assert!(app.apply_note_panel_edit(a, note_markup, &ctx));
+        assert_eq!(app.undo.len(), undo_before + 1);
+        assert_look(&app);
+        assert_eq!(
+            app.map.find(a).unwrap().background.as_deref(),
+            Some("#eef2ff")
+        );
+        {
+            let n = app.map.find(a).unwrap();
+            assert_eq!(n.rich_html.as_deref(), Some(rich.as_str()));
+            let note_html = n.note_html.as_deref().unwrap();
+            assert!(note_html.contains("新备注"));
+            assert!(note_html.contains("<font face=\"KaiTi\">楷</font>"));
+            assert!(note_html.contains("<table><tr><td>甲</td><td>乙</td></tr></table>"));
+            assert!(note_html.contains("<custom data-y=\"2\">未知</custom>"));
+            assert!(n.note.as_deref().unwrap().contains("新备注"));
+            // T41：真实备注修改更新 MODIFIED，CREATED 与无关节点不变。
+            assert_ne!(n.modified.as_deref(), Some("1000000000000"));
+            assert!(
+                parse_node_timestamp(n.modified.as_deref().unwrap()).unwrap() > 1_000_000_000_000
+            );
+            assert_eq!(n.created.as_deref(), Some("1000000000"));
+            assert_eq!(app.map.find(root).unwrap().modified, None);
+        }
+        assert!(app.filter.active);
+        assert_eq!(app.filter.matches, vec![a]);
+
+        // 保存重开：外观、字体族、图标、属性、未知元素与标题/备注全部保留。
+        let xml = mm::to_xml(&app.map).unwrap();
+        let reopened = mm::parse(xml.as_bytes()).unwrap();
+        let rn = reopened.find(a).unwrap();
+        assert_eq!(rn.style.as_deref(), Some("bubble"));
+        assert_eq!(rn.color.as_deref(), Some("#112233"));
+        assert_eq!(rn.background.as_deref(), Some("#eef2ff"));
+        assert_eq!(rn.max_width, Some(160.0));
+        assert_eq!(rn.wrap, Some(false));
+        assert_eq!(rn.padding_x, Some(18.0));
+        assert_eq!(rn.padding_y, Some(9.0));
+        assert_eq!(rn.border_color.as_deref(), Some("#ff0000"));
+        assert_eq!(rn.border_width, Some(2.5));
+        assert_eq!(rn.border_dash.as_deref(), Some("DASHES"));
+        let rf = rn.font.as_ref().unwrap();
+        assert_eq!(rf.name.as_deref(), Some("Microsoft YaHei"));
+        assert_eq!(rf.size, Some(16.0));
+        assert!(rf.bold && rf.italic);
+        assert_eq!(rn.cloud.as_deref(), Some("#60a5fa"));
+        assert_eq!(rn.cloud_shape.as_deref(), Some("STAR"));
+        let re = rn.edge.as_ref().unwrap();
+        assert_eq!(re.color.as_deref(), Some("#00aa00"));
+        assert_eq!(re.style.as_deref(), Some("horizontal"));
+        assert_eq!(re.width, Some(3.0));
+        assert_eq!(re.dash.as_deref(), Some("DASHES"));
+        assert_eq!(rn.icons, vec!["idea", "custom-unknown", "star"]);
+        assert_eq!(rn.attributes, vec![("k".to_string(), "v".to_string())]);
+        assert_eq!(
+            rn.extra_attrs,
+            vec![("FMR_EXTRA".to_string(), "值".to_string())]
+        );
+        assert_eq!(rn.extra_xml.len(), 1);
+        assert!(rn.extra_xml[0].raw.contains("custom-node"));
+        assert_eq!(rn.link.as_deref(), Some("https://example.com"));
+        assert_eq!(rn.rich_html.as_deref(), Some(rich.as_str()));
+        assert_eq!(
+            rn.note_html.as_deref(),
+            app.map.find(a).unwrap().note_html.as_deref()
+        );
+        assert_eq!(rn.note.as_deref(), app.map.find(a).unwrap().note.as_deref());
+
+        // T23 颜色过滤随样式修改刷新：背景改白后不匹配并隐藏；清除过滤恢复可见。
+        app.update_node_look(a, "修改背景", &ctx, |n| {
+            n.background = Some("#ffffff".into());
+        });
+        assert!(app.filter.active);
+        assert!(app.filter.matches.is_empty());
+        assert!(app.map.find(a).unwrap().filter_hidden);
+        app.clear_filter(&ctx);
+        assert!(!app.map.find(a).unwrap().filter_hidden);
+
+        // T23 图标过滤：备注保存刷新后仍匹配；清除图标后重新刷新为不匹配并隐藏。
+        app.filter.conditions = vec![FilterCondition::Icon {
+            icon: "idea".into(),
+        }];
+        assert_eq!(app.apply_filter(&ctx), 1);
+        let note_markup2 = "<p>再改备注</p><custom data-y=\"3\">未知</custom>";
+        assert!(app.set_note_panel_draft(a, note_markup2));
+        assert!(app.apply_note_panel_edit(a, note_markup2, &ctx));
+        assert!(app.filter.active);
+        assert_eq!(app.filter.matches, vec![a]);
+        assert_look(&app);
+        assert_eq!(
+            app.map.find(a).unwrap().background.as_deref(),
+            Some("#ffffff")
+        );
+        app.clear_node_icons(a, &ctx);
+        assert!(app.filter.active);
+        assert!(app.filter.matches.is_empty());
+        assert!(app.map.find(a).unwrap().filter_hidden);
+        app.clear_filter(&ctx);
+        // 撤销清除图标，恢复图标供重置外观测试核对“重置不丢图标”。
+        app.do_undo(&ctx);
+        assert_eq!(
+            app.map.find(a).unwrap().icons,
+            vec!["idea", "custom-unknown", "star"]
+        );
+
+        // 一键重置外观：只清样式字段，保留标题/备注、图标、属性、未知元素与链接；
+        // 撤销恢复全部外观字段，富文本与备注仍保持。
+        let rich_before_reset = app.map.find(a).unwrap().rich_html.clone();
+        let note_before_reset = app.map.find(a).unwrap().note_html.clone();
+        // 固定重置前时间：避免与上一次真实编辑落在同一毫秒导致“时间已更新”断言抖动。
+        app.map.find_mut(a).unwrap().modified = Some("1000000000000".into());
+        app.time_baseline = app.map.clone();
+        let pending_before = app.map.find(a).unwrap().modified.clone();
+        app.reset_node_appearance(a, &ctx);
+        {
+            let n = app.map.find(a).unwrap();
+            assert_eq!(n.style, None);
+            assert_eq!(n.color, None);
+            assert_eq!(n.background, None);
+            assert_eq!(n.max_width, None);
+            assert_eq!(n.wrap, None);
+            assert_eq!(n.padding_x, None);
+            assert_eq!(n.padding_y, None);
+            assert_eq!(n.border_color, None);
+            assert_eq!(n.border_width, None);
+            assert_eq!(n.border_dash, None);
+            assert_eq!(n.font, None);
+            assert_eq!(n.cloud, None);
+            assert_eq!(n.cloud_shape, None);
+            assert_eq!(n.edge, None);
+            assert_eq!(n.rich_html, rich_before_reset);
+            assert_eq!(n.note_html, note_before_reset);
+            assert_eq!(n.icons, vec!["idea", "custom-unknown", "star"]);
+            assert_eq!(n.attributes, vec![("k".to_string(), "v".to_string())]);
+            assert_eq!(
+                n.extra_attrs,
+                vec![("FMR_EXTRA".to_string(), "值".to_string())]
+            );
+            assert_eq!(n.extra_xml.len(), 1);
+            assert_eq!(n.link.as_deref(), Some("https://example.com"));
+            assert_ne!(n.modified, pending_before);
+        }
+        app.do_undo(&ctx);
+        assert_look(&app);
+        assert_eq!(
+            app.map.find(a).unwrap().background.as_deref(),
+            Some("#ffffff")
+        );
+        assert_eq!(app.map.find(a).unwrap().rich_html, rich_before_reset);
+        assert_eq!(app.map.find(a).unwrap().note_html, note_before_reset);
     }
 }

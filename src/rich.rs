@@ -920,6 +920,28 @@ pub fn image_markup(src: &str) -> String {
     format!("<img src=\"{}\"/>", escape_html(src))
 }
 
+/// 生成带原始像素尺寸的 `<img>` 标记（T29/T30：保留宽高，重开与导出尺寸一致）。
+pub fn image_markup_sized(src: &str, width: Option<u32>, height: Option<u32>) -> String {
+    if width.filter(|w| *w > 0).is_none() && height.filter(|h| *h > 0).is_none() {
+        return image_markup(src);
+    }
+    let mut attrs = format!("src=\"{}\"", escape_html(src));
+    if let Some(w) = width.filter(|w| *w > 0) {
+        attrs.push_str(&format!(" width=\"{w}\""));
+    }
+    if let Some(h) = height.filter(|h| *h > 0) {
+        attrs.push_str(&format!(" height=\"{h}\""));
+    }
+    format!("<img {attrs}/>")
+}
+
+/// 从图片字节读取原始像素尺寸；无法解码时返回 `None`。
+pub fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    image::load_from_memory(bytes)
+        .ok()
+        .map(|img| (img.width(), img.height()))
+}
+
 /// 在标记文本的字符选区 `[start, end)` 外包裹 `open`/`close`。
 ///
 /// 返回新文本以及应用后对应的字符选区（便于编辑器把光标放回内容处）。
@@ -1093,6 +1115,13 @@ fn resolved_source(
     if s.is_empty() {
         return Err("图片地址为空".to_string());
     }
+    // T29：未命名文档暂存的图片直接从内存注册表取字节，键包含内容哈希以便替换后刷新。
+    if crate::media::is_pending_image(s) {
+        let (bytes, mime) =
+            crate::media::pending_image_bytes(s).ok_or_else(|| format!("待保存图片已失效：{s}"))?;
+        let key = format!("pending|{}|{:016x}", s, fnv1a(&bytes));
+        return Ok((key, bytes, mime));
+    }
     let lower = s.to_ascii_lowercase();
     if lower.starts_with("data:") {
         let (bytes, mime) = decode_data_uri(s)?;
@@ -1172,6 +1201,44 @@ fn fit_width(max_width: Option<f32>, scale: f32) -> f32 {
         .max(8.0 * scale)
 }
 
+/// 计算图片显示尺寸：无论写了一个还是两个宽高属性，都按原始宽高比等比缩放；
+/// 两个属性同时存在时视为适配框（保持比例放入框内），最后再受可用宽度限制。
+fn fit_display_size(
+    natural_w: f32,
+    natural_h: f32,
+    width_attr: Option<f32>,
+    height_attr: Option<f32>,
+    avail: f32,
+    scale: f32,
+) -> (f32, f32) {
+    let nw = natural_w.max(0.001);
+    let nh = natural_h.max(0.001);
+    let valid = |v: Option<f32>| v.filter(|x| x.is_finite() && *x > 0.0);
+    let (mut w, mut h) = match (valid(width_attr), valid(height_attr)) {
+        (Some(w), Some(h)) => {
+            let bw = w * scale;
+            let bh = h * scale;
+            let k = (bw / nw).min(bh / nh);
+            (nw * k, nh * k)
+        }
+        (Some(w), None) => {
+            let w = w * scale;
+            (w, w * nh / nw)
+        }
+        (None, Some(h)) => {
+            let h = h * scale;
+            (h * nw / nh, h)
+        }
+        (None, None) => (nw * scale, nh * scale),
+    };
+    if w > avail && w > 0.0 {
+        let k = avail / w;
+        w = avail;
+        h *= k;
+    }
+    (w.max(1.0), h.max(1.0))
+}
+
 /// 图片显示尺寸（`max_width` 与返回值使用同一套坐标；`scale` 用于把原图像素换算到目标坐标）。
 pub fn image_display_size(
     src: &str,
@@ -1183,32 +1250,16 @@ pub fn image_display_size(
 ) -> (f32, f32) {
     let avail = fit_width(max_width, scale);
     match load_image(src, base_dir) {
-        Ok((_, img)) => {
-            let nw = img.width.max(1) as f32 * scale;
-            let nh = img.height.max(1) as f32 * scale;
-            let (mut w, mut h) = match (width_attr, height_attr) {
-                (Some(w), Some(h)) => (w * scale, h * scale),
-                (Some(w), None) => {
-                    let w = w * scale;
-                    (w, w * nh / nw)
-                }
-                (None, Some(h)) => {
-                    let h = h * scale;
-                    (h * nw / nh, h)
-                }
-                (None, None) => (nw, nh),
-            };
-            if w > avail && w > 0.0 {
-                let k = avail / w;
-                w = avail;
-                h *= k;
-            }
-            (w.max(1.0), h.max(1.0))
-        }
-        Err(_) => {
-            let w = (160.0 * scale).min(avail).max(40.0 * scale.min(1.0));
-            (w, 30.0 * scale)
-        }
+        Ok((_, img)) => fit_display_size(
+            img.width.max(1) as f32,
+            img.height.max(1) as f32,
+            width_attr,
+            height_attr,
+            avail,
+            scale,
+        ),
+        // 缺图占位：按 160×30 的占位比例缩放；若标记带宽高属性，占位框也按属性适配。
+        Err(_) => fit_display_size(160.0, 30.0, width_attr, height_attr, avail, scale),
     }
 }
 
@@ -1222,19 +1273,92 @@ pub fn image_data_uri(src: &str, base_dir: Option<&Path>) -> Option<String> {
     ))
 }
 
+/// T30 缩略图：按显示所需像素分档缩放，避免大图每次都整张上传为纹理。
+pub struct ThumbImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+type ThumbCache = HashMap<String, Arc<ThumbImage>>;
+static THUMB_CACHE: OnceLock<Mutex<ThumbCache>> = OnceLock::new();
+
+fn thumb_cache() -> &'static Mutex<ThumbCache> {
+    THUMB_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 把所需纹理像素宽度归入固定档位，提升跨帧/跨缩放命中的缓存命中率。
+fn thumb_bucket(px: u32) -> u32 {
+    const BUCKETS: &[u32] = &[64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 4096];
+    for b in BUCKETS {
+        if px <= *b {
+            return *b;
+        }
+    }
+    *BUCKETS.last().unwrap_or(&4096)
+}
+
+/// 读取（或生成并缓存）图片的缩略图；结果按源缓存键与尺寸档位缓存，重复调用返回同一份数据。
+pub fn thumbnail_for(
+    src: &str,
+    base_dir: Option<&Path>,
+    max_px: u32,
+) -> Option<(String, Arc<ThumbImage>)> {
+    let (key, img) = load_image(src, base_dir).ok()?;
+    let bucket = thumb_bucket(max_px.max(1));
+    let thumb_key = format!("{key}|thumb:{bucket}");
+    {
+        let cache = thumb_cache().lock().ok()?;
+        if let Some(t) = cache.get(&thumb_key) {
+            return Some((thumb_key, t.clone()));
+        }
+    }
+    let max_dim = img.width.max(img.height).max(1);
+    let thumb = if max_dim <= bucket {
+        Arc::new(ThumbImage {
+            width: img.width,
+            height: img.height,
+            rgba: img.rgba.clone(),
+        })
+    } else {
+        let k = bucket as f32 / max_dim as f32;
+        let tw = ((img.width as f32 * k).round() as u32)
+            .max(1)
+            .min(img.width.max(1));
+        let th = ((img.height as f32 * k).round() as u32)
+            .max(1)
+            .min(img.height.max(1));
+        let rgba_img = image::RgbaImage::from_raw(img.width, img.height, img.rgba.clone())?;
+        let resized = image::imageops::thumbnail(&rgba_img, tw, th);
+        let (w, h) = resized.dimensions();
+        Arc::new(ThumbImage {
+            width: w,
+            height: h,
+            rgba: resized.into_raw(),
+        })
+    };
+    let mut cache = thumb_cache().lock().ok()?;
+    if cache.len() > 1024 {
+        cache.clear();
+    }
+    cache.insert(thumb_key.clone(), thumb.clone());
+    Some((thumb_key, thumb))
+}
+
 #[derive(Clone)]
 struct CachedTex {
     handle: TextureHandle,
-    #[allow(dead_code)]
-    w: u32,
-    #[allow(dead_code)]
-    h: u32,
 }
 
 type TexMap = HashMap<String, CachedTex>;
 
-fn texture_for(ctx: &Context, src: &str, base_dir: Option<&Path>) -> Option<CachedTex> {
-    let (key, img) = load_image(src, base_dir).ok()?;
+fn texture_for(
+    ctx: &Context,
+    src: &str,
+    base_dir: Option<&Path>,
+    desired_px: u32,
+) -> Option<CachedTex> {
+    let (key, thumb) = thumbnail_for(src, base_dir, desired_px)?;
     let id = egui::Id::new("rich_image_textures");
     let existing: Option<CachedTex> = ctx.data_mut(|d| {
         d.get_temp_mut_or_insert_with::<TexMap>(id, TexMap::default)
@@ -1245,20 +1369,39 @@ fn texture_for(ctx: &Context, src: &str, base_dir: Option<&Path>) -> Option<Cach
         return Some(t);
     }
     let color_image = egui::ColorImage::from_rgba_unmultiplied(
-        [img.width as usize, img.height as usize],
-        &img.rgba,
+        [thumb.width as usize, thumb.height as usize],
+        &thumb.rgba,
     );
     let handle = ctx.load_texture(key.clone(), color_image, TextureOptions::LINEAR);
-    let tex = CachedTex {
-        handle,
-        w: img.width,
-        h: img.height,
-    };
+    let tex = CachedTex { handle };
     ctx.data_mut(|d| {
         d.get_temp_mut_or_insert_with::<TexMap>(id, TexMap::default)
             .insert(key, tex.clone());
     });
     Some(tex)
+}
+
+/// 放大预览/编辑器预览使用的纹理与原始尺寸。
+pub struct PreviewTexture {
+    pub handle: TextureHandle,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// 为图片查看窗口准备纹理（按需缩略缓存，不改变图片文件的原始字节）。
+pub fn preview_texture(
+    ctx: &Context,
+    src: &str,
+    base_dir: Option<&Path>,
+    desired_px: u32,
+) -> Option<PreviewTexture> {
+    let (_, img) = load_image(src, base_dir).ok()?;
+    let tex = texture_for(ctx, src, base_dir, desired_px)?;
+    Some(PreviewTexture {
+        handle: tex.handle,
+        width: img.width,
+        height: img.height,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1452,7 +1595,10 @@ pub fn paint_doc(
             RichBlock::Image { src, width, height } => {
                 let (iw, ih) = image_display_size(src, base_dir, *width, *height, max_width, scale);
                 let rect = Rect::from_min_size(pos2(top_left.x, y), vec2(iw, ih));
-                if let Some(tex) = texture_for(ctx, src, base_dir) {
+                // T30：按屏幕物理像素请求缩略图，避免把超大原图整张上传 GPU。
+                let ppp = ctx.pixels_per_point().max(1.0);
+                let desired_px = ((iw * ppp).ceil() as u32).clamp(32, 4096);
+                if let Some(tex) = texture_for(ctx, src, base_dir, desired_px) {
                     painter.image(
                         tex.handle.id(),
                         rect,
@@ -1479,6 +1625,71 @@ pub fn paint_doc(
             }
         }
     }
+}
+
+/// 富文本中一张图片在屏幕上的矩形（用于「放大」命中检测与图片预览）。
+#[derive(Clone, Debug)]
+pub struct PaintedImage {
+    pub rect: Rect,
+    pub src: String,
+}
+
+/// 按与 [`paint_doc`] 相同的排版计算每张图片的矩形；坐标与 `top_left`/`scale` 同一套。
+#[allow(clippy::too_many_arguments)]
+pub fn layout_images(
+    ctx: &Context,
+    doc: &RichDoc,
+    top_left: Pos2,
+    base_font: f32,
+    max_width: Option<f32>,
+    base_dir: Option<&Path>,
+    scale: f32,
+) -> Vec<PaintedImage> {
+    let mut out = Vec::new();
+    let mut y = top_left.y;
+    let mut first = true;
+    for block in &doc.blocks {
+        if !first {
+            y += BLOCK_GAP * scale;
+        }
+        first = false;
+        match block {
+            RichBlock::Text {
+                runs,
+                bullet,
+                indent,
+            } => {
+                let job = build_text_job(
+                    runs,
+                    *bullet,
+                    *indent,
+                    base_font,
+                    max_width,
+                    Color32::BLACK,
+                    scale,
+                );
+                let galley = ctx.fonts(|f| f.layout_job(job));
+                y += galley.size().y;
+            }
+            RichBlock::Image { src, width, height } => {
+                let (iw, ih) = image_display_size(src, base_dir, *width, *height, max_width, scale);
+                out.push(PaintedImage {
+                    rect: Rect::from_min_size(pos2(top_left.x, y), vec2(iw, ih)),
+                    src: src.clone(),
+                });
+                y += ih;
+            }
+        }
+    }
+    out
+}
+
+/// 返回屏幕点 `pos` 命中的图片地址。
+pub fn image_at_point(images: &[PaintedImage], pos: Pos2) -> Option<&str> {
+    images
+        .iter()
+        .find(|img| img.rect.contains(pos))
+        .map(|img| img.src.as_str())
 }
 
 // ---------------------------------------------------------------------------
@@ -1936,6 +2147,100 @@ mod tests {
         );
         assert!(svg.contains("<image"));
         assert!(svg.contains("data:image/png;base64,"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 双宽高属性保持原始宽高比() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("rich-aspect-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wide.png");
+        let img = image::RgbaImage::from_pixel(200, 100, image::Rgba([0, 128, 255, 255]));
+        img.save(&path).unwrap();
+        // 只给宽度：高度按比例
+        let (w, h) = image_display_size("wide.png", Some(&dir), Some(100.0), None, None, 1.0);
+        assert!((w - 100.0).abs() < 0.1 && (h - 50.0).abs() < 0.1);
+        // 同时给宽高：视为适配框，不拉伸变形
+        let (w, h) =
+            image_display_size("wide.png", Some(&dir), Some(100.0), Some(100.0), None, 1.0);
+        assert!((w - 100.0).abs() < 0.1 && (h - 50.0).abs() < 0.1);
+        let (w, h) =
+            image_display_size("wide.png", Some(&dir), Some(300.0), Some(100.0), None, 1.0);
+        assert!((w - 200.0).abs() < 0.1 && (h - 100.0).abs() < 0.1);
+        // 超出可用宽度时仍等比缩小
+        let (w, h) = image_display_size(
+            "wide.png",
+            Some(&dir),
+            Some(400.0),
+            Some(400.0),
+            Some(80.0),
+            1.0,
+        );
+        assert!((w - 80.0).abs() < 0.1 && (h - 40.0).abs() < 0.1);
+        // 带尺寸标记写回再解析保持尺寸一致
+        let markup = image_markup_sized("wide.png", Some(200), Some(100));
+        assert_eq!(markup, r#"<img src="wide.png" width="200" height="100"/>"#);
+        let doc = parse_html(&markup);
+        let RichBlock::Image { width, height, .. } = &doc.blocks[0] else {
+            panic!("应为图片块");
+        };
+        assert_eq!((*width, *height), (Some(200.0), Some(100.0)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 缩略图按档位缩放并命中缓存() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("rich-thumb-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.png");
+        let img = image::RgbaImage::from_pixel(400, 200, image::Rgba([1, 2, 3, 255]));
+        img.save(&path).unwrap();
+        let (key1, t1) = thumbnail_for("big.png", Some(&dir), 100).unwrap();
+        // 100 像素归入 128 档位
+        assert_eq!(t1.width, 128);
+        assert_eq!(t1.height, 64);
+        let (key2, t2) = thumbnail_for("big.png", Some(&dir), 128).unwrap();
+        assert_eq!(key1, key2);
+        assert!(Arc::ptr_eq(&t1, &t2), "同档位缩略图应命中缓存");
+        // 更大档位重新生成缩略图，但不放大到超过原图
+        let (key3, t3) = thumbnail_for("big.png", Some(&dir), 256).unwrap();
+        assert_ne!(key1, key3);
+        assert_eq!((t3.width, t3.height), (256, 128));
+        let (_, t4) = thumbnail_for("big.png", Some(&dir), 4096).unwrap();
+        assert_eq!((t4.width, t4.height), (400, 200));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 图片布局命中与题图宽高一致() {
+        let ctx = Context::default();
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("rich-layout-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = image::RgbaImage::from_pixel(100, 100, image::Rgba([0, 0, 0, 255]));
+        img.save(dir.join("a.png")).unwrap();
+        let doc = parse_html(
+            r#"<html><body><img src="a.png" width="50" height="50"/><img src="missing.png"/></body></html>"#,
+        );
+        let images = layout_images(&ctx, &doc, pos2(10.0, 20.0), 14.0, None, Some(&dir), 1.0);
+        assert_eq!(images.len(), 2);
+        assert!((images[0].rect.width() - 50.0).abs() < 0.1);
+        assert!((images[0].rect.height() - 50.0).abs() < 0.1);
+        assert_eq!(images[1].src, "missing.png");
+        assert_eq!(
+            image_at_point(&images, pos2(20.0, 30.0)),
+            Some("a.png"),
+            "图片区域应命中放大入口"
+        );
+        assert_eq!(image_at_point(&images, pos2(5.0, 5.0)), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

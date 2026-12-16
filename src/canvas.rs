@@ -552,7 +552,15 @@ impl FreemindApp {
                 self.commit_edit(ctx);
             }
             self.select_only(id);
-            self.edit_node(id, ctx);
+            // T30：双击节点中的图片打开放大查看窗口；其它区域保持打开富文本/重命名。
+            let image_hit = ctx
+                .pointer_interact_pos()
+                .and_then(|pos| self.image_hit_at_screen(ctx, rect, id, pos));
+            if let Some(src) = image_hit {
+                self.open_image_viewer(&src, Some(id));
+            } else {
+                self.edit_node(id, ctx);
+            }
         }
         if let Some(id) = fold_toggle {
             if self.editing.is_some() {
@@ -685,6 +693,55 @@ impl FreemindApp {
             }
         });
         hit
+    }
+
+    /// 若屏幕点 `pos` 命中节点 `id` 富文本中的某张图片，返回图片地址（T30 放大入口）。
+    fn image_hit_at_screen(
+        &self,
+        ctx: &Context,
+        canvas: Rect,
+        id: NodeId,
+        pos: Pos2,
+    ) -> Option<String> {
+        let node = self.map.find(id)?;
+        let html = node.rich_html.as_deref()?;
+        if html.trim().is_empty() {
+            return None;
+        }
+        let nb = self.layout.boxes.get(&id)?;
+        let scr = self.view.rect_to_screen(canvas, nb.rect);
+        if !scr.contains(pos) {
+            return None;
+        }
+        let z = self.view.zoom;
+        let font_size = quantize(self.style.node_font_size(node, nb.depth) * z);
+        let wrap_w = self
+            .style
+            .max_text_w
+            .map(|w| (w * z).max(24.0))
+            .unwrap_or(f32::INFINITY);
+        let wrap_opt = if wrap_w.is_finite() {
+            Some(wrap_w)
+        } else {
+            None
+        };
+        let icon_gap = if node.icons.is_empty() { 0.0 } else { 3.0 * z };
+        let icons_w = self.style.icons_width(node.icons.len()) * z + icon_gap;
+        let left = scr.left() + self.style.pad_x * z + icons_w;
+        let base_dir = self.file_path.as_ref().and_then(|p| p.parent());
+        let doc = crate::rich::parse_html(html);
+        let h = crate::rich::measure_doc(ctx, &doc, font_size, wrap_opt, base_dir, z).y;
+        let top = scr.center().y - h / 2.0;
+        let images = crate::rich::layout_images(
+            ctx,
+            &doc,
+            pos2(left, top),
+            font_size,
+            wrap_opt,
+            base_dir,
+            z,
+        );
+        crate::rich::image_at_point(&images, pos).map(|s| s.to_string())
     }
 
     /// 命中检测拖拽的三区落点（根节点区分左/右，普通节点区分上插入/子节点/下插入）。
@@ -1864,6 +1921,9 @@ mod tests {
             note_editor: None,
             rich_editor: None,
             attr_editor: crate::app::AttributeEditor::default(),
+            image_viewer: None,
+            show_resources: false,
+            pending_cleanup: None,
             pending_save: None,
             backup_root: None,
             draft_recovery: None,

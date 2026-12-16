@@ -16,6 +16,7 @@ mod export;
 mod icons;
 mod import;
 mod layout;
+mod media;
 mod mm;
 mod model;
 mod offline_html;

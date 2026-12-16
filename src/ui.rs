@@ -619,6 +619,34 @@ impl FreemindApp {
             }
         });
         ui.separator();
+        // T31：附件列表、资源迁移与 ZIP 打包/解包
+        if ui
+            .button("图片与附件…")
+            .on_hover_text(
+                "列出节点与备注引用的图片资源；可放大、重新定位、清理未引用文件、打包或解包 ZIP",
+            )
+            .clicked()
+        {
+            self.show_resources = true;
+            ui.close_menu();
+        }
+        if ui
+            .button("打包为 ZIP…")
+            .on_hover_text("把当前地图与引用的图片资源（相对路径）打包为一个 ZIP")
+            .clicked()
+        {
+            self.pack_current_zip(ctx);
+            ui.close_menu();
+        }
+        if ui
+            .button("解包 ZIP…")
+            .on_hover_text("把 ZIP 解压到新目录并打开其中的 .mm 地图")
+            .clicked()
+        {
+            self.unpack_zip_dialog(ctx);
+            ui.close_menu();
+        }
+        ui.separator();
         if ui.button("退出").clicked() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             ui.close_menu();
@@ -814,6 +842,19 @@ impl FreemindApp {
         {
             if let Some(id) = self.selected {
                 self.open_rich_editor(id, ctx);
+            }
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(has_sel, egui::Button::new("插入图片…"))
+            .on_hover_text(
+                "把本地图片插入当前选中节点的富文本（未保存时暂存，保存生成 images/ 相对路径）",
+            )
+            .clicked()
+        {
+            if let Some(path) = crate::platform::pick_file("插入图片", crate::media::IMAGE_EXTS)
+            {
+                self.insert_image_file_into_selected(&path, ctx);
             }
             ui.close_menu();
         }
@@ -2991,7 +3032,14 @@ impl FreemindApp {
             let mut pending_wrap: Option<(String, String)> = None;
             let mut pending_plain = false;
             let mut pending_image = false;
+            let mut pending_view_image: Option<String> = None;
             let mut text_edit_id: Option<egui::Id> = None;
+            // T29：拖入编辑器窗口的图片文件先排队，在文本框存在后按光标位置插入。
+            let mut queued_images: Vec<std::path::PathBuf> = self
+                .rich_editor
+                .as_mut()
+                .map(|e| std::mem::take(&mut e.pending_images))
+                .unwrap_or_default();
 
             egui::Window::new("编辑富文本")
                 .open(&mut open)
@@ -3002,6 +3050,13 @@ impl FreemindApp {
                     ui.label(
                         egui::RichText::new(
                             "支持 HTML 子集：<b> <i> <u> <s>、<font color=\"#…\">、<a href>、<br/>、<ul><li>、<img src=\"…\"/>。先选中文字再点下方按钮也可套用格式。",
+                        )
+                        .color(muted)
+                        .small(),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "图片：点“插入图片…”选择本地文件，或把图片拖入本窗口/主窗口；Ctrl+V 可粘贴截图（剪贴板有文字时仍粘贴文字）。未保存文档的图片先暂存，保存时写入 images/ 相对路径。",
                         )
                         .color(muted)
                         .small(),
@@ -3102,9 +3157,9 @@ impl FreemindApp {
                         .id_salt("rich_editor_preview")
                         .max_height(220.0)
                         .show(ui, |ui| {
-                            let (rect, _) = ui.allocate_exact_size(
+                            let (rect, preview_resp) = ui.allocate_exact_size(
                                 Vec2::new(ui.available_width(), preview_h),
-                                Sense::hover(),
+                                Sense::click(),
                             );
                             let p = ui.painter_at(rect);
                             p.rect_filled(rect, 4.0, bg);
@@ -3126,6 +3181,23 @@ impl FreemindApp {
                                 base_dir.as_deref(),
                                 1.0,
                             );
+                            // T30：点击预览中的图片打开放大查看窗口。
+                            if preview_resp.clicked() {
+                                if let Some(pos) = preview_resp.interact_pointer_pos() {
+                                    let images = crate::rich::layout_images(
+                                        ctx,
+                                        &doc,
+                                        inner.min,
+                                        14.0,
+                                        Some(inner.width()),
+                                        base_dir.as_deref(),
+                                        1.0,
+                                    );
+                                    if let Some(src) = crate::rich::image_at_point(&images, pos) {
+                                        pending_view_image = Some(src.to_string());
+                                    }
+                                }
+                            }
                         });
                     ui.separator();
                     ui.horizontal(|ui| {
@@ -3141,30 +3213,66 @@ impl FreemindApp {
                     });
                 });
 
-            // 插入图片：放在窗口外处理文件对话框与地图目录复制
+            if let Some(src) = pending_view_image {
+                self.open_image_viewer(&src, Some(id));
+            }
+            // T29：编辑期间 Ctrl+V 粘贴截图：外部文字粘贴事件优先，有文字时不当作图片。
+            let wants_image_paste = ctx.input(|i| {
+                i.modifiers.command
+                    && i.key_pressed(Key::V)
+                    && !i
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::Paste(s) if !s.trim().is_empty()))
+            });
+            // 插入图片：放在窗口外处理文件对话框、暂存与地图目录复制
             if pending_image {
-                if let Some(path) = crate::platform::pick_file(
-                    "图片",
-                    &["png", "jpg", "jpeg", "gif", "webp", "bmp"],
-                ) {
-                    match self.rich_image_src(&path) {
+                if let Some(path) = crate::platform::pick_file("图片", crate::media::IMAGE_EXTS) {
+                    queued_images.push(path);
+                }
+            }
+            let mut markups: Vec<(String, String)> = Vec::new();
+            if wants_image_paste {
+                if let Some(bytes) = crate::media::clipboard_image_png() {
+                    let dims = crate::rich::image_dimensions(&bytes);
+                    match self.stage_image_bytes("screenshot.png", bytes) {
                         Ok(src) => {
-                            let markup = crate::rich::image_markup(&src);
-                            let range = text_edit_id
-                                .and_then(|tid| egui::text_edit::TextEditState::load(ctx, tid))
-                                .and_then(|s| s.cursor.char_range());
-                            let (start, end) = char_range_bounds(&html, range);
-                            let (new_html, ns, ne) =
-                                crate::rich::replace_selection(&html, start, end, &markup);
-                            html = new_html;
-                            if let Some(tid) = text_edit_id {
-                                set_text_cursor(ctx, tid, ns, ne);
-                            }
-                            status = format!("已插入图片 {src}");
+                            let markup = crate::rich::image_markup_sized(
+                                &src,
+                                dims.map(|d| d.0),
+                                dims.map(|d| d.1),
+                            );
+                            markups.push((markup, format!("已粘贴截图 {src}")));
                         }
-                        Err(e) => status = format!("插入图片失败：{e}"),
+                        Err(e) => status = format!("粘贴截图失败：{e}"),
                     }
                 }
+            }
+            for path in queued_images {
+                match self.rich_image_src(&path) {
+                    Ok(src) => {
+                        let dims = image::image_dimensions(&path).ok();
+                        let markup = crate::rich::image_markup_sized(
+                            &src,
+                            dims.map(|d| d.0),
+                            dims.map(|d| d.1),
+                        );
+                        markups.push((markup, format!("已插入图片 {src}")));
+                    }
+                    Err(e) => status = format!("插入图片失败：{e}"),
+                }
+            }
+            for (markup, msg) in markups {
+                let range = text_edit_id
+                    .and_then(|tid| egui::text_edit::TextEditState::load(ctx, tid))
+                    .and_then(|s| s.cursor.char_range());
+                let (start, end) = char_range_bounds(&html, range);
+                let (new_html, ns, ne) = crate::rich::replace_selection(&html, start, end, &markup);
+                html = new_html;
+                if let Some(tid) = text_edit_id {
+                    set_text_cursor(ctx, tid, ns, ne);
+                }
+                status = msg;
             }
 
             if !open || cancel {
@@ -4017,6 +4125,332 @@ impl FreemindApp {
                 } else {
                     self.set_xmind_dialog(ctx, Some(dialog));
                 }
+            }
+        }
+        // T30：图片放大查看窗口（等比显示、放大/缩小、1:1、适应窗口、缺图占位与重新定位）
+        if self.image_viewer.is_some() {
+            let mut open = true;
+            let mut relocate: Option<String> = None;
+            let mut close_viewer = false;
+            let Some(viewer) = self.image_viewer.clone() else {
+                return;
+            };
+            let base_dir = self.map_base_dir();
+            let preview = crate::rich::preview_texture(ctx, &viewer.src, base_dir.as_deref(), 2048);
+            let mut zoom = viewer.zoom;
+            let mut fit = viewer.fit;
+            egui::Window::new("图片查看")
+                .open(&mut open)
+                .default_size([720.0, 560.0])
+                .resizable(true)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("图片：{}", viewer.src))
+                            .small()
+                            .color(muted),
+                    );
+                    if let Some(nid) = viewer.node {
+                        if let Some(node) = self.map.find(nid) {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "来源节点：{}",
+                                    if node.text.trim().is_empty() {
+                                        "（空节点）"
+                                    } else {
+                                        node.text.as_str()
+                                    }
+                                ))
+                                .small()
+                                .color(muted),
+                            );
+                        }
+                    }
+                    if let Some(prev) = &preview {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("缩小").clicked() {
+                                zoom = (zoom / 1.25).clamp(0.05, 16.0);
+                                fit = false;
+                            }
+                            if ui.button("放大").clicked() {
+                                zoom = (zoom * 1.25).clamp(0.05, 16.0);
+                                fit = false;
+                            }
+                            if ui.button("适应窗口").clicked() {
+                                fit = true;
+                            }
+                            if ui.button("1:1").clicked() {
+                                fit = false;
+                                zoom = 1.0;
+                            }
+                            let state = if fit {
+                                "适应窗口".to_string()
+                            } else {
+                                format!("{:.0}%", zoom * 100.0)
+                            };
+                            ui.label(format!(
+                                "原始 {}×{} 像素 · {}",
+                                prev.width, prev.height, state
+                            ));
+                        });
+                        let avail = ui.available_size().max(Vec2::new(120.0, 120.0));
+                        let fit_scale = ((avail.x - 16.0) / prev.width.max(1) as f32)
+                            .min((avail.y - 16.0) / prev.height.max(1) as f32)
+                            .clamp(0.05, 4.0);
+                        let scale = if fit { fit_scale } else { zoom };
+                        let size = Vec2::new(
+                            (prev.width as f32 * scale).max(1.0),
+                            (prev.height as f32 * scale).max(1.0),
+                        );
+                        egui::ScrollArea::both()
+                            .id_salt("image_viewer_scroll")
+                            .show(ui, |ui| {
+                                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                                ui.painter().image(
+                                    prev.handle.id(),
+                                    rect,
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0),
+                                    ),
+                                    Color32::WHITE,
+                                );
+                            });
+                    } else {
+                        ui.add_space(12.0);
+                        ui.label(
+                            egui::RichText::new("图片缺失或无法加载（已显示缺图占位）").strong(),
+                        );
+                        if let Some(base) = &base_dir {
+                            if let Some(path) =
+                                crate::media::resolve_local_src(&viewer.src, Some(base))
+                            {
+                                ui.label(format!("解析路径：{}", path.display()));
+                            }
+                        }
+                        ui.label(format!("引用：{}", viewer.src));
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button("重新定位…")
+                            .on_hover_text(
+                                "选择新文件替换该引用；新文件复制进 images/，不移动外部原件",
+                            )
+                            .clicked()
+                        {
+                            relocate = Some(viewer.src.clone());
+                        }
+                        if ui.button("关闭").clicked() {
+                            close_viewer = true;
+                        }
+                    });
+                });
+            if let Some(old) = relocate {
+                self.relocate_image_dialog(&old, ctx);
+            }
+            if let Some(v) = self.image_viewer.as_mut() {
+                v.zoom = zoom;
+                v.fit = fit;
+            }
+            if !open || close_viewer {
+                self.image_viewer = None;
+            }
+        }
+
+        // T31：附件列表窗口
+        if self.show_resources {
+            let mut open = true;
+            let base_dir = self.map_base_dir();
+            let entries = crate::media::collect_resources(&self.map, base_dir.as_deref());
+            let mut view_src: Option<(String, Option<NodeId>)> = None;
+            let mut relocate_src: Option<String> = None;
+            let mut goto_node: Option<NodeId> = None;
+            let mut request_cleanup = false;
+            let mut request_pack = false;
+            let mut request_unpack = false;
+            egui::Window::new("图片与附件")
+                .open(&mut open)
+                .default_size([760.0, 520.0])
+                .resizable(true)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "共 {} 项图片引用（按地址去重）。相对路径基于地图目录解析；远程图片不联网加载。",
+                            entries.len()
+                        ))
+                        .color(muted)
+                        .small(),
+                    );
+                    if entries.is_empty() {
+                        ui.label("当前地图没有图片引用。");
+                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("resource_list")
+                        .max_height(360.0)
+                        .show(ui, |ui| {
+                            for entry in &entries {
+                                ui.group(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!("[{}]", entry.kind.label()))
+                                                .strong(),
+                                        );
+                                        ui.label(&entry.src);
+                                        if let Some(size) = entry.size {
+                                            ui.label(format!("· {size} 字节"));
+                                        }
+                                        ui.label(format!(
+                                            "· {} 处引用 / {} 个节点",
+                                            entry.references,
+                                            entry.node_ids.len()
+                                        ));
+                                    });
+                                    if let Some(path) = &entry.resolved {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "解析路径：{}",
+                                                path.display()
+                                            ))
+                                            .small()
+                                            .color(muted),
+                                        );
+                                    }
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui
+                                            .add_enabled(
+                                                entry.kind.previewable(),
+                                                egui::Button::new("放大查看"),
+                                            )
+                                            .on_hover_text("打开图片查看窗口，等比缩放并可重新定位")
+                                            .clicked()
+                                        {
+                                            view_src = Some((
+                                                entry.src.clone(),
+                                                entry.node_ids.first().copied(),
+                                            ));
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                entry.kind
+                                                    != crate::media::ResourceKind::DataUri,
+                                                egui::Button::new("重新定位…"),
+                                            )
+                                            .on_hover_text(
+                                                "把该引用改到另一个本地图片（复制进 images/，不改外部原件）",
+                                            )
+                                            .clicked()
+                                        {
+                                            relocate_src = Some(entry.src.clone());
+                                        }
+                                        if let Some(nid) = entry.node_ids.first().copied() {
+                                            if ui.button("定位节点").clicked() {
+                                                goto_node = Some(nid);
+                                            }
+                                        }
+                                    });
+                                });
+                            }
+                        });
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .button("清理未引用资源…")
+                            .on_hover_text("先预览 images/ 下未被引用的文件，确认后移入备份目录")
+                            .clicked()
+                        {
+                            request_cleanup = true;
+                        }
+                        if ui
+                            .button("打包为 ZIP…")
+                            .on_hover_text("把当前地图与引用图片（相对路径）打包成 ZIP")
+                            .clicked()
+                        {
+                            request_pack = true;
+                        }
+                        if ui
+                            .button("解包 ZIP…")
+                            .on_hover_text("解压到新目录并打开其中的 .mm 地图")
+                            .clicked()
+                        {
+                            request_unpack = true;
+                        }
+                    });
+                });
+            if let Some((src, node)) = view_src {
+                self.open_image_viewer(&src, node);
+            }
+            if let Some(old) = relocate_src {
+                self.relocate_image_dialog(&old, ctx);
+            }
+            if let Some(nid) = goto_node {
+                if self.map.find(nid).is_some() {
+                    self.select_only(nid);
+                    self.center_node_pending = Some(nid);
+                    self.ensure_visible_pending = Some(nid);
+                }
+            }
+            if request_cleanup {
+                self.preview_unused_resources(ctx);
+            }
+            if request_pack {
+                self.pack_current_zip(ctx);
+            }
+            if request_unpack {
+                self.unpack_zip_dialog(ctx);
+            }
+            if !open {
+                self.show_resources = false;
+            }
+        }
+
+        // T31：清理未引用资源的确认前预览窗口
+        if let Some(preview) = self.pending_cleanup.clone() {
+            let mut open = true;
+            let mut confirm = false;
+            let mut cancel = false;
+            let total: u64 = preview.files.iter().map(|f| f.size).sum();
+            egui::Window::new("清理未引用资源预览")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(format!("地图目录：{}", preview.base_dir.display()));
+                    ui.label(format!(
+                        "以下 {} 个文件位于 images/ 且未被任何节点/备注引用（共 {} 字节）：",
+                        preview.files.len(),
+                        total
+                    ));
+                    egui::ScrollArea::vertical()
+                        .id_salt("cleanup_files")
+                        .max_height(200.0)
+                        .show(ui, |ui| {
+                            for f in &preview.files {
+                                ui.label(format!("• {}（{} 字节）", f.name, f.size));
+                            }
+                        });
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(
+                            "确认后仅把这些文件移入应用备份目录（cleaned-images/），不会永久删除，也不会触碰地图目录之外的外部原件或仍被引用的图片。",
+                        )
+                        .small()
+                        .color(muted),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("移到备份并清理").clicked() {
+                            confirm = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if confirm {
+                self.confirm_cleanup_unused(ctx);
+            } else if cancel || !open {
+                self.pending_cleanup = None;
             }
         }
     }

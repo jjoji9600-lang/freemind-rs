@@ -155,6 +155,18 @@ pub fn save_file(
     None
 }
 
+/// 选择目录（用于 ZIP 解包位置）。桌面使用 rfd；Android 暂未接入 SAF，返回 `None`。
+#[cfg(not(target_os = "android"))]
+pub fn pick_folder(title: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new().set_title(title).pick_folder()
+}
+
+/// Android 占位：目录选择器尚未接入。
+#[cfg(target_os = "android")]
+pub fn pick_folder(_title: &str) -> Option<PathBuf> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

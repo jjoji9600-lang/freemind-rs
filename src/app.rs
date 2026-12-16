@@ -112,6 +112,27 @@ pub(crate) struct RichEditor {
     pub(crate) html: String,
     /// 对话框内的操作提示
     pub(crate) status: String,
+    /// 拖入编辑器窗口等待按光标插入的图片文件（T29）
+    pub(crate) pending_images: Vec<PathBuf>,
+}
+
+/// 图片放大查看窗口状态（T30）。
+#[derive(Clone, Debug)]
+pub(crate) struct ImageViewer {
+    pub(crate) src: String,
+    /// 从哪个节点打开（便于重新定位后同步编辑）
+    pub(crate) node: Option<NodeId>,
+    /// 放大倍率（1.0 为原始像素）
+    pub(crate) zoom: f32,
+    /// 是否按窗口大小自适应显示
+    pub(crate) fit: bool,
+}
+
+/// 清理未引用资源的预览状态（T31）：确认前不移动/删除任何文件。
+#[derive(Clone, Debug)]
+pub(crate) struct CleanupPreview {
+    pub(crate) base_dir: PathBuf,
+    pub(crate) files: Vec<crate::media::UnusedFile>,
 }
 
 /// 属性编辑器界面状态（T40）：新增/更新属性、行内编辑与批量赋值输入。
@@ -828,6 +849,12 @@ pub(crate) struct Document {
     pub(crate) dirty: bool,
     pub(crate) note_editor: Option<NoteEditor>,
     pub(crate) rich_editor: Option<RichEditor>,
+    /// 图片放大查看窗口（T30；按文档隔离，切换标签页不串用）
+    pub(crate) image_viewer: Option<ImageViewer>,
+    /// “图片与附件”窗口是否打开（T31；按文档隔离）
+    pub(crate) show_resources: bool,
+    /// 未引用资源清理预览（T31；按文档隔离，确认前只属于当前文档）
+    pub(crate) pending_cleanup: Option<CleanupPreview>,
     pub(crate) pending_save: Option<PendingSave>,
     pub(crate) disk_state: Option<DiskState>,
     pub(crate) doc_lock: Option<(PathBuf, std::fs::File)>,
@@ -882,6 +909,9 @@ impl Document {
             dirty: false,
             note_editor: None,
             rich_editor: None,
+            image_viewer: None,
+            show_resources: false,
+            pending_cleanup: None,
             pending_save: None,
             disk_state: None,
             doc_lock: None,
@@ -1033,6 +1063,12 @@ pub struct FreemindApp {
     pub(crate) attr_editor: AttributeEditor,
     /// 上次编辑同步后的内容基线：用于只更新真正受影响节点的时间戳（T41）
     pub(crate) time_baseline: MindMap,
+    /// 图片放大查看窗口（T30）
+    pub(crate) image_viewer: Option<ImageViewer>,
+    /// 是否显示“图片与附件”窗口（T31）
+    pub(crate) show_resources: bool,
+    /// 未引用资源清理预览（T31）
+    pub(crate) pending_cleanup: Option<CleanupPreview>,
     /// 有损保存待确认（T04）
     pub(crate) pending_save: Option<PendingSave>,
     /// 当前文件在磁盘上的已知内容指纹（T12）
@@ -1146,6 +1182,9 @@ impl FreemindApp {
             rich_editor: None,
             attr_editor: AttributeEditor::default(),
             time_baseline,
+            image_viewer: None,
+            show_resources: false,
+            pending_cleanup: None,
             pending_save: None,
             backup_root: None,
             draft_recovery: None,
@@ -1864,6 +1903,9 @@ impl FreemindApp {
         self.drag = None;
         self.drop_target = None;
         self.linking_from = None;
+        self.image_viewer = None;
+        self.show_resources = false;
+        self.pending_cleanup = None;
     }
 
     pub(crate) fn set_theme(&mut self, ctx: &Context, mode: ThemeMode) {
@@ -3258,7 +3300,6 @@ impl FreemindApp {
         if self.risky_save_guard(path, true, ctx) {
             return false;
         }
-        self.file_path = Some(path.to_path_buf());
         if self.write_file(path, ctx) {
             self.prefs.record_recent(path);
             true
@@ -3294,7 +3335,6 @@ impl FreemindApp {
             self.pending_save = Some(pending);
             return false;
         }
-        self.file_path = Some(pending.path.clone());
         if self.write_file(&pending.path, ctx) {
             self.prefs.record_recent(&pending.path);
             self.set_status(
@@ -3320,7 +3360,6 @@ impl FreemindApp {
             self.set_status(ctx, "请选择与原文件不同的路径，或使用“仍然保存”");
             return false;
         }
-        self.file_path = Some(path.to_path_buf());
         if self.write_file(path, ctx) {
             self.prefs.record_recent(path);
             self.set_status(
@@ -3490,6 +3529,41 @@ impl FreemindApp {
     }
 
     fn write_file(&mut self, path: &Path, ctx: &Context) -> bool {
+        // T29/T31：保存前先把未命名文档的暂存图片写入 images/，另存为/首次保存时迁移已有资源
+        // 并改写为相对路径；目标已有同名不同内容文件时自动改名，不覆盖、不删除原资源。
+        let new_base = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let old_base = self.map_base_dir();
+        // 写入失败时回滚地图/编辑器引用，避免出现“资源已迁移但文件未写入”的不一致。
+        let map_before = self.map.clone();
+        let editor_before = self.rich_editor.as_ref().map(|e| e.html.clone());
+        let viewer_before = self.image_viewer.as_ref().map(|v| v.src.clone());
+        let (resource_report, mapping) = match crate::media::prepare_save_resources(
+            &mut self.map,
+            old_base.as_deref(),
+            &new_base,
+            true,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                self.set_status(ctx, format!("准备图片资源失败，未写入：{e}"));
+                return false;
+            }
+        };
+        if !mapping.is_empty() {
+            if let Some(editor) = self.rich_editor.as_mut() {
+                let (new_html, _) = crate::media::rewrite_html_image_srcs(&editor.html, &mapping);
+                editor.html = new_html;
+            }
+            if let Some(viewer) = self.image_viewer.as_mut() {
+                if let Some(new_src) = mapping.get(&viewer.src) {
+                    viewer.src = new_src.clone();
+                }
+            }
+        }
         // T22：搜索临时展开的折叠状态不写入文档；序列化前临时还原为搜索前状态，
         // 写完后再恢复搜索展开显示（不改变用户文档内容）。
         let search_folds = self.search.fold_backup.clone();
@@ -3507,25 +3581,88 @@ impl FreemindApp {
         match serialized {
             Ok(xml) => match write_file_atomic(path, xml.as_bytes()) {
                 Ok(_) => {
+                    self.file_path = Some(path.to_path_buf());
                     self.dirty = false;
                     // 解析阶段未保留内容已随本次写入丢弃；无法解析的箭头仍由 save_risks() 动态提示
                     self.map.clear_save_risks();
+                    // T41：保存时写入/迁移图片资源并改写相对路径不代表用户编辑节点内容，
+                    // 同步时间基线，避免下次编辑误把改写过 src 的节点标成已修改。
+                    self.time_baseline = self.map.clone();
                     // 记录本次写入内容作为后续外部修改检测基线，并刷新跨实例锁（T12）
                     self.remember_disk_state(path, xml.as_bytes());
                     // 保存成功后记录一版历史快照（内容未变时自动跳过；T14）
                     self.capture_history_version();
-                    self.set_status(ctx, format!("已保存 {}", path.display()));
+                    let mut msg = format!("已保存 {}", path.display());
+                    if resource_report.copied > 0 || resource_report.reused > 0 {
+                        msg.push_str(&format!(
+                            "（图片资源：复制/写入 {} 个，复用 {} 个）",
+                            resource_report.copied, resource_report.reused
+                        ));
+                    }
+                    if !resource_report.missing.is_empty() {
+                        msg.push_str(&format!(
+                            "；{} 个图片引用缺失未复制",
+                            resource_report.missing.len()
+                        ));
+                    }
+                    self.set_status(ctx, msg);
                     true
                 }
                 Err(e) => {
+                    self.restore_resources_after_failed_write(
+                        map_before,
+                        &mapping,
+                        &new_base,
+                        editor_before,
+                        viewer_before,
+                    );
                     self.set_status(ctx, format!("写入失败：{e}（原文件未改动，可重试）"));
                     false
                 }
             },
             Err(e) => {
+                self.restore_resources_after_failed_write(
+                    map_before,
+                    &mapping,
+                    &new_base,
+                    editor_before,
+                    viewer_before,
+                );
                 self.set_status(ctx, format!("序列化失败：{e}"));
                 false
             }
+        }
+    }
+
+    /// 保存写入失败后回滚资源迁移：恢复地图/编辑器引用，并把已消费的暂存图片按原 token 放回内存。
+    fn restore_resources_after_failed_write(
+        &mut self,
+        map_before: MindMap,
+        mapping: &HashMap<String, String>,
+        new_base: &Path,
+        editor_before: Option<String>,
+        viewer_before: Option<String>,
+    ) {
+        if !mapping.is_empty() {
+            for (old, new) in mapping {
+                if crate::media::is_pending_image(old) {
+                    let path = new_base.join(new);
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("image.png");
+                        crate::media::restore_pending_image(old, name, bytes);
+                    }
+                }
+            }
+        }
+        self.map = map_before;
+        if let (Some(editor), Some(html)) = (self.rich_editor.as_mut(), editor_before) {
+            editor.html = html;
+        }
+        if let (Some(viewer), Some(src)) = (self.image_viewer.as_mut(), viewer_before) {
+            viewer.src = src;
         }
     }
 
@@ -5720,6 +5857,7 @@ impl FreemindApp {
             id,
             html,
             status: String::new(),
+            pending_images: Vec::new(),
         });
     }
 
@@ -5771,28 +5909,378 @@ impl FreemindApp {
         self.set_status(ctx, "已转为纯文本");
     }
 
+    /// 当前地图目录（未命名文档返回 `None`）。
+    pub(crate) fn map_base_dir(&self) -> Option<PathBuf> {
+        let map_path = self.file_path.as_ref()?;
+        let parent = map_path.parent()?.to_path_buf();
+        Some(if parent.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            parent
+        })
+    }
+
+    /// 把图片字节登记到当前文档的图片资源（T29）：
+    /// - 地图已保存：写入 `<地图目录>/images/`（自动避开同名文件）并返回 `images/…` 相对路径；
+    /// - 未命名地图：暂存在内存中（返回 `pending-image://…`），保存时生成相对路径。
+    pub(crate) fn stage_image_bytes(&self, name: &str, bytes: Vec<u8>) -> Result<String, String> {
+        if let Some(base) = self.map_base_dir() {
+            let images_dir = base.join("images");
+            std::fs::create_dir_all(&images_dir)
+                .map_err(|e| format!("无法创建图片目录 {}：{e}", images_dir.display()))?;
+            let file_name = crate::media::unique_image_name(&images_dir, name);
+            let dest = images_dir.join(&file_name);
+            std::fs::write(&dest, &bytes)
+                .map_err(|e| format!("写入图片到 {} 失败：{e}", dest.display()))?;
+            Ok(format!("images/{file_name}"))
+        } else {
+            Ok(crate::media::register_pending_image(name, bytes))
+        }
+    }
+
     /// 为富文本编辑器准备图片引用：
     /// - 地图已保存：把图片复制到 `<地图目录>/images/` 并返回相对路径；
-    /// - 地图未保存：返回绝对路径（保存后仍可用，但迁移地图不会自动带上）。
+    /// - 地图未保存：暂存图片字节，返回 `pending-image://…`（保存时写入 images/ 并改写）。
     pub(crate) fn rich_image_src(&self, path: &Path) -> Result<String, String> {
-        let Some(map_path) = self.file_path.as_ref() else {
-            return Ok(path.display().to_string());
-        };
-        let Some(dir) = map_path.parent() else {
-            return Ok(path.display().to_string());
-        };
-        let images_dir = dir.join("images");
-        std::fs::create_dir_all(&images_dir)
-            .map_err(|e| format!("无法创建图片目录 {}：{e}", images_dir.display()))?;
         let original = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("image.png");
-        let file_name = unique_image_name(&images_dir, original);
-        let dest = images_dir.join(&file_name);
-        std::fs::copy(path, &dest)
-            .map_err(|e| format!("复制图片到 {} 失败：{e}", dest.display()))?;
-        Ok(format!("images/{file_name}"))
+        if let Some(base) = self.map_base_dir() {
+            let images_dir = base.join("images");
+            std::fs::create_dir_all(&images_dir)
+                .map_err(|e| format!("无法创建图片目录 {}：{e}", images_dir.display()))?;
+            let file_name = crate::media::unique_image_name(&images_dir, original);
+            let dest = images_dir.join(&file_name);
+            std::fs::copy(path, &dest)
+                .map_err(|e| format!("复制图片到 {} 失败：{e}", dest.display()))?;
+            return Ok(format!("images/{file_name}"));
+        }
+        let bytes =
+            std::fs::read(path).map_err(|e| format!("读取图片 {} 失败：{e}", path.display()))?;
+        Ok(crate::media::register_pending_image(original, bytes))
+    }
+
+    /// 把图片标记追加到指定节点的富文本末尾（保留原有文本与 `<head>`/外框），一次撤销。
+    pub(crate) fn insert_image_markup_into_node(
+        &mut self,
+        id: NodeId,
+        markup: &str,
+        ctx: &Context,
+    ) -> bool {
+        let Some(node) = self.map.find(id) else {
+            self.set_status(ctx, "目标节点不存在");
+            return false;
+        };
+        let original = node.rich_html.clone();
+        let inner = match original.as_deref() {
+            Some(html) => crate::rich::body_inner(html),
+            None => crate::rich::markup_from_plain(&node.text),
+        };
+        let new_inner = format!("{inner}{markup}");
+        let full = crate::rich::rebuild_html(original.as_deref(), &new_inner);
+        let plain = crate::rich::html_to_plain(&full);
+        self.push_undo();
+        if let Some(n) = self.map.find_mut(id) {
+            n.rich_html = Some(full);
+            n.text = plain;
+        }
+        self.touch();
+        true
+    }
+
+    /// 把本地图片文件插入到当前选中节点的富文本中（T29 本地选择/拖入入口）。
+    pub(crate) fn insert_image_file_into_selected(&mut self, path: &Path, ctx: &Context) -> bool {
+        let Some(id) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
+            self.set_status(ctx, "请先选择一个节点再插入图片");
+            return false;
+        };
+        let src = match self.rich_image_src(path) {
+            Ok(src) => src,
+            Err(e) => {
+                self.set_status(ctx, e);
+                return false;
+            }
+        };
+        let dims = image::image_dimensions(path).ok();
+        let markup = crate::rich::image_markup_sized(&src, dims.map(|d| d.0), dims.map(|d| d.1));
+        if self.insert_image_markup_into_node(id, &markup, ctx) {
+            self.set_status(ctx, format!("已插入图片 {src}"));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 把图片字节（如剪贴板截图）插入到当前选中节点的富文本中（T29 粘贴截图入口）。
+    pub(crate) fn insert_image_bytes_into_selected(
+        &mut self,
+        name: &str,
+        bytes: Vec<u8>,
+        ctx: &Context,
+    ) -> bool {
+        let Some(id) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
+            self.set_status(ctx, "请先选择一个节点再粘贴图片");
+            return false;
+        };
+        let dims = crate::rich::image_dimensions(&bytes);
+        let src = match self.stage_image_bytes(name, bytes) {
+            Ok(src) => src,
+            Err(e) => {
+                self.set_status(ctx, e);
+                return false;
+            }
+        };
+        let markup = crate::rich::image_markup_sized(&src, dims.map(|d| d.0), dims.map(|d| d.1));
+        if self.insert_image_markup_into_node(id, &markup, ctx) {
+            self.set_status(ctx, format!("已粘贴截图 {src}"));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 尝试把系统剪贴板中的图片插入当前选中节点；没有图片时返回 false（保持文字粘贴路径）。
+    pub(crate) fn try_paste_clipboard_image(&mut self, ctx: &Context) -> bool {
+        let Some(bytes) = crate::media::clipboard_image_png() else {
+            return false;
+        };
+        self.insert_image_bytes_into_selected("screenshot.png", bytes, ctx)
+    }
+
+    /// 打开图片放大查看窗口（T30）。
+    pub(crate) fn open_image_viewer(&mut self, src: &str, node: Option<NodeId>) {
+        self.image_viewer = Some(ImageViewer {
+            src: src.to_string(),
+            node,
+            zoom: 1.0,
+            fit: true,
+        });
+    }
+
+    /// 把图片地址 `old_src` 重新定位到用户选择的本地文件（T30）：
+    /// 复制/暂存新文件后改写全图引用，不移动或删除用户选择的外部原件。
+    pub(crate) fn relocate_image(&mut self, old_src: &str, new_path: &Path, ctx: &Context) -> bool {
+        let referenced = crate::media::collect_image_srcs(&self.map)
+            .iter()
+            .any(|s| s == old_src)
+            || self
+                .rich_editor
+                .as_ref()
+                .map(|e| {
+                    crate::media::html_image_srcs(&e.html)
+                        .iter()
+                        .any(|s| s == old_src)
+                })
+                .unwrap_or(false);
+        if !referenced {
+            self.set_status(ctx, format!("未找到要重新定位的图片引用：{old_src}"));
+            return false;
+        }
+        let new_src = match self.rich_image_src(new_path) {
+            Ok(src) => src,
+            Err(e) => {
+                self.set_status(ctx, e);
+                return false;
+            }
+        };
+        let mut mapping = std::collections::HashMap::new();
+        mapping.insert(old_src.to_string(), new_src.clone());
+        self.push_undo();
+        let changed = crate::media::rewrite_map_image_srcs(&mut self.map, &mapping);
+        if let Some(editor) = self.rich_editor.as_mut() {
+            let (new_html, _) = crate::media::rewrite_html_image_srcs(&editor.html, &mapping);
+            editor.html = new_html;
+        }
+        if let Some(viewer) = self.image_viewer.as_mut() {
+            if viewer.src == old_src {
+                viewer.src = new_src.clone();
+                viewer.fit = true;
+                viewer.zoom = 1.0;
+            }
+        }
+        if changed == 0 && !referenced {
+            self.undo.pop();
+            return false;
+        }
+        self.touch();
+        self.set_status(
+            ctx,
+            format!("已把 {old_src} 重新定位到 {new_src}（原文件未移动）"),
+        );
+        true
+    }
+
+    /// 弹出文件选择框并重新定位缺失/任意图片（T30）。
+    pub(crate) fn relocate_image_dialog(&mut self, old_src: &str, ctx: &Context) {
+        let Some(path) = crate::platform::pick_file("重新定位图片", crate::media::IMAGE_EXTS)
+        else {
+            return;
+        };
+        self.relocate_image(old_src, &path, ctx);
+    }
+
+    /// 生成未引用资源清理预览（T31）；确认前不移动任何文件。
+    pub(crate) fn preview_unused_resources(&mut self, ctx: &Context) {
+        let Some(base) = self.map_base_dir() else {
+            self.set_status(ctx, "未命名文档没有地图目录；保存后才会生成 images/ 资源");
+            return;
+        };
+        match crate::media::scan_unused_images(&self.map, &base) {
+            Ok(files) if files.is_empty() => {
+                self.set_status(ctx, "images/ 目录下没有未引用资源");
+                self.pending_cleanup = None;
+            }
+            Ok(files) => {
+                let n = files.len();
+                self.pending_cleanup = Some(CleanupPreview {
+                    base_dir: base,
+                    files,
+                });
+                self.set_status(ctx, format!("发现 {n} 个未引用资源，请预览后确认清理"));
+            }
+            Err(e) => self.set_status(ctx, format!("扫描未引用资源失败：{e}")),
+        }
+    }
+
+    /// 确认清理预览中的未引用文件：移入备份目录，不永久删除、不触碰外部原件（T31）。
+    pub(crate) fn confirm_cleanup_unused(&mut self, ctx: &Context) {
+        let Some(preview) = self.pending_cleanup.take() else {
+            return;
+        };
+        if preview.files.is_empty() {
+            self.set_status(ctx, "没有需要清理的未引用资源");
+            return;
+        }
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let backup = self
+            .backup_dir()
+            .join("cleaned-images")
+            .join(format!("{ts}"));
+        match crate::media::cleanup_unused_images(&self.map, &preview.base_dir, &backup) {
+            Ok(moved) => self.set_status(
+                ctx,
+                format!(
+                    "已把 {} 个未引用资源移入备份目录 {}（未删除外部原件）",
+                    moved.len(),
+                    backup.display()
+                ),
+            ),
+            Err(e) => self.set_status(ctx, format!("清理未引用资源失败：{e}")),
+        }
+    }
+
+    /// 把当前地图与引用资源打包为 ZIP（T31），不修改当前文档或磁盘上的 .mm。
+    pub(crate) fn pack_current_zip(&mut self, ctx: &Context) {
+        let default_name = self
+            .file_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .map(|s| format!("{s}.zip"))
+            .unwrap_or_else(|| "未命名.zip".to_string());
+        let start_dir = self.map_base_dir();
+        let Some(mut path) =
+            crate::platform::save_file("ZIP 资源包", &["zip"], &default_name, start_dir.as_deref())
+        else {
+            return;
+        };
+        if path.extension().is_none() {
+            path = path.with_extension("zip");
+        }
+        let mm_name = self
+            .file_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "未命名.mm".to_string());
+        let base = self.map_base_dir();
+        match crate::media::pack_map_zip(&self.map, base.as_deref(), &mm_name) {
+            Ok((bytes, summary)) => match write_file_atomic(&path, &bytes) {
+                Ok(()) => {
+                    let mut msg = format!(
+                        "已打包 {} 个文件（{} 字节）到 {}",
+                        summary.entry_count,
+                        summary.bytes,
+                        path.display()
+                    );
+                    if !summary.missing.is_empty() {
+                        msg.push_str(&format!(
+                            "；{} 个缺失图片未纳入：{}",
+                            summary.missing.len(),
+                            summary.missing.join("、")
+                        ));
+                    }
+                    self.set_status(ctx, msg);
+                }
+                Err(e) => self.set_status(ctx, format!("写入 ZIP 失败：{e}")),
+            },
+            Err(e) => self.set_status(ctx, format!("打包失败：{e}")),
+        }
+    }
+
+    /// 解包用户选择的 ZIP 到新目录，并打开其中第一个 `.mm`（T31）。
+    pub(crate) fn unpack_zip_dialog(&mut self, ctx: &Context) {
+        let Some(zip_path) = crate::platform::pick_file("选择要解包的 ZIP", &["zip"]) else {
+            return;
+        };
+        let Some(parent) = crate::platform::pick_folder("选择解包位置") else {
+            return;
+        };
+        let bytes = match std::fs::read(&zip_path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.set_status(ctx, format!("读取 ZIP 失败：{e}"));
+                return;
+            }
+        };
+        let stem = zip_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("解包");
+        let mut dest = parent.join(stem);
+        let mut seq = 1usize;
+        while dest.exists() {
+            dest = parent.join(format!("{stem}-{seq}"));
+            seq += 1;
+        }
+        match crate::media::unpack_zip_bytes(&bytes, &dest) {
+            Ok(result) => {
+                let mm = result
+                    .mm_files
+                    .iter()
+                    .find(|f| !f.contains('/'))
+                    .or_else(|| result.mm_files.first())
+                    .cloned();
+                if let Some(mm) = mm {
+                    let mm_path = dest.join(mm.replace('/', std::path::MAIN_SEPARATOR_STR));
+                    self.open_path_with_backup(&mm_path, ctx);
+                    self.set_status(
+                        ctx,
+                        format!(
+                            "已解包 {} 个文件到 {} 并打开 {}",
+                            result.files.len(),
+                            dest.display(),
+                            mm_path.display()
+                        ),
+                    );
+                } else {
+                    self.set_status(
+                        ctx,
+                        format!(
+                            "已解包 {} 个文件到 {}（未发现 .mm 地图）",
+                            result.files.len(),
+                            dest.display()
+                        ),
+                    );
+                }
+            }
+            Err(e) => self.set_status(ctx, format!("解包失败：{e}")),
+        }
     }
 
     /// 在系统浏览器中打开选中节点的链接（仅允许 http / https / mailto 协议）。
@@ -6946,7 +7434,23 @@ impl FreemindApp {
             })
         });
         if let Some(text) = paste_event {
-            self.paste_into_selected(ctx, Some(&text));
+            // T29：文字剪贴板始终优先（不回退为图片）；只有没有文字时才尝试截图。
+            let mode = crate::media::choose_clipboard_paste(Some(&text), true);
+            let use_text =
+                mode != "image" && (!text.trim().is_empty() || !self.clipboard.is_empty());
+            if !use_text && !self.try_paste_clipboard_image(ctx) {
+                self.paste_into_selected(ctx, Some(&text));
+            }
+            return;
+        }
+        // 没有外部文字粘贴事件时：Ctrl+V 先尝试剪贴板图片（截图通常无文字），
+        // 没有图片则沿用内部子树粘贴/空剪贴板提示。
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::V)) {
+            if !self.try_paste_clipboard_image(ctx)
+                && (!self.clipboard.is_empty() || self.clipboard_text.is_some())
+            {
+                self.paste_into_selected(ctx, None);
+            }
             return;
         }
 
@@ -7106,6 +7610,9 @@ impl FreemindApp {
             dirty: std::mem::replace(&mut self.dirty, false),
             note_editor: self.note_editor.take(),
             rich_editor: self.rich_editor.take(),
+            image_viewer: self.image_viewer.take(),
+            show_resources: std::mem::replace(&mut self.show_resources, false),
+            pending_cleanup: self.pending_cleanup.take(),
             pending_save: self.pending_save.take(),
             disk_state: self.disk_state.take(),
             doc_lock: self.doc_lock.take(),
@@ -7151,6 +7658,9 @@ impl FreemindApp {
             dirty,
             note_editor,
             rich_editor,
+            image_viewer,
+            show_resources,
+            pending_cleanup,
             pending_save,
             disk_state,
             doc_lock,
@@ -7189,6 +7699,9 @@ impl FreemindApp {
         self.dirty = dirty;
         self.note_editor = note_editor;
         self.rich_editor = rich_editor;
+        self.image_viewer = image_viewer;
+        self.show_resources = show_resources;
+        self.pending_cleanup = pending_cleanup;
         self.pending_save = pending_save;
         self.disk_state = disk_state;
         self.doc_lock = doc_lock;
@@ -8169,6 +8682,23 @@ impl eframe::App for FreemindApp {
                 }
             }
         }
+        // 截图验证辅助：附件列表窗口与图片放大窗口（T30/T31）
+        #[cfg(feature = "screenshot")]
+        if std::env::var_os("FREEMIND_SCREENSHOT_RESOURCES").is_some() {
+            self.show_resources = true;
+        }
+        #[cfg(feature = "screenshot")]
+        if std::env::var_os("FREEMIND_SCREENSHOT_IMAGE_VIEWER").is_some()
+            && self.image_viewer.is_none()
+        {
+            let base = self.map_base_dir();
+            if let Some(entry) = crate::media::collect_resources(&self.map, base.as_deref())
+                .into_iter()
+                .find(|e| e.kind.previewable())
+            {
+                self.open_image_viewer(&entry.src, entry.node_ids.first().copied());
+            }
+        }
         // 截图验证辅助：保存风险弹窗
         #[cfg(feature = "screenshot")]
         if std::env::var_os("FREEMIND_SCREENSHOT_PENDING_SAVE").is_some()
@@ -8235,9 +8765,32 @@ impl eframe::App for FreemindApp {
                 self.merge_selected_siblings(ctx);
             }
         }
-        // 把 .mm / .opml / .md 文件拖进窗口即可打开（覆盖前自动备份）
-        if let Some(path) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone())) {
-            if path.is_file() {
+        // 把 .mm / .opml / .md 文件拖进窗口即可打开（覆盖前自动备份）；
+        // T29：拖入图片文件则插入富文本编辑器光标处或当前选中节点。
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            let mut open_candidate: Option<PathBuf> = None;
+            for path in dropped {
+                if !path.is_file() {
+                    continue;
+                }
+                if crate::media::is_image_path(&path) {
+                    if let Some(editor) = self.rich_editor.as_mut() {
+                        editor.pending_images.push(path);
+                    } else {
+                        self.insert_image_file_into_selected(&path, ctx);
+                    }
+                } else if open_candidate.is_none() {
+                    open_candidate = Some(path);
+                }
+            }
+            if let Some(path) = open_candidate {
                 self.open_path_with_backup(&path, ctx);
             }
         }
@@ -8357,20 +8910,6 @@ fn apply_visuals(ctx: &Context, mode: ThemeMode) {
 }
 
 /// 校验外部链接协议白名单，仅允许安全链接（防止恶意 .mm 借 ShellExecute 执行本地程序）。
-/// 在 `images/` 目录中生成不冲突的图片文件名（如 `pic.png`、`pic-1.png`）。
-fn unique_image_name(dir: &Path, original: &str) -> String {
-    let p = Path::new(original);
-    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
-    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("png");
-    let mut candidate = format!("{stem}.{ext}");
-    let mut i = 1;
-    while dir.join(&candidate).exists() {
-        candidate = format!("{stem}-{i}.{ext}");
-        i += 1;
-    }
-    candidate
-}
-
 pub(crate) fn is_safe_link(url: &str) -> bool {
     let s = url.trim();
     if s.is_empty() || s.chars().any(|c| c.is_control()) {
@@ -9104,6 +9643,9 @@ mod tests {
             note_editor: None,
             rich_editor: None,
             attr_editor: AttributeEditor::default(),
+            image_viewer: None,
+            show_resources: false,
+            pending_cleanup: None,
             pending_save: None,
             backup_root: None,
             draft_recovery: None,
@@ -9216,9 +9758,10 @@ mod tests {
         std::fs::create_dir_all(&map_dir).unwrap();
         let src = base.join("photo.png");
         std::fs::write(&src, b"fake-png-bytes").unwrap();
-        // 未保存的地图：保留绝对路径
+        // 未保存的地图（T29）：图片暂存在内存，返回待保存引用（保存时生成相对路径）
         let abs = app.rich_image_src(&src).unwrap();
-        assert_eq!(abs, src.display().to_string());
+        assert!(abs.starts_with(crate::media::PENDING_PREFIX));
+        assert!(crate::media::pending_image_bytes(&abs).is_some());
         // 已保存的地图：复制到 images/ 并返回相对路径
         app.file_path = Some(map_dir.join("demo.mm"));
         let rel = app.rich_image_src(&src).unwrap();
@@ -15425,6 +15968,535 @@ mod tests {
 
         app.reset_transient_state();
         drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 生成一张纯色 PNG 测试图片（无个人信息）。
+    fn test_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(w, h, image::Rgba(rgba));
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn t29_图片入口暂存保存与截图插入保持文字() {
+        let ctx = Context::default();
+        let dir = t15_dir("t29-media");
+        let map_dir = dir.join("map");
+        std::fs::create_dir_all(&map_dir).unwrap();
+        let map_path = map_dir.join("demo.mm");
+        let img_path = dir.join("photo.png");
+        let img_bytes = test_png(40, 20, [200, 10, 10, 255]);
+        std::fs::write(&img_path, &img_bytes).unwrap();
+
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        let id = app.map.root.id;
+        app.select_only(id);
+
+        // 本地选择：未命名文档暂存为 pending 引用，保留原文字与宽高，产生一次撤销
+        assert!(app.insert_image_file_into_selected(&img_path, &ctx));
+        let html = app.map.find(id).unwrap().rich_html.clone().unwrap();
+        assert!(html.contains(crate::media::PENDING_PREFIX));
+        assert!(html.contains("width=\"40\""));
+        assert!(html.contains("height=\"20\""));
+        assert_eq!(app.map.find(id).unwrap().text, "根");
+        assert!(app.dirty);
+        assert_eq!(app.undo.len(), 1);
+        // 未命名时显示层也能解析暂存图片
+        let (w, h) = crate::rich::image_display_size(
+            &crate::media::html_image_srcs(&html)[0],
+            None,
+            Some(40.0),
+            Some(20.0),
+            Some(280.0),
+            1.0,
+        );
+        assert!((w - 40.0).abs() < 0.1 && (h - 20.0).abs() < 0.1);
+
+        // 保存：暂存图片写入 images/，引用改写为相对路径，不覆盖同名文件
+        assert!(app.write_file(&map_path, &ctx));
+        assert_eq!(app.file_path.as_deref(), Some(map_path.as_path()));
+        assert!(map_dir.join("images/photo.png").is_file());
+        assert_eq!(
+            std::fs::read(map_dir.join("images/photo.png")).unwrap(),
+            img_bytes
+        );
+        let html = app.map.find(id).unwrap().rich_html.clone().unwrap();
+        assert!(html.contains("src=\"images/photo.png\""));
+        assert!(!html.contains(crate::media::PENDING_PREFIX));
+
+        // 已保存地图再次插入同名文件：自动改为 photo-1.png，不覆盖已有 photo.png
+        let other = test_png(40, 20, [10, 10, 200, 255]);
+        std::fs::write(dir.join("photo.png"), &other).unwrap();
+        assert!(app.insert_image_file_into_selected(&img_path, &ctx));
+        assert!(map_dir.join("images/photo-1.png").is_file());
+        assert_eq!(
+            std::fs::read(map_dir.join("images/photo.png")).unwrap(),
+            img_bytes
+        );
+        assert!(app
+            .map
+            .find(id)
+            .unwrap()
+            .rich_html
+            .as_deref()
+            .unwrap()
+            .contains("images/photo-1.png"));
+
+        // 粘贴截图（PNG 字节）插入当前节点：写入 images/screenshot.png
+        let shot = test_png(12, 8, [0, 200, 0, 255]);
+        assert!(app.insert_image_bytes_into_selected("screenshot.png", shot.clone(), &ctx));
+        assert_eq!(
+            std::fs::read(map_dir.join("images/screenshot.png")).unwrap(),
+            shot
+        );
+
+        // 文字剪贴板策略不回退为图片（含同时存在图片时的判断）
+        assert_eq!(
+            crate::media::choose_clipboard_paste(Some("文字"), true),
+            "text"
+        );
+        assert_eq!(crate::media::choose_clipboard_paste(None, true), "image");
+        // 文字粘贴仍按原有路径生成子节点
+        let before = app.map.total_nodes();
+        app.paste_into_selected(&ctx, Some("- 文字节点\n  - 子项"));
+        assert_eq!(app.map.total_nodes(), before + 2);
+
+        // 保存后重开：相对路径与宽高属性保留
+        app.dirty = true;
+        assert!(app.write_file(&map_path, &ctx));
+        let reopened = crate::mm::parse(&std::fs::read(&map_path).unwrap()).unwrap();
+        let root_html = reopened.root.rich_html.as_deref().unwrap();
+        assert!(root_html.contains("src=\"images/photo.png\""));
+        assert!(root_html.contains("width=\"40\""));
+        assert!(root_html.contains("height=\"20\""));
+        assert!(root_html.contains("images/screenshot.png"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t30_图片显示导出重开尺寸一致并可重新定位() {
+        let ctx = Context::default();
+        ctx.set_visuals(egui::Visuals::light());
+        crate::text::install_fonts(&ctx);
+        // egui 字体系统需运行过一帧后才能测量文字
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let dir = t15_dir("t30-media");
+        let map_dir = dir.join("map");
+        std::fs::create_dir_all(map_dir.join("images")).unwrap();
+        let png = test_png(80, 40, [1, 2, 3, 255]);
+        std::fs::write(map_dir.join("images/pic.png"), &png).unwrap();
+        let mut map = MindMap::with_root_text("图");
+        // 指定 120×30 适配框：80×40 的原图必须等比放入，结果为 60×30，而不是拉伸成 120×30。
+        map.root.rich_html = Some(
+            r#"<html><head></head><body><p>图</p><img src="images/pic.png" width="120" height="30"/></body></html>"#
+                .into(),
+        );
+        let style = LayoutStyle::default();
+        let lay = crate::layout::layout(&map, &style, |n, font| {
+            crate::rich::measure_node(&ctx, n, font, style.max_text_w, Some(&map_dir))
+        });
+        let svg = crate::export::to_svg_with_base(&map, &lay, &style, Some(&map_dir));
+        let (w, h) = crate::rich::image_display_size(
+            "images/pic.png",
+            Some(&map_dir),
+            Some(120.0),
+            Some(30.0),
+            style.max_text_w,
+            1.0,
+        );
+        assert!((w - 60.0).abs() < 0.1 && (h - 30.0).abs() < 0.1);
+        assert!(
+            svg.contains("width=\"60.0\" height=\"30.0\""),
+            "SVG 导出尺寸应与等比缩放结果一致：{svg}"
+        );
+        assert!(svg.contains("data:image/png;base64,"), "SVG 应内嵌本地图片");
+
+        // 写回 .mm 并重开：尺寸属性与显示结果保持一致
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.map = map;
+        app.file_path = Some(map_dir.join("demo.mm"));
+        app.dirty = true;
+        assert!(app.write_file(&map_dir.join("demo.mm"), &ctx));
+        let reopened = crate::mm::parse(&std::fs::read(map_dir.join("demo.mm")).unwrap()).unwrap();
+        let (rw, rh) = crate::rich::image_display_size(
+            "images/pic.png",
+            Some(&map_dir),
+            Some(120.0),
+            Some(30.0),
+            style.max_text_w,
+            1.0,
+        );
+        assert!((rw - w).abs() < 0.01 && (rh - h).abs() < 0.01);
+        assert!(reopened
+            .root
+            .rich_html
+            .as_deref()
+            .unwrap()
+            .contains("width=\"120\" height=\"30\""));
+
+        // 缺图占位与重新定位：选择外部新文件后复制进 images/ 并改写引用，不移动外部原件
+        std::fs::remove_file(map_dir.join("images/pic.png")).unwrap();
+        let (pw, ph) = crate::rich::image_display_size(
+            "images/pic.png",
+            Some(&map_dir),
+            None,
+            None,
+            style.max_text_w,
+            1.0,
+        );
+        assert!(pw > 0.0 && ph > 0.0, "缺图应有占位尺寸");
+        let replacement = dir.join("replacement.png");
+        let new_png = test_png(10, 30, [9, 9, 9, 255]);
+        std::fs::write(&replacement, &new_png).unwrap();
+        app.map = reopened;
+        app.file_path = Some(map_dir.join("demo.mm"));
+        assert!(app.relocate_image("images/pic.png", &replacement, &ctx));
+        assert!(map_dir.join("images/replacement.png").is_file());
+        assert_eq!(
+            std::fs::read(map_dir.join("images/replacement.png")).unwrap(),
+            new_png
+        );
+        assert!(replacement.is_file(), "重新定位不得移动或删除外部原件");
+        let html = app.map.root.rich_html.as_deref().unwrap();
+        assert!(html.contains("src=\"images/replacement.png\""));
+        assert!(!html.contains("src=\"images/pic.png\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t31_另存复制资源清理预览与不删外部原件() {
+        let ctx = Context::default();
+        let dir = t15_dir("t31-media");
+        let old_dir = dir.join("old");
+        let new_dir = dir.join("new");
+        std::fs::create_dir_all(old_dir.join("images")).unwrap();
+        std::fs::create_dir_all(new_dir.join("images")).unwrap();
+        let img_a = test_png(20, 10, [5, 6, 7, 255]);
+        let img_ext = test_png(8, 8, [8, 9, 10, 255]);
+        let img_unused = test_png(4, 4, [1, 1, 1, 255]);
+        std::fs::write(old_dir.join("images/a.png"), &img_a).unwrap();
+        std::fs::write(old_dir.join("images/unused.png"), &img_unused).unwrap();
+        // 目标目录已有同名不同内容文件：另存不得覆盖
+        std::fs::write(new_dir.join("images/a.png"), b"KEEP").unwrap();
+        let external = dir.join("external.png");
+        std::fs::write(&external, &img_ext).unwrap();
+
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.map.root.rich_html = Some(format!(
+            r#"<html><head></head><body><p>图</p><img src="images/a.png"/><img src="{}"/></body></html>"#,
+            external.display()
+        ));
+        app.file_path = Some(old_dir.join("old.mm"));
+        app.dirty = true;
+
+        // 另存为：复制相对/外部资源到新目录并改写地图；原目录与外部原件保留
+        let new_map = new_dir.join("new.mm");
+        assert!(app.save_as_path(&new_map, &ctx));
+        assert_eq!(app.file_path.as_deref(), Some(new_map.as_path()));
+        assert_eq!(
+            std::fs::read(new_dir.join("images/a.png")).unwrap(),
+            b"KEEP"
+        );
+        assert_eq!(
+            std::fs::read(new_dir.join("images/a-1.png")).unwrap(),
+            img_a
+        );
+        let html = app.map.root.rich_html.as_deref().unwrap();
+        assert!(html.contains("src=\"images/a-1.png\""));
+        assert!(html.contains("src=\"images/external.png\""));
+        assert!(!html.contains(&external.display().to_string()));
+        assert!(old_dir.join("images/a.png").is_file());
+        assert!(old_dir.join("images/unused.png").is_file());
+        assert!(external.is_file());
+
+        // 目标目录地图可重开；引用均为相对路径，移动目录后仍可解析
+        let reopened = crate::mm::parse(&std::fs::read(&new_map).unwrap()).unwrap();
+        let refs = crate::media::collect_image_srcs(&reopened);
+        assert!(refs.iter().all(|s| s.starts_with("images/")));
+        let entries = crate::media::collect_resources(&reopened, Some(&new_dir));
+        assert!(entries
+            .iter()
+            .all(|e| e.kind == crate::media::ResourceKind::Local));
+        assert!(entries.iter().any(|e| e.src == "images/a-1.png"));
+
+        // 清理预览：仅列出 images/ 下未引用文件，确认前不删除
+        std::fs::write(new_dir.join("images/unused-new.png"), &img_unused).unwrap();
+        app.preview_unused_resources(&ctx);
+        let preview = app.pending_cleanup.clone().expect("应生成清理预览");
+        assert!(preview.files.iter().any(|f| f.name == "unused-new.png"));
+        // 目标目录里未被新地图引用的 a.png（冲突保留的旧文件）也在未引用预览中列出
+        assert!(preview.files.iter().any(|f| f.name == "a.png"));
+        assert!(new_dir.join("images/unused-new.png").exists());
+        app.confirm_cleanup_unused(&ctx);
+        assert!(app.pending_cleanup.is_none());
+        assert!(!new_dir.join("images/unused-new.png").exists());
+        assert!(
+            new_dir.join("images/a-1.png").is_file(),
+            "仍被引用的图片不得清理"
+        );
+        assert!(external.is_file(), "外部原件不得清理或删除");
+        assert!(
+            old_dir.join("images/unused.png").is_file(),
+            "旧目录未引用文件不属于本次清理范围"
+        );
+        let backups = dir.join("backups").join("cleaned-images");
+        assert!(backups.exists(), "清理应移入备份目录而非永久删除");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t29_t30_t31_按文档标签页隔离并随导入替换清理() {
+        let ctx = Context::default();
+        let dir = tabs_dir("media-isolation");
+        let a_path = write_tab_file(&dir, "a.mm", "A根", &["A子"]);
+        let b_dir = dir.join("bdir");
+        std::fs::create_dir_all(&b_dir).unwrap();
+        let b_path = write_tab_file(&b_dir, "b.mm", "B根", &[]);
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.tabs.session_path_override = Some(dir.join("session.json"));
+        app.open_path_with_backup(&a_path, &ctx);
+        assert_eq!(app.tabs.entries.len(), 1);
+
+        // 未命名标签页 U：插入图片只做内存暂存，并打开图片查看/附件窗口。
+        app.action_new(&ctx);
+        assert_eq!(app.tabs.entries.len(), 2);
+        assert_eq!(app.tabs.active, 1);
+        let u_img = dir.join("u.png");
+        let u_bytes = test_png(14, 7, [1, 2, 3, 255]);
+        std::fs::write(&u_img, &u_bytes).unwrap();
+        assert!(app.insert_image_file_into_selected(&u_img, &ctx));
+        let u_html = app.map.root.rich_html.clone().unwrap();
+        let u_token = crate::media::html_image_srcs(&u_html)[0].clone();
+        assert!(crate::media::is_pending_image(&u_token));
+        app.open_image_viewer(&u_token, Some(app.map.root.id));
+        app.show_resources = true;
+
+        // 打开 B 新标签页：查看器/附件/清理预览均不继承 U 的状态。
+        app.open_path_with_backup(&b_path, &ctx);
+        assert_eq!(app.tabs.entries.len(), 3);
+        assert_eq!(app.tabs.active, 2);
+        assert!(app.image_viewer.is_none());
+        assert!(!app.show_resources);
+        assert!(app.pending_cleanup.is_none());
+        assert!(!app
+            .map
+            .root
+            .rich_html
+            .as_deref()
+            .unwrap_or("")
+            .contains(&u_token));
+        assert!(crate::media::collect_resources(&app.map, Some(&b_dir)).is_empty());
+
+        // B 已保存：插入图片写入 B 的 images/；打开查看器、附件窗口并生成清理预览。
+        let b_img = dir.join("b.png");
+        let b_bytes = test_png(10, 10, [20, 30, 40, 255]);
+        std::fs::write(&b_img, &b_bytes).unwrap();
+        assert!(app.insert_image_file_into_selected(&b_img, &ctx));
+        assert_eq!(std::fs::read(b_dir.join("images/b.png")).unwrap(), b_bytes);
+        app.open_image_viewer("images/b.png", Some(app.map.root.id));
+        app.show_resources = true;
+        let stale = test_png(2, 2, [9, 9, 9, 255]);
+        std::fs::write(b_dir.join("images/stale.png"), &stale).unwrap();
+        app.preview_unused_resources(&ctx);
+        assert!(app
+            .pending_cleanup
+            .as_ref()
+            .unwrap()
+            .files
+            .iter()
+            .any(|f| f.name == "stale.png"));
+        assert!(!b_dir.join("images/u.png").exists());
+        assert!(
+            crate::media::pending_image_bytes(&u_token).is_some(),
+            "切换到其它文档不得消费 A 的暂存图片"
+        );
+
+        // 切回 U：U 的查看器/附件窗口与暂存引用恢复，B 的清理预览不串入。
+        app.switch_tab(1, &ctx);
+        assert_eq!(app.image_viewer.as_ref().unwrap().src, u_token);
+        assert!(app.show_resources);
+        assert!(app.pending_cleanup.is_none());
+        assert!(app
+            .map
+            .root
+            .rich_html
+            .as_deref()
+            .unwrap()
+            .contains(&u_token));
+
+        // 再切回 B：B 自身的查看器与清理预览恢复；确认清理只作用于 B 目录。
+        app.switch_tab(2, &ctx);
+        assert_eq!(app.image_viewer.as_ref().unwrap().src, "images/b.png");
+        assert!(app.show_resources);
+        assert!(app.pending_cleanup.is_some());
+        app.confirm_cleanup_unused(&ctx);
+        assert!(app.pending_cleanup.is_none());
+        assert!(!b_dir.join("images/stale.png").exists());
+        assert!(b_dir.join("images/b.png").is_file());
+
+        // 回 U 另存：仅 U 的暂存图片写入 U 的目录，不污染 B。
+        app.switch_tab(1, &ctx);
+        let u_dir = dir.join("udir");
+        std::fs::create_dir_all(&u_dir).unwrap();
+        let u_path = u_dir.join("u.mm");
+        assert!(app.save_as_path(&u_path, &ctx));
+        assert_eq!(std::fs::read(u_dir.join("images/u.png")).unwrap(), u_bytes);
+        assert!(crate::media::pending_image_bytes(&u_token).is_none());
+        assert!(app
+            .map
+            .root
+            .rich_html
+            .as_deref()
+            .unwrap()
+            .contains("images/u.png"));
+        assert!(!b_dir.join("images/u.png").exists());
+
+        // 在 B 打开查看器/附件/导出窗口后执行导入替换：相关界面状态与时间基线按新文档清理。
+        app.switch_tab(2, &ctx);
+        assert!(app.image_viewer.is_some());
+        app.show_resources = true;
+        app.export_dialog = Some(ExportDialogState::new(ExportKind::Svg));
+        app.apply_imported_map(MindMap::with_root_text("导入根"));
+        assert_eq!(app.map.root.text, "导入根");
+        assert!(app.image_viewer.is_none());
+        assert!(!app.show_resources);
+        assert!(app.pending_cleanup.is_none());
+        assert!(app.export_dialog.is_none());
+        assert_eq!(app.time_baseline.root.text, "导入根");
+        assert!(app.undo.is_empty());
+        assert!(app.file_path.is_none());
+        assert!(app.dirty);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t41_图片插入与另存迁移时间基线及离屏导出整合() {
+        let ctx = Context::default();
+        let dir = t15_dir("media-time-export");
+        let old_dir = dir.join("old");
+        let new_dir = dir.join("new");
+        std::fs::create_dir_all(old_dir.join("images")).unwrap();
+        std::fs::create_dir_all(new_dir.join("images")).unwrap();
+        let old_img = test_png(12, 6, [60, 70, 80, 255]);
+        std::fs::write(old_dir.join("images/a.png"), &old_img).unwrap();
+        // 目标目录已有同名不同内容文件：另存迁移必须改名并保留目标文件。
+        std::fs::write(new_dir.join("images/a.png"), b"KEEP").unwrap();
+
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        let root = app.map.root.id;
+        app.map.root.rich_html = Some(
+            r#"<html><head></head><body><p>根</p><img src="images/a.png" width="12" height="6"/></body></html>"#
+                .into(),
+        );
+        let child = app.map.add_child(root, "子", None).unwrap();
+        let old_ts = "1700000000000";
+        app.map.root.modified = Some(old_ts.into());
+        app.map.find_mut(child).unwrap().modified = Some(old_ts.into());
+        app.file_path = Some(old_dir.join("old.mm"));
+        app.time_baseline = app.map.clone();
+        app.select_only(root);
+
+        // 1) 插入图片：走一次撤销、置脏，仅修改被编辑的根节点 MODIFIED。
+        let add_img = dir.join("add.png");
+        std::fs::write(&add_img, test_png(8, 4, [1, 1, 1, 255])).unwrap();
+        assert!(app.insert_image_file_into_selected(&add_img, &ctx));
+        assert!(app.dirty);
+        assert_eq!(app.undo.len(), 1);
+        assert_ne!(app.map.root.modified.as_deref(), Some(old_ts));
+        assert_eq!(
+            app.map.find(child).unwrap().modified.as_deref(),
+            Some(old_ts)
+        );
+        let root_ts_after_insert = app.map.root.modified.clone();
+
+        // 2) 另存为到新目录：复制/改名资源并改写 src，但不修改节点时间戳，且同步基线。
+        let new_map = new_dir.join("new.mm");
+        assert!(app.save_as_path(&new_map, &ctx));
+        assert_eq!(
+            std::fs::read(new_dir.join("images/a.png")).unwrap(),
+            b"KEEP"
+        );
+        assert_eq!(
+            std::fs::read(new_dir.join("images/a-1.png")).unwrap(),
+            old_img
+        );
+        assert!(new_dir.join("images/add.png").is_file());
+        assert_eq!(app.map.root.modified, root_ts_after_insert);
+        assert_eq!(
+            app.map.find(child).unwrap().modified.as_deref(),
+            Some(old_ts)
+        );
+        assert_eq!(app.time_baseline.root.modified, root_ts_after_insert);
+        // 保存迁移后仅修改子节点：父节点不因 src 改写被误判为内容修改。
+        app.map.find_mut(child).unwrap().text = "子改".into();
+        app.touch();
+        assert_eq!(
+            app.map.root.modified, root_ts_after_insert,
+            "父节点未编辑，不得因资源路径迁移补写修改时间"
+        );
+        assert_ne!(
+            app.map.find(child).unwrap().modified.as_deref(),
+            Some(old_ts)
+        );
+
+        // 3) 离屏导出 SVG/PNG/JPEG：解析相对图片，不修改文档/撤销/脏/时间。
+        let dirty_before = app.dirty;
+        let undo_before = app.undo.len();
+        let html_before = app.map.root.rich_html.clone();
+        let root_ts_before = app.map.root.modified.clone();
+        let base = app.map_base_dir();
+        let svg_bytes = app
+            .export_dialog_bytes(&ExportDialogState::new(ExportKind::Svg), base.as_deref())
+            .unwrap();
+        let svg = String::from_utf8(svg_bytes).unwrap();
+        assert!(svg.contains("<image"));
+        assert!(svg.contains("data:image/png;base64,"));
+        let png = app
+            .export_dialog_bytes(&ExportDialogState::new(ExportKind::Png), base.as_deref())
+            .unwrap();
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
+        let jpg = app
+            .export_dialog_bytes(&ExportDialogState::new(ExportKind::Jpeg), base.as_deref())
+            .unwrap();
+        assert!(jpg.starts_with(&[0xFF, 0xD8]));
+        assert_eq!(app.dirty, dirty_before);
+        assert_eq!(app.undo.len(), undo_before);
+        assert_eq!(app.map.root.rich_html, html_before);
+        assert_eq!(app.map.root.modified, root_ts_before);
+
+        // 4) 未命名文档的待保存图片同样可离屏导出，且导出不消费暂存。
+        let mut unsaved = test_app();
+        let token =
+            crate::media::register_pending_image("shot.png", test_png(4, 4, [7, 8, 9, 255]));
+        unsaved.map.root.text = "图".into();
+        unsaved.map.root.rich_html = Some(format!(
+            r#"<html><head></head><body><p>图</p><img src="{token}" width="4" height="4"/></body></html>"#
+        ));
+        unsaved.time_baseline = unsaved.map.clone();
+        let svg = String::from_utf8(
+            unsaved
+                .export_dialog_bytes(&ExportDialogState::new(ExportKind::Svg), None)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(svg.contains("data:image/png;base64,"));
+        let png = unsaved
+            .export_dialog_bytes(&ExportDialogState::new(ExportKind::Png), None)
+            .unwrap();
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
+        assert!(
+            crate::media::pending_image_bytes(&token).is_some(),
+            "导出不得消费未保存文档的暂存图片"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

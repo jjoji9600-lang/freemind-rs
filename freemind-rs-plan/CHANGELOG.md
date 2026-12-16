@@ -2,7 +2,42 @@
 
 > 仓库随本次任务提供的配套文档只有 `AGENTS.md` 与 `../freemind-rs-TODO.md`；ROADMAP.md / COMPATIBILITY.md / TEST_PLAN.md / CHANGELOG.md 模板未随附。本文件从 2026-12-15 起按批次记录交接；`COMPATIBILITY.md` 为 T10 补建的兼容矩阵。任务状态以 `../freemind-rs-TODO.md` 为准。
 
-## 2026-12-17 · 版本 0.5.0 发布准备（待发布）：T57 矢量 PDF、T59/T60 打印、T80/T81 打包安装与发布校验和、版本升级至 0.5.0
+## 2026-12-17 · 正式发布 v0.5.0（GitHub Release、资产/CI 验收与发布后记录）
+
+### 发布结果
+
+- GitHub Release [v0.5.0](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.5.0) 已正式发布（非草稿/非预发布），发布时间 **2026-12-16T18:43:58Z**（北京时间 2026-12-17 02:43）；v0.5.0 tag 指向 `ec33d2f`，当前 `main`/`origin/main` 为 `ec33d2f`（已推送；`dc0d041` 前次文档提交已在历史中）。
+- 发布工作流 **run 49874608103 成功**：Android（修复后）、Windows、Linux、macOS 四构建 job 与 Publish GitHub Release 全部成功；三平台便携包 smoke、Verify Windows installer lifecycle、`SHA256SUMS` 生成/校验与上传均成功。
+- 首发 run 49873126951 仅 Android 因 `android/rust/Cargo.lock` 缺少 T57 新依赖（`--locked`）失败；Linux/Windows/macOS 构建与烟测通过但未创建 Release；修复 `ec33d2f` 同步 Android 锁文件（含 hanconv/pinyin/pdf-writer/ryu/subsetter 等），在未发布任何资产前将 v0.5.0 tag 从 `dc0d041` 移到 `ec33d2f` 重跑成功。
+- 最终 main CI run 49875694075（`ec33d2f`）：Ubuntu、Windows Test 已通过，macOS Test 因排队 15 分钟无 runner 被系统取消（基础设施，不是断言失败；同提交 Release run 49874608103 的 macOS Test/Build release/Smoke-test portable/macOS upload 均成功）；失败作业已触发同一 run id 重跑（新 attempt），结果待确认。已确认通过历史 CI：`5b8a9c5` run 49870461025、`78fc9fb` run 49864295200 三平台通过；`593162b` 失败→`95cf252` 修复（macOS 因 runner 排队取消）、`537f912` 失败→`4033b85` 修复、T05 run 49793894294 通过均保留。
+- 本地 Rust 1.100 英文 locale：**461 passed / 3 ignored**（共 464 项）；i18n 1833 条。v0.4.0 历史发布记录保留。
+
+### v0.5.0 发布资产（实际下载核验）
+
+字节数与 SHA-256 以 `SHA256SUMS` 为准；`generate_checksums.py --check` 与 GitHub API digest 一致；`SHA256SUMS` 为 500 B，SHA-256 `acaf7daf108145b209cac04befc1970e28b4bd4417c904ff70b8b8787459dfb5`。
+
+| 资产 | 字节数 | SHA-256 |
+| --- | ---: | --- |
+| `freemind-rs-windows-x86_64.zip` | 4,977,492 | `236978d0b03af1b896b81ae36ca560ea024f9f0cf991b086f6e18d64b5e7bc9d` |
+| `freemind-rs-0.5.0-windows-x86_64-setup.exe` | 6,146,757 | `384eb940935ec53ae3ce84438f2ed1872872df7ca9c8aa733e344c2c3f9afeb0` |
+| `freemind-rs-linux-x86_64.tar.gz` | 6,770,294 | `e11f5c9e9015f446927185500f0c5e91353bb1fcb3ded45a99f3d854d26e44c7` |
+| `freemind-rs-macos-arm64.zip` | 4,878,097 | `0b80643f11d56d6993e8f3ee667b50e61856b58500cb525dda3d2faa2ebb19d7` |
+| `freemind-rs-0.5.0-android-debug.apk` | 20,940,347 | `9f86547d14a1e4d49bada846920cdd9ac222dd773979c7602b05f7d8f4a07b07` |
+| `SHA256SUMS` | 500 | `acaf7daf108145b209cac04befc1970e28b4bd4417c904ff70b8b8787459dfb5` |
+
+- 内容与签名：Windows zip、Windows 安装包、Linux tar.gz、macOS zip 均含程序、README、LICENSE、`demo.mm` 与 `licenses/OFL-NotoSansSC.txt`；Windows exe 与安装包**未签名（NotSigned）**（SmartScreen 提示），macOS 便携包未签名；Android APK 仍 debug 签名且**未带 OFL 许可文件**。Linux/macOS 无安装器（T81 仅 Windows 可选按用户安装包范围，**不是全平台安装包**）。
+- 验证：三平台便携包在 CI 干净中文路径 smoke 通过（`--help`/`--export html`）；Windows 便携包本地干净中文路径 smoke 通过；CI run 49874608103 的 Verify Windows installer lifecycle 通过（安装/可选 `.mm` 关联/升级保留数据/取消关联/卸载清理且用户数据保留）；本机 release 构建/便携包冒烟/安装包构建/校验和生成通过；本机一次完整安装生命周期因 SmartScreen 交互提示中断（已清理、无安装）；本机历史 pkg-dev 验证（`95cf252` 上 448/3、Clippy 1.100、release build、actionlint、本地 6 步安装生命周期）保留作历史证据。
+
+### 验收与未完成项
+
+- **T79 发布验收 `[x]`**：记录三平台 CI/Release 结果、T05（`a59d91f`）FreeMind 1.0.1 原版互操作与 T27 此前原版重开验证；本次未在 v0.5.0 上重新执行完整原版 GUI 重开（限制）。性能沿用 T69 此前实测数据（最终整合后未重跑基准），T70 实测 100k 120 步撤销约 8.2GiB→162MiB、异步保存 UI 提交约 133ms→36ms。已知限制与签名状态已记录；自动回归 461/3 通过。
+- **T80 打包验证 `[x]`**：三平台便携包 CI 冒烟、Windows 本地中文路径冒烟、资产字节数/SHA-256 与 `SHA256SUMS`/GitHub digest 核验、包内容与许可证/签名状态检查完成。**T81 安装和升级 `[x]`（仅 Windows 安装包范围）**：CI 生命周期验证通过，含安装/可选 `.mm` 关联/升级保留数据/取消关联/卸载清理；Linux/macOS 仅便携包、无安装器；安装包与程序未签名；向导英文、任务说明中文。
+- T57 矢量 PDF、T59 打印预览保持 `[x]`（带限制）；**T60 系统打印保持 `[~]` 未完整**（真实物理打印机未验证、非 Windows 仅打印到文件、提交 OS 后无法取消、临时打印 PDF 留在 `%TEMP%\freemind-rs-print`、真实鼠标未手测等）；T73 可选离线拼写检查未实现；T05–T78 既有状态不变。
+- 待确认：`ec33d2f` 的 main CI run 49875694075：Ubuntu、Windows 通过，macOS Test 因排队 15 分钟无 runner 被系统取消（基础设施，不是断言失败；同提交 Release run 49874608103 的 macOS Test/Build release/Smoke-test portable/macOS upload 均成功）；失败作业已触发重跑，结果待确认；v0.4.0 历史记录与资产保留。
+
+## 2026-12-17 · 版本 0.5.0 发布准备（发布前记录；正式发布见顶部章节）：T57 矢量 PDF、T59/T60 打印、T80/T81 打包安装与发布校验和、版本升级至 0.5.0
+
+> **历史记录（发布前）**：本段为 v0.5.0 发布前准备记录；v0.5.0 已于 2026-12-17 正式发布，最终状态见顶部「正式发布 v0.5.0」章节。
 
 > 当前 `main`/`origin/main` 为 `5b8a9c5`（已推送；T57、T59/T60、T80/T81 打包切片与 0.5.0 版本号均已合入）。版本号已升级为 `0.5.0`（`Cargo.toml`/`Cargo.lock`、`android/rust/Cargo.toml`/`Cargo.lock`；`android/app/build.gradle` 为 `versionCode 5` / `versionName 0.5.0`），但**尚未打 tag、尚未发布**；当前最新正式发布仍为 v0.4.0，v0.5.0 资产尚不可用，发布时再更新发布记录、资产表与校验和。历史 v0.4.0 发布记录保留。已获用户继续推进授权，发布另行记录。T57 已完成并带限制；T59 打印预览已完成并带限制；T60 系统打印仅部分完成（Windows 切片已合入；真实设备未测、非 Windows 系统打印未实现，保持 `[~]`）；T79 发布验收与 T80/T81 打包安装尚待发布后验证，未标为完成。此前批次 19 段落中的“当前 main/CI”均为该批完成时记录，不代表本批状态。
 
@@ -32,6 +67,7 @@
 - 本地：`cargo test --locked` **461 passed、3 ignored**（共 464 项；ignored 为 `t69_大纲面板帧耗时基准`、`t69_增量布局性能基准`、`t69_文字测量缓存性能基准`，不计入通过）；Rust 1.100 英文 locale 本地 461 passed / 3 ignored；fmt/clippy/diff check 通过。测试数：168 基线 + 批次 18 的 40（208）+ 后续新增 256（含 T70 的 25、T57 的 9、T59/T60 的 13；其中 3 项 ignored）= 464；i18n 共 1833 条（T57 +9、T59/T60 +55）。
 - CI 历史：T05 `a59d91f` 的 run 49793894294 三平台通过；`537f912` 的 run 49850174225 三平台 Test job 曾失败（英文 locale 下部分中文断言 + Linux Clippy 新 lint），`4033b85` 修复；T57 期间 `593162b` 的 run 49856942144 因「字体许可_子集嵌入与缺字回退」跨平台假设失败（Linux 无系统回退字体、Windows 未用字体 Ref(0)），`95cf252` 修复后 Ubuntu/Windows 通过、macOS 因排队 15 分钟无 runner 被取消（基础设施，不是断言失败）；`78fc9fb` 的 run 49864295200 三平台全部通过；`5b8a9c5` 的 run **49870461025** 三平台全部通过（Linux：fmt + Clippy + test；Windows/macOS：test）。
 - 待发布与未完成：尚未打 v0.5.0 tag/发布，v0.5.0 资产与校验和文件尚不可用；T79 发布验收、T80/T81 实际 GitHub Release 工作流/安装升级/干净环境核验未完成；T60 仅部分完成（真实物理打印机未验证、非 Windows 只支持打印到文件、提交 OS 后无法取消）；T73 可选离线拼写检查未实现。
+
 ## 2026-12-17 · 批次 19（功能整合）：T40/T41/T23、T26–T42、T46–T49、T61/T62、T69、T70、T71–T73
 
 > 本批在 `4d54a6f` 之后合入，当前 `main`/`origin/main` 为 `4033b85`（已推送）；已发布的 v0.4.0 不包含 T05 及本批，尚无新版本发布。T57 矢量 PDF、T59/T60 打印（依赖 T57）、T79/T80/T81 发布验收未完成；T73 可选离线拼写检查未实现；T43–T45、T50/T51、T63–T67、T74–T77 等未做项保持原状态。远端 CI：T05（`a59d91f`）run 49793894294 三平台通过；`537f912` 的 run 49850174225 三平台 Test job 曾失败（Windows 日志 427 passed / 12 failed / 3 ignored；英文系统语言 locale 下部分断言中文状态文案失败，另有 Linux Clippy 新 lint），已在 `4033b85` 修复（测试默认语言固定为简体中文并适配 Rust 1.100 Clippy，本地中英文 locale 均 439 passed/3 ignored）；`4033b85` 的 CI run 49852573142 三平台通过（Linux：fmt + Clippy + test；Windows/macOS：test）。已获用户继续推进授权，发布另行记录。

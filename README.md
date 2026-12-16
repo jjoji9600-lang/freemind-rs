@@ -149,11 +149,30 @@
 
 ## 下载
 
-> **发布状态**：当前最新正式发布仍为 **v0.4.0**。`v0.5.0` 已升级版本号（`Cargo.toml`/`Cargo.lock`、`android/rust/Cargo.toml`/`Cargo.lock` 为 0.5.0；`android/app/build.gradle` 为 `versionCode 5` / `versionName 0.5.0`），但**尚未打 tag、尚未发布**；以下 v0.5.0 计划资产与校验和在发布前不可视为已可用，发布时再更新本节。T57 矢量 PDF 已完成并带限制；T59 打印预览已完成并带限制（已合入 main），T60 系统打印仅部分完成（Windows 切片已合入；真实设备未测、非 Windows 系统打印未实现，未标为完成）；T79 发布验收、T80/T81 打包安装尚待发布后验证，未标为完成。当前 `main`/`origin/main` 为 `5b8a9c5`（已推送；T59/T60 已合入）；`cargo test --locked` 为 461 passed、3 ignored（共 464 项）；`5b8a9c5` 的 CI run 49870461025 三平台全部通过（Linux：fmt + Clippy + test；Windows/macOS：test；历史 `78fc9fb` 的 run 49864295200 亦通过）。
+> **发布状态**：最新正式发布为 **v0.5.0**（发布时间 2026-12-16T18:43:58Z，北京时间 2026-12-17 02:43；[Release v0.5.0](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.5.0)）。发布工作流 run 49874608103 成功（Android / Windows / Linux / macOS 构建、Publish GitHub Release、三平台便携包冒烟、Windows 安装生命周期验证与 `SHA256SUMS` 生成/校验/上传均成功）；首发 run 49873126951 仅 Android 因 `android/rust/Cargo.lock` 缺少 T57 新依赖失败，`ec33d2f` 同步锁文件后、在未发布任何资产前把 v0.5.0 tag 从 `dc0d041` 移到 `ec33d2f` 重跑成功。当前 `main`/`origin/main` 为 `ec33d2f`（已推送）；`cargo test --locked` 为 461 passed、3 ignored（共 464 项；Rust 1.100 英文 locale 本地 461/3）。`ec33d2f` 的 main CI run 49875694075：Ubuntu、Windows 通过，macOS Test 因排队 15 分钟无 runner 被系统取消（基础设施，不是断言失败；同提交 Release run 49874608103 的 macOS 已成功）；失败作业已触发重跑，结果待确认；历史 CI：`5b8a9c5` run 49870461025 与 `78fc9fb` run 49864295200 三平台通过。T57、T59、T79、T80、T81 已完成 `[x]`（T81 仅 Windows 安装包；T79/T81 有范围限制，见下文）；T60 系统打印仅部分完成 `[~]`（真实设备未测、非 Windows 只支持打印到文件）；T73 可选离线拼写检查未实现。
 
-### 当前已发布：v0.4.0（历史）
+### v0.5.0 发布资产（当前正式发布）
 
-从 [Releases](https://github.com/jjoji9600-lang/freemind-rs/releases/latest) 下载 v0.4.0 对应平台的压缩包，解压后直接运行：
+从 [Releases v0.5.0](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.5.0) 下载。实际资产大小与 SHA-256（已核对 `SHA256SUMS`、`generate_checksums.py --check` 与 GitHub API digest 一致）：
+
+| 资产 | 文件 | 大小（字节） | SHA-256 |
+| --- | --- | ---: | --- |
+| Windows x64 便携包 | `freemind-rs-windows-x86_64.zip` | 4,977,492 | `236978d0b03af1b896b81ae36ca560ea024f9f0cf991b086f6e18d64b5e7bc9d` |
+| Windows x64 可选按用户安装包 | `freemind-rs-0.5.0-windows-x86_64-setup.exe` | 6,146,757 | `384eb940935ec53ae3ce84438f2ed1872872df7ca9c8aa733e344c2c3f9afeb0` |
+| Linux x64 便携包 | `freemind-rs-linux-x86_64.tar.gz` | 6,770,294 | `e11f5c9e9015f446927185500f0c5e91353bb1fcb3ded45a99f3d854d26e44c7` |
+| macOS (Apple Silicon) 便携包 | `freemind-rs-macos-arm64.zip` | 4,878,097 | `0b80643f11d56d6993e8f3ee667b50e61856b58500cb525dda3d2faa2ebb19d7` |
+| Android（调试 APK） | `freemind-rs-0.5.0-android-debug.apk` | 20,940,347 | `9f86547d14a1e4d49bada846920cdd9ac222dd773979c7602b05f7d8f4a07b07` |
+| 校验和文件 | `SHA256SUMS` | 500 | `acaf7daf108145b209cac04befc1970e28b4bd4417c904ff70b8b8787459dfb5` |
+
+- Windows 便携包、Windows 安装包、Linux 便携包、macOS 便携包均含程序、`README.md`、`LICENSE`、`demo.mm` 与 `licenses/OFL-NotoSansSC.txt`；Android APK 仍为 **debug 签名**且**未带 OFL 许可文件**。
+- Windows `freemind-rs.exe` 与安装包均**未签名（NotSigned）**，首次运行/安装可能出现 SmartScreen 提示；macOS 便携包未签名（首次运行前按需执行 `xattr -dr com.apple.quarantine freemind-rs`）。
+- 三平台便携包在 CI 的干净中文路径下冒烟通过（`--help`、`--export html`）；Windows 便携包另有本地干净中文路径冒烟通过；Windows 安装生命周期由 CI run 49874608103 的 Verify Windows installer lifecycle 验证成功。本机完整安装生命周期测试曾因 SmartScreen 交互提示中断（已清理，无安装），CI 侧成功。
+- 校验：`sha256sum -c SHA256SUMS` / `shasum -a 256 -c SHA256SUMS`，或 `python packaging/generate_checksums.py <资产目录> --check`。
+- 详细验收记录、历史本地验证与限制见 [CHANGELOG.md](freemind-rs-plan/CHANGELOG.md)、[TEST_PLAN.md](freemind-rs-plan/TEST_PLAN.md) 与 [packaging/README.md](packaging/README.md)。
+
+### 历史发布：v0.4.0
+
+从 [Releases v0.4.0](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.4.0) 下载对应平台的压缩包，解压后直接运行：
 
 | 平台 | 压缩包 | 说明 |
 | --- | --- | --- |
@@ -164,22 +183,15 @@
 
 桌面压缩包内含程序、示例导图 `demo.mm`、README 和 LICENSE；Android 调试 APK 与桌面压缩包由同一个 Release workflow 构建并上传。v0.4.0 不包含 T05 及之后功能，也不含 T57 PDF、Windows 安装包、SHA256SUMS 或字体许可文件。
 
-### v0.5.0 待发布内容（发布时更新）
+### Windows 可选按用户安装包（v0.5.0 已发布，仅 Windows）
 
-- 三平台便携包（`freemind-rs-windows-x86_64.zip`、`freemind-rs-linux-x86_64.tar.gz`、`freemind-rs-macos-arm64.zip`）与 Android debug APK（名称不变）；每个便携包新增 `licenses/OFL-NotoSansSC.txt`。
-- Windows 可选按用户安装包 `freemind-rs-<版本>-windows-x86_64-setup.exe`（**待发布，当前不可下载**）。
-- `SHA256SUMS`：release job 为当次全部资产生成并上传；发布后可用 `sha256sum -c SHA256SUMS` 或 `python packaging/generate_checksums.py <资产目录> --check` 校验。
-- 实际 GitHub Release 工作流尚未运行；上述资产、安装升级与校验和需 v0.5.0 发布后验证。
-
-### Windows 可选安装包（v0.5.0 起，待发布验证）
-
-安装包使用 Inno Setup 6.3+ 构建（脚本优先复用已安装版本，否则下载固定 6.7.3 并校验 SHA-256）。行为与限制：
+`freemind-rs-0.5.0-windows-x86_64-setup.exe` 已随 v0.5.0 发布；Linux/macOS 仍只提供便携包，**不是全平台安装包**。安装包使用 Inno Setup 6.3+ 构建（脚本优先复用已安装版本，否则下载固定 6.7.3 并校验 SHA-256）。行为与限制：
 
 - 按当前用户安装到 `%LOCALAPPDATA%\Programs\freemind-rs`，仅写 HKCU，不请求管理员权限。
 - 桌面快捷方式与 `.mm` 关联默认都不勾选；勾选 `.mm` 关联时，仅在系统无默认 `.mm` 程序时设为默认，否则只登记“打开方式”，不覆盖既有默认程序；升级时可取消关联。
 - 升级保留 `AppId`、安装目录、用户偏好（`%APPDATA%\freemind-rs`）与用户地图；卸载只移除程序文件、自身快捷方式和关联登记，不删除用户偏好或地图。
 - 安装向导为英文、任务描述为中文。`freemind-rs.exe` 与安装包均**未签名**（可能出现 SmartScreen 提示）；Android APK 仍为 debug 签名。
-- 本地 Windows 已验证 6 步安装/关联/升级到测试版本 99.0.0/取消关联/卸载流程、便携包中文路径冒烟和校验和生成/检查；实际 GitHub Release 工作流尚未运行。Linux/macOS 安装包未做；Android APK 内未带字体许可文件。脚本与说明见 [packaging/README.md](packaging/README.md)。T80/T81 尚待发布后核验，未标为完成。
+- CI run 49874608103 的 Verify Windows installer lifecycle 覆盖安装/可选 `.mm` 关联/升级保留数据/取消关联/卸载清理且用户数据保留；本地曾完成 6 步安装/关联/升级到测试版本 99.0.0/取消关联/卸载验证，另一次本机完整生命周期因 SmartScreen 交互提示中断（已清理、无安装）。Linux/macOS 安装包未做；Android APK 内未带字体许可文件。脚本与说明见 [packaging/README.md](packaging/README.md)。T81 仅以 Windows 安装包范围记为 `[x]`，T79/T81 限制见验收记录。
 
 ## 构建与运行
 
@@ -194,13 +206,13 @@ cargo build --release
 
 要求：Rust 1.80+，Windows / Linux / macOS（本仓库主要在 Windows 上验证）；Android 构建见下文。
 
-版本：当前 `Cargo.toml` / `Cargo.lock`、`android/rust/Cargo.toml` / `Cargo.lock` 已升级为 `0.5.0`，Android `android/app/build.gradle` 为 `versionCode 5` / `versionName 0.5.0`；尚未打 tag、尚未发布。
+版本：当前 `Cargo.toml` / `Cargo.lock`、`android/rust/Cargo.toml` / `Cargo.lock` 为 `0.5.0`，Android `android/app/build.gradle` 为 `versionCode 5` / `versionName 0.5.0`；`v0.5.0` 已发布（tag 指向 `ec33d2f`），v0.4.0 历史记录保留。
 
 ### PDF 导出依赖与随包字体许可（0.5.0 新增）
 
 - T57 新增纯 Rust 依赖：`pdf-writer 0.16.0`、`ttf-parser 0.25.1`、`subsetter 0.2.6`（关闭 `variable-fonts`，仅 TrueType `glyf` 路径），传递依赖 `ryu 1.0.23`；均为 MIT OR Apache-2.0，无新增系统库；release 二进制约增加 1.64MB。
 - 随包字体：`assets/fonts/NotoSansSC-Regular-gb2312.ttf.gz`（Noto Sans SC Regular，GB2312 全部汉字 + Latin 常用区，gzip TTF，1,512,149 字节；SIL OFL 1.1），许可文本为 `assets/fonts/OFL-NotoSansSC.txt`；运行时按导出用字二次子集化后嵌入。
-- 三平台便携包与 Windows 安装包在 v0.5.0 发布时会附带 `licenses/OFL-NotoSansSC.txt`（待发布验证）；Android APK 内目前未带该许可文件，是已知限制。
+- 三平台便携包与 Windows 安装包已随 v0.5.0 附带 `licenses/OFL-NotoSansSC.txt`；Android APK 内未带该许可文件，是已知限制。
 
 ### Android（实验性）
 
@@ -332,7 +344,7 @@ android/         Android Gradle 工程与包装层（GameActivity 壳、manifest
 cargo test --locked
 ```
 
-当前本地结果：`cargo test --locked` **461 项通过、3 项 ignored**（共 464 项；ignored 为 `t69_大纲面板帧耗时基准`、`t69_增量布局性能基准`、`t69_文字测量缓存性能基准` 3 项手动性能基准，不计入通过数；T57 新增 9 项、T59/T60 新增 13 项）。构成：168 基线 + 批次 18 新增 40（T24/T25 10、T52 9、T54 5、T55/T56 16）+ 后续合入新增 256（含 T70 新增 25、T57 新增 9、T59/T60 新增 13；其中 3 项 ignored）。Rust 1.100 英文 locale 本地 461 passed、3 ignored；`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`git diff --check` 通过。当前 `main` 与 `origin/main` 均为 `5b8a9c5`（2026-12-17 核对，已推送；含 T59/T60 合入）；`v0.5.0` 已升级版本号但尚未打 tag、尚未发布；`v0.4.0` 是当前最新正式发布且不包含 T05 及之后功能。远端 CI：当前 `5b8a9c5` 的 CI run 49870461025 三平台全部通过（Linux：fmt + Clippy + test；Windows/macOS：test）；此前 `78fc9fb` 的 run 49864295200 三平台全部通过（Linux：fmt + Clippy + test；Windows/macOS：test）；T57 期间 `593162b` 的 run 49856942144 曾失败（字体许可测试跨平台假设：Linux 无系统回退字体、Windows 未用字体 Ref(0)），`95cf252` 修复后 Ubuntu/Windows 通过、macOS 因排队 15 分钟无 runner 被取消（基础设施问题，不是断言失败）；更早 `537f912` 的失败与 `4033b85` 的修复记录保留；T05 的 run 49793894294 三平台通过。
+当前本地结果：`cargo test --locked` **461 项通过、3 项 ignored**（共 464 项；ignored 为 `t69_大纲面板帧耗时基准`、`t69_增量布局性能基准`、`t69_文字测量缓存性能基准` 3 项手动性能基准，不计入通过数；T57 新增 9 项、T59/T60 新增 13 项）。构成：168 基线 + 批次 18 新增 40（T24/T25 10、T52 9、T54 5、T55/T56 16）+ 后续合入新增 256（含 T70 新增 25、T57 新增 9、T59/T60 新增 13；其中 3 项 ignored）。Rust 1.100 英文 locale 本地 461 passed、3 ignored；`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`git diff --check` 通过。当前 `main` 与 `origin/main` 均为 `ec33d2f`（2026-12-17 核对，已推送；含 v0.5.0 发布修复与 tag）。`v0.5.0` 已正式发布（2026-12-16T18:43:58Z，北京时间 2026-12-17 02:43；v0.4.0 历史保留）；发布工作流 run 49874608103 成功。远端 CI：`ec33d2f` 的 main CI run 49875694075：Ubuntu、Windows 通过，macOS Test 因排队 15 分钟无 runner 被系统取消（基础设施，不是断言失败；同提交 Release run 49874608103 的 macOS 已成功）；失败作业已触发重跑，结果待确认；已确认通过的历史 CI：`5b8a9c5` run 49870461025 与 `78fc9fb` run 49864295200 三平台全部通过（Linux：fmt + Clippy + test；Windows/macOS：test）；T57 期间 `593162b` 的 run 49856942144 曾失败（字体许可测试跨平台假设：Linux 无系统回退字体、Windows 未用字体 Ref(0)），`95cf252` 修复后 Ubuntu/Windows 通过、macOS 因排队 15 分钟无 runner 被取消（基础设施问题，不是断言失败）；更早 `537f912` 的失败与 `4033b85` 的修复记录保留；T05 的 run 49793894294 三平台通过。
 
 原版 FreeMind 1.0.1 交叉验证（T05）已通过，该提交的 GitHub Actions CI run 49793894294 在 ubuntu / windows / macos 三平台通过；样例来源与结果见 [T05_REAL_FREEMIND.md](freemind-rs-plan/T05_REAL_FREEMIND.md)。
 
@@ -342,7 +354,7 @@ cargo test --locked
 
 批次 19 功能整合另覆盖：属性、时间与条件过滤（T40/T41/T23：属性增删改/顺序/重名/批量赋值、CREATED/MODIFIED 只更新受影响节点、过滤条件 AND/OR、预设保存、过滤视图与投影/只读/导出联动）、富文本标题与常驻备注（T27/T28：局部字体/链接/列表/表格保存、未知片段保留、备注草稿隔离与只读守卫、简单表格预览与复杂表格只读）、媒体与附件（T29–T31：图片入口/暂存/显示缓存/放大/缺图回退、另存迁移、未引用清理预览、ZIP 打包与安全解包）、外观/连线云框/图标（T32/T35/T36/T37：外观字段、虚线/云框、94 个内置图标、自定义位图图标、导出对齐与只读守卫）、格式刷/导图主题/模板（T33/T34：复制套用/按层级/清除、主题分离与自定义、模板副本）、链接/箭头/克隆（T38/T39/T42：多链接往返与清理、链接跳转/历史、箭头形状与失效目标、克隆同步/解除/冲突保留/运行期关系）、层级折叠/专注只读/独占大纲（T46–T49）、命令表/快捷键/首选项/命令面板（T61/T62：冲突检测、上下文、坏配置回退、只读禁用原因）、中文交互/中文检索/多语言（T71–T73：IME 保护、字体回退、拼音/简繁/自然排序、英文资源与回退）、分屏与跨图拖放（T26：焦点隔离、复制子树与资源迁移/回滚、会话还原、标签页维护）、内存与异步（T70：后台打开/保存/导出、uid+map_rev 代际校验与取消、结构共享增量撤销、`--perf-t70`、媒体/图标/克隆/缓存/分屏/多语言集成）。
 
-T57、T59/T60 与发布准备另覆盖：T57 矢量 PDF（单页、文字 ToUnicode 可选中/复制、边/云框/节点形状/内置图标/箭头/徽标/折叠标记/备注附录为矢量、富文本图片/自定义图标为位图 XObject、范围/折叠/备注/主题、GUI/CLI/命令表 `export.pdf`/T70 异步、`--export pdf`、i18n 新增 9 条）由 `export_pdf::tests::t57_*`、`app::tests::t57_*`、`commands::tests::t57_*` 等 9 项测试覆盖；Xpdf 4.05 / Poppler 23.13.0 / MuPDF(PyMuPDF) / pypdf(strict) 打开与中文提取通过，MuPDF 检查 6 份样例文本/图片/绘制越出页面为 0，600dpi 中文/图形清晰，`pdffonts` 显示嵌入子集 + ToUnicode。T59/T60 打印（已合入 `5b8a9c5`）：A4/A3、横竖、毫米边距、单页适配/多页拼接；同一 `PrintPlan` 驱动每页位图预览、多页 PDF 输出与页码校验；文件→打印预览 `Ctrl+P`、命令表、T70 异步、虚拟打印文件；T60 Windows 切片 winspool 设备/默认、页码范围、取消、错误提示与 ShellExecuteW `"printto"` 交默认 PDF 关联程序；新增 13 项测试，i18n 新增 55 条（T57 与打印后共 1833 条）；T59 已完成带限制、T60 仅部分完成（真实物理打印机未验证、非 Windows 仅打印到文件、提交 OS 后无法取消、固定全图全部展开/跨页缝可能切开节点/每页 360px 缩略图连续重建/临时打印 PDF 留在 `%TEMP%\freemind-rs-print` 不自动清理/真实鼠标按钮未逐一点击手测）。T80/T81 打包准备（待发布、未标完成）：`packaging/` 交付 Windows 可选安装包、三平台便携包干净中文路径冒烟、`SHA256SUMS` 生成/校验与本地安装/关联/升级/取消关联/卸载 6 步验证；本地 pkg-dev 在 95cf252 上 448/3、Clippy 1.100、release build、actionlint 通过；实际 GitHub Release 工作流尚未运行，需 v0.5.0 发布后验证，Linux/macOS 安装包未做，Windows exe/安装包未签名，Android APK 仍为 debug 签名且未带字体 OFL 许可文件。
+T57、T59/T60 与发布验收另覆盖：T57 矢量 PDF（单页、文字 ToUnicode 可选中/复制、边/云框/节点形状/内置图标/箭头/徽标/折叠标记/备注附录为矢量、富文本图片/自定义图标为位图 XObject、范围/折叠/备注/主题、GUI/CLI/命令表 `export.pdf`/T70 异步、`--export pdf`、i18n 新增 9 条）由 `export_pdf::tests::t57_*`、`app::tests::t57_*`、`commands::tests::t57_*` 等 9 项测试覆盖；Xpdf 4.05 / Poppler 23.13.0 / MuPDF(PyMuPDF) / pypdf(strict) 打开与中文提取通过，MuPDF 检查 6 份样例文本/图片/绘制越出页面为 0，600dpi 中文/图形清晰，`pdffonts` 显示嵌入子集 + ToUnicode。T59/T60 打印（已合入 `5b8a9c5`）：A4/A3、横竖、毫米边距、单页适配/多页拼接；同一 `PrintPlan` 驱动每页位图预览、多页 PDF 输出与页码校验；文件→打印预览 `Ctrl+P`、命令表、T70 异步、虚拟打印文件；T60 Windows 切片 winspool 设备/默认、页码范围、取消、错误提示与 ShellExecuteW `"printto"` 交默认 PDF 关联程序；新增 13 项测试，i18n 新增 55 条（T57 与打印后共 1833 条）；T59 已完成带限制、T60 仅部分完成（真实物理打印机未验证、非 Windows 仅打印到文件、提交 OS 后无法取消、固定全图全部展开/跨页缝可能切开节点/每页 360px 缩略图连续重建/临时打印 PDF 留在 `%TEMP%\freemind-rs-print` 不自动清理/真实鼠标按钮未逐一点击手测）。T79/T80/T81 验收与发布（已完成 `[x]`，T81 仅 Windows 安装包范围）：`packaging/` 与 `release.yml` 已随 v0.5.0 发布，发布工作流 run 49874608103 成功（三平台便携包干净中文路径冒烟、Windows 安装生命周期验证、`SHA256SUMS` 生成/校验/上传、Publish GitHub Release）；首发 run 49873126951 仅 Android 因 `android/rust/Cargo.lock` 缺少 T57 新依赖失败，`ec33d2f` 同步锁文件并在未发布任何资产前将 v0.5.0 tag 从 `dc0d041` 移到 `ec33d2f` 后重跑成功；实际资产大小/SHA-256 见下载区与 CHANGELOG（`SHA256SUMS` 已与 GitHub API digest 核对）；Windows 便携包另有本地中文路径冒烟通过；Linux/macOS 安装包未做，Windows exe/安装包未签名、Android 仍 debug 签名且 APK 未带字体 OFL 许可文件；T79 记录 T05/T27 原版互操作证据与本次未重跑完整原版 GUI 重开的限制、T69/T70 性能沿用此前实测；`ec33d2f` 的 main CI run 49875694075：Ubuntu、Windows 通过，macOS Test 因排队 15 分钟无 runner 被系统取消（基础设施，不是断言失败；同提交 Release run 49874608103 的 macOS 已成功）；失败作业已触发重跑，结果待确认。
 
 性能基线（开发用，不进入默认二进制）：T68 通过 `perf` feature 提供 `--perf` / `--perf-gui` 子命令，并由 [perf-baseline.ps1](freemind-rs-plan/perf-baseline.ps1) 驱动 1k/10k/50k/100k 宽树/深树的启动、打开、搜索、拖拽帧与 120 步撤销内存测量；T70 追加 `--perf-t70`（`undo old|new <wide|deep> <节点数>`、`ops <wide|deep> <节点数>`），比较整图撤销与结构共享增量撤销的工作集/耗时。当前机器结果、失败点、限制与复现命令见 [PERF_BASELINE.md](freemind-rs-plan/PERF_BASELINE.md)。构建：`cargo build --release --locked --features perf`。该工具不改变默认构建。批次 17 视口裁剪、树边裁剪批量提交、缩略图网格去重与 T69 增量布局、文字/缩略图跨帧缓存、大纲虚拟化均已完成并通过正确性测试；T69 的 3 项 `#[ignore]` 性能基准在最新整合后未重跑（沿用分支此前同机数据）。T70 已实现结构共享增量撤销（100k 宽/深树 120 步工作集约 8.2GiB → 约 162MiB，旧模式在 110/120 步预算停止）与后台异步打开/保存/导出（异步保存 UI 提交阻塞约 133ms → 约 36ms，Windows 实测；部分保存路径仍同步、两处 UI 整图克隆约 36ms、撤销 pop 约 63–67ms、取消为协作式且存在极小写序竞争、Linux/macOS 性能未测）；未实现仅脏子树重排。完整前后数据、剩余项与限制见 [CHANGELOG.md](freemind-rs-plan/CHANGELOG.md) 与 TODO。
 
@@ -350,4 +362,4 @@ T57、T59/T60 与发布准备另覆盖：T57 矢量 PDF（单页、文字 ToUnic
 
 本项目代码采用 [MIT](LICENSE) © 2026 jjoji9600-lang。
 
-T57 随包字体 Noto Sans SC Regular GB2312 子集采用 **SIL OFL 1.1**（原文见 `assets/fonts/OFL-NotoSansSC.txt`）；三平台便携包与 Windows 安装包在 v0.5.0 发布时附带 `licenses/OFL-NotoSansSC.txt`，Android APK 内目前未带该许可文件。T57 新增的 `pdf-writer`、`ttf-parser`、`subsetter` 及传递依赖 `ryu` 均为 MIT OR Apache-2.0。字体与依赖详情见上文「PDF 导出依赖与随包字体许可」及 [assets/fonts/README.md](assets/fonts/README.md)。
+T57 随包字体 Noto Sans SC Regular GB2312 子集采用 **SIL OFL 1.1**（原文见 `assets/fonts/OFL-NotoSansSC.txt`）；三平台便携包与 Windows 安装包已随 v0.5.0 附带 `licenses/OFL-NotoSansSC.txt`，Android APK 内未带该许可文件。T57 新增的 `pdf-writer`、`ttf-parser`、`subsetter` 及传递依赖 `ryu` 均为 MIT OR Apache-2.0。字体与依赖详情见上文「PDF 导出依赖与随包字体许可」及 [assets/fonts/README.md](assets/fonts/README.md)。

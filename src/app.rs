@@ -4756,6 +4756,15 @@ impl FreemindApp {
                     // T41：保存时写入/迁移图片资源并改写相对路径不代表用户编辑节点内容，
                     // 同步时间基线，避免下次编辑误把改写过 src 的节点标成已修改。
                     self.time_baseline = self.map.clone();
+                    // T28/T29/T31：保存时图片资源可能被迁移或把暂存 token 改写为相对路径，
+                    // 常驻备注面板的未保存草稿同步改写图片 src，避免之后保存备注把旧路径写回去。
+                    if !mapping.is_empty() {
+                        for draft in self.note_panel.drafts.values_mut() {
+                            let (new_html, _) =
+                                crate::media::rewrite_html_image_srcs(&draft.html, &mapping);
+                            draft.html = new_html;
+                        }
+                    }
                     // 记录本次写入内容作为后续外部修改检测基线，并刷新跨实例锁（T12）
                     self.remember_disk_state(path, xml.as_bytes());
                     // 保存成功后记录一版历史快照（内容未变时自动跳过；T14）
@@ -21242,4 +21251,5 @@ mod tests {
         assert!(app.image_viewer.is_none());
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
-    }}
+    }
+}

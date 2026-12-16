@@ -3745,6 +3745,7 @@ impl FreemindApp {
         let dirty = draft.as_ref().map(|d| d.dirty).unwrap_or(false);
         let mut link_url = self.note_panel.link_url.clone();
         let mut pending_action: Option<RichToolbarAction> = None;
+        let mut pending_view_image: Option<String> = None;
         let mut do_save = false;
         let mut do_cancel = false;
         let mut do_close = false;
@@ -3861,9 +3862,9 @@ impl FreemindApp {
                     .id_salt("notes_panel_preview")
                     .max_height(180.0)
                     .show(ui, |ui| {
-                        let (rect, _) = ui.allocate_exact_size(
+                        let (rect, preview_resp) = ui.allocate_exact_size(
                             Vec2::new(ui.available_width(), preview_h),
-                            Sense::hover(),
+                            Sense::click(),
                         );
                         let p = ui.painter_at(rect);
                         p.rect_filled(rect, 4.0, bg);
@@ -3885,11 +3886,31 @@ impl FreemindApp {
                             base_dir.as_deref(),
                             1.0,
                         );
+                        // T30：点击备注预览中的图片打开放大查看窗口。
+                        if preview_resp.clicked() {
+                            if let Some(pos) = preview_resp.interact_pointer_pos() {
+                                let images = crate::rich::layout_images(
+                                    ctx,
+                                    &doc,
+                                    inner.min,
+                                    13.0,
+                                    Some(inner.width()),
+                                    base_dir.as_deref(),
+                                    1.0,
+                                );
+                                if let Some(src) = crate::rich::image_at_point(&images, pos) {
+                                    pending_view_image = Some(src.to_string());
+                                }
+                            }
+                        }
                     });
             });
 
         // 窗口关闭后再写回状态/应用动作，避免与闭包内的只读借用冲突。
         self.note_panel.link_url = link_url;
+        if let Some(src) = pending_view_image {
+            self.open_image_viewer(&src, selected);
+        }
         if let Some(id) = selected {
             if markup != initial_markup && !read_only {
                 let _ = self.set_note_panel_draft(id, &markup);

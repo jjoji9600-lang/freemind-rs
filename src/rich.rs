@@ -2389,8 +2389,7 @@ pub fn layout_images(
             RichBlock::Table { rows, .. } => {
                 // 表格单元格目前不参与图片查看命中（单元格图片按占位文字显示），
                 // 但仍按同一套表格排版推进纵向坐标，保证后续图片命中位置一致（T28）。
-                let metrics =
-                    table_metrics(ctx, rows, base_font, max_width, Color32::BLACK, scale);
+                let metrics = table_metrics(ctx, rows, base_font, max_width, Color32::BLACK, scale);
                 y += metrics.row_heights.iter().sum::<f32>();
             }
         }
@@ -3348,5 +3347,25 @@ mod tests {
         assert_ne!(f_serif.size, f_big.size);
         assert_eq!(f_bold.size, 14.0);
         assert_eq!(f_bold.family, egui::FontFamily::Proportional);
+    }
+
+    #[test]
+    fn t30_表格之后的图片命中区域保持正确() {
+        let ctx = Context::default();
+        let _ = ctx.run(Default::default(), |_| {});
+        let doc = parse_html(
+            "<table><tr><td>格甲</td><td>格乙</td></tr></table><img src=\"a.png\" width=\"10\" height=\"10\"/>",
+        );
+        let images = layout_images(&ctx, &doc, pos2(0.0, 0.0), 14.0, Some(300.0), None, 1.0);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].src, "a.png");
+        // 缺图占位按原始宽高比适配宽高属性框：宽 10，高按比例缩放。
+        assert!((images[0].rect.width() - 10.0).abs() < 1e-3);
+        assert!(images[0].rect.height() > 0.0);
+        // 图片排在表格之后：其顶部应大于 0，命中点也应落在图片内
+        assert!(images[0].rect.min.y > 0.0);
+        let center = images[0].rect.center();
+        assert_eq!(image_at_point(&images, center), Some("a.png"));
+        assert!(!images[0].rect.contains(pos2(0.0, 0.0)));
     }
 }

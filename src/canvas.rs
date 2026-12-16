@@ -3,7 +3,7 @@
 use crate::app::{Dragging, DropTarget, DropZone, FreemindApp, Marquee, View};
 use crate::icons;
 use crate::layout::{self, Layout, NodeBox, Side};
-use crate::model::{ArrowLink, ChildSort, Node, NodeId};
+use crate::model::{arrow_curve_points, ArrowLink, ChildSort, Node, NodeId};
 use crate::text;
 use crate::theme;
 use eframe::egui::{
@@ -2035,54 +2035,14 @@ fn safe_direction(v: egui::Vec2) -> egui::Vec2 {
 pub(crate) fn arrow_geometry(link: &ArrowLink, src: Rect, dst: Rect, zoom: f32) -> ArrowGeometry {
     let p0 = src.center();
     let p3 = dst.center();
-    let shape = link
-        .shape()
-        .unwrap_or("CUBIC_CURVE")
-        .trim()
-        .to_ascii_uppercase();
-    match shape.as_str() {
-        "LINE" => ArrowGeometry {
-            p0,
-            c1: p0,
-            c2: p3,
-            p3,
-            cubic: false,
-        },
-        "FLOW" => {
-            let d = p3 - p0;
-            ArrowGeometry {
-                p0,
-                c1: p0 + vec2(d.x * 0.45, 0.0),
-                c2: p3 - vec2(d.x * 0.45, 0.0),
-                p3,
-                cubic: true,
-            }
-        }
-        _ => {
-            let diff = p3 - p0;
-            let len = diff.length().max(1.0);
-            let bend = (len * 0.18).clamp(24.0 * zoom, 90.0 * zoom);
-            let ctrl = pos2(
-                (p0.x + p3.x) * 0.5 - (diff.y / len) * bend,
-                (p0.y + p3.y) * 0.5 + (diff.x / len) * bend,
-            );
-            // 二次贝塞尔控制点转换为等价三次贝塞尔控制点。
-            let mut c1 = p0 + (ctrl - p0) * (2.0 / 3.0);
-            let mut c2 = p3 + (ctrl - p3) * (2.0 / 3.0);
-            if let Some((x, y)) = link.start_inclination() {
-                c1 = p0 + vec2(x, y) * zoom;
-            }
-            if let Some((x, y)) = link.end_inclination() {
-                c2 = p3 + vec2(x, y) * zoom;
-            }
-            ArrowGeometry {
-                p0,
-                c1,
-                c2,
-                p3,
-                cubic: true,
-            }
-        }
+    // 与 SVG/位图导出共用模型层曲线计算，避免画布与导出的箭头外观分叉。
+    let c = arrow_curve_points(link, (p0.x, p0.y), (p3.x, p3.y), zoom);
+    ArrowGeometry {
+        p0: pos2(c.p0.0, c.p0.1),
+        c1: pos2(c.c1.0, c.c1.1),
+        c2: pos2(c.c2.0, c.c2.1),
+        p3: pos2(c.p3.0, c.p3.1),
+        cubic: c.cubic,
     }
 }
 

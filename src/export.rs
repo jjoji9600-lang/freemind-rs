@@ -645,39 +645,66 @@ fn draw_arrowlinks(map: &MindMap, layout: &Layout, ox: f32, oy: f32, out: &mut S
             let y1 = src.rect.center().y + oy;
             let x2 = dst.rect.center().x + ox;
             let y2 = dst.rect.center().y + oy;
-            let dx = x2 - x1;
-            let dy = y2 - y1;
-            let len = (dx * dx + dy * dy).sqrt().max(1.0);
-            // 弧线垂直方向微弯，避免与节点直线完全重合
-            let bend = (len * 0.18).clamp(24.0, 90.0);
-            let qx = (x1 + x2) * 0.5 - (dy / len) * bend;
-            let qy = (y1 + y2) * 0.5 + (dx / len) * bend;
+            // T39：与画布共用曲线计算，支持形状、控制点倾斜与起止箭头。
+            let c = crate::model::arrow_curve_points(a, (x1, y1), (x2, y2), 1.0);
             let color = a
                 .color
                 .as_deref()
                 .and_then(theme::parse_hex)
                 .unwrap_or(theme::DEFAULT_ARROW);
             let hex = theme::to_hex(color);
-            out.push_str(&format!(
-                "<path d=\"M {x1:.1},{y1:.1} Q {qx:.1},{qy:.1} {x2:.1},{y2:.1}\" fill=\"none\" stroke=\"{hex}\" stroke-width=\"1.5\" stroke-dasharray=\"5,3\"/>\n"
-            ));
-            // 终点箭头
-            let tx = x2 - qx;
-            let ty = y2 - qy;
-            let tlen = (tx * tx + ty * ty).sqrt().max(1.0);
-            let ux = tx / tlen;
-            let uy = ty / tlen;
-            let head = 8.0;
-            let wing = 4.5;
-            let p1x = x2 - ux * head - uy * wing;
-            let p1y = y2 - uy * head + ux * wing;
-            let p2x = x2 - ux * head + uy * wing;
-            let p2y = y2 - uy * head - ux * wing;
-            out.push_str(&format!(
-                "<polygon points=\"{x2:.1},{y2:.1} {p1x:.1},{p1y:.1} {p2x:.1},{p2y:.1}\" fill=\"{hex}\"/>\n"
-            ));
+            if c.cubic {
+                out.push_str(&format!(
+                    "<path d=\"M {:.1},{:.1} C {:.1},{:.1} {:.1},{:.1} {:.1},{:.1}\" fill=\"none\" stroke=\"{hex}\" stroke-width=\"1.5\" stroke-dasharray=\"5,3\"/>\n",
+                    c.p0.0, c.p0.1, c.c1.0, c.c1.1, c.c2.0, c.c2.1, c.p3.0, c.p3.1
+                ));
+            } else {
+                out.push_str(&format!(
+                    "<path d=\"M {:.1},{:.1} L {:.1},{:.1}\" fill=\"none\" stroke=\"{hex}\" stroke-width=\"1.5\" stroke-dasharray=\"5,3\"/>\n",
+                    c.p0.0, c.p0.1, c.p3.0, c.p3.1
+                ));
+            }
+            let (end_dir, start_dir) = if c.cubic {
+                (
+                    (c.p3.0 - c.c2.0, c.p3.1 - c.c2.1),
+                    (c.p0.0 - c.c1.0, c.p0.1 - c.c1.1),
+                )
+            } else {
+                (
+                    (c.p3.0 - c.p0.0, c.p3.1 - c.p0.1),
+                    (c.p0.0 - c.p3.0, c.p0.1 - c.p3.1),
+                )
+            };
+            if a.end_arrow_visible() {
+                push_svg_arrowhead(out, c.p3, end_dir, &hex);
+            }
+            if a.start_arrow_visible() {
+                push_svg_arrowhead(out, c.p0, start_dir, &hex);
+            }
         }
     });
+}
+
+/// SVG 实心三角箭头（T39）：`tip` 为尖端，`dir` 为箭头指向；零长度回退右向。
+fn push_svg_arrowhead(out: &mut String, tip: (f32, f32), dir: (f32, f32), hex: &str) {
+    let len = (dir.0 * dir.0 + dir.1 * dir.1).sqrt();
+    let (ux, uy) = if len.is_finite() && len > 1e-4 {
+        (dir.0 / len, dir.1 / len)
+    } else {
+        (1.0, 0.0)
+    };
+    let head = 8.0;
+    let wing = 4.5;
+    let bx = tip.0 - ux * head;
+    let by = tip.1 - uy * head;
+    let p1x = bx - uy * wing;
+    let p1y = by + ux * wing;
+    let p2x = bx + uy * wing;
+    let p2y = by - ux * wing;
+    out.push_str(&format!(
+        "<polygon points=\"{:.1},{:.1} {:.1},{:.1} {:.1},{:.1}\" fill=\"{hex}\"/>\n",
+        tip.0, tip.1, p1x, p1y, p2x, p2y
+    ));
 }
 
 fn draw_svg_node(
@@ -1232,12 +1259,13 @@ fn rasterize_primitives(
     }
 }
 
-/// 画一条二次贝塞尔虚线（用于 `<arrowlink>`）。
-fn paint_quad_dashed_export(
+/// 三次贝塞尔虚线（T39 箭头曲线；与画布同样的 24 段间隔虚线节拍）。
+fn paint_export_cubic_dashed(
     painter: &egui::Painter,
     p0: egui::Pos2,
-    p1: egui::Pos2,
-    p2: egui::Pos2,
+    c1: egui::Pos2,
+    c2: egui::Pos2,
+    p3: egui::Pos2,
     stroke: egui::Stroke,
 ) {
     const N: usize = 24;
@@ -1246,14 +1274,61 @@ fn paint_quad_dashed_export(
         let t = i as f32 / N as f32;
         let u = 1.0 - t;
         let cur = egui::pos2(
-            u * u * p0.x + 2.0 * u * t * p1.x + t * t * p2.x,
-            u * u * p0.y + 2.0 * u * t * p1.y + t * t * p2.y,
+            u * u * u * p0.x + 3.0 * u * u * t * c1.x + 3.0 * u * t * t * c2.x + t * t * t * p3.x,
+            u * u * u * p0.y + 3.0 * u * u * t * c1.y + 3.0 * u * t * t * c2.y + t * t * t * p3.y,
         );
         if i % 2 == 1 {
             painter.line_segment([prev, cur], stroke);
         }
         prev = cur;
     }
+}
+
+/// 直线虚线（T39 `SHAPE="LINE"` 的位图导出版本）。
+fn paint_export_line_dashed(
+    painter: &egui::Painter,
+    p0: egui::Pos2,
+    p3: egui::Pos2,
+    stroke: egui::Stroke,
+) {
+    const N: usize = 24;
+    for i in (0..N).step_by(2) {
+        let t0 = i as f32 / N as f32;
+        let t1 = (i + 1) as f32 / N as f32;
+        painter.line_segment(
+            [
+                egui::pos2(p0.x + (p3.x - p0.x) * t0, p0.y + (p3.y - p0.y) * t0),
+                egui::pos2(p0.x + (p3.x - p0.x) * t1, p0.y + (p3.y - p0.y) * t1),
+            ],
+            stroke,
+        );
+    }
+}
+
+/// 位图导出的实心三角箭头（T39；起点/终点共用）。
+fn paint_export_arrowhead(
+    painter: &egui::Painter,
+    tip: egui::Pos2,
+    dir: egui::Vec2,
+    color: egui::Color32,
+) {
+    let len = dir.length();
+    let tangent = if len.is_finite() && len > 1e-4 {
+        dir / len
+    } else {
+        egui::vec2(1.0, 0.0)
+    };
+    let head = 8.0;
+    let wing = 4.5;
+    let perp = egui::vec2(-tangent.y, tangent.x);
+    let back = tip - tangent * head;
+    let a1 = back + perp * wing;
+    let a2 = back - perp * wing;
+    painter.add(egui::Shape::convex_polygon(
+        vec![tip, a1, a2],
+        color,
+        egui::Stroke::NONE,
+    ));
 }
 
 fn paint_export_badge(
@@ -1455,31 +1530,34 @@ fn paint_export_arrowlinks(
             };
             let p1 = egui::pos2(src.rect.center().x + ox, src.rect.center().y + oy);
             let p2 = egui::pos2(dst.rect.center().x + ox, dst.rect.center().y + oy);
-            let diff = p2 - p1;
-            let len = diff.length().max(1.0);
-            let bend = (len * 0.18).clamp(24.0, 90.0);
-            let ctrl = egui::pos2(
-                (p1.x + p2.x) * 0.5 - (diff.y / len) * bend,
-                (p1.y + p2.y) * 0.5 + (diff.x / len) * bend,
-            );
+            // T39：与画布/SVG 共用曲线计算，保持形状、方向、控制点与倾斜外观一致。
+            let c = crate::model::arrow_curve_points(a, (p1.x, p1.y), (p2.x, p2.y), 1.0);
+            let c1 = egui::pos2(c.c1.0, c.c1.1);
+            let c2 = egui::pos2(c.c2.0, c.c2.1);
+            let p0 = egui::pos2(c.p0.0, c.p0.1);
+            let p3 = egui::pos2(c.p3.0, c.p3.1);
             let color = a
                 .color
                 .as_deref()
                 .and_then(theme::parse_hex)
                 .unwrap_or(theme::DEFAULT_ARROW);
             let stroke = egui::Stroke::new(1.5, theme::with_alpha(color, 210));
-            paint_quad_dashed_export(painter, p1, ctrl, p2, stroke);
-            let tangent = (p2 - ctrl).normalized();
-            let head = 8.0;
-            let wing = 4.5;
-            let perp = egui::vec2(-tangent.y, tangent.x);
-            let a1 = p2 - tangent * head + perp * wing;
-            let a2 = p2 - tangent * head - perp * wing;
-            painter.add(egui::Shape::convex_polygon(
-                vec![p2, a1, a2],
-                color,
-                egui::Stroke::NONE,
-            ));
+            if c.cubic {
+                paint_export_cubic_dashed(painter, p0, c1, c2, p3, stroke);
+            } else {
+                paint_export_line_dashed(painter, p0, p3, stroke);
+            }
+            let (end_dir, start_dir) = if c.cubic {
+                (p3 - c2, p0 - c1)
+            } else {
+                (p3 - p0, p0 - p3)
+            };
+            if a.end_arrow_visible() {
+                paint_export_arrowhead(painter, p3, end_dir, color);
+            }
+            if a.start_arrow_visible() {
+                paint_export_arrowhead(painter, p0, start_dir, color);
+            }
         }
     });
 }
@@ -3897,5 +3975,118 @@ mod tests {
         assert_eq!(crate::mm::to_xml(&m).unwrap(), before);
         assert!(m.find(b).unwrap().folded);
         assert_eq!(m.find(b1).unwrap().text, "隐藏后代");
+    }
+
+    /// T39：箭头形状/方向/倾斜控制点在 SVG 与 PNG/JPEG 离屏导出中与画布一致生效。
+    #[test]
+    fn t39_箭头形状方向倾斜在svg与位图导出一致生效() {
+        use crate::model::ArrowLink;
+        let build = |with_inclinations: bool, with_arrows: bool| -> MindMap {
+            let mut m = MindMap::with_root_text("箭头根");
+            let a = m.add_child(1, "源", None).unwrap();
+            let b = m.add_child(1, "目标", None).unwrap();
+            m.find_mut(a).unwrap().file_id = Some("ID_A".into());
+            m.find_mut(b).unwrap().file_id = Some("ID_B".into());
+            if with_arrows {
+                // 直线 + 双向箭头
+                m.find_mut(a).unwrap().arrowlinks.push(ArrowLink {
+                    destination: "ID_B".into(),
+                    target: Some(b),
+                    start_arrow: Some("Default".into()),
+                    end_arrow: Some("Default".into()),
+                    color: Some("#ff0000".into()),
+                    extra_attrs: vec![
+                        ("ID".into(), "Arrow_ID_svg".into()),
+                        ("SHAPE".into(), "LINE".into()),
+                    ],
+                });
+                // 默认曲线 + 仅终点箭头（带/不带倾斜控制点）
+                m.find_mut(a).unwrap().arrowlinks.push(ArrowLink {
+                    destination: "ID_B".into(),
+                    target: Some(b),
+                    start_arrow: Some("None".into()),
+                    end_arrow: Some("Default".into()),
+                    color: Some("#0000ff".into()),
+                    extra_attrs: if with_inclinations {
+                        vec![
+                            ("SHAPE".into(), "CUBIC_CURVE".into()),
+                            ("STARTINCLINATION".into(), "-40;30;".into()),
+                            ("ENDINCLINATION".into(), "50;-20;".into()),
+                        ]
+                    } else {
+                        vec![("SHAPE".into(), "CUBIC_CURVE".into())]
+                    },
+                });
+            }
+            m
+        };
+        let style = LayoutStyle::default();
+        let measure = |n: &crate::model::Node, f: f32| {
+            egui::vec2(n.text.chars().count() as f32 * f * 0.6, f * 1.2)
+        };
+        let m = build(true, true);
+        let lay = crate::layout::layout(&m, &style, measure);
+        let svg = to_svg_with_base(&m, &lay, &style, None);
+        assert!(svg.contains(" L "), "LINE 形状应导出为直线路径");
+        assert!(svg.contains(" C "), "默认曲线应导出为三次贝塞尔路径");
+        assert!(svg.contains("stroke=\"#ff0000\""), "箭头颜色应保留");
+        assert!(svg.contains("stroke=\"#0000ff\""));
+        // 双向箭头 2 个 + 单向箭头 1 个 = 至少 3 个箭头多边形
+        let polygons = svg.matches("<polygon").count();
+        assert!(
+            polygons >= 3,
+            "应导出起止箭头（双向 2 + 终点 1），实际 polygon={polygons}\n{svg}"
+        );
+        // 导出只读：未知扩展属性（ID）与倾斜控制点原样保留
+        let a = m.find_by_file_id("ID_A").unwrap();
+        let arrows = &m.find(a).unwrap().arrowlinks;
+        assert_eq!(arrows[0].extra_value("ID"), Some("Arrow_ID_svg"));
+        assert_eq!(arrows[1].extra_value("STARTINCLINATION"), Some("-40;30;"));
+        // 倾斜控制点改变曲线：与无倾斜版本仅蓝色曲线路径不同
+        let m2 = build(false, true);
+        let lay2 = crate::layout::layout(&m2, &style, measure);
+        let svg2 = to_svg_with_base(&m2, &lay2, &style, None);
+        let blue_path = |s: &str| {
+            s.lines()
+                .find(|l| l.contains("stroke=\"#0000ff\""))
+                .unwrap_or("")
+                .to_string()
+        };
+        assert!(!blue_path(&svg).is_empty());
+        assert_ne!(
+            blue_path(&svg),
+            blue_path(&svg2),
+            "启停倾斜控制点应改变导出的曲线路径"
+        );
+        // 位图：带箭头与不带箭头的像素不同，且出现红/蓝箭头颜色
+        let bopt = BitmapOptions {
+            size: BitmapSize::Scale(1.0),
+            transparent: true,
+        };
+        let opts = ExportOptions::default();
+        let bmp = render_export_bitmap(&m, &style, None, &opts, &bopt).unwrap();
+        let bmp_no_arrows =
+            render_export_bitmap(&build(true, false), &style, None, &opts, &bopt).unwrap();
+        assert_ne!(
+            bmp.rgba, bmp_no_arrows.rgba,
+            "位图导出应绘制箭头（与无箭头输出不同）"
+        );
+        assert!(
+            bmp.rgba
+                .chunks_exact(4)
+                .any(|p| p[0] > 180 && p[1] < 100 && p[2] < 100 && p[3] > 0),
+            "位图应出现红色箭头像素"
+        );
+        assert!(
+            bmp.rgba
+                .chunks_exact(4)
+                .any(|p| p[2] > 180 && p[0] < 100 && p[1] < 100 && p[3] > 0),
+            "位图应出现蓝色箭头像素"
+        );
+        // PNG / JPEG 编码成功（同样带箭头数据）
+        let png = export_bitmap_bytes(&m, &style, None, &opts, &bopt, BitmapFormat::Png).unwrap();
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
+        let jpg = export_bitmap_bytes(&m, &style, None, &opts, &bopt, BitmapFormat::Jpeg).unwrap();
+        assert!(jpg.starts_with(&[0xFF, 0xD8]));
     }
 }

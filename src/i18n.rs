@@ -430,6 +430,33 @@ const EN_RESOURCES: &[(&str, &str)] = &[
     ("上一个 (Shift+Enter)", "Previous (Shift+Enter)"),
     ("下一个 (Enter)", "Next (Enter)"),
     ("（无标题）", "(Untitled)"),
+    // T38/T39/T42：链接导航、箭头编辑与克隆节点菜单（窗口/提示保持中文可读回退）
+    ("链接与导航", "Links & Navigation"),
+    ("链接管理…", "Manage Links…"),
+    ("复制节点链接（图内 #ID）", "Copy Node Link (in-map #ID)"),
+    (
+        "复制跨图相对链接（文件名.mm#ID）",
+        "Copy Cross-map Relative Link (file.mm#ID)",
+    ),
+    ("链接后退 (Ctrl+Shift+←)", "Link Back (Ctrl+Shift+←)"),
+    ("链接前进 (Ctrl+Shift+→)", "Link Forward (Ctrl+Shift+→)"),
+    ("编辑箭头链接…", "Edit Arrow Link…"),
+    (
+        "编辑首条箭头的方向、颜色、形状与倾斜控制点",
+        "Edit direction, color, shape and inclination control points of the first arrow",
+    ),
+    (
+        "创建克隆节点（双向同步） (Ctrl+Shift+D)",
+        "Create Clone Node (two-way sync) (Ctrl+Shift+D)",
+    ),
+    (
+        "与普通复制分开：克隆与源节点双向同步子树；关系仅当前会话有效",
+        "Separate from normal copy: the clone and source sync subtrees both ways; the link lasts only for this session",
+    ),
+    (
+        "解除克隆（转为独立节点）",
+        "Detach Clone (make independent)",
+    ),
 ];
 
 /// 按当前界面语言取文本。英文缺翻译时回退中文原文，保证可读。

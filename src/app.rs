@@ -1859,6 +1859,10 @@ impl FreemindApp {
             self.clear_import_dialogs(ctx);
             self.note_editor = None;
             self.rich_editor = None;
+            // T38/T39/T47：进入只读时关闭链接/箭头编辑窗口，只保留查看与导航。
+            self.link_editor = None;
+            self.arrow_editor = None;
+            self.pending_link_open = None;
             // T28/T47：只读期间禁止常驻备注面板编辑/保存，进入只读时一并丢弃未保存草稿。
             self.note_panel.drafts.clear();
             self.note_panel.status.clear();
@@ -8811,22 +8815,47 @@ impl FreemindApp {
     }
 
     /// 聚焦目标节点（展开祖先 + 选中 + 居中），用于链接跳转与前进/后退（T38）。
+    ///
+    /// 与 T23/T46/T47 视图协同：目标被条件过滤隐藏时先清除过滤；目标位于专注或
+    /// 仅路径投影之外时由 `select_only` 自动退出对应视图（不改原树）。
     fn focus_linked_node(&mut self, node: NodeId, ctx: &Context, prefix: &str) {
         if self.map.find(node).is_none() {
             self.show_link_notice(ctx, "链接目标节点已不存在");
             return;
         }
-        self.map.expand_ancestors(node);
-        self.select_only(node);
-        self.ensure_visible_pending = Some(node);
-        self.center_node_pending = Some(node);
+        let cleared_filter = self.reveal_link_target(node, ctx);
         let title = self
             .map
             .find(node)
             .map(node_title_plain)
             .unwrap_or_default();
         let brief: String = title.chars().take(24).collect();
-        self.set_status(ctx, format!("{prefix}：{brief}"));
+        self.set_status(
+            ctx,
+            if cleared_filter {
+                format!("{prefix}：{brief}（目标被条件过滤隐藏，已清除过滤）")
+            } else {
+                format!("{prefix}：{brief}")
+            },
+        );
+    }
+
+    /// 让链接目标在真实树中可见并选中：必要时清除条件过滤、展开祖先，并自动退出
+    /// 专注/仅路径投影；返回是否清除了条件过滤（T23/T46/T47 协同，T38）。
+    fn reveal_link_target(&mut self, node: NodeId, ctx: &Context) -> bool {
+        let cleared_filter = self
+            .map
+            .find(node)
+            .map(|n| n.filter_hidden)
+            .unwrap_or(false);
+        if cleared_filter {
+            self.clear_filter(ctx);
+        }
+        self.map.expand_ancestors(node);
+        self.select_only(node);
+        self.ensure_visible_pending = Some(node);
+        self.center_node_pending = Some(node);
+        cleared_filter
     }
 
     /// 跳转到另一个 `.mm` 文件中的节点（T38）。
@@ -9016,10 +9045,7 @@ impl FreemindApp {
         let Some(target) = target else {
             return false;
         };
-        self.map.expand_ancestors(target);
-        self.select_only(target);
-        self.ensure_visible_pending = Some(target);
-        self.center_node_pending = Some(target);
+        self.reveal_link_target(target, ctx);
         true
     }
 
@@ -9080,6 +9106,15 @@ impl FreemindApp {
             self.set_status(ctx, "节点已不存在");
             return;
         }
+        // T47：只读模式允许复制已有 ID 的链接，但禁止为目标节点补写 ID。
+        let needs_id = self
+            .map
+            .find(id)
+            .map(|n| n.file_id.as_deref().map(str::trim).unwrap_or("").is_empty())
+            .unwrap_or(false);
+        if needs_id && !self.ensure_writable(ctx, "复制节点链接时为目标节点分配 ID") {
+            return;
+        }
         let Some((fid, added)) = self.ensure_target_file_id_for_command(id) else {
             self.set_status(ctx, "节点已不存在");
             return;
@@ -9122,6 +9157,14 @@ impl FreemindApp {
             self.set_status(ctx, "节点已不存在");
             return;
         }
+        let needs_id = self
+            .map
+            .find(id)
+            .map(|n| n.file_id.as_deref().map(str::trim).unwrap_or("").is_empty())
+            .unwrap_or(false);
+        if needs_id && !self.ensure_writable(ctx, "复制跨图链接时为目标节点分配 ID") {
+            return;
+        }
         let Some((fid, added)) = self.ensure_target_file_id_for_command(id) else {
             self.set_status(ctx, "节点已不存在");
             return;
@@ -9142,6 +9185,9 @@ impl FreemindApp {
 
     /// 向节点添加一条链接（自由文本；去重；主链接为空时写 `LINK`，否则存为额外链接，T38）。
     pub(crate) fn add_node_link(&mut self, id: NodeId, raw: &str, ctx: &Context) -> bool {
+        if !self.ensure_writable(ctx, "添加节点链接") {
+            return false;
+        }
         let raw = raw.trim();
         if raw.is_empty() {
             self.set_status(ctx, "链接不能为空，未修改");
@@ -9174,6 +9220,9 @@ impl FreemindApp {
 
     /// 删除节点的指定链接（`0` 为主链接；删除主链接时提升第一条额外链接，T38）。
     pub(crate) fn remove_node_link(&mut self, id: NodeId, index: usize, ctx: &Context) -> bool {
+        if !self.ensure_writable(ctx, "删除节点链接") {
+            return false;
+        }
         let Some(node) = self.map.find(id) else {
             self.set_status(ctx, "节点已不存在");
             return false;
@@ -9200,6 +9249,9 @@ impl FreemindApp {
 
     /// 把节点的指定链接提升为主链接（`LINK`），T38。
     pub(crate) fn promote_node_link(&mut self, id: NodeId, index: usize, ctx: &Context) -> bool {
+        if !self.ensure_writable(ctx, "设为主链接") {
+            return false;
+        }
         let Some(node) = self.map.find(id) else {
             self.set_status(ctx, "节点已不存在");
             return false;
@@ -9232,6 +9284,9 @@ impl FreemindApp {
         target: NodeId,
         ctx: &Context,
     ) -> bool {
+        if !self.ensure_writable(ctx, "添加内部链接") {
+            return false;
+        }
         if from == target {
             self.set_status(ctx, "不能把节点链接到自身");
             return false;
@@ -9333,6 +9388,12 @@ impl FreemindApp {
         ctx: &Context,
         state: &ArrowEditorState,
     ) -> bool {
+        if !self.ensure_writable(ctx, "编辑箭头链接") {
+            if let Some(editor) = self.arrow_editor.as_mut() {
+                editor.status = self.status.clone();
+            }
+            return false;
+        }
         fn trim_opt(s: &str) -> Option<String> {
             let t = s.trim();
             if t.is_empty() {
@@ -9461,6 +9522,9 @@ impl FreemindApp {
         edit: &ArrowLinkEdit,
         ctx: &Context,
     ) -> bool {
+        if !self.ensure_writable(ctx, "编辑箭头链接") {
+            return false;
+        }
         let Some(old) = self
             .map
             .find(from)
@@ -9499,6 +9563,9 @@ impl FreemindApp {
     /// 克隆拥有完整子树与独立 ID，并与源节点双向同步；根节点、已有克隆组内的节点
     /// 或包含克隆成员的子树会被拒绝且不修改文档。同步关系仅存在于当前会话（T42）。
     pub(crate) fn clone_selected_branch(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, "创建克隆节点") {
+            return;
+        }
         let Some(id) = self.selected else {
             self.set_status(ctx, "请先选择一个节点");
             return;
@@ -9529,6 +9596,9 @@ impl FreemindApp {
 
     /// 解除主选节点的克隆关系（T42）：解除后该节点成为独立节点，其余成员继续同步。
     pub(crate) fn detach_clone_selected(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, "解除克隆关系") {
+            return;
+        }
         let Some(id) = self.selected else {
             self.set_status(ctx, "请先选择一个节点");
             return;
@@ -11059,6 +11129,8 @@ impl FreemindApp {
         self.arrow_editor = None;
         self.pending_link_open = None;
         self.link_notice = None;
+        // 克隆同步提示只属于当前文档的最近一次编辑，切标签时清理，避免串到另一张图。
+        self.clone_notice = None;
     }
 
     /// 标签页对应的磁盘路径（活动标签页读取扁平字段，其余读取快照）。
@@ -25154,5 +25226,446 @@ mod tests {
         assert!(!app
             .map
             .is_clone_member(app.selected.expect("普通复制后应选中副本")));
+    }
+
+    // -----------------------------------------------------------------------
+    // T38/T39/T42 与 T23/T27/T28/T32/T35/T41/T46/T47 集成测试
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn t38_t39_t42_只读阻止链接箭头克隆写入且导航可用() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let c = app.map.add_child(root, "C", None).unwrap();
+        let c1 = app.map.add_child(c, "C1", None).unwrap();
+        app.map.find_mut(a).unwrap().file_id = Some("ID_A".into());
+        app.map.find_mut(b).unwrap().file_id = Some("ID_B".into());
+        // 只读前建立多链接、箭头与克隆组，供只读态验证“写入被拒、状态保留”。
+        app.select_only(a);
+        assert!(app.add_node_link(a, "https://example.com/a", &ctx));
+        app.add_arrowlink(a, b, &ctx);
+        app.map.find_mut(c).unwrap().file_id = Some("ID_C".into());
+        app.select_only(c);
+        app.clone_selected_branch(&ctx);
+        let clone_c = app.selected.expect("克隆后应选中克隆节点");
+        assert_eq!(app.map.clone_group_count(), 1);
+        let before_xml = mm::to_xml(&app.map).unwrap();
+        let undo_before = app.undo.len();
+        app.dirty = false;
+        app.prefs.read_only = true;
+
+        // 箭头写入被方法级阻止（新增/删除/编辑/撤销不产生）。
+        let arrows_before = app.map.find(a).unwrap().arrowlinks.len();
+        app.add_arrowlink(b, a, &ctx);
+        assert_eq!(app.map.find(b).unwrap().arrowlinks.len(), 0);
+        assert!(app.status.contains("只读模式"));
+        app.remove_arrowlink(a, 0, &ctx);
+        assert_eq!(app.map.find(a).unwrap().arrowlinks.len(), arrows_before);
+        let edit = ArrowLinkEdit {
+            start_arrow: None,
+            end_arrow: None,
+            color: Some("#00ff00".into()),
+            shape: Some("LINE".into()),
+            start_inclination: Some("10;0;".into()),
+            end_inclination: None,
+        };
+        assert!(!app.apply_arrowlink_edit(a, 0, &edit, &ctx));
+        assert!(app.map.find(a).unwrap().arrowlinks[0].color.is_none());
+        app.open_arrow_editor(a, 0, &ctx);
+        let mut state = app.arrow_editor.clone().expect("编辑窗口仍可打开查看");
+        state.color = "#ff0000".into();
+        assert!(!app.apply_arrow_editor_form(&ctx, &state));
+        assert!(app.arrow_editor.is_some(), "只读拒绝保存后保留编辑窗口");
+        assert!(app
+            .arrow_editor
+            .as_ref()
+            .unwrap()
+            .status
+            .contains("只读模式"));
+        app.close_arrow_editor();
+        // 链接写入被方法级阻止。
+        assert!(!app.add_node_link(a, "extra", &ctx));
+        assert!(!app.remove_node_link(a, 0, &ctx));
+        assert!(!app.promote_node_link(a, 0, &ctx));
+        assert!(!app.add_internal_link_to_node(b, a, &ctx));
+        // 复制已有 ID 的节点链接允许（查看/分享）；需要补写 ID 时阻止。
+        app.select_only(a);
+        app.copy_node_link_local(&ctx);
+        assert_eq!(app.clipboard_text.as_deref(), Some("#ID_A"));
+        assert!(app.map.find(c1).unwrap().file_id.is_none());
+        app.select_only(c1);
+        app.clipboard_text = Some("保留".into());
+        app.copy_node_link_local(&ctx);
+        assert_eq!(
+            app.clipboard_text.as_deref(),
+            Some("保留"),
+            "只读下不得为复制链接补写 ID"
+        );
+        assert!(app.status.contains("只读模式"));
+        // 克隆创建/解除被阻止。
+        app.select_only(a);
+        app.clone_selected_branch(&ctx);
+        app.detach_clone_selected(&ctx);
+        assert_eq!(app.map.clone_group_count(), 1);
+        assert_eq!(app.map.clone_members_of(c).unwrap(), vec![c, clone_c]);
+        // 备注/富文本写入被阻止（T28/T02 只读守卫）。
+        assert!(!app.apply_note_edit(a, "只读备注", "#ID_B", true, &ctx));
+        app.apply_rich_edit(a, "<b>只读富文本</b>", &ctx);
+        app.open_note_editor(&ctx);
+        assert!(app.note_editor.is_none());
+        app.open_rich_editor(a, &ctx);
+        assert!(app.rich_editor.is_none());
+        // 全部失败路径不得修改地图、脏标记或撤销栈。
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before_xml);
+        assert_eq!(app.undo.len(), undo_before);
+        assert!(!app.dirty);
+        // 导航/选择/查看仍可用。
+        app.map.find_mut(a).unwrap().link = Some("#ID_B".into());
+        app.select_only(a);
+        app.open_link(&ctx);
+        assert_eq!(app.selected, Some(b), "只读模式仍应允许图内链接跳转");
+        app.link_back(&ctx);
+        assert_eq!(app.selected, Some(a));
+        app.open_link_editor(&ctx);
+        assert!(app.link_editor.is_some());
+        app.close_link_editor();
+        app.map.find_mut(a).unwrap().link = Some("https://example.com/view".into());
+        app.open_link(&ctx);
+        assert!(
+            app.pending_link_open.is_some(),
+            "只读模式仍允许进入外部资源确认窗口"
+        );
+        app.cancel_link_open(&ctx);
+        // 只读视图不改变克隆组状态。
+        assert_eq!(app.map.clone_group_count(), 1);
+    }
+
+    #[test]
+    fn t38_链接跳转与过滤专注路径视图协同() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let c = app.map.add_child(root, "C", None).unwrap();
+        let c1 = app.map.add_child(c, "C1", None).unwrap();
+        app.map.find_mut(a).unwrap().file_id = Some("ID_A".into());
+        app.map.find_mut(b).unwrap().file_id = Some("ID_B".into());
+        app.map.find_mut(b).unwrap().icons.push("idea".into());
+        // 只匹配 B 的过滤：A/C/C1 被隐藏。
+        app.filter.conditions = vec![FilterCondition::Icon {
+            icon: "idea".into(),
+        }];
+        app.apply_filter(&ctx);
+        assert!(app.filter.active);
+        assert!(app.map.find(a).unwrap().filter_hidden);
+        // 从可见的 B 跳到被过滤隐藏的 A：跳转时清除过滤以显示目标。
+        app.map.find_mut(b).unwrap().link = Some("#ID_A".into());
+        app.select_only(b);
+        app.open_link(&ctx);
+        assert_eq!(app.selected, Some(a));
+        assert!(!app.filter.active, "链接跳转到隐藏目标时应清除过滤");
+        assert!(!app.map.find(a).unwrap().filter_hidden);
+        assert!(app.status.contains("已通过链接跳转"));
+        // 专注模式下跳到专注范围之外的节点：自动退出专注（投影协同）。
+        app.select_only(c);
+        app.enter_focus(&ctx);
+        assert_eq!(app.focus_root, Some(c));
+        app.open_link_value("#ID_A", &ctx);
+        assert_eq!(app.selected, Some(a));
+        assert!(app.focus_root.is_none(), "链接跳到专注范围外应退出专注视图");
+        // 仅路径模式下跳到路径外节点：自动退出仅路径。
+        app.select_only(c1);
+        app.show_only_path_cmd(&ctx);
+        assert_eq!(app.path_only, Some(c1));
+        app.open_link_value("#ID_B", &ctx);
+        assert_eq!(app.selected, Some(b));
+        assert!(
+            app.path_only.is_none(),
+            "链接跳到仅路径范围外应退出仅路径视图"
+        );
+    }
+
+    #[test]
+    fn t42_克隆同步富文本备注图片与时间戳() {
+        let ctx = Context::default();
+        let dir = tabs_dir("t42-rich");
+        let map_dir = dir.join("map");
+        std::fs::create_dir_all(map_dir.join("images")).unwrap();
+        std::fs::write(
+            map_dir.join("images/pic.png"),
+            test_png(8, 8, [20, 120, 220, 255]),
+        )
+        .unwrap();
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.tabs.session_path_override = Some(dir.join("session.json"));
+        app.file_path = Some(map_dir.join("map.mm"));
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "源标题", None).unwrap();
+        let _a1 = app.map.add_child(a, "子", None).unwrap();
+        {
+            let n = app.map.find_mut(a).unwrap();
+            n.file_id = Some("ID_RICH".into());
+            n.created = Some("1000".into());
+            n.modified = Some("1000".into());
+            n.rich_html = Some(
+                "<html><head></head><body><p><b>源标题</b> <img src=\"images/pic.png\"/></p><table><tr><td>表格格</td></tr></table></body></html>".into(),
+            );
+            n.note = Some("源备注".into());
+            n.note_html = Some(
+                "<html><head></head><body><p>源备注</p><table><tr><td>备注格</td></tr></table></body></html>".into(),
+            );
+        }
+        app.select_only(a);
+        app.clone_selected_branch(&ctx);
+        let clone = app.selected.expect("应选中克隆");
+        assert_eq!(
+            app.map.find(clone).unwrap().rich_html,
+            app.map.find(a).unwrap().rich_html,
+            "克隆应完整复制富文本标题与图片引用"
+        );
+        assert_eq!(
+            app.map.find(clone).unwrap().note_html,
+            app.map.find(a).unwrap().note_html
+        );
+        // 编辑源标题（含表格/图片）与备注（面板富文本含表格）→ 克隆同步。
+        app.apply_rich_edit(
+            a,
+            "<b>新标题</b> <table><tr><td>新格</td></tr></table> <img src=\"images/pic.png\"/>",
+            &ctx,
+        );
+        let src_rich = app.map.find(a).unwrap().rich_html.clone().unwrap();
+        assert!(src_rich.contains("新标题") && src_rich.contains("images/pic.png"));
+        assert_eq!(
+            app.map.find(clone).unwrap().rich_html.as_deref(),
+            Some(src_rich.as_str())
+        );
+        assert_eq!(
+            app.map.find(clone).unwrap().text,
+            app.map.find(a).unwrap().text
+        );
+        assert!(app.apply_note_panel_edit(
+            a,
+            "<p>新备注</p><table><tr><td>新备注格</td></tr></table>",
+            &ctx
+        ));
+        let src_note = app.map.find(a).unwrap().note_html.clone().unwrap();
+        assert!(src_note.contains("新备注格"));
+        assert_eq!(
+            app.map.find(clone).unwrap().note_html.as_deref(),
+            Some(src_note.as_str())
+        );
+        assert_eq!(
+            app.map.find(clone).unwrap().note,
+            app.map.find(a).unwrap().note
+        );
+        // T41：两侧 modified 都被更新且保持原 created（各成员自身生命周期）。
+        let src = app.map.find(a).unwrap().clone();
+        let clo = app.map.find(clone).unwrap().clone();
+        assert_eq!(src.created.as_deref(), Some("1000"));
+        assert_eq!(clo.created.as_deref(), Some("1000"));
+        assert_ne!(src.modified.as_deref(), Some("1000"));
+        assert_eq!(src.modified, clo.modified, "同一次同步两侧修改时间一致");
+        // 历史指纹随之变化。
+        let h_before = history_node_content_hash(&app.map.find(clone).unwrap().clone());
+        assert!(app.apply_note_panel_edit(clone, "<p>克隆侧备注</p>", &ctx));
+        assert_eq!(app.map.find(a).unwrap().note.as_deref(), Some("克隆侧备注"));
+        assert_eq!(
+            app.map.find(a).unwrap().note,
+            app.map.find(clone).unwrap().note
+        );
+        let h_after = history_node_content_hash(&app.map.find(clone).unwrap().clone());
+        assert_ne!(h_before, h_after, "克隆同步后的内容变化应反映在历史指纹");
+        // 保存重开：富文本/备注完整保留，重开后不再有运行期克隆关系。
+        let xml = mm::to_xml(&app.map).unwrap();
+        assert!(!xml.contains("freemind-rs-clone"));
+        let reopened = mm::parse(xml.as_bytes()).unwrap();
+        assert_eq!(reopened.clone_group_count(), 0);
+        let with_rich = reopened
+            .root
+            .children
+            .iter()
+            .filter(|n| {
+                n.rich_html
+                    .as_deref()
+                    .is_some_and(|h| h.contains("新标题") && h.contains("images/pic.png"))
+            })
+            .count();
+        assert!(with_rich >= 2, "源与克隆重开后都应保留富文本标题与图片引用");
+        assert!(reopened
+            .root
+            .children
+            .iter()
+            .any(|n| n.note.as_deref() == Some("克隆侧备注")));
+        app.reset_transient_state();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t42_克隆跨标签页隔离且冲突解除保留富文本原数据() {
+        let ctx = Context::default();
+        let dir = tabs_dir("t42-tabs");
+        let fa = write_tab_file(&dir, "a.mm", "A根", &["甲"]);
+        let fb = write_tab_file(&dir, "b.mm", "B根", &["乙"]);
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.tabs.session_path_override = Some(dir.join("session.json"));
+        app.open_path_with_backup(&fa, &ctx);
+        app.open_path_with_backup(&fb, &ctx);
+        assert_eq!(app.tabs.active, 1);
+        // 在 B 标签页建立克隆组，并放入富文本标题/备注与图片引用。
+        let src = app.map.root.children[0].id;
+        {
+            let n = app.map.find_mut(src).unwrap();
+            n.file_id = Some("ID_B_SRC".into());
+            n.rich_html = Some(
+                "<html><body><p><b>B富文本</b></p><img src=\"images/b.png\"/><table><tr><td>格</td></tr></table></body></html>".into(),
+            );
+            n.note = Some("B备注".into());
+            n.note_html = Some(
+                "<html><body><p>B备注</p><table><tr><td>备注格</td></tr></table></body></html>"
+                    .into(),
+            );
+        }
+        app.select_only(src);
+        app.clone_selected_branch(&ctx);
+        let clone = app.selected.expect("应选中克隆");
+        assert_eq!(app.map.clone_group_count(), 1);
+        // 切到 A 标签页：克隆关系不串用；编辑 A 不影响 B。
+        app.switch_tab(0, &ctx);
+        assert_eq!(app.map.clone_group_count(), 0);
+        let a_child = app.map.root.children[0].id;
+        app.start_edit(a_child, false, app.dirty);
+        if let Some(ed) = app.editing.as_mut() {
+            ed.buf = "A改".into();
+        }
+        app.commit_edit(&ctx);
+        assert_eq!(app.map.find(a_child).unwrap().text, "A改");
+        // 切回 B：克隆组与内容仍在，富文本与备注未被 A 标签页或切换破坏。
+        app.switch_tab(1, &ctx);
+        assert_eq!(app.map.clone_group_count(), 1);
+        assert_eq!(app.map.clone_members_of(src).unwrap(), vec![src, clone]);
+        assert_eq!(
+            app.map.find(clone).unwrap().rich_html,
+            app.map.find(src).unwrap().rich_html
+        );
+        // 两成员同时被改为不同内容：touch 时解除克隆并保留各自富文本/备注（不丢图不丢表）。
+        let src_rich = "<html><body><p><b>源侧新富文本</b></p><img src=\"images/src.png\"/><table><tr><td>源表</td></tr></table></body></html>".to_string();
+        let clone_rich = "<html><body><p><b>克隆侧新富文本</b></p><img src=\"images/clone.png\"/><table><tr><td>克隆表</td></tr></table></body></html>".to_string();
+        let src_note =
+            "<html><body><p>源侧备注</p><table><tr><td>源备注格</td></tr></table></body></html>"
+                .to_string();
+        let clone_note = "<html><body><p>克隆侧备注</p><table><tr><td>克隆备注格</td></tr></table></body></html>".to_string();
+        {
+            let n = app.map.find_mut(src).unwrap();
+            n.rich_html = Some(src_rich.clone());
+            n.note = Some("源侧备注".into());
+            n.note_html = Some(src_note.clone());
+        }
+        {
+            let n = app.map.find_mut(clone).unwrap();
+            n.rich_html = Some(clone_rich.clone());
+            n.note = Some("克隆侧备注".into());
+            n.note_html = Some(clone_note.clone());
+        }
+        let nodes_before = app.map.total_nodes();
+        app.touch();
+        assert_eq!(app.map.clone_group_count(), 0);
+        assert!(app.clone_notice.as_deref().unwrap_or("").contains("解除"));
+        assert_eq!(
+            app.map.total_nodes(),
+            nodes_before,
+            "冲突解除不得丢节点/子树"
+        );
+        assert_eq!(
+            app.map.find(src).unwrap().rich_html.as_deref(),
+            Some(src_rich.as_str())
+        );
+        assert_eq!(
+            app.map.find(src).unwrap().note_html.as_deref(),
+            Some(src_note.as_str())
+        );
+        assert_eq!(
+            app.map.find(clone).unwrap().rich_html.as_deref(),
+            Some(clone_rich.as_str())
+        );
+        assert_eq!(
+            app.map.find(clone).unwrap().note_html.as_deref(),
+            Some(clone_note.as_str())
+        );
+        // 保存风险仍可汇总（结构失效但没有未解析箭头时为空）；rich 图片引用不被改写。
+        assert!(app
+            .map
+            .find(src)
+            .unwrap()
+            .rich_html
+            .as_deref()
+            .unwrap()
+            .contains("images/src.png"));
+        assert!(app
+            .map
+            .find(clone)
+            .unwrap()
+            .rich_html
+            .as_deref()
+            .unwrap()
+            .contains("images/clone.png"));
+        app.reset_transient_state();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t42_克隆同步后条件过滤视图重算() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "源", None).unwrap();
+        app.map
+            .find_mut(a)
+            .unwrap()
+            .attributes
+            .push(("tag".into(), "hot".into()));
+        app.select_only(a);
+        app.clone_selected_branch(&ctx);
+        let clone = app.selected.expect("应选中克隆");
+        app.filter.conditions = vec![FilterCondition::Attribute {
+            key: "tag".into(),
+            value: Some("hot".into()),
+        }];
+        app.apply_filter(&ctx);
+        assert!(!app.map.find(a).unwrap().filter_hidden);
+        assert!(
+            !app.map.find(clone).unwrap().filter_hidden,
+            "克隆复制属性后应同样匹配过滤"
+        );
+        // 只改源节点属性：克隆同步后属性一致，过滤重算使两者同时被隐藏。
+        app.set_node_attribute(a, "tag", "cold", AttributeDuplicatePolicy::Overwrite, &ctx);
+        assert_eq!(
+            app.map.find(clone).unwrap().attributes,
+            vec![("tag".to_string(), "cold".to_string())]
+        );
+        assert!(
+            app.map.find(a).unwrap().filter_hidden,
+            "源节点不再匹配过滤应隐藏"
+        );
+        assert!(
+            app.map.find(clone).unwrap().filter_hidden,
+            "克隆同步后不再匹配过滤也应隐藏"
+        );
+        // 清除过滤恢复可见，克隆组与文本保持一致。
+        app.clear_filter(&ctx);
+        assert!(!app.map.find(a).unwrap().filter_hidden);
+        assert!(!app.map.find(clone).unwrap().filter_hidden);
+        assert_eq!(app.map.clone_group_count(), 1);
+        assert_eq!(
+            app.map.find(a).unwrap().text,
+            app.map.find(clone).unwrap().text
+        );
     }
 }

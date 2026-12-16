@@ -1304,16 +1304,19 @@ impl FreemindApp {
             ui.close_menu();
         }
         ui.separator();
-        ui.menu_button("链接与导航", |ui| {
+        ui.menu_button(tr(lang, "链接与导航"), |ui| {
             if ui
-                .add_enabled(has_sel, egui::Button::new("链接管理…"))
+                .add_enabled(has_sel, egui::Button::new(tr(lang, "链接管理…")))
                 .clicked()
             {
                 self.open_link_editor(ctx);
                 ui.close_menu();
             }
             if ui
-                .add_enabled(has_sel, egui::Button::new("复制节点链接（图内 #ID）"))
+                .add_enabled(
+                    has_sel,
+                    egui::Button::new(tr(lang, "复制节点链接（图内 #ID）")),
+                )
                 .clicked()
             {
                 self.copy_node_link_local(ctx);
@@ -1322,7 +1325,7 @@ impl FreemindApp {
             if ui
                 .add_enabled(
                     has_sel,
-                    egui::Button::new("复制跨图相对链接（文件名.mm#ID）"),
+                    egui::Button::new(tr(lang, "复制跨图相对链接（文件名.mm#ID）")),
                 )
                 .clicked()
             {
@@ -1333,7 +1336,7 @@ impl FreemindApp {
             if ui
                 .add_enabled(
                     !self.link_history.back.is_empty(),
-                    egui::Button::new("链接后退 (Ctrl+Shift+←)"),
+                    egui::Button::new(tr(lang, "链接后退 (Ctrl+Shift+←)")),
                 )
                 .clicked()
             {
@@ -1343,7 +1346,7 @@ impl FreemindApp {
             if ui
                 .add_enabled(
                     !self.link_history.forward.is_empty(),
-                    egui::Button::new("链接前进 (Ctrl+Shift+→)"),
+                    egui::Button::new(tr(lang, "链接前进 (Ctrl+Shift+→)")),
                 )
                 .clicked()
             {
@@ -1356,8 +1359,8 @@ impl FreemindApp {
                 .map(|n| !n.arrowlinks.is_empty())
                 .unwrap_or(false);
             if ui
-                .add_enabled(has_arrows, egui::Button::new("编辑箭头链接…"))
-                .on_hover_text("编辑首条箭头的方向、颜色、形状与倾斜控制点")
+                .add_enabled(has_arrows, egui::Button::new(tr(lang, "编辑箭头链接…")))
+                .on_hover_text(tr(lang, "编辑首条箭头的方向、颜色、形状与倾斜控制点"))
                 .clicked()
             {
                 if let Some(id) = sel_valid {
@@ -1372,16 +1375,22 @@ impl FreemindApp {
         if ui
             .add_enabled(
                 not_root,
-                egui::Button::new("创建克隆节点（双向同步） (Ctrl+Shift+D)"),
+                egui::Button::new(tr(lang, "创建克隆节点（双向同步） (Ctrl+Shift+D)")),
             )
-            .on_hover_text("与普通复制分开：克隆与源节点双向同步子树；关系仅当前会话有效")
+            .on_hover_text(tr(
+                lang,
+                "与普通复制分开：克隆与源节点双向同步子树；关系仅当前会话有效",
+            ))
             .clicked()
         {
             self.clone_selected_branch(ctx);
             ui.close_menu();
         }
         if ui
-            .add_enabled(clone_member, egui::Button::new("解除克隆（转为独立节点）"))
+            .add_enabled(
+                clone_member,
+                egui::Button::new(tr(lang, "解除克隆（转为独立节点）")),
+            )
             .clicked()
         {
             self.detach_clone_selected(ctx);
@@ -5014,6 +5023,11 @@ impl FreemindApp {
                     if out.len() >= 120 {
                         return;
                     }
+                    // T23/T46/T47：目标候选只列当前视图可见节点（跳过条件过滤隐藏项，
+                    // 并使用专注/仅路径投影后的根）。
+                    if n.filter_hidden {
+                        return;
+                    }
                     let title = node_title_plain(n);
                     if n.id != self_id
                         && (filter.is_empty() || title.to_lowercase().contains(filter))
@@ -5030,7 +5044,13 @@ impl FreemindApp {
                         walk(c, depth + 1, self_id, filter, out);
                     }
                 }
-                walk(&self.map.root, 0, id, &filter_lower, &mut candidates);
+                walk(
+                    &self.display_map().root,
+                    0,
+                    id,
+                    &filter_lower,
+                    &mut candidates,
+                );
             }
             let mut action: Option<LinkWindowAction> = None;
             egui::Window::new("链接管理")

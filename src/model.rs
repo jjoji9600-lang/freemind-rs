@@ -499,6 +499,87 @@ impl ArrowLinkEdit {
     }
 }
 
+/// 箭头连线几何点（T39）：`cubic=false` 表示直线 `p0→p3`，否则为三次贝塞尔
+/// `p0,c1,c2,p3`。画布与 SVG/位图导出共用同一套计算，保证箭头外观一致。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ArrowCurvePoints {
+    pub p0: (f32, f32),
+    pub c1: (f32, f32),
+    pub c2: (f32, f32),
+    pub p3: (f32, f32),
+    pub cubic: bool,
+}
+
+/// 计算箭头曲线控制点（T39；画布与导出共用）。
+///
+/// - `LINE`：直线（忽略倾斜控制点）；
+/// - `FLOW`：水平流动三次曲线；
+/// - 其它/缺省（`CUBIC_CURVE`）：默认弯曲弧度，存在 `STARTINCLINATION` /
+///   `ENDINCLINATION` 时对应控制点取“端点 + 倾斜向量 × zoom”。
+pub fn arrow_curve_points(
+    link: &ArrowLink,
+    p0: (f32, f32),
+    p3: (f32, f32),
+    zoom: f32,
+) -> ArrowCurvePoints {
+    let shape = link
+        .shape()
+        .unwrap_or("CUBIC_CURVE")
+        .trim()
+        .to_ascii_uppercase();
+    match shape.as_str() {
+        "LINE" => ArrowCurvePoints {
+            p0,
+            c1: p0,
+            c2: p3,
+            p3,
+            cubic: false,
+        },
+        "FLOW" => {
+            let dx = p3.0 - p0.0;
+            ArrowCurvePoints {
+                p0,
+                c1: (p0.0 + dx * 0.45, p0.1),
+                c2: (p3.0 - dx * 0.45, p3.1),
+                p3,
+                cubic: true,
+            }
+        }
+        _ => {
+            let dx = p3.0 - p0.0;
+            let dy = p3.1 - p0.1;
+            let len = (dx * dx + dy * dy).sqrt().max(1.0);
+            let bend = (len * 0.18).clamp(24.0 * zoom, 90.0 * zoom);
+            let ctrl = (
+                (p0.0 + p3.0) * 0.5 - (dy / len) * bend,
+                (p0.1 + p3.1) * 0.5 + (dx / len) * bend,
+            );
+            // 二次贝塞尔控制点转换为等价三次贝塞尔控制点。
+            let mut c1 = (
+                p0.0 + (ctrl.0 - p0.0) * (2.0 / 3.0),
+                p0.1 + (ctrl.1 - p0.1) * (2.0 / 3.0),
+            );
+            let mut c2 = (
+                p3.0 + (ctrl.0 - p3.0) * (2.0 / 3.0),
+                p3.1 + (ctrl.1 - p3.1) * (2.0 / 3.0),
+            );
+            if let Some((x, y)) = link.start_inclination() {
+                c1 = (p0.0 + x * zoom, p0.1 + y * zoom);
+            }
+            if let Some((x, y)) = link.end_inclination() {
+                c2 = (p3.0 + x * zoom, p3.1 + y * zoom);
+            }
+            ArrowCurvePoints {
+                p0,
+                c1,
+                c2,
+                p3,
+                cubic: true,
+            }
+        }
+    }
+}
+
 /// 保存风险：解析时未能保留的内容，或无法解析目标的箭头链接。
 /// 仅用于保存前提示用户，不代表当前文档内容本身。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4979,5 +5060,105 @@ mod tests {
         assert!(again.sync_clones().is_empty());
         assert_eq!(again.find(sib_id).unwrap().text, "源改");
         assert_eq!(again.find(src).unwrap().text, "重开改");
+    }
+
+    #[test]
+    fn t42_克隆同步覆盖富文本备注图片引用与外观字段() {
+        let mut map = MindMap::with_root_text("根");
+        let root = map.root.id;
+        let a = map.add_child(root, "源", None).unwrap();
+        let _child = map.add_child(a, "子", None).unwrap();
+        {
+            let n = map.find_mut(a).unwrap();
+            n.file_id = Some("ID_RICH".into());
+            n.rich_html = Some(
+                "<html><body><p><b>标题</b></p><table><tr><td>格</td></tr></table><img src=\"images/pic.png\"/></body></html>".into(),
+            );
+            n.note = Some("旧备注".into());
+            n.note_html = Some(
+                "<html><body><p>旧备注</p><table><tr><td>甲</td></tr></table></body></html>".into(),
+            );
+            n.max_width = Some(320.0);
+            n.wrap = Some(false);
+            n.padding_x = Some(12.0);
+            n.padding_y = Some(6.0);
+            n.border_color = Some("#112233".into());
+            n.border_width = Some(2.0);
+            n.border_dash = Some("DASHES".into());
+            n.cloud_shape = Some("STAR".into());
+            n.link = Some("https://example.com".into());
+            n.extra_links = vec!["#ID_EXT".into()];
+            n.arrowlinks.push(ArrowLink {
+                destination: "ID_EXT".into(),
+                target: None,
+                start_arrow: Some("Default".into()),
+                end_arrow: Some("None".into()),
+                color: Some("#00ff00".into()),
+                extra_attrs: vec![
+                    ("ID".into(), "Arrow_ID_rich".into()),
+                    ("SHAPE".into(), "LINE".into()),
+                    ("STARTINCLINATION".into(), "5;6;".into()),
+                ],
+            });
+        }
+        let clone = map.clone_node_after(a).unwrap();
+        assert_eq!(
+            map.find(clone).unwrap().rich_html,
+            map.find(a).unwrap().rich_html
+        );
+        assert_eq!(
+            map.find(clone).unwrap().note_html,
+            map.find(a).unwrap().note_html
+        );
+        // 标题/备注（含表格与图片引用）与 T32/T35 外观字段变化同步到克隆
+        {
+            let n = map.find_mut(a).unwrap();
+            n.rich_html = Some(
+                "<html><body><p><b>新标题</b></p><table><tr><td>新格</td></tr></table><img src=\"images/new.png\"/></body></html>".into(),
+            );
+            n.note = Some("新备注".into());
+            n.note_html = Some(
+                "<html><body><p>新备注</p><table><tr><td>乙</td></tr></table></body></html>".into(),
+            );
+            n.max_width = Some(400.0);
+            n.wrap = Some(true);
+            n.padding_x = Some(20.0);
+            n.border_color = Some("#abcdef".into());
+            n.border_width = Some(3.0);
+            n.border_dash = Some("SOLID".into());
+            n.cloud_shape = Some("ARC".into());
+            n.extra_links = vec!["#ID_EXT".into(), "docs/说明.md".into()];
+        }
+        let notes = map.sync_clones();
+        assert!(notes.is_empty(), "notes={notes:?}");
+        let c = map.find(clone).unwrap();
+        assert_eq!(
+            c.rich_html.as_deref(),
+            Some("<html><body><p><b>新标题</b></p><table><tr><td>新格</td></tr></table><img src=\"images/new.png\"/></body></html>")
+        );
+        assert_eq!(c.note.as_deref(), Some("新备注"));
+        assert_eq!(
+            c.note_html.as_deref(),
+            Some("<html><body><p>新备注</p><table><tr><td>乙</td></tr></table></body></html>")
+        );
+        assert_eq!(c.max_width, Some(400.0));
+        assert_eq!(c.wrap, Some(true));
+        assert_eq!(c.padding_x, Some(20.0));
+        assert_eq!(c.border_color.as_deref(), Some("#abcdef"));
+        assert_eq!(c.border_width, Some(3.0));
+        assert_eq!(c.border_dash.as_deref(), Some("SOLID"));
+        assert_eq!(c.cloud_shape.as_deref(), Some("ARC"));
+        assert_eq!(
+            c.extra_links,
+            vec!["#ID_EXT".to_string(), "docs/说明.md".to_string()]
+        );
+        // 箭头未知属性、形状与控制点倾斜也随克隆同步保持一致
+        let arrow = &c.arrowlinks[0];
+        assert_eq!(arrow.extra_value("ID"), Some("Arrow_ID_rich"));
+        assert_eq!(arrow.shape(), Some("LINE"));
+        assert_eq!(arrow.start_inclination(), Some((5.0, 6.0)));
+        assert_eq!(arrow.start_arrow.as_deref(), Some("Default"));
+        assert_eq!(arrow.end_arrow.as_deref(), Some("None"));
+        assert!(map.sync_clones().is_empty());
     }
 }

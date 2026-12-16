@@ -717,14 +717,40 @@ pub(crate) struct PrintDialogState {
     pub(crate) range: String,
     /// 输出目标：false = 打印到文件（虚拟打印），true = 发送到系统打印机。
     pub(crate) to_printer: bool,
-    /// 已枚举到的系统打印设备（Windows 来自 winspool；其它平台为空）。
+    /// 已枚举到的系统打印设备（Windows 来自 winspool；Linux/macOS 来自 CUPS `lpstat`）。
     pub(crate) printers: Vec<String>,
     /// 当前选中的打印设备。
     pub(crate) printer: Option<String>,
+    /// 设备枚举的可读诊断（T60 Unix：无 CUPS 命令、无队列、无默认队列等；Windows 为 None）。
+    pub(crate) printer_issue: Option<String>,
     /// 预览缓存。
     pub(crate) preview: Option<PrintPreviewCache>,
     /// 最近一次校验/执行失败的原因（中文，显示时按界面语言翻译）。
     pub(crate) error: Option<String>,
+}
+
+impl PrintDialogState {
+    /// 应用一次系统打印设备枚举报告（T60）。
+    ///
+    /// 选择规则：保留仍然存在的当前选择；否则采用报告中的默认设备（且确实在列表中）；
+    /// 再否则采用第一个可用设备；没有设备时清空选择。诊断文字同步更新，供“刷新设备”后显示。
+    pub(crate) fn apply_printer_report(&mut self, report: crate::print::PrinterReport) {
+        let keep = self
+            .printer
+            .as_ref()
+            .filter(|p| report.printers.iter().any(|name| name == *p))
+            .cloned();
+        let default = report
+            .default
+            .as_ref()
+            .filter(|d| report.printers.iter().any(|name| name == *d))
+            .cloned();
+        self.printer = keep
+            .or(default)
+            .or_else(|| report.printers.first().cloned());
+        self.printers = report.printers;
+        self.printer_issue = report.issue;
+    }
 }
 
 /// 导入类型。
@@ -6355,17 +6381,19 @@ impl FreemindApp {
     ///
     /// 只读取当前文档与样式；打开预览不修改地图、选区、撤销栈或脏标记，只读模式也可使用。
     pub(crate) fn open_print_preview(&mut self) {
-        let (printers, default) = crate::print::system_printers();
-        let printer = default.or_else(|| printers.first().cloned());
-        self.print_dialog = Some(PrintDialogState {
+        let report = crate::print::system_printers_report();
+        let mut state = PrintDialogState {
             options: PrintOptions::default(),
             range: String::new(),
             to_printer: false,
-            printers,
-            printer,
+            printers: Vec::new(),
+            printer: None,
+            printer_issue: None,
             preview: None,
             error: None,
-        });
+        };
+        state.apply_printer_report(report);
+        self.print_dialog = Some(state);
     }
 
     /// 关闭打印预览窗口。
@@ -6375,15 +6403,9 @@ impl FreemindApp {
 
     /// 重新枚举系统打印设备（保留仍然存在的当前选择）。
     pub(crate) fn refresh_print_printers(&mut self) {
-        let (printers, default) = crate::print::system_printers();
+        let report = crate::print::system_printers_report();
         if let Some(dialog) = self.print_dialog.as_mut() {
-            let keep = dialog
-                .printer
-                .as_ref()
-                .filter(|p| printers.iter().any(|x| x == *p))
-                .cloned();
-            dialog.printer = keep.or(default).or_else(|| printers.first().cloned());
-            dialog.printers = printers;
+            dialog.apply_printer_report(report);
         }
     }
 
@@ -6540,10 +6562,14 @@ impl FreemindApp {
         let to_printer = dialog.to_printer;
         let printer = dialog.printer.clone();
         let printers = dialog.printers.clone();
+        let printer_issue = dialog.printer_issue.clone();
         if to_printer {
             if printers.is_empty() {
                 if let Some(dialog) = self.print_dialog.as_mut() {
-                    dialog.error = Some(crate::print::NO_PRINTER_MSG.to_string());
+                    // 优先显示平台诊断（如 Unix 未安装 CUPS 命令）；没有诊断时回退通用提示。
+                    dialog.error = Some(
+                        printer_issue.unwrap_or_else(|| crate::print::NO_PRINTER_MSG.to_string()),
+                    );
                 }
                 return false;
             }
@@ -38458,14 +38484,24 @@ mod tests {
         assert!(page_count >= 2, "多页拼接应至少 2 页：{page_count}");
         app.print_dialog.as_mut().unwrap().range = "1-2".to_string();
         assert_eq!(app.print_dialog_pages().unwrap(), vec![0, 1]);
-        // 无打印机：明确提示，不启动任务（也不会弹出保存对话框）
+        // 无打印机且无平台诊断：回退通用提示，不启动任务（也不会弹出保存对话框）
         app.print_dialog.as_mut().unwrap().to_printer = true;
         app.print_dialog.as_mut().unwrap().printers.clear();
         app.print_dialog.as_mut().unwrap().printer = None;
+        app.print_dialog.as_mut().unwrap().printer_issue = None;
         assert!(!app.confirm_print_dialog(&ctx));
         assert_eq!(
             app.print_dialog.as_ref().unwrap().error.as_deref(),
             Some(crate::print::NO_PRINTER_MSG)
+        );
+        assert!(!app.print_job_running());
+        // 平台诊断优先（例如 Unix 未安装 CUPS 命令）：明确显示具体原因，不启动任务
+        let issue = "未找到 CUPS 命令 lpstat：请安装 CUPS 客户端（如 cups-client / cups）后重试，或改用“打印到文件（虚拟打印）”。";
+        app.print_dialog.as_mut().unwrap().printer_issue = Some(issue.to_string());
+        assert!(!app.confirm_print_dialog(&ctx));
+        assert_eq!(
+            app.print_dialog.as_ref().unwrap().error.as_deref(),
+            Some(issue)
         );
         assert!(!app.print_job_running());
         // 有设备但选中的设备不在列表：明确错误
@@ -38478,6 +38514,84 @@ mod tests {
         // 关闭窗口
         app.close_print_dialog();
         assert!(app.print_dialog.is_none());
+    }
+
+    /// T60：打印设备枚举报告的应用规则（保留当前选择、默认/首个回退、无默认提示、无设备清空）。
+    #[test]
+    fn t60_打印设备刷新保留选择与默认回退() {
+        let mut state = PrintDialogState {
+            options: PrintOptions::default(),
+            range: String::new(),
+            to_printer: true,
+            printers: Vec::new(),
+            printer: None,
+            printer_issue: None,
+            preview: None,
+            error: None,
+        };
+        // 首次枚举：采用系统默认打印队列
+        state.apply_printer_report(crate::print::PrinterReport {
+            printers: vec!["QueueA".to_string(), "QueueB".to_string()],
+            default: Some("QueueB".to_string()),
+            issue: None,
+        });
+        assert_eq!(
+            state.printers,
+            vec!["QueueA".to_string(), "QueueB".to_string()]
+        );
+        assert_eq!(state.printer.as_deref(), Some("QueueB"));
+        assert!(state.printer_issue.is_none());
+        // 用户改选后刷新设备：仍存在的选择优先于新的默认设备
+        state.printer = Some("QueueA".to_string());
+        state.apply_printer_report(crate::print::PrinterReport {
+            printers: vec!["QueueA".to_string(), "QueueC".to_string()],
+            default: Some("QueueC".to_string()),
+            issue: None,
+        });
+        assert_eq!(
+            state.printer.as_deref(),
+            Some("QueueA"),
+            "刷新应保留仍存在的选择"
+        );
+        // 当前选择消失：回退到默认设备
+        state.apply_printer_report(crate::print::PrinterReport {
+            printers: vec!["QueueC".to_string()],
+            default: Some("QueueC".to_string()),
+            issue: None,
+        });
+        assert_eq!(state.printer.as_deref(), Some("QueueC"));
+        // 无默认设备：采用第一个设备，并保留“未设置默认队列”的诊断提示
+        state.apply_printer_report(crate::print::PrinterReport {
+            printers: vec!["QueueX".to_string(), "QueueY".to_string()],
+            default: None,
+            issue: Some("系统未设置默认打印队列，已选择第一个可用打印设备。".to_string()),
+        });
+        assert_eq!(state.printer.as_deref(), Some("QueueX"));
+        assert!(state
+            .printer_issue
+            .as_deref()
+            .unwrap()
+            .contains("未设置默认打印队列"));
+        // 默认设备不在列表中：忽略默认，回退第一个
+        state.apply_printer_report(crate::print::PrinterReport {
+            printers: vec!["QueueY".to_string()],
+            default: Some("Ghost".to_string()),
+            issue: None,
+        });
+        assert_eq!(state.printer.as_deref(), Some("QueueY"));
+        // 无设备（如 Unix 未安装 CUPS 命令）：清空选择并保留诊断；不影响打印到文件
+        state.apply_printer_report(crate::print::PrinterReport {
+            printers: Vec::new(),
+            default: None,
+            issue: Some("未找到 CUPS 命令 lpstat：安装 CUPS 客户端后重试".to_string()),
+        });
+        assert!(state.printers.is_empty());
+        assert_eq!(state.printer, None);
+        assert_eq!(
+            state.printer_issue.as_deref(),
+            Some("未找到 CUPS 命令 lpstat：安装 CUPS 客户端后重试")
+        );
+        assert!(state.preview.is_none() && state.error.is_none());
     }
 
     /// T60：虚拟打印后台任务写出多页 PDF；取消任务不写文件；全程不改文档状态。

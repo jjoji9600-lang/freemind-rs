@@ -1534,6 +1534,23 @@ pub(crate) static EN_RESOURCES: &[(&str, &str)] = &[
         "打印预览只读取当前文档，不修改地图或撤销栈。",
         "Print preview only reads the current document; the map and undo stack are not modified.",
     ),
+    // T60 Unix（Linux/macOS）：CUPS 设备枚举诊断
+    (
+        "未找到 CUPS 命令 lpstat：请安装 CUPS 客户端（如 cups-client / cups）后重试，或改用“打印到文件（虚拟打印）”。",
+        "No CUPS command lpstat found: install a CUPS client (e.g. cups-client / cups) and try again, or use “Print to file (virtual printer)”.",
+    ),
+    (
+        "未找到 CUPS 命令 lp：请安装 CUPS 客户端（如 cups-client / cups）后重试，或改用“打印到文件（虚拟打印）”。",
+        "No CUPS command lp found: install a CUPS client (e.g. cups-client / cups) and try again, or use “Print to file (virtual printer)”.",
+    ),
+    (
+        "未检测到可用的系统打印队列；请确认已安装并启用 CUPS 打印服务，或改用“打印到文件（虚拟打印）”。",
+        "No usable system print queues detected; make sure the CUPS printing service is installed and enabled, or use “Print to file (virtual printer)”.",
+    ),
+    (
+        "系统未设置默认打印队列，已选择第一个可用打印设备。",
+        "No default print queue is set; the first available device has been selected.",
+    ),
 ];
 
 pub(crate) static EN_TEMPLATES: &[(&str, &str)] = &[
@@ -1980,5 +1997,20 @@ pub(crate) static EN_TEMPLATES: &[(&str, &str)] = &[
     (
         "系统未能启动打印（ShellExecute 错误码 {}）；请确认系统已安装可打印 PDF 的程序，或改用“打印到文件”",
         "The system could not start printing (ShellExecute error code {}); make sure a program able to print PDFs is installed, or use “Print to file”",
+    ),
+    // T60 Unix（Linux/macOS）：CUPS 命令错误与分页参数
+    (
+        "枚举系统打印队列失败（lpstat -a）：{}",
+        "Failed to enumerate system print queues (lpstat -a): {}",
+    ),
+    ("无法执行 CUPS 命令 lpstat：{}", "Cannot run the CUPS command lpstat: {}"),
+    ("无法执行 CUPS 命令 lp：{}", "Cannot run the CUPS command lp: {}"),
+    (
+        "打印队列名无效：{}（仅允许字母、数字和 _ - . @ +，且不能以 - 开头）",
+        "Invalid print queue name: {} (only letters, digits, and _ - . @ + are allowed, and it must not start with -)",
+    ),
+    (
+        "CUPS 提交失败（lp {}）：{}",
+        "CUPS submission failed (lp {}): {}",
     ),
 ];

@@ -30,6 +30,10 @@ mod offline_html;
 mod perf;
 mod platform;
 mod print;
+// T60：Linux/macOS 的 CUPS 系统打印后端。测试构建在所有平台编译以便用注入执行器覆盖；
+// Android 不启用 CUPS（保持“仅打印到文件”）。
+#[cfg(any(test, all(unix, not(target_os = "android"))))]
+mod print_unix;
 mod rich;
 mod templates;
 mod text;

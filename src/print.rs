@@ -7,7 +7,9 @@
 //! - **多页拼接**（[`PrintFit::Tile`]）按固定缩放把整张导图切成有重叠的页块，页面按行优先
 //!   （从左到右、从上到下）排列；页块并集覆盖整个场景（含最右/最下边缘），边缘节点不会丢失；
 //! - **系统打印**通过 [`PrintBackend`] 抽象：Windows 使用 winspool 枚举打印设备、把多页 PDF
-//!   交给系统关联的 PDF 程序以 `printto` 动词提交；其它平台只提供“打印到文件”，如实标注；
+//!   交给系统关联的 PDF 程序以 `printto` 动词提交；Linux/macOS 通过 CUPS 的 `lpstat` 枚举
+//!   打印队列、`lp` 提交（见 `print_unix` 模块）；其它平台（如 Android）只提供“打印到文件”，
+//!   如实标注；
 //! - **虚拟打印与真实设备分开记录**：写出多页 PDF 文件不经过系统打印队列，测试可完整验证；
 //!   真实设备提交在测试中注入假后端验证错误路径，不伪造真实打印机结果。
 //! - 只读文档也可预览与输出：本模块只读取地图与样式，绝不修改文档状态或撤销栈。
@@ -456,14 +458,39 @@ pub(crate) trait PrintBackend {
     fn printers(&self) -> Vec<String>;
 
     /// 默认打印设备名（可能不在 `printers` 中或为 None）。
+    ///
+    /// 对话框改用含诊断的 [`system_printers_report`]；此方法保留为后端接口与既有测试使用。
+    #[allow(dead_code)]
     fn default_printer(&self) -> Option<String>;
 
     /// 把已经生成好的 PDF 字节提交到指定设备；失败时返回可读的原因（中文）。
     fn submit_pdf(&self, device: &str, pdf: &[u8], job_name: &str) -> Result<(), String>;
+
+    /// 设备列表为空时返回可读原因（例如 Unix 上未安装 CUPS 命令 `lpstat`）。
+    ///
+    /// 默认无特殊原因，由调用方回退为 [`NO_PRINTER_MSG`]；Windows 与测试假后端保持既有行为。
+    fn printer_issue(&self) -> Option<String> {
+        None
+    }
+
+    /// 提交已经按页码范围筛选好的 PDF；`page_count` 是这份 PDF 的页数（≥1，全部选中）。
+    ///
+    /// 默认实现忽略页数并调用 [`Self::submit_pdf`]，保持 Windows 与测试假后端的既有行为；
+    /// Unix CUPS 后端覆盖它，把页数转换为 `lp -P 1` / `lp -P 1-N` 分页参数。
+    fn submit_pdf_pages(
+        &self,
+        device: &str,
+        pdf: &[u8],
+        job_name: &str,
+        page_count: usize,
+    ) -> Result<(), String> {
+        let _ = page_count;
+        self.submit_pdf(device, pdf, job_name)
+    }
 }
 
 /// 系统打印后端：Windows 使用 winspool 枚举设备、用系统 PDF 关联程序提交；
-/// 其它平台不提供真实设备（只保留“打印到文件”），如实返回空设备列表与明确错误。
+/// Linux/macOS 使用 CUPS 的 `lpstat`/`lp`；其它平台不提供真实设备（只保留“打印到文件”）。
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SystemPrintBackend;
 
@@ -479,9 +506,35 @@ impl PrintBackend for SystemPrintBackend {
     fn submit_pdf(&self, device: &str, pdf: &[u8], job_name: &str) -> Result<(), String> {
         platform_submit_pdf(device, pdf, job_name)
     }
+
+    fn printer_issue(&self) -> Option<String> {
+        platform_printer_issue()
+    }
+
+    fn submit_pdf_pages(
+        &self,
+        device: &str,
+        pdf: &[u8],
+        job_name: &str,
+        page_count: usize,
+    ) -> Result<(), String> {
+        platform_submit_pdf_pages(device, pdf, job_name, page_count)
+    }
 }
 
-/// 枚举系统打印设备与默认设备（界面打开打印对话框时调用一次）。
+/// 系统打印设备枚举报告（T60）：设备、默认设备与可读诊断。
+///
+/// Windows 的 `issue` 恒为 None（保持既有行为）；Linux/macOS 在没有 CUPS 命令、没有队列或
+/// 没有默认队列时给出明确提示，“打印到文件（虚拟打印）”始终不受影响。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PrinterReport {
+    pub(crate) printers: Vec<String>,
+    pub(crate) default: Option<String>,
+    pub(crate) issue: Option<String>,
+}
+
+/// 枚举系统打印设备与默认设备（既有接口；对话框改用带诊断的 [`system_printers_report`]）。
+#[allow(dead_code)] // 保留给既有测试与旧调用方
 pub(crate) fn system_printers() -> (Vec<String>, Option<String>) {
     let backend = SystemPrintBackend;
     let printers = backend.printers();
@@ -489,6 +542,11 @@ pub(crate) fn system_printers() -> (Vec<String>, Option<String>) {
         .default_printer()
         .filter(|name| printers.iter().any(|p| p == name));
     (printers, default)
+}
+
+/// 枚举系统打印设备、默认设备与诊断说明（打印对话框打开/刷新设备时使用）。
+pub(crate) fn system_printers_report() -> PrinterReport {
+    platform_printer_report()
 }
 
 /// 为一次打印任务生成所选页的多页 PDF（只读取地图与样式）。
@@ -543,7 +601,10 @@ pub(crate) fn run_print_job<B: PrintBackend>(
         PrintJobKind::Printer { device } => {
             let available = backend.printers();
             if available.is_empty() {
-                return Err(NO_PRINTER_MSG.to_string());
+                // Unix 等平台可给出具体原因（如未安装 CUPS 命令）；默认仍为通用无设备提示。
+                return Err(backend
+                    .printer_issue()
+                    .unwrap_or_else(|| NO_PRINTER_MSG.to_string()));
             }
             if !available.iter().any(|name| name == device) {
                 return Err(format!("未找到打印设备：{device}"));
@@ -552,7 +613,7 @@ pub(crate) fn run_print_job<B: PrintBackend>(
                 return Err(PRINT_CANCELLED_MSG.to_string());
             }
             backend
-                .submit_pdf(device, &pdf, "freemind-rs")
+                .submit_pdf_pages(device, &pdf, "freemind-rs", pages.len())
                 .map_err(|e| format!("系统打印失败：{e}"))?;
             Ok(PrintJobOutcome {
                 pages: pages.len(),
@@ -573,9 +634,15 @@ fn platform_printers() -> Vec<String> {
     windows_print::list_printers()
 }
 
-/// 非 Windows：没有实现系统打印设备枚举，返回空列表（界面会明确提示未检测到打印机，
+/// Linux/macOS（非 Android）：通过 CUPS `lpstat -a` 枚举打印队列。
+#[cfg(all(unix, not(target_os = "android")))]
+fn platform_printers() -> Vec<String> {
+    crate::print_unix::list_printers(&crate::print_unix::SystemCommandRunner)
+}
+
+/// 其它平台（如 Android）：没有系统打印设备枚举，返回空列表（界面会提示未检测到打印机，
 /// 用户仍可使用“打印到文件”）。
-#[cfg(not(windows))]
+#[cfg(not(any(windows, all(unix, not(target_os = "android")))))]
 fn platform_printers() -> Vec<String> {
     Vec::new()
 }
@@ -585,7 +652,13 @@ fn platform_default_printer() -> Option<String> {
     windows_print::default_printer()
 }
 
-#[cfg(not(windows))]
+/// Linux/macOS：通过 CUPS `lpstat -d` 读取默认队列。
+#[cfg(all(unix, not(target_os = "android")))]
+fn platform_default_printer() -> Option<String> {
+    crate::print_unix::default_printer(&crate::print_unix::SystemCommandRunner)
+}
+
+#[cfg(not(any(windows, all(unix, not(target_os = "android")))))]
 fn platform_default_printer() -> Option<String> {
     None
 }
@@ -595,10 +668,123 @@ fn platform_submit_pdf(device: &str, pdf: &[u8], job_name: &str) -> Result<(), S
     windows_print::submit_pdf(device, pdf, job_name)
 }
 
-/// 非 Windows：明确说明当前平台只支持虚拟打印，不伪造系统打印成功。
-#[cfg(not(windows))]
+/// Linux/macOS：提交整份 PDF（不附加分页参数；正常打印任务走 `platform_submit_pdf_pages`）。
+#[cfg(all(unix, not(target_os = "android")))]
+fn platform_submit_pdf(device: &str, pdf: &[u8], job_name: &str) -> Result<(), String> {
+    crate::print_unix::submit_pdf(
+        &crate::print_unix::SystemCommandRunner,
+        device,
+        pdf,
+        job_name,
+        None,
+    )
+}
+
+/// 其它平台：明确说明当前平台只支持虚拟打印，不伪造系统打印成功。
+#[cfg(not(any(windows, all(unix, not(target_os = "android")))))]
 fn platform_submit_pdf(_device: &str, _pdf: &[u8], _job_name: &str) -> Result<(), String> {
     Err("当前平台暂不支持直接发送到系统打印机，请使用“打印到文件”".to_string())
+}
+
+/// 提交已按页码范围筛选好的 PDF：Windows 忽略页数（PDF 本身已筛选）；Unix 交给 CUPS `-P`。
+#[cfg(windows)]
+fn platform_submit_pdf_pages(
+    device: &str,
+    pdf: &[u8],
+    job_name: &str,
+    _page_count: usize,
+) -> Result<(), String> {
+    platform_submit_pdf(device, pdf, job_name)
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+fn platform_submit_pdf_pages(
+    device: &str,
+    pdf: &[u8],
+    job_name: &str,
+    page_count: usize,
+) -> Result<(), String> {
+    crate::print_unix::submit_pdf(
+        &crate::print_unix::SystemCommandRunner,
+        device,
+        pdf,
+        job_name,
+        Some(page_count),
+    )
+}
+
+#[cfg(not(any(windows, all(unix, not(target_os = "android")))))]
+fn platform_submit_pdf_pages(
+    _device: &str,
+    _pdf: &[u8],
+    _job_name: &str,
+    _page_count: usize,
+) -> Result<(), String> {
+    Err("当前平台暂不支持直接发送到系统打印机，请使用“打印到文件”".to_string())
+}
+
+/// 设备列表为空时的可读原因：Windows 保持通用提示；Unix 返回 CUPS 诊断。
+#[cfg(windows)]
+fn platform_printer_issue() -> Option<String> {
+    None
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+fn platform_printer_issue() -> Option<String> {
+    crate::print_unix::printer_issue(&crate::print_unix::SystemCommandRunner)
+}
+
+#[cfg(not(any(windows, all(unix, not(target_os = "android")))))]
+fn platform_printer_issue() -> Option<String> {
+    None
+}
+
+/// 设备/默认/诊断报告：Windows 与既有 `system_printers` 行为一致（issue = None）。
+#[cfg(windows)]
+fn platform_printer_report() -> PrinterReport {
+    let backend = SystemPrintBackend;
+    let printers = backend.printers();
+    let default = backend
+        .default_printer()
+        .filter(|name| printers.iter().any(|p| p == name));
+    PrinterReport {
+        printers,
+        default,
+        issue: None,
+    }
+}
+
+/// Linux/macOS：经统一后端取设备/默认；无设备时用 CUPS 诊断说明原因，无默认队列时给出提示。
+#[cfg(all(unix, not(target_os = "android")))]
+fn platform_printer_report() -> PrinterReport {
+    let backend = SystemPrintBackend;
+    let printers = backend.printers();
+    let default = backend
+        .default_printer()
+        .filter(|name| printers.iter().any(|p| p == name));
+    let issue = if printers.is_empty() {
+        // 重新查询原因（无 CUPS 命令 / 无队列 / lpstat 失败），给出明确可读提示。
+        backend.printer_issue()
+    } else if default.is_none() {
+        Some(crate::print_unix::CUPS_NO_DEFAULT_MSG.to_string())
+    } else {
+        None
+    };
+    PrinterReport {
+        printers,
+        default,
+        issue,
+    }
+}
+
+/// 其它平台：明确说明不支持系统打印，不影响“打印到文件”。
+#[cfg(not(any(windows, all(unix, not(target_os = "android")))))]
+fn platform_printer_report() -> PrinterReport {
+    PrinterReport {
+        printers: Vec::new(),
+        default: None,
+        issue: Some("当前平台暂不支持直接发送到系统打印机，请使用“打印到文件”".to_string()),
+    }
 }
 
 /// Windows 系统打印：winspool 设备枚举 + ShellExecuteW `printto` 提交。

@@ -5775,9 +5775,13 @@ impl FreemindApp {
                     ui.horizontal(|ui| {
                         ui.label(crate::i18n::trc("打印机："));
                         if state.printers.is_empty() {
+                            // 平台诊断（Unix：未安装 CUPS 命令/无队列/枚举失败）；无诊断时回退通用提示。
+                            let issue = state.printer_issue.clone().unwrap_or_else(|| {
+                                crate::i18n::trc("未检测到可用的系统打印机").to_string()
+                            });
                             ui.colored_label(
                                 egui::Color32::from_rgb(0xB0, 0x30, 0x30),
-                                crate::i18n::trc("未检测到可用的系统打印机"),
+                                crate::i18n::tt(&issue),
                             );
                             ui.label(crate::i18n::trc(
                                 "可改用“打印到文件（虚拟打印）”输出多页 PDF。",
@@ -5804,6 +5808,12 @@ impl FreemindApp {
                             refresh_printers = true;
                         }
                     });
+                    // 有设备但无默认队列时显示提示（已自动选择第一个可用设备）；Windows 无此提示。
+                    if !state.printers.is_empty() {
+                        if let Some(issue) = state.printer_issue.clone() {
+                            ui.label(crate::i18n::tt(&issue));
+                        }
+                    }
                     ui.label(crate::i18n::trc(
                         "设备列表来自系统；发送后由系统打印队列管理，应用无法再取消。",
                     ));

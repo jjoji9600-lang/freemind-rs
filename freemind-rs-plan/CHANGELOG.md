@@ -2,6 +2,59 @@
 
 > 仓库随本次任务提供的配套文档只有 `AGENTS.md` 与 `../freemind-rs-TODO.md`；ROADMAP.md / COMPATIBILITY.md / TEST_PLAN.md / CHANGELOG.md 模板未随附。本文件从 2026-12-15 起按批次记录交接；`COMPATIBILITY.md` 为 T10 补建的兼容矩阵。任务状态以 `../freemind-rs-TODO.md` 为准。
 
+## 2026-12-16 · 批次 18（团队并行）：T24/T25 标签页与会话、T52 文本/HTML/目录树导入、T54 XMind 只读导入
+
+> 本批在独立 worktree 完成，经 lead 集成到本地 `main`（`ce84ecd7e16a76bc08b3a30b7d3f90dc3110f8da`）。本地 `main` 相对 `origin/main`（`a59d91f`，T05）领先 6 个提交（`7141f9f`、`8cb017c`、`ae31351`、`710e58a`、`6036b3e`、`ce84ecd`），**未推送、未发布新版**；已发布的 v0.4.0 不包含 T05 与本批。T05（`a59d91f`）已推送，GitHub Actions [CI run 49793894294](https://github.com/jjoji9600-lang/freemind-rs/actions/runs/49793894294) 的 ubuntu-latest / windows-latest / macos-latest 三个测试 job 均通过（`gh run view` 核对：conclusion=success，headSha=`a59d91f…`）；原版验证见下一条与 [T05_REAL_FREEMIND.md](T05_REAL_FREEMIND.md)。
+
+### 完成
+
+- **T24 文档状态隔离（已勾选）与 T25 标签页与会话（已勾选）**：
+  - `Document` 按标签页独立持有地图、布局、布局/地图版本、行内编辑、视图缩放平移、选区（主选/多选/锚点）、撤销/重做栈、文件路径与脏标记、备注/富文本编辑器、待确认保存、磁盘指纹、跨实例锁、冲突、保留孩子删除、合并、历史窗口、搜索、草稿/历史时间戳与节点缓存；活动标签页仍保存在应用扁平字段中，切换时由 `stow_active_doc` / `load_active_doc` 整体移入/移出，互不串用。
+  - `Tabs` / `TabEntry` / `ClosedTab`：稳定 uid、固定标记、文档快照、最近关闭栈与待确认关闭目标；固定标签页始终排在普通标签页之前。
+  - 标签页栏（工具栏下方）：显示文件名或“未命名”、📌 固定标记、`*` 未保存标记；点击切换、拖动排序、右键固定/取消固定/关闭、× 关闭、＋ 新建、↺ 恢复最近关闭；固定标签页不能直接关闭，需先取消固定，且只能在固定组内排序。
+  - 快捷键与菜单：`Ctrl+Tab` / `Ctrl+Shift+Tab` 循环切换，`Ctrl+W` 关闭当前标签页，`Ctrl+Shift+T` 恢复最近关闭的标签页；文件菜单提供「关闭标签页」「恢复关闭的标签页」「固定/取消固定当前标签页」。
+  - 关闭未保存标签：弹出「关闭标签页」确认，可选「保存并关闭 / 不保存并关闭 / 取消」；「不保存并关闭」先尽力备份未保存内容，关闭后可通过恢复最近关闭重新打开（已保存文件从磁盘重读，未保存由快照恢复）。
+  - 退出：`close_after_save` 逐个保存所有未保存标签页，任一失败（不可写、另存取消、待确认保存等）都会中止退出并保留窗口与脏状态；`discard_and_close` 只保存会话、不写文档。
+  - 会话：`session.json`（用户配置目录，测试用 `session_path_override`；截图/无头验证不改真实会话）内容为版本 1 JSON：`active` 与 `tabs[{path, pinned, zoom, pan}]`；视图/标签布局签名变化且指针空闲时原子写入。启动 `restore_session` 还原顺序、固定分组、活动标签页与各页缩放/平移；缺失或损坏的文件跳过并在状态栏提示；未命名/未保存标签按原位置还原为空白页。
+  - 再次打开已打开的文件会切换到已有标签页，不重复加载；最近打开（最多 10）与收藏夹（最多 20）分开保存与关联；帮助窗口补充标签页/会话说明。
+  - 测试：`app::tests::t24_*`（2 项）与 `t25_*`（8 项）共 10 项：状态隔离、切换前提交行内编辑、Ctrl+Tab/Ctrl+W/Ctrl+Shift+T、关闭未保存标签取消/保存/丢弃并恢复、固定与拖动排序、会话保存还原、跳过缺失/损坏文件、多未保存标签退出、重复打开复用、收藏与最近文件分开。截图证据在工作树外 `D:\tmp\fm-wt\tabs\target\t25-tabs-shot.png`（仅 Windows，不入库）。
+  - 限制：真实鼠标/触屏未逐按钮手测；仅 Windows 截图；会话不还原选区、撤销栈与搜索；未命名/未保存标签重启为空页（靠草稿恢复）；仅活动标签自动草稿与定时历史；文本输入或模态弹窗期间屏蔽标签页快捷键；Android 真机标签栏与安全区未验证；固定标签不能直接关闭；会话在空闲时落盘，崩溃可能丢失最后的视图变化。
+- **T52 文本与目录导入（已勾选）**：
+  - `import.rs` 新增 `from_txt` / `from_txt_bytes`：按行首缩进建立层级（空格 1 列、Tab 对齐到 4 列；空行忽略；行内容 trim 后作节点文字；仅 1 个顶层节点时作根，多个顶层节点用 `fallback_title` 兜底；深度上限 1024；空文本报错；不解析/不剥离 Markdown 标记）。
+  - 新增 `from_html` / `from_html_bytes`：支持嵌套 `ul/ol/li`、`h1`–`h6` 标题层级与 `p` 段落，行内标签取文字（空白折叠）、`<br>` 转换行、`<a href>` 映射节点链接、`<title>` 作为多顶层兜底；跳过 `script/style/svg`；无结构报错；不映射富文本样式、图片与表格；不保证复杂 HTML。
+  - 新增 `preview_directory`：只读扫描（不修改源目录）；`DirImportOptions { max_depth（默认 8，上限 64，0=只保留根目录）, include_files（默认 true）, max_nodes（默认 20000，硬上限 200000） }`；不跟随符号链接/重解析点，用规范化祖先路径跳过循环目录；目录先于文件、按名称不区分大小写排序；不可读项与截断分别记录在 `skipped`/`truncated`。
+  - 编码：新增 `decode_text_import`（UTF-8 含 BOM 优先，无 BOM 回退 GB18030，UTF-16 BOM/非法字节报错）与 `decode_text_lossy`（用户确认后按 UTF-8/GB18030 有损替换 U+FFFD）。
+  - 界面（T52 接线）：文件 → 导入新增「TXT 缩进大纲 (.txt)…」「结构化 HTML (.html)…」「目录树（预览后导入）…」。编码失败弹窗可取消，或按 UTF-8/GB18030 有损强制导入；取消/失败不改当前图与撤销栈。目录预览窗口显示只读提示、最大深度滑杆（0–16 层）、包含文件、目录/文件/节点统计、跳过与截断说明、前 500 行预览、刷新和「导入并替换当前导图 / 取消」；确认前当前图不变、源目录只读。
+  - 测试：`import::tests` 7 项 + `app::tests` 2 项，共 9 项：TXT 缩进与多顶层兜底、编码识别与有损解码、HTML 嵌套列表/链接/实体、标题层级/段落/空内容、目录预览排序/深度/截断、跳过循环与符号链接、真实文件系统只读、编码失败取消不改图、预览确认才导入/取消不改图。
+  - 限制：GUI 真实鼠标未手测；TXT 不剥离 Markdown 符号；HTML 仅支持已列结构；不支持 UTF-16 等编码；目录不跟随 symlink/reparse，循环检测依赖规范化祖先路径。
+- **T54 XMind 只读导入（已勾选，不承诺完整兼容）**：
+  - `import.rs` 新增 `xmind_list_sheets` / `from_xmind_sheet`、`XmindSheetInfo`、`XmindImport`、`XmindImportReport`、`XmindFormat`。
+  - 支持格式：XMind 8 / XMind 2013 等旧格式 ZIP 内 `content.xml`（xmap-content 2.0）；XMind Zen / XMind 2020–2024 的 `content.json`（画布数组，也容忍 `{"sheets":[...]}` 包装）；同时存在两者时优先 `content.json` 并在 `warnings` 中说明。
+  - 字段映射：`sheet` / `rootTopic` / `title`、`children type="attached"` / `children.attached` 层级、`href`（外部链接映射为节点链接；`xmind:#` 内部主题链接不映射并计入报告）、`notes/plain` / `notes.plain.content`（缺 plain 时取 `realHTML`/`html` 的纯文字）；根标题为空依次回退 `fallback_title`、画布标题、“未命名主题”；备注只写 `node.note`，不写 `note_html`/`rich_html`/`file_id`，运行期 `Node.id` 先序重编号。
+  - ZIP/DEFLATE：自实现 ZIP（stored 0 / deflate 8）与 raw DEFLATE 解压，**无新增依赖**；不支持加密、ZIP64、分卷与其他压缩方法；解压输出上限 64 MiB、ZIP 条目上限 4096、CRC32/长度校验；只读取 `content.json` 或 `content.xml` 一个条目，不读取/不写回 `resources` 等条目；API 只接收字节切片，原文件只读。
+  - 多画布与报告：列出每个画布的标题、可导入主题数与格式；选择画布后生成预览与 `XmindImportReport`（格式、画布标题/总数、节点数、`unsupported` 逐项计数、`warnings`）；未映射项（主题样式/布局、浮动主题、概要、标注、标签、标记、图片、附件、任务、评论、公式、富文本、边界、关系线、内部链接、内嵌资源等）逐项计入报告；即使无已知未支持项也明确“不保证与 XMind 完全兼容”。
+  - 界面（lead 接线）：文件 → 导入「XMind 文件 (.xmind)…」→「导入 XMind（选择画布）」→「XMind 导入预览与报告」→「确认导入并替换当前导图 / 返回选择画布 / 取消」；确认前当前导图不变，取消不改图。
+  - 测试：`import::tests` 4 项（Deflate 固定动态/存储块解压、XMind JSON 多画布/报告/字段、XMind XML 字段与报告、ZIP 容器错误与边界）+ `app::tests` 1 项（多画布预览/报告/确认与取消不改图），共 5 项。
+  - 限制：**不承诺全兼容**；不映射主题样式/标签/标记/图片/任务/概要/边界/关系/内部链接等（逐项计入报告）；备注按纯文本；外部真实 XMind 8 / 2020 / 2024 导出样本未验证（测试使用 Python 生成夹具）；ZIP/DEFLATE 未 fuzz；JSON 主题嵌套受 serde_json 递归限制；UI 真实鼠标未手测。
+
+### 验证
+
+- 本地：`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked`（**192 项通过**、0 失败）、`git diff --check` 均通过（lead 验证）。测试数 168 → 192：T24/T25 +10、T52 +9、T54 +5。
+- 依赖：**无新增 Cargo 依赖**（T54 的 ZIP/DEFLATE 为自实现，T24/T25 会话使用既有 `serde_json`）。
+- 远端 CI：T05 提交 `a59d91f` 的 [run 49793894294](https://github.com/jjoji9600-lang/freemind-rs/actions/runs/49793894294) 三平台通过（ubuntu/windows/macos；Linux 含 fmt 与 clippy）；T24/T25/T52/T54 仅本地验证，尚未推送，远端 CI 未运行。
+- 截图：T24/T25 标签页截图证据在 `D:\tmp\fm-wt\tabs\target\t25-tabs-shot.png`（工作树外，不入库，仅 Windows）。
+
+### 限制与未验证
+
+- T24/T25：真实鼠标/触屏逐按钮操作与拖拽排序手势未手测；仅 Windows 截图；会话不还原选区/撤销栈/搜索；未命名/未保存标签重启为空页（靠草稿恢复）；仅活动标签自动草稿与定时历史；文本输入或模态期间屏蔽标签页快捷键；Android 真机标签栏/安全区未验证；固定标签不能直接关闭；会话空闲时落盘，崩溃可能丢最后视图变化。
+- T52：GUI 真实鼠标未手测；TXT 不剥离 Markdown 符号；HTML 仅支持已列结构且不保证复杂 HTML；不支持 UTF-16 等；目录不跟随符号链接/重解析点，循环检测依赖规范化祖先路径。
+- T54：主题样式/标签/标记/图片/附件/任务/概要/边界/关系/内部链接/内嵌资源等不映射；备注按纯文本；外部真实 XMind 导出样本未验证（Python 夹具）；ZIP/DEFLATE 未 fuzz；JSON 主题嵌套受 serde_json 递归限制；UI 未手测；不承诺完整兼容。
+- 三平台远端 CI 仅验证到 T05 提交；T24/T25/T52/T54 改动未推送、未发布新版，仅在 Windows 上本地验证。T57 仍未做（保持 `[?]`），T26 未做。
+
+### 下一步
+
+- 按 TODO 推进 T26 分屏与跨图拖放、T57 矢量 PDF 等可执行项；补充缺失的远程/真机与 GUI 手测；推送与发布待用户确认。
+
 ## 2026-12-16 · T05 真实 FreeMind 1.0.1 交叉验证
 
 - 环境：FreeMind 1.0.1，安装于 `C:\Program Files (x86)\FreeMind`。原 `FreeMind.exe` 是 32 位启动器且未找到可用 JRE；JDK 21 加 `-Djava.security.manager=allow` 能启动，但导图画布空白，不采用。改用 Temurin 64 位 JRE 8u514 便携版直接启动；桌面快捷方式已备份并改为该 JRE 启动，公共开始菜单快捷方式因无管理员权限未改。

@@ -160,15 +160,15 @@ python packaging/generate_checksums.py <资产目录> --check
 - `run 49874608103` **成功**：Android（修复后）、Windows、Linux、macOS 四构建 job 与 Publish GitHub Release 全部成功；上述 1–6 步（三平台便携包 smoke、Verify Windows installer lifecycle、`SHA256SUMS` 生成/`--check`/`sha256sum -c`、发布上传）均由 CI 实际执行并通过。
 - 首发 `run 49873126951` 仅 Android 因 `android/rust/Cargo.lock` 缺少 T57 新依赖（`--locked`）失败；Linux/Windows/macOS 构建与烟测通过但未创建 Release。修复 `ec33d2f` 同步 Android 锁文件（含 hanconv/pinyin/pdf-writer/ryu/subsetter 等），在未发布任何资产前将 v0.5.0 tag 从 `dc0d041` 移到 `ec33d2f` 重跑成功。
 - Linux x64 / macOS ARM 便携包在对应 runner 的干净中文路径解压、运行与导出冒烟通过；release job 的 `SHA256SUMS` 生成、校验与上传通过；全新 GitHub runner 上 `.mm` 原本没有默认程序的分支由 `test-installer.ps1` 通过（本机 `.mm` 已有默认程序 `Freemind`，本地只实测了“保留既有默认程序”分支）。
-- 仍属范围限制：真实跨发布版本升级未实测（CI 用 `99.0.0` 测试版本验证同 `AppId` 原地升级路径）；Authenticode 签名未做；Linux/macOS 无安装包；Android APK 未带 OFL 许可文件；最终 main CI run 49875694075（`ec33d2f`）：Ubuntu、Windows 通过，macOS Test 因排队 15 分钟无 runner 被系统取消（基础设施，不是断言失败；同提交 Release run 49874608103 的 macOS Test/Build release/Smoke-test portable/macOS upload 均成功）；失败作业已触发重跑，结果待确认。
+- 仍属范围限制：真实跨发布版本升级未实测（CI 用 `99.0.0` 测试版本验证同 `AppId` 原地升级路径）；Authenticode 签名未做；Linux/macOS 无安装包；Android APK 未带 OFL 许可文件；最终 main CI run 49875694075：attempt 2 三平台 Test 全部通过（Linux：fmt + Clippy + test；Windows/macOS：test）；attempt 1 的 macOS Test 曾因排队 15 分钟无 runner 被系统取消（基础设施，不是断言失败），重试（attempt 2）成功；同提交 Release run 49874608103 成功。
 
 ## 6. 实测与发布验收记录（2026-12-17）
 
 ### v0.5.0 发布与实际资产验收
 
-- GitHub Release [v0.5.0](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.5.0) 已正式发布（非草稿/非预发布），发布时间 2026-12-16T18:43:58Z（北京时间 2026-12-17 02:43）；v0.5.0 tag 指向 `ec33d2f`，当前 `main`/`origin/main` 为 `ec33d2f`（已推送）；v0.4.0 历史记录保留。
+- GitHub Release [v0.5.0](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.5.0) 已正式发布（非草稿/非预发布），发布时间 2026-12-16T18:43:58Z（北京时间 2026-12-17 02:43）；v0.5.0 tag 指向 `ec33d2f`，当前 `main`/`origin/main` 为 `ec33d2f`（已推送）；此发布后文档更新仅改文档，不改变发布代码、tag 或资产；v0.4.0 历史记录保留。
 - 发布工作流 `run 49874608103` **成功**（Android 修复后、Windows、Linux、macOS 构建与 Publish GitHub Release 全部成功；三平台便携包 smoke、Verify Windows installer lifecycle、`SHA256SUMS` 生成/校验/上传均成功）。首发 `run 49873126951` 仅 Android 因 `android/rust/Cargo.lock` 缺少 T57 新依赖（`--locked`）失败，Linux/Windows/macOS 构建与烟测通过但未创建 Release；修复 `ec33d2f` 同步 Android 锁文件（含 hanconv/pinyin/pdf-writer/ryu/subsetter 等），在未发布任何资产前将 v0.5.0 tag 从 `dc0d041` 移到 `ec33d2f` 重跑成功。
-- 最终 CI：`ec33d2f` 的 main CI run 49875694075 中 Ubuntu、Windows Test 已通过；macOS Test 因排队 15 分钟无 runner 被系统取消（基础设施，不是断言失败；同提交 Release run 49874608103 的 macOS Test/Build release/Smoke-test portable/macOS upload 均成功）；失败作业已触发同一 run id 重跑（新 attempt），结果待确认；已确认通过历史 CI：`5b8a9c5` run 49870461025、`78fc9fb` run 49864295200 三平台通过。
+- 最终 CI：`ec33d2f` 的 main CI run 49875694075：attempt 2 三平台 Test 全部通过（Linux：fmt + Clippy + test；Windows/macOS：test）；attempt 1 的 macOS Test 曾因排队 15 分钟无 runner 被系统取消（基础设施，不是断言失败），重试（attempt 2）成功；同提交 Release run 49874608103 成功；已确认通过历史 CI：`5b8a9c5` run 49870461025、`78fc9fb` run 49864295200 三平台通过。
 - 实际下载核验资产（字节数/SHA-256 以 `SHA256SUMS` 为准，`generate_checksums.py --check` 与 GitHub API digest 一致）：
   - `freemind-rs-windows-x86_64.zip`：4,977,492 B；SHA-256 `236978d0b03af1b896b81ae36ca560ea024f9f0cf991b086f6e18d64b5e7bc9d`
   - `freemind-rs-0.5.0-windows-x86_64-setup.exe`：6,146,757 B；SHA-256 `384eb940935ec53ae3ce84438f2ed1872872df7ca9c8aa733e344c2c3f9afeb0`
@@ -178,7 +178,7 @@ python packaging/generate_checksums.py <资产目录> --check
   - `SHA256SUMS`：500 B；SHA-256 `acaf7daf108145b209cac04befc1970e28b4bd4417c904ff70b8b8787459dfb5`
 - 内容与签名：Windows zip、Windows 安装包、Linux tar.gz、macOS zip 均含程序、README、LICENSE、`demo.mm` 与 `licenses/OFL-NotoSansSC.txt`；Windows exe 与安装包**未签名（NotSigned）**（SmartScreen 提示），macOS 便携包未签名；Android APK 仍 debug 签名且**未带 OFL 许可文件**；Linux/macOS 无安装器（T81 仅 Windows 安装包范围，**不是全平台安装包**）。
 - 验证：三平台便携包 CI 干净中文路径 smoke 通过（`--help`/`--export html`）；Windows 便携包本地干净中文路径 smoke 通过；CI run 49874608103 的 Verify Windows installer lifecycle 通过（安装/可选 `.mm` 关联/升级保留数据/取消关联/卸载清理且用户数据保留）；本机 release 构建/便携包冒烟/安装包构建/校验和生成通过；本机一次完整安装生命周期因 SmartScreen 交互提示中断（已清理、无安装）；历史本地 95cf252 验证保留作历史证据。
-- 测试与验收：当前 main `cargo test --locked` **461 passed、3 ignored**（共 464 项），i18n 1833；T79/T80/T81 均 `[x]`（T81 仅 Windows 安装包范围；T79 未在 v0.5.0 重跑完整原版 GUI 重开、T69/T70 性能沿用此前实测）；T60 仍 `[~]` 未完整；T73 可选离线拼写检查未实现；`ec33d2f` 的 main CI run 49875694075：Ubuntu、Windows 通过，macOS Test 因排队 15 分钟无 runner 被系统取消（基础设施；同提交 Release run 49874608103 的 macOS 已成功）；失败作业重跑结果待确认。
+- 测试与验收：当前 main `cargo test --locked` **461 passed、3 ignored**（共 464 项），i18n 1833；T79/T80/T81 均 `[x]`（T81 仅 Windows 安装包范围；T79 未在 v0.5.0 重跑完整原版 GUI 重开、T69/T70 性能沿用此前实测）；T60 仍 `[~]` 未完整；T73 可选离线拼写检查未实现；`ec33d2f` 的 main CI run 49875694075：attempt 2 三平台 Test 全部通过（Linux：fmt + Clippy + test；Windows/macOS：test）；attempt 1 的 macOS Test 曾因排队 15 分钟无 runner 被系统取消（基础设施，不是断言失败），重试（attempt 2）成功；同提交 Release run 49874608103 成功。
 
 ### 发布前本地验证（历史，95cf252）
 
@@ -201,4 +201,4 @@ python packaging/generate_checksums.py <资产目录> --check
   `actionlint 1.7.12` 对 `release.yml` 与 `ci.yml` 检查通过。
 - 由于本机 `.mm` 原本已有默认程序，上述运行覆盖“不覆盖既有默认关联”分支；
   “原本无默认程序时写入并清理”分支与 Linux/macOS 冒烟、release 汇总由 GitHub Actions 验证。
-- 发布前本地记录的限制（历史）：当时 GitHub Actions 发布工作流尚未运行；Authenticode 代码签名、Linux/macOS 安装包、Android APK 内字体 OFL 许可文件未实现。v0.5.0 发布后状态：发布工作流 run 49874608103 已成功、三平台便携包/Windows 安装生命周期/校验和已由 CI 验证；代码签名仍未做、Linux/macOS 仍无安装包、Android APK 仍无 OFL 许可文件；`ec33d2f` 的 main CI run 49875694075：Ubuntu、Windows 通过，macOS Test 因排队 15 分钟无 runner 被系统取消（基础设施；同提交 Release run 49874608103 的 macOS 已成功）；失败作业重跑结果待确认。
+- 发布前本地记录的限制（历史）：当时 GitHub Actions 发布工作流尚未运行；Authenticode 代码签名、Linux/macOS 安装包、Android APK 内字体 OFL 许可文件未实现。v0.5.0 发布后状态：发布工作流 run 49874608103 已成功、三平台便携包/Windows 安装生命周期/校验和已由 CI 验证；代码签名仍未做、Linux/macOS 仍无安装包、Android APK 仍无 OFL 许可文件；`ec33d2f` 的 main CI run 49875694075：attempt 2 三平台 Test 全部通过（Linux：fmt + Clippy + test；Windows/macOS：test）；attempt 1 的 macOS Test 曾因排队 15 分钟无 runner 被系统取消（基础设施，不是断言失败），重试（attempt 2）成功；同提交 Release run 49874608103 成功。

@@ -6,10 +6,10 @@
 
 ### 发布结果
 
-- GitHub Release [v0.5.0](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.5.0) 已正式发布（非草稿/非预发布），发布时间 **2026-12-16T18:43:58Z**（北京时间 2026-12-17 02:43）；v0.5.0 tag 指向 `ec33d2f`，当前 `main`/`origin/main` 为 `ec33d2f`（已推送；`dc0d041` 前次文档提交已在历史中）。
+- GitHub Release [v0.5.0](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.5.0) 已正式发布（非草稿/非预发布），发布时间 **2026-12-16T18:43:58Z**（北京时间 2026-12-17 02:43）；v0.5.0 tag 指向 `ec33d2f`，当前 `main`/`origin/main` 为 `ec33d2f`（已推送；`dc0d041` 前次文档提交已在历史中）；本次发布后文档提交仅改文档，不改变 `ec33d2f` 发布代码、tag 或资产。
 - 发布工作流 **run 49874608103 成功**：Android（修复后）、Windows、Linux、macOS 四构建 job 与 Publish GitHub Release 全部成功；三平台便携包 smoke、Verify Windows installer lifecycle、`SHA256SUMS` 生成/校验与上传均成功。
 - 首发 run 49873126951 仅 Android 因 `android/rust/Cargo.lock` 缺少 T57 新依赖（`--locked`）失败；Linux/Windows/macOS 构建与烟测通过但未创建 Release；修复 `ec33d2f` 同步 Android 锁文件（含 hanconv/pinyin/pdf-writer/ryu/subsetter 等），在未发布任何资产前将 v0.5.0 tag 从 `dc0d041` 移到 `ec33d2f` 重跑成功。
-- 最终 main CI run 49875694075（`ec33d2f`）：Ubuntu、Windows Test 已通过，macOS Test 因排队 15 分钟无 runner 被系统取消（基础设施，不是断言失败；同提交 Release run 49874608103 的 macOS Test/Build release/Smoke-test portable/macOS upload 均成功）；失败作业已触发同一 run id 重跑（新 attempt），结果待确认。已确认通过历史 CI：`5b8a9c5` run 49870461025、`78fc9fb` run 49864295200 三平台通过；`593162b` 失败→`95cf252` 修复（macOS 因 runner 排队取消）、`537f912` 失败→`4033b85` 修复、T05 run 49793894294 通过均保留。
+- 最终 main CI run 49875694075：attempt 2 三平台 Test 全部通过（Linux：fmt + Clippy + test；Windows/macOS：test）；attempt 1 的 macOS Test 曾因排队 15 分钟无 runner 被系统取消（基础设施，不是断言失败），重试（attempt 2）成功；同提交 Release run 49874608103 成功。已确认通过历史 CI：`5b8a9c5` run 49870461025、`78fc9fb` run 49864295200 三平台通过；`593162b` 失败→`95cf252` 修复（macOS 因 runner 排队取消）、`537f912` 失败→`4033b85` 修复、T05 run 49793894294 通过均保留。
 - 本地 Rust 1.100 英文 locale：**461 passed / 3 ignored**（共 464 项）；i18n 1833 条。v0.4.0 历史发布记录保留。
 
 ### v0.5.0 发布资产（实际下载核验）
@@ -33,7 +33,7 @@
 - **T79 发布验收 `[x]`**：记录三平台 CI/Release 结果、T05（`a59d91f`）FreeMind 1.0.1 原版互操作与 T27 此前原版重开验证；本次未在 v0.5.0 上重新执行完整原版 GUI 重开（限制）。性能沿用 T69 此前实测数据（最终整合后未重跑基准），T70 实测 100k 120 步撤销约 8.2GiB→162MiB、异步保存 UI 提交约 133ms→36ms。已知限制与签名状态已记录；自动回归 461/3 通过。
 - **T80 打包验证 `[x]`**：三平台便携包 CI 冒烟、Windows 本地中文路径冒烟、资产字节数/SHA-256 与 `SHA256SUMS`/GitHub digest 核验、包内容与许可证/签名状态检查完成。**T81 安装和升级 `[x]`（仅 Windows 安装包范围）**：CI 生命周期验证通过，含安装/可选 `.mm` 关联/升级保留数据/取消关联/卸载清理；Linux/macOS 仅便携包、无安装器；安装包与程序未签名；向导英文、任务说明中文。
 - T57 矢量 PDF、T59 打印预览保持 `[x]`（带限制）；**T60 系统打印保持 `[~]` 未完整**（真实物理打印机未验证、非 Windows 仅打印到文件、提交 OS 后无法取消、临时打印 PDF 留在 `%TEMP%\freemind-rs-print`、真实鼠标未手测等）；T73 可选离线拼写检查未实现；T05–T78 既有状态不变。
-- 待确认：`ec33d2f` 的 main CI run 49875694075：Ubuntu、Windows 通过，macOS Test 因排队 15 分钟无 runner 被系统取消（基础设施，不是断言失败；同提交 Release run 49874608103 的 macOS Test/Build release/Smoke-test portable/macOS upload 均成功）；失败作业已触发重跑，结果待确认；v0.4.0 历史记录与资产保留。
+- 最终 CI：`ec33d2f` 的 main CI run 49875694075：attempt 2 三平台 Test 全部通过（Linux：fmt + Clippy + test；Windows/macOS：test）；attempt 1 的 macOS Test 曾因排队 15 分钟无 runner 被系统取消（基础设施，不是断言失败），重试（attempt 2）成功；同提交 Release run 49874608103 成功；v0.4.0 历史记录与资产保留。
 
 ## 2026-12-17 · 版本 0.5.0 发布准备（发布前记录；正式发布见顶部章节）：T57 矢量 PDF、T59/T60 打印、T80/T81 打包安装与发布校验和、版本升级至 0.5.0
 

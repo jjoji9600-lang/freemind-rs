@@ -2074,6 +2074,7 @@ mod tests {
             image_viewer: None,
             show_resources: false,
             pending_cleanup: None,
+            note_panel: Default::default(),
             pending_save: None,
             backup_root: None,
             draft_recovery: None,

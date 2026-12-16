@@ -316,6 +316,14 @@ impl FreemindApp {
                         self.prefs.show_inspector = !self.prefs.show_inspector;
                         self.prefs.save();
                     }
+                    if ui
+                        .selectable_label(self.prefs.show_notes_panel, "备注")
+                        .on_hover_text("显示/隐藏底部常驻富文本备注面板（T28）")
+                        .clicked()
+                    {
+                        let visible = !self.prefs.show_notes_panel;
+                        self.set_notes_panel_visible(visible, ctx);
+                    }
                     // 常用图标快捷菜单（FreeMind 风格的图标工具条）
                     ui.menu_button("图标", |ui| {
                         ui.set_max_width(300.0);
@@ -1201,6 +1209,17 @@ impl FreemindApp {
             .checkbox(&mut self.prefs.show_minimap, "右下角缩略图 (Minimap)")
             .changed()
         {
+            self.prefs.save();
+            ui.close_menu();
+        }
+        if ui
+            .checkbox(&mut self.prefs.show_notes_panel, "底部常驻备注面板")
+            .changed()
+        {
+            if !self.prefs.show_notes_panel {
+                self.note_panel.drafts.clear();
+                self.note_panel.status.clear();
+            }
             self.prefs.save();
             ui.close_menu();
         }
@@ -3674,6 +3693,218 @@ impl FreemindApp {
         }
     }
 
+    /// 底部常驻富文本备注面板（T28）：可收起；按节点 ID 保存草稿，
+    /// 切换选区时不串写；取消/收起丢弃草稿恢复已保存备注；复杂表格只读显示。
+    pub(crate) fn notes_panel(&mut self, ctx: &Context) {
+        let muted = self.prefs.theme.text_muted();
+        let dark = self.prefs.theme.is_dark();
+        let base_dir = self
+            .file_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_path_buf());
+        let selected = self.selected;
+
+        // 选区变化：仅清理上一节点“未修改”的空草稿；已修改草稿仍按原节点 ID 保留，
+        // 这样切换选区不会把旧节点的编辑内容写进新节点。
+        if self.note_panel.last_selected != selected {
+            if let Some(prev) = self.note_panel.last_selected {
+                if self
+                    .note_panel
+                    .drafts
+                    .get(&prev)
+                    .map(|d| !d.dirty)
+                    .unwrap_or(false)
+                {
+                    self.note_panel.drafts.remove(&prev);
+                }
+            }
+            self.note_panel.last_selected = selected;
+            self.note_panel.status.clear();
+        }
+
+        let node = selected.and_then(|id| self.map.find(id).cloned());
+        let draft = selected.and_then(|id| self.note_panel.drafts.get(&id).cloned());
+        let node_label = node
+            .as_ref()
+            .map(|n| {
+                let text = node_title_plain(n).replace(['\n', '\r'], " ");
+                let text = text.trim().to_string();
+                if text.chars().count() > 20 {
+                    text.chars().take(19).collect::<String>() + "…"
+                } else {
+                    text
+                }
+            })
+            .unwrap_or_default();
+        let mut markup = selected
+            .and_then(|id| self.note_panel_markup(id))
+            .unwrap_or_default();
+        let initial_markup = markup.clone();
+        let dirty = draft.as_ref().map(|d| d.dirty).unwrap_or(false);
+        let mut link_url = self.note_panel.link_url.clone();
+        let mut pending_action: Option<RichToolbarAction> = None;
+        let mut do_save = false;
+        let mut do_cancel = false;
+        let mut do_close = false;
+        let mut read_only = selected
+            .map(|id| self.note_panel_read_only(id))
+            .unwrap_or(false);
+
+        egui::TopBottomPanel::bottom("notes_panel")
+            .resizable(true)
+            .default_height(210.0)
+            .min_height(110.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong("备注");
+                    if !node_label.is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!("· {node_label}"))
+                                .color(muted)
+                                .small(),
+                        );
+                    }
+                    if dirty {
+                        ui.label(
+                            egui::RichText::new("（有未保存修改）")
+                                .color(Color32::from_rgb(0xd9, 0x77, 0x06))
+                                .small(),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button("收起")
+                            .on_hover_text("收起面板并丢弃未保存草稿")
+                            .clicked()
+                        {
+                            do_close = true;
+                        }
+                        if node.is_some() {
+                            if ui
+                                .add_enabled(dirty && !read_only, egui::Button::new("保存"))
+                                .clicked()
+                            {
+                                do_save = true;
+                            }
+                            if ui.add_enabled(dirty, egui::Button::new("取消")).clicked() {
+                                do_cancel = true;
+                            }
+                        }
+                    });
+                });
+                if !self.note_panel.status.is_empty() {
+                    ui.label(
+                        egui::RichText::new(self.note_panel.status.clone())
+                            .color(muted)
+                            .small(),
+                    );
+                }
+                if node.is_none() {
+                    ui.label(
+                        egui::RichText::new(
+                            "请先选择一个节点查看或编辑备注（原「编辑备注 / 链接」弹窗保留）",
+                        )
+                        .color(muted),
+                    );
+                    return;
+                }
+                // T28：复杂表格（合并单元格/嵌套表格等）不支持在此编辑，只读显示预览。
+                read_only = crate::rich::html_has_complex_table(&markup);
+                if read_only {
+                    ui.colored_label(
+                        Color32::from_rgb(0xd9, 0x77, 0x06),
+                        "此备注含复杂表格（合并单元格/嵌套表格等），仅只读显示；不支持在此编辑。",
+                    );
+                }
+                if let Some(action) = rich_toolbar(ui, &mut link_url, false, !read_only) {
+                    pending_action = Some(action);
+                }
+                let resp = ui.add_enabled(
+                    !read_only,
+                    egui::TextEdit::multiline(&mut markup)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_rows(5)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("在此编辑备注标记，或使用「编辑备注 / 链接」弹窗…"),
+                );
+                if let Some(action) = pending_action.take() {
+                    let status = apply_rich_toolbar_action(ctx, &mut markup, resp.id, action);
+                    self.note_panel.status = status;
+                    resp.request_focus();
+                }
+                // 实时富文本预览（含表格与局部字体），与画布共用同一套解析和绘制。
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("预览").small().color(muted));
+                let doc = crate::rich::parse_html(&markup);
+                let preview_w = (ui.available_width() - 16.0).max(120.0);
+                let content_h = crate::rich::measure_doc(
+                    ctx,
+                    &doc,
+                    13.0,
+                    Some(preview_w),
+                    base_dir.as_deref(),
+                    1.0,
+                )
+                .y;
+                let preview_h = (content_h + 16.0).max(40.0);
+                let (bg, text_color) = if dark {
+                    (
+                        Color32::from_rgb(0x1f, 0x24, 0x30),
+                        Color32::from_rgb(0xdd, 0xe3, 0xec),
+                    )
+                } else {
+                    (Color32::WHITE, Color32::from_rgb(0x1f, 0x29, 0x37))
+                };
+                egui::ScrollArea::vertical()
+                    .id_salt("notes_panel_preview")
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        let (rect, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), preview_h),
+                            Sense::hover(),
+                        );
+                        let p = ui.painter_at(rect);
+                        p.rect_filled(rect, 4.0, bg);
+                        p.rect_stroke(
+                            rect,
+                            4.0,
+                            Stroke::new(1.0_f32, ui.visuals().weak_text_color()),
+                            StrokeKind::Inside,
+                        );
+                        let inner = rect.shrink(8.0);
+                        crate::rich::paint_doc(
+                            ctx,
+                            &p,
+                            &doc,
+                            inner.min,
+                            13.0,
+                            Some(inner.width()),
+                            text_color,
+                            base_dir.as_deref(),
+                            1.0,
+                        );
+                    });
+            });
+
+        // 窗口关闭后再写回状态/应用动作，避免与闭包内的只读借用冲突。
+        self.note_panel.link_url = link_url;
+        if let Some(id) = selected {
+            if markup != initial_markup && !read_only {
+                let _ = self.set_note_panel_draft(id, &markup);
+            }
+            if do_cancel {
+                self.cancel_note_panel_edit(id, ctx);
+            } else if do_save {
+                // 只保存当前选区的节点；旧节点的草稿仍绑定旧节点 ID，不会串写。
+                let _ = self.apply_note_panel_edit(id, &markup, ctx);
+            }
+        }
+        if do_close {
+            self.close_notes_panel(ctx);
+        }
+    }
+
     // -----------------------------------------------------------------------
     // 底部状态栏
     // -----------------------------------------------------------------------
@@ -3939,7 +4170,8 @@ impl FreemindApp {
                 .show(ctx, |ui| {
                     ui.strong("节点编辑");
                     ui.label("双击 / F2：编辑文字（Shift+Enter 换行，Enter 确认）；富文本节点会打开富文本编辑器");
-                    ui.label("菜单「编辑 → 编辑富文本…」：加粗、斜体、颜色、列表与图片；双击普通节点重命名");
+                    ui.label("菜单「编辑 → 编辑富文本…」：局部字体、颜色、粗斜体、下划线、删除线、链接、列表与图片；双击普通节点重命名");
+                    ui.label("「备注」按钮：底部可收起的常驻富文本备注面板，实时显示表格；复杂表格只读；取消/收起恢复已保存备注弹窗入口不变");
                     ui.label("富文本图片：菜单里插入本地图片，地图已保存时复制到 map 同级的 images/ 目录，SVG 导出会内嵌");
                     ui.label("Tab / Insert：添加子节点；Enter：添加下方兄弟；Shift+Enter：上方插入兄弟");
                     ui.label("直接键入：编辑选中节点（追加到原文字后）；F5：插入当前 UTC 时间");
@@ -4357,8 +4589,12 @@ impl FreemindApp {
                 .and_then(|p| p.parent())
                 .map(|p| p.to_path_buf());
             let dark = self.prefs.theme.is_dark();
-            let mut pending_wrap: Option<(String, String)> = None;
-            let mut pending_plain = false;
+            let mut link_url = self
+                .rich_editor
+                .as_ref()
+                .map(|e| e.link_url.clone())
+                .unwrap_or_default();
+            let mut pending_action: Option<RichToolbarAction> = None;
             let mut pending_image = false;
             let mut pending_view_image: Option<String> = None;
             let mut text_edit_id: Option<egui::Id> = None;
@@ -4377,7 +4613,7 @@ impl FreemindApp {
                 .show(ctx, |ui| {
                     ui.label(
                         egui::RichText::new(
-                            "支持 HTML 子集：<b> <i> <u> <s>、<font color=\"#…\">、<a href>、<br/>、<ul><li>、<img src=\"…\"/>。先选中文字再点下方按钮也可套用格式。",
+                            "支持 HTML 子集：<b> <i> <u> <s>、<font color face>、<a href>、<br/>、<ul>/<ol>/<li>、<table>、<img src=\"…\"/>。先选中文字再点下方按钮也可套用格式。",
                         )
                         .color(muted)
                         .small(),
@@ -4389,44 +4625,14 @@ impl FreemindApp {
                         .color(muted)
                         .small(),
                     );
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("粗体").clicked() {
-                            pending_wrap = Some(("<b>".into(), "</b>".into()));
-                        }
-                        if ui.button("斜体").clicked() {
-                            pending_wrap = Some(("<i>".into(), "</i>".into()));
-                        }
-                        if ui.button("下划线").clicked() {
-                            pending_wrap = Some(("<u>".into(), "</u>".into()));
-                        }
-                        if ui.button("删除线").clicked() {
-                            pending_wrap = Some(("<s>".into(), "</s>".into()));
-                        }
-                        for (name, hex, rgb) in [
-                            ("红", "#e53935", (0xe5u8, 0x39u8, 0x35u8)),
-                            ("蓝", "#2563eb", (0x25, 0x63, 0xeb)),
-                            ("绿", "#16a34a", (0x16, 0xa3, 0x4a)),
-                            ("橙", "#ea580c", (0xea, 0x58, 0x0c)),
-                            ("紫", "#7c3aed", (0x7c, 0x3a, 0xed)),
-                        ] {
-                            let btn = egui::Button::new(
-                                egui::RichText::new(name)
-                                    .color(Color32::from_rgb(rgb.0, rgb.1, rgb.2)),
-                            );
-                            if ui.add(btn).clicked() {
-                                pending_wrap = Some((
-                                    format!("<font color=\"{hex}\">"),
-                                    "</font>".to_string(),
-                                ));
-                            }
-                        }
-                        if ui.button("插入图片…").clicked() {
+                    // T27：共用工具栏（局部字体/颜色/粗斜体/下划线/删除线/链接/列表/图片/纯文本）
+                    if let Some(action) = rich_toolbar(ui, &mut link_url, true, true) {
+                        if matches!(action, RichToolbarAction::Image) {
                             pending_image = true;
+                        } else {
+                            pending_action = Some(action);
                         }
-                        if ui.button("转为纯文本").clicked() {
-                            pending_plain = true;
-                        }
-                    });
+                    }
                     ui.separator();
                     let resp = ui.add(
                         egui::TextEdit::multiline(&mut html)
@@ -4437,25 +4643,9 @@ impl FreemindApp {
                     text_edit_id = Some(resp.id);
 
                     // 工具栏动作：在文本框之后应用，此时可取得光标/选区
-                    if let Some((open_tag, close_tag)) = pending_wrap.take() {
-                        let range = egui::text_edit::TextEditState::load(ctx, resp.id)
-                            .and_then(|s| s.cursor.char_range());
-                        let (start, end) = char_range_bounds(&html, range);
-                        let (new_html, ns, ne) =
-                            crate::rich::insert_markup(&html, start, end, &open_tag, &close_tag);
-                        html = new_html;
-                        set_text_cursor(ctx, resp.id, ns, ne);
+                    if let Some(action) = pending_action.take() {
+                        status = apply_rich_toolbar_action(ctx, &mut html, resp.id, action);
                         resp.request_focus();
-                        status = "已套用格式".to_string();
-                    }
-                    if pending_plain {
-                        pending_plain = false;
-                        let plain = crate::rich::html_to_plain(&html);
-                        html = crate::rich::markup_from_plain(&plain);
-                        let end = html.chars().count();
-                        set_text_cursor(ctx, resp.id, end, end);
-                        resp.request_focus();
-                        status = "已转为纯文本（保存后生效）".to_string();
                     }
 
                     // 实时预览：与画布共用同一套解析与绘制
@@ -4610,6 +4800,7 @@ impl FreemindApp {
             } else if let Some(e) = self.rich_editor.as_mut() {
                 e.html = html;
                 e.status = status;
+                e.link_url = link_url;
             }
         }
 
@@ -5809,6 +6000,170 @@ fn set_text_cursor(ctx: &Context, id: egui::Id, start: usize, end: usize) {
             egui::text::CCursor::new(end),
         )));
     state.store(ctx, id);
+}
+
+/// 富文本工具栏动作（T27/T28）：选中文字后包裹样式、插入列表或链接等。
+enum RichToolbarAction {
+    Wrap(String, String),
+    List(bool),
+    Link(String),
+    Image,
+    Plain,
+}
+
+/// 绘制富文本工具栏；返回本帧待应用的第一个动作。
+///
+/// `title_editor` 为 true 时额外提供“插入图片”和“转为纯文本”，
+/// 备注常驻面板只提供局部字体/颜色/样式/链接/列表。
+fn rich_toolbar(
+    ui: &mut Ui,
+    link_url: &mut String,
+    title_editor: bool,
+    enabled: bool,
+) -> Option<RichToolbarAction> {
+    let mut action = None;
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("粗体").on_hover_text("包裹 <b>").clicked() {
+                action = Some(RichToolbarAction::Wrap("<b>".into(), "</b>".into()));
+            }
+            if ui.button("斜体").on_hover_text("包裹 <i>").clicked() {
+                action = Some(RichToolbarAction::Wrap("<i>".into(), "</i>".into()));
+            }
+            if ui.button("下划线").on_hover_text("包裹 <u>").clicked() {
+                action = Some(RichToolbarAction::Wrap("<u>".into(), "</u>".into()));
+            }
+            if ui.button("删除线").on_hover_text("包裹 <s>").clicked() {
+                action = Some(RichToolbarAction::Wrap("<s>".into(), "</s>".into()));
+            }
+            for (name, hex, rgb) in [
+                ("红", "#e53935", (0xe5u8, 0x39u8, 0x35u8)),
+                ("蓝", "#2563eb", (0x25, 0x63, 0xeb)),
+                ("绿", "#16a34a", (0x16, 0xa3, 0x4a)),
+                ("橙", "#ea580c", (0xea, 0x58, 0x0c)),
+                ("紫", "#7c3aed", (0x7c, 0x3a, 0xed)),
+            ] {
+                let btn = egui::Button::new(
+                    egui::RichText::new(name).color(Color32::from_rgb(rgb.0, rgb.1, rgb.2)),
+                );
+                if ui.add(btn).on_hover_text("局部文字颜色").clicked() {
+                    action = Some(RichToolbarAction::Wrap(
+                        format!("<font color=\"{hex}\">"),
+                        "</font>".to_string(),
+                    ));
+                }
+            }
+            ui.separator();
+            // T27：局部字体（写入 FreeMind 兼容的 <font face>）
+            for (name, face) in [
+                ("等宽", "Consolas"),
+                ("宋体", "SimSun"),
+                ("楷体", "KaiTi"),
+                ("雅黑", "Microsoft YaHei"),
+            ] {
+                if ui
+                    .button(name)
+                    .on_hover_text(format!("局部字体：{face}"))
+                    .clicked()
+                {
+                    action = Some(RichToolbarAction::Wrap(
+                        format!("<font face=\"{face}\">"),
+                        "</font>".to_string(),
+                    ));
+                }
+            }
+            ui.separator();
+            ui.label("链接：");
+            ui.add(
+                egui::TextEdit::singleline(link_url)
+                    .desired_width(130.0)
+                    .hint_text("https://…"),
+            );
+            if ui
+                .button("插入链接")
+                .on_hover_text("用 <a href> 包裹选中的文字；未选中时插入“链接文字”")
+                .clicked()
+            {
+                let url = link_url.trim();
+                if url.is_empty() {
+                    action = Some(RichToolbarAction::Wrap(String::new(), String::new()));
+                } else {
+                    action = Some(RichToolbarAction::Link(url.to_string()));
+                }
+            }
+            if ui
+                .button("• 列表")
+                .on_hover_text("按行转为 <ul><li>")
+                .clicked()
+            {
+                action = Some(RichToolbarAction::List(false));
+            }
+            if ui
+                .button("1. 有序列表")
+                .on_hover_text("按行转为 <ol><li>")
+                .clicked()
+            {
+                action = Some(RichToolbarAction::List(true));
+            }
+            if title_editor {
+                ui.separator();
+                if ui.button("插入图片…").clicked() {
+                    action = Some(RichToolbarAction::Image);
+                }
+                if ui.button("转为纯文本").clicked() {
+                    action = Some(RichToolbarAction::Plain);
+                }
+            }
+        });
+    });
+    action
+}
+
+/// 将工具栏动作应用到编辑中的标记文本，并把光标移到选区内容处。
+fn apply_rich_toolbar_action(
+    ctx: &Context,
+    html: &mut String,
+    text_edit_id: egui::Id,
+    action: RichToolbarAction,
+) -> String {
+    let range =
+        egui::text_edit::TextEditState::load(ctx, text_edit_id).and_then(|s| s.cursor.char_range());
+    let (start, end) = char_range_bounds(html, range);
+    match action {
+        RichToolbarAction::Wrap(open, close) => {
+            if open.is_empty() {
+                return "请先填写链接地址".to_string();
+            }
+            let (new_html, ns, ne) = crate::rich::insert_markup(html, start, end, &open, &close);
+            *html = new_html;
+            set_text_cursor(ctx, text_edit_id, ns, ne);
+            "已套用格式".to_string()
+        }
+        RichToolbarAction::List(ordered) => {
+            let (new_html, _, pos) = crate::rich::insert_list(html, start, end, ordered);
+            *html = new_html;
+            set_text_cursor(ctx, text_edit_id, pos, pos);
+            if ordered {
+                "已套用有序列表".to_string()
+            } else {
+                "已套用列表".to_string()
+            }
+        }
+        RichToolbarAction::Link(url) => {
+            let (new_html, ns, ne) = crate::rich::insert_link(html, start, end, &url);
+            *html = new_html;
+            set_text_cursor(ctx, text_edit_id, ns, ne);
+            "已插入链接".to_string()
+        }
+        RichToolbarAction::Plain => {
+            let plain = crate::rich::html_to_plain(html);
+            *html = crate::rich::markup_from_plain(&plain);
+            let end = html.chars().count();
+            set_text_cursor(ctx, text_edit_id, end, end);
+            "已转为纯文本（保存后生效）".to_string()
+        }
+        RichToolbarAction::Image => String::new(),
+    }
 }
 
 /// 递归绘制左侧大纲树。

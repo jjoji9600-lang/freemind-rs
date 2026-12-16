@@ -128,6 +128,8 @@ pub(crate) struct RichEditor {
     pub(crate) status: String,
     /// 拖入编辑器窗口等待按光标插入的图片文件（T29）
     pub(crate) pending_images: Vec<PathBuf>,
+    /// 工具栏链接地址输入框内容（T27）
+    pub(crate) link_url: String,
 }
 
 /// 图片放大查看窗口状态（T30）。
@@ -147,6 +149,40 @@ pub(crate) struct ImageViewer {
 pub(crate) struct CleanupPreview {
     pub(crate) base_dir: PathBuf,
     pub(crate) files: Vec<crate::media::UnusedFile>,
+}
+
+/// 常驻备注面板中单个节点的未保存草稿（T28）。
+///
+/// 草稿以节点 ID 绑定而不是跟随“当前选区”，因此切换选区时不会把
+/// 一个节点的编辑内容写进另一个节点；取消或收起面板即丢弃草稿，恢复原备注。
+#[derive(Clone, Debug)]
+pub(crate) struct NotePanelDraft {
+    /// 编辑中的 `<body>` 内部标记（纯文本节点的初始值为转义文本）
+    pub(crate) html: String,
+    /// 是否与当前节点已保存的备注不同
+    pub(crate) dirty: bool,
+}
+
+/// 常驻备注面板状态（T28），随文档保存/恢复，标签页之间互不串用。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct NotePanelState {
+    /// 各节点的未保存草稿
+    pub(crate) drafts: std::collections::HashMap<NodeId, NotePanelDraft>,
+    /// 上帧的选区（仅用于清理未修改的空草稿）
+    pub(crate) last_selected: Option<NodeId>,
+    /// 面板内操作提示
+    pub(crate) status: String,
+    /// 富文本链接输入框内容（面板工具栏）
+    pub(crate) link_url: String,
+}
+
+impl NotePanelState {
+    /// 仅统计当前地图中仍存在的节点草稿：已删除节点的旧草稿不应永久阻塞搜索替换。
+    pub(crate) fn has_dirty_for(&self, map: &MindMap) -> bool {
+        self.drafts
+            .iter()
+            .any(|(id, d)| d.dirty && map.find(*id).is_some())
+    }
 }
 
 /// 属性编辑器界面状态（T40）：新增/更新属性、行内编辑与批量赋值输入。
@@ -619,6 +655,8 @@ pub(crate) struct AppPrefs {
     pub(crate) show_outline: bool,
     pub(crate) show_inspector: bool,
     pub(crate) show_minimap: bool,
+    /// 常驻富文本备注面板是否展开（T28；可随时收起）
+    pub(crate) show_notes_panel: bool,
     /// 历史快照自动记录间隔（秒；T14）
     pub(crate) history_interval_secs: u64,
     /// 每个来源文件保留的历史版本上限（T14）
@@ -641,6 +679,7 @@ impl Default for AppPrefs {
             show_outline: false,
             show_inspector: false,
             show_minimap: true,
+            show_notes_panel: false,
             history_interval_secs: 300,
             history_limit: 30,
             recent_files: Vec::new(),
@@ -709,6 +748,7 @@ impl AppPrefs {
                 "show_inspector" => prefs.show_inspector = v.trim() == "true",
                 "show_minimap" => prefs.show_minimap = v.trim() != "false",
                 "read_only" => prefs.read_only = v.trim() == "true",
+                "show_notes_panel" => prefs.show_notes_panel = v.trim() == "true",
                 "history_interval_secs" => {
                     if let Ok(secs) = v.trim().parse::<u64>() {
                         prefs.history_interval_secs = secs.clamp(1, 86_400);
@@ -786,6 +826,7 @@ impl AppPrefs {
         out.push_str(&format!("show_inspector={}\n", self.show_inspector));
         out.push_str(&format!("show_minimap={}\n", self.show_minimap));
         out.push_str(&format!("read_only={}\n", self.read_only));
+        out.push_str(&format!("show_notes_panel={}\n", self.show_notes_panel));
         out.push_str(&format!(
             "history_interval_secs={}\n",
             self.history_interval_secs
@@ -874,6 +915,8 @@ pub(crate) struct Document {
     pub(crate) show_resources: bool,
     /// 未引用资源清理预览（T31；按文档隔离，确认前只属于当前文档）
     pub(crate) pending_cleanup: Option<CleanupPreview>,
+    /// 常驻备注面板草稿（T28；标签页切换时随文档保存/恢复）
+    pub(crate) note_panel: NotePanelState,
     pub(crate) pending_save: Option<PendingSave>,
     pub(crate) disk_state: Option<DiskState>,
     pub(crate) doc_lock: Option<(PathBuf, std::fs::File)>,
@@ -931,6 +974,7 @@ impl Document {
             image_viewer: None,
             show_resources: false,
             pending_cleanup: None,
+            note_panel: NotePanelState::default(),
             pending_save: None,
             disk_state: None,
             doc_lock: None,
@@ -1173,6 +1217,8 @@ pub struct FreemindApp {
     pub(crate) show_resources: bool,
     /// 未引用资源清理预览（T31）
     pub(crate) pending_cleanup: Option<CleanupPreview>,
+    /// 常驻备注面板草稿（T28；标签页切换时随文档保存/恢复）
+    pub(crate) note_panel: NotePanelState,
     /// 有损保存待确认（T04）
     pub(crate) pending_save: Option<PendingSave>,
     /// 当前文件在磁盘上的已知内容指纹（T12）
@@ -1355,6 +1401,7 @@ impl FreemindApp {
             image_viewer: None,
             show_resources: false,
             pending_cleanup: None,
+            note_panel: NotePanelState::default(),
             pending_save: None,
             backup_root: None,
             draft_recovery: None,
@@ -2974,6 +3021,10 @@ impl FreemindApp {
         self.editing = None;
         self.note_editor = None;
         self.rich_editor = None;
+        // T28：切换/新建文档时不保留旧文档的备注草稿
+        self.note_panel.drafts.clear();
+        self.note_panel.status.clear();
+        self.note_panel.last_selected = None;
         self.pending_save = None;
         self.pending_conflict = None;
         self.pending_keep_delete = None;
@@ -7338,6 +7389,8 @@ impl FreemindApp {
         if lossy && !allow_lossy {
             return false;
         }
+        // 备注已通过弹窗保存：作废常驻面板里同一节点的旧草稿，避免之后被旧内容覆盖。
+        self.note_panel.drafts.remove(&id);
         self.push_undo();
         if let Some(n) = self.map.find_mut(id) {
             if changed {
@@ -7406,6 +7459,7 @@ impl FreemindApp {
             html,
             status: String::new(),
             pending_images: Vec::new(),
+            link_url: String::new(),
         });
     }
 
@@ -7423,7 +7477,11 @@ impl FreemindApp {
         let full = crate::rich::rebuild_html(original.as_deref(), &inner);
         let doc = crate::rich::parse_html(&full);
         let plain = crate::rich::html_to_plain(&full);
-        let has_fmt = crate::rich::has_formatting(&doc);
+        // T27：有受支持格式，或正文含表格/未知片段时都保留 richcontent，
+        // 不能因为解析器不认识就静默降级成纯文本。
+        let has_fmt = crate::rich::has_formatting(&doc)
+            || crate::rich::html_body_has_formatting(&full)
+            || crate::rich::has_unknown_markup(&full);
         // 记录历史前先保留旧内容
         self.push_undo();
         if let Some(n) = self.map.find_mut(id) {
@@ -7433,6 +7491,166 @@ impl FreemindApp {
         self.touch();
         self.rich_editor = None;
         self.set_status(ctx, "已保存富文本");
+    }
+
+    /// 常驻备注面板：节点已保存备注的 `<body>` 内部标记（T28）。
+    ///
+    /// 有 `note_html` 时直接编辑其正文，保留 `<head>`/`<body>` 外框；
+    /// 只有纯文本备注时以转义后的文本作为初始标记。
+    pub(crate) fn note_panel_source(&self, id: NodeId) -> Option<String> {
+        let node = self.map.find(id)?;
+        Some(match node.note_html.as_deref() {
+            Some(html) => crate::rich::body_inner(html),
+            None => crate::rich::markup_from_plain(node.note.as_deref().unwrap_or("")),
+        })
+    }
+
+    /// 常驻备注面板：当前节点的编辑缓冲（有草稿用草稿，否则为已保存内容）。
+    pub(crate) fn note_panel_markup(&self, id: NodeId) -> Option<String> {
+        if let Some(draft) = self.note_panel.drafts.get(&id) {
+            return Some(draft.html.clone());
+        }
+        self.note_panel_source(id)
+    }
+
+    /// 常驻备注面板：节点是否因复杂表格而只读（T28）。
+    pub(crate) fn note_panel_read_only(&self, id: NodeId) -> bool {
+        let markup = self.note_panel_markup(id).unwrap_or_default();
+        crate::rich::html_has_complex_table(&markup)
+            || self
+                .map
+                .find(id)
+                .and_then(|n| n.note_html.as_deref())
+                .map(crate::rich::html_has_complex_table)
+                .unwrap_or(false)
+    }
+
+    /// 更新常驻备注面板草稿（按节点 ID 绑定，切换选区时不会串写，T28）。
+    ///
+    /// 草稿恢复为与已保存内容一致时移除草稿；含复杂表格的备注拒绝写入。
+    pub(crate) fn set_note_panel_draft(&mut self, id: NodeId, markup: &str) -> bool {
+        if self.map.find(id).is_none() {
+            return false;
+        }
+        let saved_complex = self
+            .map
+            .find(id)
+            .and_then(|n| n.note_html.as_deref())
+            .map(crate::rich::html_has_complex_table)
+            .unwrap_or(false);
+        if saved_complex || crate::rich::html_has_complex_table(markup) {
+            return false;
+        }
+        let source = self.note_panel_source(id).unwrap_or_default();
+        if source == markup {
+            self.note_panel.drafts.remove(&id);
+        } else {
+            self.note_panel.drafts.insert(
+                id,
+                NotePanelDraft {
+                    html: markup.to_string(),
+                    dirty: true,
+                },
+            );
+        }
+        true
+    }
+
+    /// 取消常驻备注面板中指定节点的未保存修改（恢复为节点已保存备注，T28）。
+    pub(crate) fn cancel_note_panel_edit(&mut self, id: NodeId, ctx: &Context) {
+        self.note_panel.drafts.remove(&id);
+        self.note_panel.status = "已取消未保存的备注修改".to_string();
+        self.set_status(ctx, "已取消未保存的备注修改");
+    }
+
+    /// 应用常驻备注面板的富文本编辑（T28）。
+    ///
+    /// - 仅更新 `note`/`note_html`，不触碰标题 `rich_html` 与 `link`（T02）；
+    /// - 保留原备注 `<head>`/`<body>` 外框与未知片段；
+    /// - 含复杂表格（合并单元格、嵌套表格等）时只读，直接拒绝且不产生撤销；
+    /// - 内容未变化时只清草稿不产生撤销；一次保存只产生一次撤销。
+    pub(crate) fn apply_note_panel_edit(
+        &mut self,
+        id: NodeId,
+        markup: &str,
+        ctx: &Context,
+    ) -> bool {
+        let Some(node) = self.map.find(id) else {
+            self.note_panel.drafts.remove(&id);
+            return false;
+        };
+        let saved_complex = node
+            .note_html
+            .as_deref()
+            .map(crate::rich::html_has_complex_table)
+            .unwrap_or(false);
+        if saved_complex || crate::rich::html_has_complex_table(markup) {
+            self.note_panel.status = "备注含复杂表格，仅支持只读显示".to_string();
+            self.set_status(ctx, "备注含复杂表格，仅支持只读显示");
+            return false;
+        }
+        let original = node.note_html.clone();
+        let inner = crate::rich::body_inner(markup);
+        let source = self.note_panel_source(id).unwrap_or_default();
+        // 与已保存备注内容相同：不重写（也不产生撤销），只清草稿。
+        if inner.trim() == source.trim() {
+            self.note_panel.drafts.remove(&id);
+            self.note_panel.status = "备注未修改".to_string();
+            return true;
+        }
+        let (new_note, new_html) = if inner.trim().is_empty() {
+            (None, None)
+        } else {
+            let full = crate::rich::rebuild_html(original.as_deref(), &inner);
+            // T28：用与 mm 读取备注相同的段落规则重算纯文本，写回时原文与显示一致。
+            let plain = crate::mm::note_plain_from_raw(&full);
+            let note = if plain.trim().is_empty() {
+                None
+            } else {
+                Some(plain)
+            };
+            (note, Some(full))
+        };
+        if node.note == new_note && node.note_html == new_html {
+            self.note_panel.drafts.remove(&id);
+            self.note_panel.status = "备注未修改".to_string();
+            return true;
+        }
+        self.push_undo();
+        if let Some(n) = self.map.find_mut(id) {
+            n.note = new_note;
+            n.note_html = new_html;
+        }
+        self.note_panel.drafts.remove(&id);
+        self.note_panel.status = "备注已更新（富文本）".to_string();
+        self.touch();
+        self.set_status(ctx, "备注已更新（富文本）");
+        true
+    }
+
+    /// 收起常驻备注面板：丢弃未保存草稿，节点保持已保存内容（T28）。
+    pub(crate) fn close_notes_panel(&mut self, ctx: &Context) {
+        self.prefs.show_notes_panel = false;
+        self.prefs.save();
+        self.note_panel.drafts.clear();
+        self.note_panel.status.clear();
+        self.set_status(ctx, "已收起备注面板；未保存的备注修改已丢弃");
+    }
+
+    /// 显示/隐藏常驻备注面板（T28）；隐藏时丢弃未保存草稿，重新打开恢复已保存内容。
+    pub(crate) fn set_notes_panel_visible(&mut self, visible: bool, ctx: &Context) {
+        if self.prefs.show_notes_panel == visible {
+            return;
+        }
+        self.prefs.show_notes_panel = visible;
+        self.prefs.save();
+        if visible {
+            self.note_panel.status.clear();
+        } else {
+            self.note_panel.drafts.clear();
+            self.note_panel.status.clear();
+            self.set_status(ctx, "已收起备注面板；未保存的备注修改已丢弃");
+        }
     }
 
     /// 把富文本节点转为纯文本（保留文字回退）。
@@ -8611,6 +8829,7 @@ impl FreemindApp {
         self.editing.is_some()
             || self.note_editor.is_some()
             || self.rich_editor.is_some()
+            || self.note_panel.has_dirty_for(&self.map)
             || self.pending_save.is_some()
             || self.draft_recovery.is_some()
             || self.pending_conflict.is_some()
@@ -9245,6 +9464,7 @@ impl FreemindApp {
             image_viewer: self.image_viewer.take(),
             show_resources: std::mem::replace(&mut self.show_resources, false),
             pending_cleanup: self.pending_cleanup.take(),
+            note_panel: std::mem::take(&mut self.note_panel),
             pending_save: self.pending_save.take(),
             disk_state: self.disk_state.take(),
             doc_lock: self.doc_lock.take(),
@@ -9293,6 +9513,7 @@ impl FreemindApp {
             image_viewer,
             show_resources,
             pending_cleanup,
+            note_panel,
             pending_save,
             disk_state,
             doc_lock,
@@ -9334,6 +9555,7 @@ impl FreemindApp {
         self.image_viewer = image_viewer;
         self.show_resources = show_resources;
         self.pending_cleanup = pending_cleanup;
+        self.note_panel = note_panel;
         self.pending_save = pending_save;
         self.disk_state = disk_state;
         self.doc_lock = doc_lock;
@@ -10304,15 +10526,25 @@ impl eframe::App for FreemindApp {
         if std::env::var_os("FREEMIND_SCREENSHOT_RICH_EDITOR").is_some()
             && self.rich_editor.is_none()
         {
-            let is_rich = self
+            // 优先用当前选中的富文本节点；打开文件后尚无选区时退回到富文本根节点。
+            let target = self
                 .selected
-                .and_then(|id| self.map.find(id))
-                .map(|n| n.rich_html.is_some())
-                .unwrap_or(false);
-            if let Some(id) = self.selected {
-                if is_rich {
-                    self.open_rich_editor(id, ctx);
-                }
+                .filter(|id| {
+                    self.map
+                        .find(*id)
+                        .map(|n| n.rich_html.is_some())
+                        .unwrap_or(false)
+                })
+                .or_else(|| {
+                    self.map
+                        .find(self.map.root.id)
+                        .map(|n| n.rich_html.is_some())
+                        .unwrap_or(false)
+                        .then_some(self.map.root.id)
+                });
+            if let Some(id) = target {
+                self.select_only(id);
+                self.open_rich_editor(id, ctx);
             }
         }
         // 截图验证辅助：附件列表窗口与图片放大窗口（T30/T31）
@@ -10331,6 +10563,27 @@ impl eframe::App for FreemindApp {
             {
                 self.open_image_viewer(&entry.src, entry.node_ids.first().copied());
             }
+        }
+        // 截图验证辅助：选中带富文本备注的节点并展开底部常驻备注面板（T28）。
+        #[cfg(feature = "screenshot")]
+        if std::env::var_os("FREEMIND_SCREENSHOT_NOTES_PANEL").is_some()
+            && !self.prefs.show_notes_panel
+        {
+            let mut target: Option<NodeId> = None;
+            self.map.for_each(|n| {
+                if target.is_none()
+                    && n.note_html
+                        .as_deref()
+                        .map(|h| h.contains("<table"))
+                        .unwrap_or(false)
+                {
+                    target = Some(n.id);
+                }
+            });
+            if let Some(id) = target.or(self.selected) {
+                self.select_only(id);
+            }
+            self.prefs.show_notes_panel = true;
         }
         // 截图验证辅助：保存风险弹窗
         #[cfg(feature = "screenshot")]
@@ -10515,6 +10768,10 @@ impl eframe::App for FreemindApp {
         // 顶栏可能切换专注/大纲模式或打开过滤窗口，面板绘制前再校正一次投影缓存。
         self.refresh_view_projection();
         self.bottom_bar(ctx);
+        // T28：底部常驻富文本备注面板（可收起；截图导出时隐藏浮层）
+        if self.prefs.show_notes_panel && !self.png_need_frame {
+            self.notes_panel(ctx);
+        }
         if self.prefs.show_outline && !self.png_need_frame && !self.outline_mode {
             self.outline_panel(ctx);
         }
@@ -11377,6 +11634,7 @@ mod tests {
             image_viewer: None,
             show_resources: false,
             pending_cleanup: None,
+            note_panel: NotePanelState::default(),
             pending_save: None,
             backup_root: None,
             draft_recovery: None,
@@ -20227,6 +20485,758 @@ mod tests {
         assert!(!app.filter.active && app.filter.conditions.is_empty());
         assert!(app.focus_root.is_none() && app.path_only.is_none());
         assert!(app.prefs.read_only);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t27_富文本标题支持局部字体列表链接并保存重开() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let id = app.map.root.id;
+        app.map.root.rich_html = Some(
+            "<html><head><style>p{margin:0}</style></head><body><p>旧标题</p></body></html>".into(),
+        );
+        app.map.root.note = Some("备注不动".into());
+        app.map.root.note_html =
+            Some("<html><head></head><body><p>备注不动</p></body></html>".into());
+        let markup = r##"<p><font face="SimSun">宋体字</font> <font color="#e53935">红</font> <b>粗</b><i>斜</i><u>下划</u><s>删除</s> <a href="https://example.com/?a=1&amp;b=2">链接</a></p><ol><li>第一项</li><li>第二项</li></ol><ul><li>要点</li></ul>"##;
+        app.apply_rich_edit(id, markup, &ctx);
+        let n = app.map.find(id).unwrap();
+        let html = n.rich_html.clone().expect("应为富文本标题");
+        assert!(html.contains("<style>p{margin:0}</style>"), "保留原 head");
+        assert!(html.contains("<font face=\"SimSun\">宋体字</font>"));
+        assert!(html.contains("<font color=\"#e53935\">红</font>"));
+        assert!(html.contains("<a href=\"https://example.com/?a=1&amp;b=2\">链接</a>"));
+        assert!(html.contains("<ol><li>第一项</li><li>第二项</li></ol>"));
+        assert!(html.contains("<ul><li>要点</li></ul>"));
+
+        // 编辑缓冲（预览）与保存后的标题使用同一套解析：局部字体、颜色、样式、链接、列表
+        let doc = crate::rich::parse_html(&html);
+        let preview_doc = crate::rich::parse_html(markup);
+        assert_eq!(doc.blocks.len(), preview_doc.blocks.len());
+        let crate::rich::RichBlock::Text { runs, .. } = &doc.blocks[0] else {
+            panic!("首块应为文本");
+        };
+        assert_eq!(runs[0].style.family.as_deref(), Some("SimSun"));
+        assert!(runs
+            .iter()
+            .any(|r| r.style.color == Some(eframe::egui::Color32::from_rgb(0xe5, 0x39, 0x35))));
+        assert!(runs.iter().any(|r| r.style.bold));
+        assert!(runs.iter().any(|r| r.style.italic));
+        assert!(runs.iter().any(|r| r.style.underline));
+        assert!(runs.iter().any(|r| r.style.strike));
+        assert!(runs
+            .iter()
+            .any(|r| r.style.link.as_deref() == Some("https://example.com/?a=1&b=2")));
+        assert!(doc.blocks.iter().any(|b| matches!(
+            b,
+            crate::rich::RichBlock::Text {
+                number: Some(1),
+                ..
+            }
+        )));
+        assert!(doc.blocks.iter().any(|b| matches!(
+            b,
+            crate::rich::RichBlock::Text {
+                number: Some(2),
+                ..
+            }
+        )));
+        assert!(doc.blocks.iter().any(|b| matches!(
+            b,
+            crate::rich::RichBlock::Text {
+                bullet: true,
+                number: None,
+                ..
+            }
+        )));
+
+        // TEXT 纯文本回退同步，备注不被触碰
+        assert_eq!(n.text, crate::rich::html_to_plain(&html));
+        assert!(n.text.contains("1. 第一项"));
+        assert!(n.text.contains("2. 第二项"));
+        assert!(n.text.contains("• 要点"));
+        assert_eq!(n.note.as_deref(), Some("备注不动"));
+        assert!(n.note_html.as_deref().unwrap().contains("<p>备注不动</p>"));
+
+        // 保存为 .mm 再解析：富文本原文、纯文本回退与备注均保留
+        let xml = mm::to_xml(&app.map).unwrap();
+        assert!(xml.contains("<richcontent TYPE=\"NODE\">"));
+        let reopened = mm::parse(xml.as_bytes()).unwrap();
+        let rn = reopened.find(id).unwrap();
+        assert_eq!(rn.rich_html.as_deref(), Some(html.as_str()));
+        assert_eq!(rn.text, n.text);
+        assert_eq!(rn.note.as_deref(), Some("备注不动"));
+        // 供手工原版 FreeMind 重开验证（默认不写文件）
+        if let Some(dir) = std::env::var_os("FREEMIND_T27_EMIT") {
+            let _ = std::fs::create_dir_all(&dir);
+            std::fs::write(PathBuf::from(dir).join("t27-richtext.mm"), xml.as_bytes()).unwrap();
+        }
+    }
+
+    #[test]
+    fn t27_未知片段与表格不被静默降级() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let id = app.map.root.id;
+        app.map.root.rich_html = Some(
+            "<html><head><style>p{color:blue}</style></head><body><p>旧</p></body></html>".into(),
+        );
+        // 含自定义片段与表格：不能被解析器当作“无格式”而降级成纯文本
+        app.apply_rich_edit(
+            id,
+            "<p><custom data-x=\"1\">片段</custom></p><table><tr><td>格</td><td>二</td></tr></table>",
+            &ctx,
+        );
+        let n = app.map.find(id).unwrap();
+        let html = n.rich_html.clone().expect("未知片段应保留 rich_html");
+        assert!(html.contains("<custom data-x=\"1\">片段</custom>"));
+        assert!(html.contains("<table><tr><td>格</td><td>二</td></tr></table>"));
+        assert!(html.contains("<style>p{color:blue}</style>"));
+        assert!(n.text.contains("片段"));
+        assert!(n.text.contains("格 | 二"));
+
+        // 只有未知片段、没有任何受支持样式时也不能静默删除
+        app.apply_rich_edit(id, "<p><custom data-x=\"1\">只有未知</custom></p>", &ctx);
+        let n = app.map.find(id).unwrap();
+        let html = n.rich_html.clone().expect("仅未知片段时仍保留 rich_html");
+        assert!(html.contains("<custom data-x=\"1\">只有未知</custom>"));
+        assert_eq!(n.text, "只有未知");
+
+        // 保存重开保留未知片段与 head
+        let xml = mm::to_xml(&app.map).unwrap();
+        let reopened = mm::parse(xml.as_bytes()).unwrap();
+        let rn = reopened.find(id).unwrap();
+        assert_eq!(rn.rich_html.as_deref(), Some(html.as_str()));
+        assert_eq!(rn.text, "只有未知");
+    }
+
+    #[test]
+    fn t28_备注常驻面板切换选区不串写且取消可恢复() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let a = app.map.alloc_id();
+        let b = app.map.alloc_id();
+        app.map.root.children.push(Node::new(a, "甲"));
+        app.map.root.children.push(Node::new(b, "乙"));
+        let a_orig =
+            "<html><head><style>p{color:red}</style></head><body><p>甲备注</p></body></html>";
+        {
+            let na = app.map.find_mut(a).unwrap();
+            na.note = Some("甲备注".into());
+            na.note_html = Some(a_orig.into());
+            na.link = Some("https://example.com".into());
+            na.rich_html =
+                Some("<html><head></head><body><p><b>甲标题</b></p></body></html>".into());
+        }
+        app.map.find_mut(b).unwrap().note = Some("乙备注".into());
+
+        // 在甲上编辑：草稿按节点 ID 绑定
+        app.selected = Some(a);
+        assert!(app.set_note_panel_draft(a, "<p>甲草稿</p>"));
+        assert!(app.note_panel.has_dirty_for(&app.map));
+        assert_eq!(app.note_panel_markup(a).as_deref(), Some("<p>甲草稿</p>"));
+
+        // 切换选区到乙：甲草稿不串写到乙，乙显示自己的已保存备注
+        app.selected = Some(b);
+        assert_eq!(app.note_panel_markup(b).as_deref(), Some("乙备注"));
+        assert_eq!(app.note_panel_markup(a).as_deref(), Some("<p>甲草稿</p>"));
+        assert!(!app.note_panel_read_only(b));
+        let undo_before = app.undo.len();
+        // 在乙选区保存未修改内容：不写甲、不改乙、不产生撤销
+        assert!(app.apply_note_panel_edit(b, "乙备注", &ctx));
+        assert_eq!(app.map.find(b).unwrap().note.as_deref(), Some("乙备注"));
+        assert_eq!(app.map.find(a).unwrap().note.as_deref(), Some("甲备注"));
+        assert_eq!(
+            app.note_panel.drafts.get(&a).map(|d| d.html.as_str()),
+            Some("<p>甲草稿</p>")
+        );
+        assert_eq!(app.undo.len(), undo_before);
+
+        // 纯文本备注在面板中改为富文本：生成 note_html，且不改标题
+        assert!(app.set_note_panel_draft(b, "<p>乙新备注</p>"));
+        assert!(app.apply_note_panel_edit(b, "<p>乙新备注</p>", &ctx));
+        let nb = app.map.find(b).unwrap();
+        assert_eq!(nb.note.as_deref(), Some("乙新备注"));
+        assert!(nb.note_html.as_deref().unwrap().contains("<p>乙新备注</p>"));
+        assert_eq!(nb.rich_html, None);
+        // 清空正文即移除备注（note 与 note_html 同时清空）
+        assert!(app.set_note_panel_draft(b, ""));
+        assert!(app.apply_note_panel_edit(b, "", &ctx));
+        let nb = app.map.find(b).unwrap();
+        assert_eq!(nb.note, None);
+        assert_eq!(nb.note_html, None);
+        let undo_before = app.undo.len();
+
+        // 切回甲：草稿恢复；取消可恢复已保存备注，节点不变
+        app.selected = Some(a);
+        assert_eq!(app.note_panel_markup(a).as_deref(), Some("<p>甲草稿</p>"));
+        app.cancel_note_panel_edit(a, &ctx);
+        assert_eq!(app.note_panel_markup(a).as_deref(), Some("<p>甲备注</p>"));
+        assert!(!app.note_panel.has_dirty_for(&app.map));
+        assert_eq!(app.map.find(a).unwrap().note.as_deref(), Some("甲备注"));
+        assert_eq!(app.undo.len(), undo_before);
+
+        // 保存富文本备注：保留 head、只更新 note/note_html，不触碰标题与链接
+        assert!(app.set_note_panel_draft(a, "<p>甲新备注 <b>加粗</b></p>"));
+        assert!(app.apply_note_panel_edit(a, "<p>甲新备注 <b>加粗</b></p>", &ctx));
+        let na = app.map.find(a).unwrap();
+        assert_eq!(na.note.as_deref(), Some("甲新备注 加粗"));
+        let note_html = na.note_html.as_deref().unwrap();
+        assert!(note_html.contains("<style>p{color:red}</style>"));
+        assert!(note_html.contains("<body>"));
+        assert!(note_html.contains("<p>甲新备注 <b>加粗</b></p>"));
+        assert_eq!(na.link.as_deref(), Some("https://example.com"));
+        assert!(na.rich_html.as_deref().unwrap().contains("<b>甲标题</b>"));
+        assert_eq!(app.undo.len(), undo_before + 1);
+        assert!(!app.note_panel.has_dirty_for(&app.map));
+
+        // 保存重开往返
+        let xml = mm::to_xml(&app.map).unwrap();
+        let reopened = mm::parse(xml.as_bytes()).unwrap();
+        let ra = reopened.find(a).unwrap();
+        assert_eq!(ra.note.as_deref(), Some("甲新备注 加粗"));
+        assert_eq!(ra.note_html.as_deref(), Some(note_html));
+        assert_eq!(
+            ra.rich_html.as_deref(),
+            app.map.find(a).unwrap().rich_html.as_deref()
+        );
+
+        // 撤销恢复原备注
+        app.do_undo(&ctx);
+        assert_eq!(app.map.find(a).unwrap().note.as_deref(), Some("甲备注"));
+        assert!(app
+            .map
+            .find(a)
+            .unwrap()
+            .note_html
+            .as_deref()
+            .unwrap()
+            .contains("<p>甲备注</p>"));
+
+        // 关闭/收起面板：丢弃未保存草稿，节点保持已保存内容
+        app.prefs.show_notes_panel = true;
+        assert!(app.set_note_panel_draft(a, "<p>未保存修改</p>"));
+        app.close_notes_panel(&ctx);
+        assert!(!app.prefs.show_notes_panel);
+        assert!(!app.note_panel.has_dirty_for(&app.map));
+        assert!(app.note_panel.drafts.is_empty());
+        assert_eq!(app.map.find(a).unwrap().note.as_deref(), Some("甲备注"));
+        assert_eq!(
+            app.note_panel_markup(a).as_deref(),
+            app.note_panel_source(a).as_deref()
+        );
+
+        // 原「编辑备注 / 链接」弹窗保留，与常驻面板互斥
+        app.selected = Some(a);
+        app.open_note_editor(&ctx);
+        assert!(app.note_editor.is_some());
+        assert!(app.rich_editor.is_none());
+        app.note_editor = None;
+    }
+
+    #[test]
+    fn t28_复杂表格只读且简单表格富文本备注可保存重开() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let id = app.map.root.id;
+        app.map.root.rich_html =
+            Some("<html><head></head><body><p><b>标题</b></p></body></html>".into());
+        let complex = "<html><head></head><body><table><tr><td colspan=\"2\">合并</td></tr></table></body></html>";
+        app.map.root.note = Some("合并".into());
+        app.map.root.note_html = Some(complex.into());
+        assert!(app.note_panel_read_only(id));
+        // 复杂表格：拒绝写入草稿与保存，不产生撤销，节点内容不变
+        assert!(!app.set_note_panel_draft(id, "<p>尝试修改</p>"));
+        assert!(app.note_panel.drafts.is_empty());
+        let undo_before = app.undo.len();
+        assert!(!app.apply_note_panel_edit(id, "<p>尝试修改</p>", &ctx));
+        assert_eq!(app.map.root.note.as_deref(), Some("合并"));
+        assert_eq!(app.map.root.note_html.as_deref(), Some(complex));
+        assert_eq!(app.undo.len(), undo_before);
+        // 复杂表格的嵌套段落/合并单元格也被识别
+        app.map.root.note_html = Some(
+            "<html><body><table><tr><td><table><tr><td>嵌套</td></tr></table></td></tr></table></body></html>"
+                .into(),
+        );
+        app.map.root.note = Some("嵌套".into());
+        assert!(app.note_panel_read_only(id));
+        assert!(!app.apply_note_panel_edit(id, "<table><tr><td>嵌套</td></tr></table>", &ctx));
+
+        // 简单表格：可编辑、预览可测量，保存重开保留表格与纯文本显示
+        app.map.root.note = Some("旧".into());
+        app.map.root.note_html = Some("<html><head></head><body><p>旧</p></body></html>".into());
+        assert!(!app.note_panel_read_only(id));
+        let table = "<table><tr><td>甲</td><td>乙</td></tr><tr><td>丙</td><td>丁</td></tr></table>";
+        assert!(app.set_note_panel_draft(id, table));
+        assert!(app.note_panel.has_dirty_for(&app.map));
+        assert!(app.apply_note_panel_edit(id, table, &ctx));
+        let n = app.map.find(id).unwrap();
+        let note_html = n.note_html.as_deref().unwrap();
+        assert!(note_html.contains(table));
+        // mm 备注纯文本按表格行分段、同行单元格直接相连
+        assert_eq!(n.note.as_deref(), Some("甲乙\n丙丁"));
+        assert!(n.rich_html.as_deref().unwrap().contains("<b>标题</b>"));
+        let doc = crate::rich::parse_html(note_html);
+        assert!(doc
+            .blocks
+            .iter()
+            .any(|b| matches!(b, crate::rich::RichBlock::Table { complex: false, .. })));
+        let xml = mm::to_xml(&app.map).unwrap();
+        let reopened = mm::parse(xml.as_bytes()).unwrap();
+        let rn = reopened.find(id).unwrap();
+        assert_eq!(rn.note_html.as_deref(), Some(note_html));
+        assert_eq!(rn.note.as_deref(), Some("甲乙\n丙丁"));
+        assert_eq!(rn.rich_html, n.rich_html);
+        // 供手工原版 FreeMind 重开验证（默认不写文件）
+        if let Some(dir) = std::env::var_os("FREEMIND_T28_EMIT") {
+            let _ = std::fs::create_dir_all(&dir);
+            std::fs::write(PathBuf::from(dir).join("t28-table-note.mm"), xml.as_bytes()).unwrap();
+        }
+    }
+
+    #[test]
+    fn t28_常驻备注面板偏好往返() {
+        let mut prefs = AppPrefs::default();
+        assert!(!prefs.show_notes_panel);
+        prefs.show_notes_panel = true;
+        let text = prefs.to_text();
+        assert!(text.contains("show_notes_panel=true"));
+        assert!(AppPrefs::from_text(&text).show_notes_panel);
+        prefs.show_notes_panel = false;
+        assert!(!AppPrefs::from_text(&prefs.to_text()).show_notes_panel);
+    }
+
+    #[test]
+    fn t28_常驻备注面板与富文本编辑器界面冒烟() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let id = app.map.root.id;
+        app.map.root.text = "根标题".into();
+        app.map.root.note = Some("甲乙\n丙丁".into());
+        app.map.root.note_html = Some(
+            "<html><head></head><body><p><font face=\"SimSun\">备注</font></p><table><tr><td>甲</td><td>乙</td></tr><tr><td>丙</td><td>丁</td></tr></table></body></html>"
+                .into(),
+        );
+        app.map.root.rich_html = Some(
+            "<html><head></head><body><p><font face=\"KaiTi\">标题</font> <b>粗</b> <a href=\"https://example.com/?a=1&amp;b=2\">链接</a></p><ol><li>第一</li></ol></body></html>"
+                .into(),
+        );
+        app.prefs.show_notes_panel = true;
+        app.selected = Some(id);
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 760.0))),
+            ..Default::default()
+        };
+        // 两帧：首帧初始化字体，第二帧完成备注面板、工具栏与表格预览布局
+        let _ = ctx.run(input(), |ctx| app.notes_panel(ctx));
+        let second = ctx.run(input(), |ctx| app.notes_panel(ctx));
+        assert!(!second.shapes.is_empty(), "备注面板应产生绘制内容");
+        assert!(!app.note_panel_read_only(id));
+        assert!(app.note_panel.drafts.is_empty());
+
+        // 富文本编辑器窗口冒烟：新工具栏、预览中的表格/局部字体与链接
+        app.open_rich_editor(id, &ctx);
+        assert!(app.rich_editor.is_some());
+        let _ = ctx.run(input(), |ctx| app.show_windows(ctx));
+        let third = ctx.run(input(), |ctx| app.show_windows(ctx));
+        assert!(!third.shapes.is_empty(), "富文本编辑器应产生绘制内容");
+        assert!(app.rich_editor.is_some());
+        app.rich_editor = None;
+        // 复杂表格只读提示界面冒烟：不崩溃、不写草稿
+        app.map.root.note_html = Some(
+            "<html><body><table><tr><td colspan=\"2\">合并</td></tr></table></body></html>".into(),
+        );
+        app.map.root.note = Some("合并".into());
+        let _ = ctx.run(input(), |ctx| app.notes_panel(ctx));
+        let fourth = ctx.run(input(), |ctx| app.notes_panel(ctx));
+        assert!(!fourth.shapes.is_empty());
+        assert!(app.note_panel_read_only(id));
+        assert!(app.note_panel.drafts.is_empty());
+    }
+
+    #[test]
+    fn t28_标签页新建与会话隔离备注草稿() {
+        let ctx = Context::default();
+        let dir = tabs_dir("rich-notes-isolation");
+        let a = write_tab_file(&dir, "a.mm", "A根", &["A一"]);
+        let b = write_tab_file(&dir, "b.mm", "B根", &["B一"]);
+        let session = dir.join("session.json");
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.tabs.session_path_override = Some(session.clone());
+
+        // 标签页 A：节点带备注与未保存的常驻备注草稿
+        app.open_path_with_backup(&a, &ctx);
+        let a1 = app.map.root.children[0].id;
+        {
+            let node = app.map.find_mut(a1).unwrap();
+            node.note = Some("A一旧备注".into());
+            node.note_html = Some("<html><body><p>A一旧备注</p></body></html>".into());
+        }
+        app.select_only(a1);
+        assert!(app.set_note_panel_draft(a1, "<p>A 草稿</p>"));
+        assert!(app.note_panel.has_dirty_for(&app.map));
+
+        // 打开 B（新标签页）：B 不继承 A 的备注草稿
+        app.open_path_with_backup(&b, &ctx);
+        assert_eq!(app.tabs.entries.len(), 2);
+        assert!(
+            app.note_panel.drafts.is_empty(),
+            "新打开的标签页不应继承上一张图的备注草稿"
+        );
+        assert!(!app.note_panel.has_dirty_for(&app.map));
+        let b1 = app.map.root.children[0].id;
+        app.map.find_mut(b1).unwrap().note = Some("B一旧备注".into());
+        app.select_only(b1);
+        assert!(app.set_note_panel_draft(b1, "<p>B 草稿</p>"));
+
+        // 切回 A：草稿按标签页隔离保存/恢复（即使两个文档的节点 id 相同）
+        app.switch_tab(0, &ctx);
+        assert_eq!(app.map.root.text, "A根");
+        assert_eq!(app.note_panel.drafts.len(), 1);
+        assert_eq!(app.note_panel_markup(a1).as_deref(), Some("<p>A 草稿</p>"));
+        assert_eq!(
+            app.map.find(a1).unwrap().note.as_deref(),
+            Some("A一旧备注"),
+            "仅编辑草稿不应改写文档"
+        );
+
+        // 在 B 保存自己的草稿：A 的草稿与备注不受影响
+        app.switch_tab(1, &ctx);
+        assert_eq!(app.note_panel_markup(b1).as_deref(), Some("<p>B 草稿</p>"));
+        assert!(app.apply_note_panel_edit(b1, "<p>B 草稿</p>", &ctx));
+        assert_eq!(app.map.find(b1).unwrap().note.as_deref(), Some("B 草稿"));
+        assert!(!app.note_panel.has_dirty_for(&app.map));
+        app.switch_tab(0, &ctx);
+        assert_eq!(app.map.find(a1).unwrap().note.as_deref(), Some("A一旧备注"));
+        assert_eq!(app.note_panel_markup(a1).as_deref(), Some("<p>A 草稿</p>"));
+        assert!(app.note_panel.has_dirty_for(&app.map));
+
+        // 新建标签页：新文档无草稿；旧标签页 A 的草稿仍保留
+        let old_tabs = app.tabs.entries.len();
+        app.action_new(&ctx);
+        assert_eq!(app.tabs.entries.len(), old_tabs + 1);
+        assert!(app.note_panel.drafts.is_empty());
+        assert!(app.note_panel_markup(app.map.root.id).is_some());
+        app.switch_tab(0, &ctx);
+        assert_eq!(app.map.root.text, "A根");
+        assert_eq!(app.note_panel_markup(a1).as_deref(), Some("<p>A 草稿</p>"));
+
+        // 会话保存与恢复：只恢复文档/视图，不把旧备注草稿带入恢复后的标签页
+        app.save_session();
+        drop(app);
+        let mut restored = test_app();
+        restored.backup_root = Some(dir.join("backups"));
+        restored.tabs.session_path_override = Some(session);
+        assert!(restored.restore_session(&ctx));
+        assert!(restored.note_panel.drafts.is_empty());
+        for i in 0..restored.tabs.entries.len() {
+            restored.switch_tab(i, &ctx);
+            assert!(
+                restored.note_panel.drafts.is_empty(),
+                "会话恢复后标签页 {i} 不应携带旧备注草稿"
+            );
+            assert!(!restored.note_panel.has_dirty_for(&restored.map));
+        }
+    }
+
+    #[test]
+    fn t28_导入确认替换清理草稿而取消保留() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        app.map.root.note = Some("原备注".into());
+        app.map.root.note_html = Some("<html><body><p>原备注</p></body></html>".into());
+        app.select_only(root);
+        assert!(app.set_note_panel_draft(root, "<p>未保存备注草稿</p>"));
+        assert!(app.replace_blocked(), "存在脏备注草稿时应阻止替换");
+
+        // T52 目录树导入：预览与取消不改图、保留草稿
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("t28-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let import_root = base.join("root");
+        std::fs::create_dir_all(import_root.join("a")).unwrap();
+        std::fs::write(import_root.join("a").join("x.txt"), "x").unwrap();
+        app.open_dir_import(import_root.clone(), &ctx);
+        assert!(app.dir_import_dialog(&ctx).is_some());
+        assert!(app.note_panel.has_dirty_for(&app.map));
+        app.cancel_dir_import(&ctx);
+        assert!(app.dir_import_dialog(&ctx).is_none());
+        assert!(app.note_panel.has_dirty_for(&app.map));
+        assert_eq!(
+            app.note_panel_markup(root).as_deref(),
+            Some("<p>未保存备注草稿</p>")
+        );
+        assert_eq!(app.map.root.note.as_deref(), Some("原备注"));
+
+        // T52 编码失败：挂起与取消都不改图、不丢草稿
+        app.start_text_import(
+            PathBuf::from("坏.txt"),
+            vec![b'a', 0xFF, b'\n'],
+            ImportKind::Txt,
+            &ctx,
+        );
+        assert!(app.pending_text_decode(&ctx).is_some());
+        assert!(app.note_panel.has_dirty_for(&app.map));
+        app.cancel_pending_text_decode(&ctx);
+        assert!(app.pending_text_decode(&ctx).is_none());
+        assert!(app.note_panel.has_dirty_for(&app.map));
+        assert_eq!(app.map.root.note.as_deref(), Some("原备注"));
+
+        // 确认目录树导入（替换当前图）：旧文档备注草稿必须清空
+        app.open_dir_import(import_root.clone(), &ctx);
+        app.confirm_dir_import(&ctx);
+        assert!(app.dir_import_dialog(&ctx).is_none());
+        assert!(
+            app.note_panel.drafts.is_empty(),
+            "导入替换后不应保留旧文档的备注草稿"
+        );
+        assert!(!app.note_panel.has_dirty_for(&app.map));
+        assert_eq!(app.map.root.text, "root");
+        assert!(!app.replace_blocked());
+        let imported_root = app.map.root.id;
+        assert_eq!(app.note_panel_markup(imported_root).as_deref(), Some(""));
+
+        // T54 XMind：打开/预览/取消保留当前文档草稿；确认替换后清空草稿
+        app.map.find_mut(imported_root).unwrap().note = Some("导入后备注".into());
+        assert!(app.set_note_panel_draft(imported_root, "<p>XMind 前草稿</p>"));
+        let b64 = "UEsDBBQAAAAAAAAAIVhlvKIAIQEAACEBAAAMAAAAY29udGVudC5qc29uW3siaWQiOiJzMSIsImNsYXNzIjoic2hlZXQiLCJ0aXRsZSI6IueUsueUu+W4gyIsInJvb3RUb3BpYyI6eyJpZCI6InIxIiwiY2xhc3MiOiJ0b3BpYyIsInRpdGxlIjoi5qC555SyIiwiY2hpbGRyZW4iOnsiYXR0YWNoZWQiOlt7ImlkIjoiYzEiLCJ0aXRsZSI6IuWtkOeUsiJ9XX19fSx7ImlkIjoiczIiLCJjbGFzcyI6InNoZWV0IiwidGl0bGUiOiLkuZnnlLvluIMiLCJyb290VG9waWMiOnsiaWQiOiJyMiIsImNsYXNzIjoidG9waWMiLCJ0aXRsZSI6IuagueS5mSIsImxhYmVscyI6WyLmoIfnrb7kuIAiXX19XVBLAQIUABQAAAAAAAAAIVhlvKIAIQEAACEBAAAMAAAAAAAAAAAAAACAAQAAAABjb250ZW50Lmpzb25QSwUGAAAAAAEAAQA6AAAASwEAAAAA";
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        app.start_xmind_import(PathBuf::from("示例.xmind"), bytes.clone(), &ctx);
+        assert!(app.xmind_dialog(&ctx).is_some());
+        app.preview_xmind_sheet(&ctx);
+        assert!(app.note_panel.has_dirty_for(&app.map));
+        app.cancel_xmind_import(&ctx);
+        assert!(app.xmind_dialog(&ctx).is_none());
+        assert!(app.note_panel.has_dirty_for(&app.map));
+        assert_eq!(
+            app.note_panel_markup(imported_root).as_deref(),
+            Some("<p>XMind 前草稿</p>")
+        );
+        assert_eq!(app.map.root.text, "root");
+        app.start_xmind_import(PathBuf::from("示例.xmind"), bytes, &ctx);
+        app.preview_xmind_sheet(&ctx);
+        app.confirm_xmind_import(&ctx);
+        assert!(app.xmind_dialog(&ctx).is_none());
+        assert!(app.note_panel.drafts.is_empty());
+        assert!(!app.note_panel.has_dirty_for(&app.map));
+        assert_eq!(app.map.root.text, "根甲");
+        assert!(!app.replace_blocked());
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn t28_备注保存更新时间过滤搜索与导出() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "富文本标题", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        const OLD_CREATED: &str = "1000000000";
+        const OLD_MODIFIED: &str = "1000000000000";
+        for id in [root, a, b] {
+            let node = app.map.find_mut(id).unwrap();
+            node.created = Some(OLD_CREATED.to_string());
+            node.modified = Some(OLD_MODIFIED.to_string());
+        }
+        {
+            let node = app.map.find_mut(a).unwrap();
+            node.note = Some("旧备注".into());
+            node.note_html = Some("<html><body><p>旧备注</p></body></html>".into());
+            node.rich_html = Some(
+                "<html><body><p><font face=\"SimSun\">富文本</font> <b>标题</b></p><table><tr><td>格甲</td><td>格乙</td></tr></table></body></html>"
+                    .into(),
+            );
+        }
+        app.map.find_mut(b).unwrap().icons.push("idea".into());
+        app.time_baseline = app.map.clone();
+
+        // 搜索刷新：保存备注前查不到草稿文本，保存后命中
+        app.open_search();
+        app.search.query = "新备注".into();
+        app.refresh_search(false);
+        assert!(app.search.matches.is_empty());
+        app.select_only(a);
+        assert!(app.set_note_panel_draft(a, "<p>新备注</p>"));
+        assert!(app.replace_blocked(), "脏备注草稿应阻止搜索替换");
+        let undo_before = app.undo.len();
+        assert!(app.apply_note_panel_edit(a, "<p>新备注</p>", &ctx));
+        assert!(!app.note_panel.has_dirty_for(&app.map));
+        assert_eq!(app.undo.len(), undo_before + 1);
+        assert!(app.dirty);
+        // T41：只更新被编辑节点 A 的 MODIFIED，CREATED 与其它节点时间不变
+        let a_modified = app.map.find(a).unwrap().modified.clone().unwrap();
+        assert_ne!(a_modified, OLD_MODIFIED);
+        assert!(crate::model::parse_node_timestamp(&a_modified).unwrap() > 1_000_000_000_000);
+        assert_eq!(
+            app.map.find(a).unwrap().created.as_deref(),
+            Some(OLD_CREATED)
+        );
+        assert_eq!(
+            app.map.find(root).unwrap().modified.as_deref(),
+            Some(OLD_MODIFIED)
+        );
+        assert_eq!(
+            app.map.find(b).unwrap().modified.as_deref(),
+            Some(OLD_MODIFIED)
+        );
+        // 搜索随文档变更刷新并命中新备注
+        assert_eq!(app.search.matches, vec![a]);
+        assert!(!app.replace_blocked());
+
+        // T23：过滤匹配随备注保存后的时间戳变化刷新
+        app.close_search();
+        for id in [root, a, b] {
+            app.map.find_mut(id).unwrap().modified = Some(OLD_MODIFIED.to_string());
+        }
+        app.time_baseline = app.map.clone();
+        app.filter.conditions = vec![FilterCondition::Time {
+            field: crate::model::FilterTimeField::Modified,
+            op: crate::model::FilterTimeOp::WithinDays,
+            days: 1,
+        }];
+        assert_eq!(app.apply_filter(&ctx), 0);
+        assert!(app.filter.active);
+        assert!(app.map.find(a).unwrap().filter_hidden);
+        assert!(app.set_note_panel_draft(a, "<p>再改备注</p>"));
+        let undo_before = app.undo.len();
+        assert!(app.apply_note_panel_edit(a, "<p>再改备注</p>", &ctx));
+        assert_eq!(app.undo.len(), undo_before + 1);
+        assert_eq!(app.filter.matches, vec![a]);
+        assert!(!app.map.find(a).unwrap().filter_hidden);
+
+        // 取消/收起草稿不写入文档、不更新时间、不产生撤销
+        let a_modified = app.map.find(a).unwrap().modified.clone();
+        let undo_len = app.undo.len();
+        assert!(app.set_note_panel_draft(a, "<p>不保存的修改</p>"));
+        app.cancel_note_panel_edit(a, &ctx);
+        assert_eq!(app.map.find(a).unwrap().modified, a_modified);
+        assert_eq!(app.undo.len(), undo_len);
+        assert_eq!(app.map.find(a).unwrap().note.as_deref(), Some("再改备注"));
+        assert!(app.set_note_panel_draft(a, "<p>灰掉不保存</p>"));
+        app.close_notes_panel(&ctx);
+        assert_eq!(app.map.find(a).unwrap().modified, a_modified);
+        assert_eq!(app.undo.len(), undo_len);
+        assert_eq!(app.map.find(a).unwrap().note.as_deref(), Some("再改备注"));
+
+        // T23 + T55/T56：过滤隐藏富文本/表格节点时，SVG/PNG 离屏导出仍包含该节点与最新备注
+        app.filter.conditions = vec![FilterCondition::Icon {
+            icon: "idea".into(),
+        }];
+        assert_eq!(app.apply_filter(&ctx), 1);
+        assert!(app.filter.active);
+        assert_eq!(app.filter.matches, vec![b]);
+        assert!(app.map.find(a).unwrap().filter_hidden);
+        let mut svg_state = ExportDialogState::new(ExportKind::Svg);
+        svg_state.include_notes = true;
+        let svg = String::from_utf8(app.export_dialog_bytes(&svg_state, None).unwrap()).unwrap();
+        for needle in [
+            "富文本",
+            "标题",
+            "格甲",
+            "格乙",
+            "font-family=\"SimSun\"",
+            "再改备注",
+        ] {
+            assert!(svg.contains(needle), "SVG 导出缺少：{needle}");
+        }
+        assert!(
+            app.map.find(a).unwrap().filter_hidden,
+            "导出不能改变过滤隐藏视图"
+        );
+        let mut png_state = ExportDialogState::new(ExportKind::Png);
+        png_state.width_px = Some(640);
+        png_state.include_notes = true;
+        let png = app.export_dialog_bytes(&png_state, None).unwrap();
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
+        assert!(png.len() > 1024);
+        // 导出与过滤/取消均不更新时间或撤销栈
+        assert_eq!(app.map.find(a).unwrap().modified, a_modified);
+        assert_eq!(app.undo.len(), undo_len);
+        assert_eq!(app.map.find(a).unwrap().note.as_deref(), Some("再改备注"));
+        app.clear_filter(&ctx);
+        assert!(!app.map.find(a).unwrap().filter_hidden);
+        assert!(app.map.find(a).unwrap().rich_html.is_some());
+        assert!(app.map.find(a).unwrap().note_html.is_some());
+        assert_eq!(app.map.find(a).unwrap().note.as_deref(), Some("再改备注"));
+    }
+
+    #[test]
+    fn t28_备注图片与暂存资源随保存改写且清理不误删() {
+        let ctx = Context::default();
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("t28-media-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("images")).unwrap();
+        let png = test_png(4, 4, [9, 8, 7, 255]);
+        std::fs::write(dir.join("images/unused.png"), &png).unwrap();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        // T29：未命名文档暂存图片，备注中引用暂存 token
+        let token = app.stage_image_bytes("note.png", png.clone()).unwrap();
+        assert!(crate::media::is_pending_image(&token));
+        app.map.root.note = Some("旧备注".into());
+        app.map.root.note_html = Some(format!(
+            "<html><head></head><body><p>旧备注</p><img src=\"{token}\"/></body></html>"
+        ));
+        app.select_only(root);
+        let draft = format!("<p>面板新备注</p><img src=\"{token}\"/>");
+        assert!(app.set_note_panel_draft(root, &draft));
+        assert!(app.note_panel.has_dirty_for(&app.map));
+        // T30：图片查看属于当前文档，备注草稿操作不会清掉它
+        app.open_image_viewer("images/note.png", Some(root));
+        assert!(app.image_viewer.is_some());
+
+        // 保存：暂存 token 写入 images/，并同步改写地图备注与备注草稿里的引用
+        assert!(app.save_as_path(&dir.join("saved.mm"), &ctx));
+        let note_html = app.map.find(root).unwrap().note_html.clone().unwrap();
+        assert!(!note_html.contains(crate::media::PENDING_PREFIX));
+        assert!(note_html.contains("images/note.png"), "{note_html}");
+        let draft_after = app.note_panel.drafts.get(&root).unwrap().html.clone();
+        assert!(!draft_after.contains(crate::media::PENDING_PREFIX));
+        assert!(draft_after.contains("images/note.png"));
+        assert!(app.image_viewer.is_some());
+
+        // 用改写后的草稿保存备注：保留图片引用、更新纯文本并可撤销
+        let undo_before = app.undo.len();
+        assert!(app.apply_note_panel_edit(root, &draft_after, &ctx));
+        assert_eq!(app.undo.len(), undo_before + 1);
+        let node = app.map.find(root).unwrap();
+        assert_eq!(node.note.as_deref(), Some("面板新备注"));
+        assert!(node
+            .note_html
+            .as_deref()
+            .unwrap()
+            .contains("images/note.png"));
+        assert!(node.rich_html.is_none());
+
+        // 再次另存并重开：备注图片被引用，未引用图片只出现在清理列表（T31）
+        app.dirty = true;
+        assert!(app.save_as_path(&dir.join("saved2.mm"), &ctx));
+        let reopened = mm::parse(&std::fs::read(dir.join("saved2.mm")).unwrap()).unwrap();
+        let refs = crate::media::collect_image_srcs(&reopened);
+        assert!(refs.iter().any(|s| s.ends_with("note.png")), "{refs:?}");
+        let unused = crate::media::scan_unused_images(&reopened, &dir).unwrap();
+        assert!(unused.iter().any(|f| f.name == "unused.png"));
+        assert!(
+            !unused.iter().any(|f| f.name == "note.png"),
+            "备注引用的图片不应列为未引用"
+        );
+
+        // 新建/替换文档时备注草稿与图片查看窗口清空
+        app.reset_transient_state();
+        assert!(app.note_panel.drafts.is_empty());
+        assert!(app.image_viewer.is_none());
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }

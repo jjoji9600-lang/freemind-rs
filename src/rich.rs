@@ -38,6 +38,8 @@ pub struct RichStyle {
     pub underline: bool,
     pub strike: bool,
     pub color: Option<Color32>,
+    /// 局部字体族（`<font face>` / CSS `font-family`，T27）
+    pub family: Option<String>,
     /// 相对基础字号的比例（`font size="1..7"`、`em`、`%`）
     pub size_scale: f32,
     /// 绝对像素字号（`font-size: 14px`）
@@ -54,6 +56,7 @@ impl Default for RichStyle {
             underline: false,
             strike: false,
             color: None,
+            family: None,
             size_scale: 1.0,
             size_px: None,
             link: None,
@@ -74,7 +77,10 @@ pub enum RichBlock {
     /// 一个段落/一行文字（可包含混合样式）
     Text {
         runs: Vec<RichRun>,
+        /// 是否为列表项（有序、无序列表共用）
         bullet: bool,
+        /// 有序列表的序号（无序列表与普通段落为 `None`，T27）
+        number: Option<usize>,
         indent: usize,
     },
     /// 独占一行的图片
@@ -82,6 +88,12 @@ pub enum RichBlock {
         src: String,
         width: Option<f32>,
         height: Option<f32>,
+    },
+    /// 表格（T28）：每行每格为带样式的文字；`complex` 表示含合并单元格、
+    /// 嵌套表格等暂不支持编辑的结构，界面只读显示。
+    Table {
+        rows: Vec<Vec<Vec<RichRun>>>,
+        complex: bool,
     },
 }
 
@@ -108,11 +120,28 @@ struct Parser {
     doc: RichDoc,
     runs: Vec<RichRun>,
     bullet: bool,
+    number: Option<usize>,
     indent: usize,
     style: RichStyle,
     stack: Vec<(String, RichStyle)>,
-    list_depth: usize,
+    /// 当前嵌套列表类型（true 为有序列表）与各层计数器
+    list_kinds: Vec<bool>,
+    list_counters: Vec<usize>,
     skip: Option<String>,
+    /// 正在解析的表格（`rows`、单元格内容、是否复杂表格）
+    table: Option<TableBuilder>,
+    /// 表格嵌套深度（>1 视为复杂表格）
+    table_depth: usize,
+    /// 当前单元格的样式片段
+    cell_runs: Vec<RichRun>,
+    table_cell_open: bool,
+    table_row_open: bool,
+}
+
+struct TableBuilder {
+    rows: Vec<Vec<Vec<RichRun>>>,
+    current_row: Vec<Vec<RichRun>>,
+    complex: bool,
 }
 
 impl Parser {
@@ -123,11 +152,18 @@ impl Parser {
             doc: RichDoc::default(),
             runs: Vec::new(),
             bullet: false,
+            number: None,
             indent: 0,
             style: RichStyle::default(),
             stack: Vec::new(),
-            list_depth: 0,
+            list_kinds: Vec::new(),
+            list_counters: Vec::new(),
             skip: None,
+            table: None,
+            table_depth: 0,
+            cell_runs: Vec::new(),
+            table_cell_open: false,
+            table_row_open: false,
         }
     }
 
@@ -230,17 +266,26 @@ impl Parser {
         if ws.is_empty() {
             return;
         }
-        if self.runs.is_empty() && ws.trim().is_empty() {
-            return;
-        }
         let style = self.style.clone();
-        if let Some(last) = self.runs.last_mut() {
+        // 表格内的文字只进入当前单元格；单元格之外的表内文字忽略（T28）。
+        let target = if self.table.is_some() {
+            if !self.table_cell_open {
+                return;
+            }
+            &mut self.cell_runs
+        } else {
+            if self.runs.is_empty() && ws.trim().is_empty() {
+                return;
+            }
+            &mut self.runs
+        };
+        if let Some(last) = target.last_mut() {
             if last.style == style {
                 last.text.push_str(&ws);
                 return;
             }
         }
-        self.runs.push(RichRun { text: ws, style });
+        target.push(RichRun { text: ws, style });
     }
 
     fn handle_tag(&mut self, raw: &str) {
@@ -271,6 +316,119 @@ impl Parser {
             }
             return;
         }
+
+        // 表格标签优先处理，避免单元格文字被当作普通段落写出（T28）。
+        if matches!(
+            name.as_str(),
+            "table"
+                | "tr"
+                | "td"
+                | "th"
+                | "thead"
+                | "tbody"
+                | "tfoot"
+                | "caption"
+                | "colgroup"
+                | "col"
+        ) {
+            self.handle_table_tag(&name, closing, self_close, rest);
+            return;
+        }
+        // 表格内部的其他标记：样式标签照常生效，块级/列表/图片标记按只读近似处理。
+        if self.table.is_some() {
+            if closing {
+                match name.as_str() {
+                    "b" | "strong" | "i" | "em" | "u" | "s" | "strike" | "del" | "font"
+                    | "span" | "a" => self.pop_style(&name),
+                    _ => {}
+                }
+                return;
+            }
+            match name.as_str() {
+                "br" => {
+                    if self.table_cell_open {
+                        let style = self.style.clone();
+                        self.cell_runs.push(RichRun {
+                            text: "\n".to_string(),
+                            style,
+                        });
+                    }
+                }
+                "img" => {
+                    // 单元格里的图片暂不参与表格排版：标记为复杂表格并显示占位文字。
+                    if let Some(t) = self.table.as_mut() {
+                        t.complex = true;
+                    }
+                    if self.table_cell_open {
+                        let style = self.style.clone();
+                        self.cell_runs.push(RichRun {
+                            text: "[图片]".to_string(),
+                            style,
+                        });
+                    }
+                }
+                "ul" | "ol" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                    if let Some(t) = self.table.as_mut() {
+                        t.complex = true;
+                    }
+                }
+                "b" | "strong" => {
+                    self.push_style(&name);
+                    self.style.bold = true;
+                }
+                "i" | "em" => {
+                    self.push_style(&name);
+                    self.style.italic = true;
+                }
+                "u" => {
+                    self.push_style(&name);
+                    self.style.underline = true;
+                }
+                "s" | "strike" | "del" => {
+                    self.push_style(&name);
+                    self.style.strike = true;
+                }
+                "font" => {
+                    self.push_style(&name);
+                    for (k, v) in parse_attrs(rest) {
+                        match k.as_str() {
+                            "color" => {
+                                if let Some(c) = parse_color(&v) {
+                                    self.style.color = Some(c);
+                                }
+                            }
+                            "face" => {
+                                let face = v.trim();
+                                if !face.is_empty() {
+                                    self.style.family = Some(face.to_string());
+                                }
+                            }
+                            "size" => apply_font_size(&mut self.style, &v),
+                            _ => {}
+                        }
+                    }
+                }
+                "span" => {
+                    self.push_style(&name);
+                    for (k, v) in parse_attrs(rest) {
+                        if k == "style" {
+                            apply_css(&mut self.style, &v);
+                        }
+                    }
+                }
+                "a" => {
+                    self.push_style(&name);
+                    for (k, v) in parse_attrs(rest) {
+                        if k == "href" {
+                            self.style.link = Some(v);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
         if !closing && matches!(name.as_str(), "head" | "style" | "script" | "title") {
             self.flush();
             if !self_close {
@@ -280,12 +438,15 @@ impl Parser {
         }
         if closing {
             match name.as_str() {
-                "p" | "div" | "li" | "tr" | "td" | "th" => self.flush(),
+                "p" | "div" | "li" => self.flush(),
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                     self.flush();
                     self.pop_style(&name);
                 }
-                "ul" | "ol" => self.list_depth = self.list_depth.saturating_sub(1),
+                "ul" | "ol" => {
+                    self.list_kinds.pop();
+                    self.list_counters.pop();
+                }
                 "b" | "strong" | "i" | "em" | "u" | "s" | "strike" | "del" | "font" | "span"
                 | "a" => self.pop_style(&name),
                 _ => {}
@@ -310,13 +471,37 @@ impl Parser {
                     }
                 }
             }
-            "p" | "div" | "tr" | "td" | "th" => self.flush(),
+            "p" | "div" => self.flush(),
             "li" => {
                 self.flush();
                 self.bullet = true;
-                self.indent = self.list_depth.saturating_sub(1);
+                self.indent = self.list_kinds.len().saturating_sub(1);
+                let ordered = self.list_kinds.last().copied().unwrap_or(false);
+                if ordered {
+                    // 有序列表按层计数；`<li value="N">` 可指定起始序号（T27）。
+                    let mut value: Option<usize> = None;
+                    for (k, v) in parse_attrs(rest) {
+                        if k == "value" {
+                            value = v.trim().parse::<usize>().ok();
+                        }
+                    }
+                    if let Some(counter) = self.list_counters.last_mut() {
+                        if let Some(v) = value {
+                            *counter = v;
+                            self.number = Some(v);
+                        } else {
+                            *counter += 1;
+                            self.number = Some(*counter);
+                        }
+                    } else {
+                        self.number = Some(value.unwrap_or(1));
+                    }
+                }
             }
-            "ul" | "ol" => self.list_depth += 1,
+            "ul" | "ol" => {
+                self.list_kinds.push(name == "ol");
+                self.list_counters.push(0);
+            }
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 self.flush();
                 self.push_style(&name);
@@ -353,6 +538,12 @@ impl Parser {
                         "color" => {
                             if let Some(c) = parse_color(&v) {
                                 self.style.color = Some(c);
+                            }
+                        }
+                        "face" => {
+                            let face = v.trim();
+                            if !face.is_empty() {
+                                self.style.family = Some(face.to_string());
                             }
                         }
                         "size" => apply_font_size(&mut self.style, &v),
@@ -392,6 +583,126 @@ impl Parser {
         }
     }
 
+    /// 表格标签处理（T28）：支持简单表格；合并单元格、嵌套表格与
+    /// `thead/tbody/caption/colgroup` 等结构标记为复杂表格（界面只读）。
+    fn handle_table_tag(&mut self, name: &str, closing: bool, _self_close: bool, rest: &str) {
+        // 表头/表体/标题/列组等分组标记不参与当前表格排版，遇到即视为复杂表格（只读）。
+        if matches!(
+            name,
+            "thead" | "tbody" | "tfoot" | "caption" | "colgroup" | "col"
+        ) {
+            if self.table.is_some() && self.table_depth == 1 {
+                if let Some(t) = self.table.as_mut() {
+                    t.complex = true;
+                }
+            }
+            return;
+        }
+        match name {
+            "table" => {
+                if !closing {
+                    if self.table.is_some() {
+                        self.table_depth += 1;
+                        if let Some(t) = self.table.as_mut() {
+                            t.complex = true;
+                        }
+                        return;
+                    }
+                    self.flush();
+                    self.table = Some(TableBuilder {
+                        rows: Vec::new(),
+                        current_row: Vec::new(),
+                        complex: false,
+                    });
+                    self.table_depth = 1;
+                    self.table_cell_open = false;
+                    self.table_row_open = false;
+                    self.cell_runs.clear();
+                } else if self.table.is_some() {
+                    if self.table_depth > 1 {
+                        self.table_depth -= 1;
+                    } else {
+                        self.finish_table();
+                    }
+                }
+            }
+            "tr" => {
+                if self.table.is_none() || self.table_depth > 1 {
+                    return;
+                }
+                if closing {
+                    self.finish_row();
+                } else {
+                    self.finish_row();
+                    self.table_row_open = true;
+                }
+            }
+            "td" | "th" => {
+                if self.table.is_none() || self.table_depth > 1 {
+                    return;
+                }
+                if closing {
+                    self.finish_cell();
+                } else {
+                    self.finish_cell();
+                    self.table_row_open = true;
+                    self.table_cell_open = true;
+                    self.cell_runs.clear();
+                    for (k, v) in parse_attrs(rest) {
+                        if matches!(k.as_str(), "colspan" | "rowspan") && v.trim() != "1" {
+                            if let Some(t) = self.table.as_mut() {
+                                t.complex = true;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn finish_cell(&mut self) {
+        if !self.table_cell_open {
+            return;
+        }
+        self.table_cell_open = false;
+        trim_runs(&mut self.cell_runs);
+        let runs = std::mem::take(&mut self.cell_runs);
+        if let Some(t) = self.table.as_mut() {
+            t.current_row.push(runs);
+        }
+    }
+
+    fn finish_row(&mut self) {
+        self.finish_cell();
+        if !self.table_row_open {
+            return;
+        }
+        self.table_row_open = false;
+        if let Some(t) = self.table.as_mut() {
+            let row = std::mem::take(&mut t.current_row);
+            if !row.is_empty() {
+                t.rows.push(row);
+            }
+        }
+    }
+
+    fn finish_table(&mut self) {
+        self.finish_row();
+        self.table_depth = 0;
+        self.table_cell_open = false;
+        self.table_row_open = false;
+        self.cell_runs.clear();
+        if let Some(t) = self.table.take() {
+            if !t.rows.is_empty() {
+                self.doc.blocks.push(RichBlock::Table {
+                    rows: t.rows,
+                    complex: t.complex,
+                });
+            }
+        }
+    }
+
     fn flush(&mut self) {
         loop {
             if self.runs.is_empty() {
@@ -419,6 +730,7 @@ impl Parser {
             }
         }
         let bullet = self.bullet;
+        let number = self.number.take();
         let indent = self.indent;
         self.bullet = false;
         if self.runs.is_empty() {
@@ -428,13 +740,45 @@ impl Parser {
         self.doc.blocks.push(RichBlock::Text {
             runs,
             bullet,
+            number,
             indent,
         });
     }
 
     fn finish(mut self) -> RichDoc {
+        if self.table.is_some() {
+            self.finish_table();
+        }
         self.flush();
         self.doc
+    }
+}
+
+/// 去掉一段文字两端空白（表格单元格解析时用，语义与段落 flush 一致）。
+fn trim_runs(runs: &mut Vec<RichRun>) {
+    loop {
+        let Some(first) = runs.first_mut() else {
+            return;
+        };
+        let t = first.text.trim_start().to_string();
+        if t.is_empty() {
+            runs.remove(0);
+        } else {
+            first.text = t;
+            break;
+        }
+    }
+    loop {
+        let Some(last) = runs.last_mut() else {
+            return;
+        };
+        let t = last.text.trim_end().to_string();
+        if t.is_empty() {
+            runs.pop();
+        } else {
+            last.text = t;
+            break;
+        }
     }
 }
 
@@ -664,6 +1008,14 @@ fn apply_css(style: &mut RichStyle, css: &str) {
                 style.italic =
                     v.eq_ignore_ascii_case("italic") || v.eq_ignore_ascii_case("oblique");
             }
+            "font-family" => {
+                // 取字体族列表的第一项并去掉引号（T27）
+                let first = v.split(',').next().unwrap_or("").trim();
+                let first = first.trim_matches(|c| c == '"' || c == '\'').trim();
+                if !first.is_empty() {
+                    style.family = Some(first.to_string());
+                }
+            }
             "text-decoration" | "text-decoration-line" => {
                 let low = v.to_ascii_lowercase();
                 if low.contains("underline") {
@@ -701,18 +1053,35 @@ pub fn html_to_plain(html: &str) -> String {
         if i > 0 {
             out.push('\n');
         }
-        if let RichBlock::Text {
-            runs,
-            bullet,
-            indent,
-        } = block
-        {
-            if *bullet {
-                out.push_str(&"  ".repeat((*indent).min(6)));
-                out.push_str("• ");
+        match block {
+            RichBlock::Text {
+                runs,
+                bullet,
+                number,
+                indent,
+            } => {
+                if *bullet {
+                    out.push_str(&list_prefix(true, *number, *indent));
+                }
+                for r in runs {
+                    out.push_str(&r.text);
+                }
             }
-            for r in runs {
-                out.push_str(&r.text);
+            RichBlock::Image { .. } => {}
+            RichBlock::Table { rows, .. } => {
+                for (ri, row) in rows.iter().enumerate() {
+                    if ri > 0 {
+                        out.push('\n');
+                    }
+                    for (ci, cell) in row.iter().enumerate() {
+                        if ci > 0 {
+                            out.push_str(" | ");
+                        }
+                        for r in cell {
+                            out.push_str(&r.text);
+                        }
+                    }
+                }
             }
         }
     }
@@ -758,9 +1127,13 @@ pub fn body_inner(html: &str) -> String {
 pub fn has_formatting(doc: &RichDoc) -> bool {
     doc.blocks.iter().any(|b| match b {
         RichBlock::Image { .. } => true,
-        RichBlock::Text { runs, bullet, .. } => {
-            *bullet || runs.iter().any(|r| r.style != RichStyle::default())
-        }
+        RichBlock::Table { .. } => true,
+        RichBlock::Text {
+            runs,
+            bullet,
+            number,
+            ..
+        } => *bullet || number.is_some() || runs.iter().any(|r| r.style != RichStyle::default()),
     })
 }
 
@@ -887,6 +1260,90 @@ pub fn html_body_has_formatting(html: &str) -> bool {
     false
 }
 
+/// 是否包含当前富文本子集之外的标签或注释（T27）。
+///
+/// 保存标题时即使正文没有受支持的样式，只要还有未知片段就不能静默降级成
+/// 纯文本，否则 `<table>`、自定义标签等数据会直接丢失。
+pub fn has_unknown_markup(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(rel) = lower[i..].find('<') else {
+            break;
+        };
+        let open = i + rel;
+        let rest = &lower[open..];
+        if rest.starts_with("<!--") || rest.starts_with("<![cdata[") {
+            // 注释与 CDATA 不参与排版，但属于不能静默丢弃的原文片段
+            return true;
+        }
+        if rest.starts_with("<!") || rest.starts_with("<?") {
+            return true;
+        }
+        let mut j = open + 1;
+        if j < bytes.len() && bytes[j] == b'/' {
+            j += 1;
+        }
+        if j >= bytes.len() || !bytes[j].is_ascii_alphabetic() {
+            i = open + 1;
+            continue;
+        }
+        let name_start = j;
+        while j < bytes.len()
+            && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'-' | b':' | b'_'))
+        {
+            j += 1;
+        }
+        let name = &lower[name_start..j];
+        let known = matches!(
+            name,
+            "html"
+                | "head"
+                | "body"
+                | "style"
+                | "meta"
+                | "title"
+                | "p"
+                | "div"
+                | "br"
+                | "b"
+                | "strong"
+                | "i"
+                | "em"
+                | "u"
+                | "s"
+                | "strike"
+                | "del"
+                | "font"
+                | "span"
+                | "a"
+                | "ul"
+                | "ol"
+                | "li"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+                | "img"
+                | "table"
+                | "tr"
+                | "td"
+                | "th"
+        );
+        if !known {
+            return true;
+        }
+        let Some(close_rel) = tag_end(rest) else {
+            break;
+        };
+        i = open + close_rel + 1;
+    }
+    false
+}
+
 /// 把纯文本备注转换成 `<p>` 段落正文（空行为 `<p></p>`），与旧版备注写出保持一致。
 pub fn plain_to_note_body(note: &str) -> String {
     let mut body = String::new();
@@ -1005,6 +1462,82 @@ pub fn replace_selection(
     out.push_str(&markup[be..]);
     let pos = s + replacement.chars().count();
     (out, pos, pos)
+}
+
+/// 把字符选区按行转为列表（T27）。选区为空时插入带占位文字的列表项。
+///
+/// 返回新标记与插入后位于列表末尾的光标位置（字符下标）。
+pub fn insert_list(
+    markup: &str,
+    start: usize,
+    end: usize,
+    ordered: bool,
+) -> (String, usize, usize) {
+    let total = markup.chars().count();
+    let mut s = start.min(total);
+    let mut e = end.min(total);
+    if s > e {
+        std::mem::swap(&mut s, &mut e);
+    }
+    let selected: String = markup.chars().skip(s).take(e - s).collect();
+    let placeholder = selected.trim().is_empty();
+    let source = if placeholder {
+        "列表项".to_string()
+    } else {
+        selected
+    };
+    let lines: Vec<&str> = source
+        .split('\n')
+        .map(|l| l.trim_end_matches('\r').trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let tag = if ordered { "ol" } else { "ul" };
+    let mut insert = String::new();
+    insert.push_str(&format!("<{tag}>"));
+    if lines.is_empty() {
+        insert.push_str("<li>列表项</li>");
+    } else {
+        for line in lines {
+            insert.push_str(&format!("<li>{line}</li>"));
+        }
+    }
+    insert.push_str(&format!("</{tag}>"));
+    let (out, pos, _) = replace_selection(markup, s, e, &insert);
+    (out, pos, pos)
+}
+
+/// 在字符选区插入超链接（T27）。
+///
+/// `href` 中的 `&`、引号等会被转义，保证写回 `.mm` 后仍是合法 XML；
+/// 选区为空时插入占位文字“链接文字”并选中它，便于直接改写。
+pub fn insert_link(markup: &str, start: usize, end: usize, href: &str) -> (String, usize, usize) {
+    let total = markup.chars().count();
+    let mut s = start.min(total);
+    let mut e = end.min(total);
+    if s > e {
+        std::mem::swap(&mut s, &mut e);
+    }
+    let href = escape_html(href.trim());
+    let open = format!("<a href=\"{href}\">");
+    let close = "</a>";
+    if s == e {
+        let placeholder = "链接文字";
+        let insert = format!("{open}{placeholder}{close}");
+        let (out, pos, _) = replace_selection(markup, s, e, &insert);
+        let text_start = pos - close.chars().count() - placeholder.chars().count();
+        let text_end = text_start + placeholder.chars().count();
+        (out, text_start, text_end)
+    } else {
+        insert_markup(markup, s, e, &open, close)
+    }
+}
+
+/// 判断富文本中是否存在暂不支持编辑的复杂表格（T28）。
+pub fn html_has_complex_table(html: &str) -> bool {
+    parse_html(html)
+        .blocks
+        .iter()
+        .any(|b| matches!(b, RichBlock::Table { complex: true, .. }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1408,18 +1941,43 @@ pub fn preview_texture(
 // 富文本排版与绘制
 // ---------------------------------------------------------------------------
 
-fn bullet_prefix(bullet: bool, indent: usize) -> String {
+/// 列表前缀：无序列表为 `• `，有序列表为 `1. `（T27）。
+fn list_prefix(bullet: bool, number: Option<usize>, indent: usize) -> String {
     if !bullet {
         return String::new();
     }
     let mut s = "  ".repeat(indent.min(6));
-    s.push_str("• ");
+    match number {
+        Some(n) => s.push_str(&format!("{n}. ")),
+        None => s.push_str("• "),
+    }
     s
 }
 
+/// 富文本片段的字体：粗体使用粗体族，局部字体由 `text::rich_font_family` 映射（T27）。
+/// 若当前上下文未注册对应命名族（无界面测试等），回退到比例字体避免 panic。
+fn run_font(ctx: &Context, style: &RichStyle, size: f32) -> FontId {
+    let family = if style.bold {
+        crate::text::bold_family()
+    } else {
+        crate::text::rich_font_family(style.family.as_deref())
+    };
+    // 未调用过 install_fonts 的上下文（无界面测试等）没有命名族，回退比例字体避免 panic。
+    let family = match &family {
+        egui::FontFamily::Name(_) if !ctx.fonts(|f| f.families().contains(&family)) => {
+            egui::FontFamily::Proportional
+        }
+        _ => family,
+    };
+    FontId::new(size, family)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_text_job(
+    ctx: &Context,
     runs: &[RichRun],
     bullet: bool,
+    number: Option<usize>,
     indent: usize,
     base_font: f32,
     max_width: Option<f32>,
@@ -1431,7 +1989,7 @@ fn build_text_job(
     job.halign = Align::LEFT;
     let base = base_font.max(1.0);
     if bullet {
-        let prefix = bullet_prefix(true, indent);
+        let prefix = list_prefix(true, number, indent);
         job.append(
             &prefix,
             0.0,
@@ -1453,11 +2011,7 @@ fn build_text_job(
             .unwrap_or(base * style.size_scale)
             .max(4.0);
         let color = style.color.unwrap_or(default_color);
-        let font = if style.bold {
-            FontId::new(size, crate::text::bold_family())
-        } else {
-            FontId::proportional(size)
-        };
+        let font = run_font(ctx, style, size);
         let underline = if style.underline || style.link.is_some() {
             Stroke::new(1.0_f32, color)
         } else {
@@ -1484,6 +2038,94 @@ fn build_text_job(
     job
 }
 
+/// 表格列宽与行高（测量与绘制共用，T28）。
+struct TableMetrics {
+    col_widths: Vec<f32>,
+    row_heights: Vec<f32>,
+    total_width: f32,
+}
+
+/// 表格单元格内边距与最小列宽（逻辑像素）
+const TABLE_PAD: f32 = 5.0;
+const TABLE_MIN_COL: f32 = 24.0;
+
+fn table_metrics(
+    ctx: &Context,
+    rows: &[Vec<Vec<RichRun>>],
+    base_font: f32,
+    max_width: Option<f32>,
+    default_color: Color32,
+    scale: f32,
+) -> TableMetrics {
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let pad = TABLE_PAD * scale;
+    let min_col = TABLE_MIN_COL * scale;
+    let mut natural = vec![0.0f32; cols];
+    for row in rows {
+        for (ci, cell) in row.iter().enumerate() {
+            if cell.is_empty() {
+                continue;
+            }
+            let job = build_text_job(
+                ctx,
+                cell,
+                false,
+                None,
+                0,
+                base_font,
+                None,
+                default_color,
+                scale,
+            );
+            let size = ctx.fonts(|f| f.layout_job(job)).size();
+            natural[ci] = natural[ci].max(size.x);
+        }
+    }
+    let mut col_widths: Vec<f32> = natural
+        .iter()
+        .map(|w| (w + pad * 2.0).max(min_col + pad * 2.0))
+        .collect();
+    let total: f32 = col_widths.iter().sum();
+    if let Some(avail) = max_width.filter(|a| a.is_finite() && *a > 0.0) {
+        if total > avail && total > 0.0 {
+            let factor = avail / total;
+            for w in &mut col_widths {
+                *w = (*w * factor).max(min_col);
+            }
+        }
+    }
+    let mut row_heights = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut rh = base_font * 1.2 + pad * 2.0;
+        for (ci, cell) in row.iter().enumerate() {
+            if cell.is_empty() || ci >= col_widths.len() {
+                continue;
+            }
+            let wrap = (col_widths[ci] - pad * 2.0).max(8.0 * scale);
+            let job = build_text_job(
+                ctx,
+                cell,
+                false,
+                None,
+                0,
+                base_font,
+                Some(wrap),
+                default_color,
+                scale,
+            );
+            let size = ctx.fonts(|f| f.layout_job(job)).size();
+            rh = rh.max(size.y + pad * 2.0);
+        }
+        row_heights.push(rh);
+    }
+    let total_width = col_widths.iter().sum();
+    TableMetrics {
+        col_widths,
+        row_heights,
+        total_width,
+    }
+}
+
 /// 测量整篇富文本文档（`base_font`/`max_width` 与 `scale` 使用同一套坐标）。
 pub fn measure_doc(
     ctx: &Context,
@@ -1505,11 +2147,14 @@ pub fn measure_doc(
             RichBlock::Text {
                 runs,
                 bullet,
+                number,
                 indent,
             } => {
                 let job = build_text_job(
+                    ctx,
                     runs,
                     *bullet,
+                    *number,
                     *indent,
                     base_font,
                     max_width,
@@ -1524,6 +2169,11 @@ pub fn measure_doc(
                 let (iw, ih) = image_display_size(src, base_dir, *width, *height, max_width, scale);
                 w = w.max(iw);
                 h += ih;
+            }
+            RichBlock::Table { rows, .. } => {
+                let metrics = table_metrics(ctx, rows, base_font, max_width, Color32::BLACK, scale);
+                w = w.max(metrics.total_width);
+                h += metrics.row_heights.iter().sum::<f32>();
             }
         }
     }
@@ -1576,11 +2226,14 @@ pub fn paint_doc(
             RichBlock::Text {
                 runs,
                 bullet,
+                number,
                 indent,
             } => {
                 let job = build_text_job(
+                    ctx,
                     runs,
                     *bullet,
+                    *number,
                     *indent,
                     base_font,
                     max_width,
@@ -1623,6 +2276,57 @@ pub fn paint_doc(
                 }
                 y += ih;
             }
+            RichBlock::Table { rows, .. } => {
+                let metrics = table_metrics(ctx, rows, base_font, max_width, default_color, scale);
+                let total_w = metrics.total_width;
+                let total_h: f32 = metrics.row_heights.iter().sum();
+                let pad = TABLE_PAD * scale;
+                // 先画网格线，再画单元格文字
+                let line = Stroke::new((1.0 * scale).max(0.8), default_color.gamma_multiply(0.45));
+                let mut x = top_left.x;
+                painter.line_segment([pos2(x, y), pos2(x, y + total_h)], line);
+                for cw in &metrics.col_widths {
+                    x += *cw;
+                    painter.line_segment([pos2(x, y), pos2(x, y + total_h)], line);
+                }
+                let mut ly = y;
+                painter.line_segment([pos2(top_left.x, ly), pos2(top_left.x + total_w, ly)], line);
+                for rh in &metrics.row_heights {
+                    ly += *rh;
+                    painter
+                        .line_segment([pos2(top_left.x, ly), pos2(top_left.x + total_w, ly)], line);
+                }
+                let mut cy = y;
+                for (ri, row) in rows.iter().enumerate() {
+                    let mut cx = top_left.x;
+                    for (ci, cell) in row.iter().enumerate() {
+                        let Some(&col_w) = metrics.col_widths.get(ci) else {
+                            break;
+                        };
+                        if !cell.is_empty() {
+                            let wrap = (col_w - pad * 2.0).max(8.0 * scale);
+                            let job = build_text_job(
+                                ctx,
+                                cell,
+                                false,
+                                None,
+                                0,
+                                base_font,
+                                Some(wrap),
+                                default_color,
+                                scale,
+                            );
+                            let galley = ctx.fonts(|f| f.layout_job(job));
+                            painter.galley(pos2(cx + pad, cy + pad), galley, default_color);
+                        }
+                        cx += col_w;
+                    }
+                    if let Some(rh) = metrics.row_heights.get(ri) {
+                        cy += *rh;
+                    }
+                }
+                y += total_h;
+            }
         }
     }
 }
@@ -1657,11 +2361,14 @@ pub fn layout_images(
             RichBlock::Text {
                 runs,
                 bullet,
+                number,
                 indent,
             } => {
                 let job = build_text_job(
+                    ctx,
                     runs,
                     *bullet,
+                    *number,
                     *indent,
                     base_font,
                     max_width,
@@ -1678,6 +2385,13 @@ pub fn layout_images(
                     src: src.clone(),
                 });
                 y += ih;
+            }
+            RichBlock::Table { rows, .. } => {
+                // 表格单元格目前不参与图片查看命中（单元格图片按占位文字显示），
+                // 但仍按同一套表格排版推进纵向坐标，保证后续图片命中位置一致（T28）。
+                let metrics =
+                    table_metrics(ctx, rows, base_font, max_width, Color32::BLACK, scale);
+                y += metrics.row_heights.iter().sum::<f32>();
             }
         }
     }
@@ -1785,12 +2499,22 @@ struct SvgLine {
 
 enum SvgBlock {
     Text(Vec<SvgLine>),
-    Image { src: String, w: f32, h: f32 },
+    Image {
+        src: String,
+        w: f32,
+        h: f32,
+    },
+    Table {
+        cells: Vec<Vec<Vec<SvgLine>>>,
+        col_widths: Vec<f32>,
+        row_heights: Vec<f32>,
+    },
 }
 
 fn svg_text_blocks(
     runs: &[RichRun],
     bullet: bool,
+    number: Option<usize>,
     indent: usize,
     base_font: f32,
     max_width: Option<f32>,
@@ -1807,7 +2531,11 @@ fn svg_text_blocks(
     // 先把所有文字拆成折行单元（中文按字、英文按词）
     let mut tokens: Vec<(String, RichStyle, f32)> = Vec::new();
     if bullet {
-        tokens.push((bullet_prefix(true, indent), RichStyle::default(), base_font));
+        tokens.push((
+            list_prefix(true, number, indent),
+            RichStyle::default(),
+            base_font,
+        ));
     }
     for run in runs {
         let size = run
@@ -1896,6 +2624,118 @@ fn svg_text_blocks(
     lines
 }
 
+/// 单个 SVG 单元格/段落的近似宽度（用于表格列宽）。
+fn svg_runs_width(runs: &[RichRun], base_font: f32) -> f32 {
+    let mut w = 0.0f32;
+    for run in runs {
+        let size = run
+            .style
+            .size_px
+            .unwrap_or(base_font * run.style.size_scale)
+            .max(4.0);
+        w += approx_width(&run.text, size);
+    }
+    w
+}
+
+/// 生成表格在 SVG 中的单元格折行、列宽与行高（T28）。
+fn svg_table_layout(
+    rows: &[Vec<Vec<RichRun>>],
+    base_font: f32,
+    max_width: Option<f32>,
+) -> (Vec<Vec<Vec<SvgLine>>>, Vec<f32>, Vec<f32>) {
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let pad = 5.0f32;
+    let mut col_widths: Vec<f32> = vec![0.0; cols];
+    for row in rows {
+        for (ci, cell) in row.iter().enumerate() {
+            col_widths[ci] = col_widths[ci].max(svg_runs_width(cell, base_font) + pad * 2.0);
+        }
+    }
+    for w in &mut col_widths {
+        *w = w.max(24.0);
+    }
+    let total: f32 = col_widths.iter().sum();
+    if let Some(avail) = max_width.filter(|a| a.is_finite() && *a > 0.0) {
+        if total > avail && total > 0.0 {
+            let factor = avail / total;
+            for w in &mut col_widths {
+                *w = (*w * factor).max(12.0);
+            }
+        }
+    }
+    let mut cells = Vec::with_capacity(rows.len());
+    let mut row_heights = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut svg_row = Vec::with_capacity(cols);
+        let mut rh = base_font * 1.25 + pad * 2.0;
+        for (ci, cw) in col_widths.iter().enumerate().take(cols) {
+            let cell = row.get(ci).map(Vec::as_slice).unwrap_or(&[]);
+            let wrap = (*cw - pad * 2.0).max(8.0);
+            let lines = svg_text_blocks(cell, false, None, 0, base_font, Some(wrap));
+            let h: f32 = lines.iter().map(|l| l.height).sum();
+            rh = rh.max(h + pad * 2.0);
+            svg_row.push(lines);
+        }
+        cells.push(svg_row);
+        row_heights.push(rh);
+    }
+    (cells, col_widths, row_heights)
+}
+
+/// 把已折行的富文本片段写成 SVG `<text>` 行，返回结束 y 坐标。
+fn push_svg_lines(
+    out: &mut String,
+    lines: &[SvgLine],
+    x: f32,
+    y_start: f32,
+    default_color: Color32,
+) -> f32 {
+    let mut y = y_start;
+    for line in lines {
+        let baseline = y + line.height * 0.8;
+        out.push_str(&format!(
+            "<text x=\"{x:.1}\" y=\"{baseline:.1}\" xml:space=\"preserve\" font-family=\"DengXian, Microsoft YaHei, SimHei, Segoe UI, sans-serif\">"
+        ));
+        for seg in &line.segs {
+            let style = &seg.style;
+            let color = style.color.unwrap_or(default_color);
+            let mut attrs = format!(
+                "font-size=\"{:.1}\" fill=\"{}\"",
+                seg.size,
+                theme::to_hex(color)
+            );
+            if style.bold {
+                attrs.push_str(" font-weight=\"bold\"");
+            }
+            if style.italic {
+                attrs.push_str(" font-style=\"italic\"");
+            }
+            if let Some(family) = style.family.as_deref() {
+                attrs.push_str(&format!(" font-family=\"{}\"", escape_xml(family)));
+            }
+            let mut decos: Vec<&str> = Vec::new();
+            if style.underline || style.link.is_some() {
+                decos.push("underline");
+            }
+            if style.strike {
+                decos.push("line-through");
+            }
+            if !decos.is_empty() {
+                attrs.push_str(&format!(" text-decoration=\"{}\"", decos.join(" ")));
+            }
+            out.push_str(&format!(
+                "<tspan {}>{}</tspan>",
+                attrs,
+                escape_xml(&seg.text)
+            ));
+        }
+        out.push_str("</text>\n");
+        y += line.height;
+    }
+    y
+}
+
 /// 生成富文本的 SVG 片段（从 `(x, center_y)` 纵向居中绘制）。
 pub fn to_svg_doc(
     doc: &RichDoc,
@@ -1912,9 +2752,10 @@ pub fn to_svg_doc(
             RichBlock::Text {
                 runs,
                 bullet,
+                number,
                 indent,
             } => {
-                let lines = svg_text_blocks(runs, *bullet, *indent, base_font, max_width);
+                let lines = svg_text_blocks(runs, *bullet, *number, *indent, base_font, max_width);
                 blocks.push(SvgBlock::Text(lines));
             }
             RichBlock::Image { src, width, height } => {
@@ -1923,6 +2764,14 @@ pub fn to_svg_doc(
                     src: src.clone(),
                     w,
                     h,
+                });
+            }
+            RichBlock::Table { rows, .. } => {
+                let (cells, col_widths, row_heights) = svg_table_layout(rows, base_font, max_width);
+                blocks.push(SvgBlock::Table {
+                    cells,
+                    col_widths,
+                    row_heights,
                 });
             }
         }
@@ -1935,6 +2784,7 @@ pub fn to_svg_doc(
         total += match block {
             SvgBlock::Text(lines) => lines.iter().map(|l| l.height).sum::<f32>(),
             SvgBlock::Image { h, .. } => *h,
+            SvgBlock::Table { row_heights, .. } => row_heights.iter().sum::<f32>(),
         };
     }
     let mut y = center_y - total / 2.0;
@@ -1945,44 +2795,7 @@ pub fn to_svg_doc(
         }
         match block {
             SvgBlock::Text(lines) => {
-                for line in lines {
-                    let baseline = y + line.height * 0.8;
-                    out.push_str(&format!(
-                        "<text x=\"{x:.1}\" y=\"{baseline:.1}\" xml:space=\"preserve\" font-family=\"DengXian, Microsoft YaHei, SimHei, Segoe UI, sans-serif\">"
-                    ));
-                    for seg in &line.segs {
-                        let style = &seg.style;
-                        let color = style.color.unwrap_or(default_color);
-                        let mut attrs = format!(
-                            "font-size=\"{:.1}\" fill=\"{}\"",
-                            seg.size,
-                            theme::to_hex(color)
-                        );
-                        if style.bold {
-                            attrs.push_str(" font-weight=\"bold\"");
-                        }
-                        if style.italic {
-                            attrs.push_str(" font-style=\"italic\"");
-                        }
-                        let mut decos: Vec<&str> = Vec::new();
-                        if style.underline || style.link.is_some() {
-                            decos.push("underline");
-                        }
-                        if style.strike {
-                            decos.push("line-through");
-                        }
-                        if !decos.is_empty() {
-                            attrs.push_str(&format!(" text-decoration=\"{}\"", decos.join(" ")));
-                        }
-                        out.push_str(&format!(
-                            "<tspan {}>{}</tspan>",
-                            attrs,
-                            escape_xml(&seg.text)
-                        ));
-                    }
-                    out.push_str("</text>\n");
-                    y += line.height;
-                }
+                y = push_svg_lines(&mut out, lines, x, y, default_color);
             }
             SvgBlock::Image { src, w, h } => {
                 let lower = src.trim().to_ascii_lowercase();
@@ -2007,6 +2820,50 @@ pub fn to_svg_doc(
                     ));
                 }
                 y += h;
+            }
+            SvgBlock::Table {
+                cells,
+                col_widths,
+                row_heights,
+            } => {
+                let total_h: f32 = row_heights.iter().sum();
+                let total_w: f32 = col_widths.iter().sum();
+                // 网格线
+                let mut gx = x;
+                out.push_str(&format!(
+                    "<line x1=\"{gx:.1}\" y1=\"{y:.1}\" x2=\"{gx:.1}\" y2=\"{:.1}\" stroke=\"#94a3b8\" stroke-width=\"0.8\"/>\n",
+                    y + total_h
+                ));
+                for cw in col_widths {
+                    gx += cw;
+                    out.push_str(&format!(
+                        "<line x1=\"{gx:.1}\" y1=\"{y:.1}\" x2=\"{gx:.1}\" y2=\"{:.1}\" stroke=\"#94a3b8\" stroke-width=\"0.8\"/>\n",
+                        y + total_h
+                    ));
+                }
+                let mut gy = y;
+                out.push_str(&format!(
+                    "<line x1=\"{x:.1}\" y1=\"{gy:.1}\" x2=\"{:.1}\" y2=\"{gy:.1}\" stroke=\"#94a3b8\" stroke-width=\"0.8\"/>\n",
+                    x + total_w
+                ));
+                for rh in row_heights {
+                    gy += rh;
+                    out.push_str(&format!(
+                        "<line x1=\"{x:.1}\" y1=\"{gy:.1}\" x2=\"{:.1}\" y2=\"{gy:.1}\" stroke=\"#94a3b8\" stroke-width=\"0.8\"/>\n",
+                        x + total_w
+                    ));
+                }
+                let mut cy = y;
+                for (ri, row) in cells.iter().enumerate() {
+                    let mut cx = x;
+                    for (ci, cell_lines) in row.iter().enumerate() {
+                        let cw = col_widths.get(ci).copied().unwrap_or(0.0);
+                        push_svg_lines(&mut out, cell_lines, cx + 5.0, cy + 5.0, default_color);
+                        cx += cw;
+                    }
+                    cy += row_heights.get(ri).copied().unwrap_or(0.0);
+                }
+                y += total_h;
             }
         }
     }
@@ -2250,7 +3107,7 @@ mod tests {
             text: "FreeMind richcontent TYPE".to_string(),
             style: RichStyle::default(),
         }];
-        let lines = svg_text_blocks(&runs, false, 0, 14.0, Some(110.0));
+        let lines = svg_text_blocks(&runs, false, None, 0, 14.0, Some(110.0));
         let texts: Vec<String> = lines
             .iter()
             .map(|l| {
@@ -2317,5 +3174,147 @@ mod tests {
             plain_to_note_body("第一段\n\n第二段"),
             "<p>第一段</p><p></p><p>第二段</p>"
         );
+    }
+
+    #[test]
+    fn t27_局部字体有序列表与链接解析() {
+        let doc = parse_html(
+            r##"<font face="SimSun">宋体</font><span style="font-family:'KaiTi', serif">楷体</span><ol><li>第一</li><li value="5">第五</li><li>第六</li></ol><ul><li>项目</li></ul>"##,
+        );
+        let RichBlock::Text { runs, .. } = &doc.blocks[0] else {
+            panic!("字体片段应为文本块");
+        };
+        assert_eq!(runs[0].style.family.as_deref(), Some("SimSun"));
+        assert_eq!(runs[1].style.family.as_deref(), Some("KaiTi"));
+        let RichBlock::Text {
+            runs,
+            bullet,
+            number,
+            indent,
+        } = &doc.blocks[1]
+        else {
+            panic!("应为有序列表项");
+        };
+        assert!(*bullet);
+        assert_eq!(*number, Some(1));
+        assert_eq!(*indent, 0);
+        assert_eq!(runs[0].text, "第一");
+        let RichBlock::Text { number, .. } = &doc.blocks[2] else {
+            panic!("应为第二个列表项");
+        };
+        assert_eq!(*number, Some(5));
+        let RichBlock::Text { number, .. } = &doc.blocks[3] else {
+            panic!("应为第三个列表项");
+        };
+        assert_eq!(*number, Some(6));
+        let RichBlock::Text {
+            runs,
+            bullet,
+            number,
+            ..
+        } = &doc.blocks[4]
+        else {
+            panic!("应为无序列表项");
+        };
+        assert!(*bullet);
+        assert_eq!(*number, None);
+        assert_eq!(runs[0].text, "项目");
+        let plain = html_to_plain(r##"<ol><li>第一</li><li>第二</li></ol><ul><li>项目</li></ul>"##);
+        assert_eq!(plain, "1. 第一\n2. 第二\n• 项目");
+        assert!(has_formatting(&parse_html("<ol><li>甲</li></ol>")));
+    }
+
+    #[test]
+    fn t27_链接与列表编辑助手转义属性() {
+        let (out, ns, ne) = insert_link("点击这里", 0, 2, "https://example.com/?a=1&b=\"x\"");
+        assert_eq!(
+            out,
+            "<a href=\"https://example.com/?a=1&amp;b=&quot;x&quot;\">点击</a>这里"
+        );
+        let selected: String = out.chars().skip(ns).take(ne - ns).collect();
+        assert_eq!(selected, "点击");
+
+        let (out, ns, ne) = insert_link("abc", 1, 1, "https://e.com");
+        assert_eq!(out, "a<a href=\"https://e.com\">链接文字</a>bc");
+        let selected: String = out.chars().skip(ns).take(ne - ns).collect();
+        assert_eq!(selected, "链接文字");
+
+        let (out, _, pos) = insert_list("第一行\n第二行", 0, 7, true);
+        assert_eq!(out, "<ol><li>第一行</li><li>第二行</li></ol>");
+        assert_eq!(pos, out.chars().count());
+        let (out, _, _) = insert_list("abc", 1, 1, false);
+        assert_eq!(out, "a<ul><li>列表项</li></ul>bc");
+        // 选区中的空行被忽略，仍生成合法列表
+        let (out, _, _) = insert_list("甲\n\n乙", 0, 4, false);
+        assert_eq!(out, "<ul><li>甲</li><li>乙</li></ul>");
+    }
+
+    #[test]
+    fn t28_表格解析与复杂表格识别() {
+        let html = "<table><tr><td>A</td><td><b>B</b></td></tr><tr><td>C</td></tr></table>";
+        let doc = parse_html(html);
+        assert_eq!(doc.blocks.len(), 1);
+        let RichBlock::Table { rows, complex } = &doc.blocks[0] else {
+            panic!("应为表格块");
+        };
+        assert!(!*complex);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].len(), 2);
+        assert_eq!(rows[1].len(), 1);
+        assert_eq!(rows[0][0][0].text, "A");
+        assert!(rows[0][1][0].style.bold);
+        assert_eq!(rows[0][1][0].text, "B");
+        assert_eq!(html_to_plain(html), "A | B\nC");
+        assert!(has_formatting(&doc));
+        assert!(!html_has_complex_table(html));
+
+        assert!(html_has_complex_table(
+            "<table><tr><td colspan=\"2\">合并</td></tr></table>"
+        ));
+        assert!(html_has_complex_table(
+            "<table><tr><td rowspan=\"2\">合并</td></tr></table>"
+        ));
+        assert!(html_has_complex_table(
+            "<table><tr><td><table><tr><td>嵌套</td></tr></table></td></tr></table>"
+        ));
+        assert!(html_has_complex_table(
+            "<table><tbody><tr><td>分组</td></tr></tbody></table>"
+        ));
+        assert!(html_has_complex_table(
+            "<table><tr><td><img src=\"a.png\"/></td></tr></table>"
+        ));
+    }
+
+    #[test]
+    fn t28_表格测量与svg含网格() {
+        let ctx = Context::default();
+        // egui 字体在首次 run 后才可用
+        let _ = ctx.run(Default::default(), |_| {});
+        let doc = parse_html(
+            "<table><tr><td>甲</td><td>乙</td></tr><tr><td>丙</td><td>丁</td></tr></table>",
+        );
+        let size = measure_doc(&ctx, &doc, 14.0, Some(200.0), None, 1.0);
+        assert!(size.x > 0.0 && size.y > 0.0);
+        assert!(size.x <= 200.5, "表格宽度应适配最大宽度：{size:?}");
+        let svg = to_svg_doc(&doc, 0.0, 50.0, 14.0, Some(200.0), Color32::BLACK, None);
+        assert!(svg.contains("<line"));
+        for ch in ["甲", "乙", "丙", "丁"] {
+            assert!(svg.contains(ch), "SVG 缺少单元格文字 {ch}");
+        }
+        // 有序列表在 SVG 中带序号
+        let list = parse_html("<ol><li>第一</li></ol>");
+        let svg = to_svg_doc(&list, 0.0, 20.0, 14.0, Some(200.0), Color32::BLACK, None);
+        assert!(svg.contains("1. 第一"));
+    }
+
+    #[test]
+    fn t27_未知片段检测() {
+        assert!(has_unknown_markup("<custom data-x=\"1\">片段</custom>"));
+        assert!(has_unknown_markup("<!-- 注释 --><p>x</p>"));
+        assert!(has_unknown_markup("<p>x</p><svg width=\"1\"></svg>"));
+        assert!(!has_unknown_markup(
+            "<p><b>粗</b><font face=\"SimSun\">宋</font></p><table><tr><td>x</td></tr></table>"
+        ));
+        assert!(!has_unknown_markup("普通文字"));
     }
 }

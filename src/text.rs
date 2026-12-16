@@ -88,6 +88,119 @@ const BOLD_CANDIDATES: &[&str] = &[
 /// 粗体字体族的名称（供富文本 `<b>/<strong>` 使用）
 pub const BOLD_FAMILY: &str = "freemind-bold";
 
+/// 富文本局部字体族（T27）：衬线（宋体）与楷体。未加载到字体文件时
+/// 仍注册为比例字体族的别名，保证测量与绘制不会缺字。
+pub const SERIF_FAMILY: &str = "freemind-serif";
+pub const KAI_FAMILY: &str = "freemind-kai";
+pub const YAHEI_FAMILY: &str = "freemind-yahei";
+
+/// 衬线（宋体）候选字体
+#[cfg(target_os = "windows")]
+const SERIF_CANDIDATES: &[&str] = &[
+    "C:\\Windows\\Fonts\\simsun.ttc",
+    "C:\\Windows\\Fonts\\simsun.ttf",
+    "C:\\Windows\\Fonts\\Songti.ttc",
+];
+#[cfg(target_os = "macos")]
+const SERIF_CANDIDATES: &[&str] = &[
+    "/System/Library/Fonts/Songti.ttc",
+    "/System/Library/Fonts/STHeiti Medium.ttc",
+];
+#[cfg(target_os = "android")]
+const SERIF_CANDIDATES: &[&str] = &["/system/fonts/NotoSerifCJK-Regular.ttc"];
+#[cfg(all(
+    not(target_os = "windows"),
+    not(target_os = "macos"),
+    not(target_os = "android")
+))]
+const SERIF_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSerifCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+];
+
+/// 楷体候选字体
+#[cfg(target_os = "windows")]
+const KAI_CANDIDATES: &[&str] = &[
+    "C:\\Windows\\Fonts\\simkai.ttf",
+    "C:\\Windows\\Fonts\\simkai.ttc",
+];
+#[cfg(target_os = "macos")]
+const KAI_CANDIDATES: &[&str] = &[
+    "/System/Library/Fonts/Kaiti.ttc",
+    "/Library/Fonts/Kaiti.ttc",
+];
+#[cfg(target_os = "android")]
+const KAI_CANDIDATES: &[&str] = &[];
+#[cfg(all(
+    not(target_os = "windows"),
+    not(target_os = "macos"),
+    not(target_os = "android")
+))]
+const KAI_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/truetype/arphic/ukai.ttc",
+    "/usr/share/fonts/truetype/arphic/ukai.ttf",
+];
+
+/// 雅黑/黑体候选字体
+#[cfg(target_os = "windows")]
+const YAHEI_CANDIDATES: &[&str] = &[
+    "C:\\Windows\\Fonts\\msyh.ttc",
+    "C:\\Windows\\Fonts\\msyh.ttf",
+    "C:\\Windows\\Fonts\\simhei.ttf",
+];
+#[cfg(target_os = "macos")]
+const YAHEI_CANDIDATES: &[&str] = &[
+    "/System/Library/Fonts/PingFang.ttc",
+    "/System/Library/Fonts/STHeiti Medium.ttc",
+];
+#[cfg(target_os = "android")]
+const YAHEI_CANDIDATES: &[&str] = &["/system/fonts/NotoSansCJK-Regular.ttc"];
+#[cfg(all(
+    not(target_os = "windows"),
+    not(target_os = "macos"),
+    not(target_os = "android")
+))]
+const YAHEI_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+];
+
+/// 把富文本 `font-family`/`font face` 名称映射到 egui 字体族（T27）。
+///
+/// - 等宽类名称（Consolas、Courier、monospace、Menlo 等）使用等宽字体族；
+/// - 宋体/衬线类、楷体类与雅黑/黑体类返回命名族；渲染时若上下文尚未注册
+///   该命名族（无界面测试等），`rich::run_font` 会回退到比例字体；
+/// - 其余（Arial 等）统一使用比例字体族，避免缺字。
+pub fn rich_font_family(name: Option<&str>) -> FontFamily {
+    let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else {
+        return FontFamily::Proportional;
+    };
+    let lower = name.to_ascii_lowercase();
+    let has = |keys: &[&str]| keys.iter().any(|k| lower.contains(k));
+    if has(&[
+        "mono",
+        "courier",
+        "consolas",
+        "menlo",
+        "monaco",
+        "lucida console",
+        "等宽",
+    ]) {
+        return FontFamily::Monospace;
+    }
+    if has(&["楷", "kai"]) {
+        return FontFamily::Name(Arc::from(KAI_FAMILY));
+    }
+    if has(&["宋", "simsun", "song", "serif", "times", "georgia"]) {
+        return FontFamily::Name(Arc::from(SERIF_FAMILY));
+    }
+    if has(&["雅黑", "yahei", "黑体", "simhei", "hei", "pingfang", "微软"]) {
+        return FontFamily::Name(Arc::from(YAHEI_FAMILY));
+    }
+    FontFamily::Proportional
+}
+
 /// 返回粗体字体族；如果系统没有粗体字体，会回退到常规字体族。
 pub fn bold_family() -> FontFamily {
     FontFamily::Name(std::sync::Arc::from(BOLD_FAMILY))
@@ -141,6 +254,33 @@ pub fn install_fonts(ctx: &Context) -> Option<String> {
         fonts
             .families
             .insert(FontFamily::Name(Arc::from(BOLD_FAMILY)), list);
+    }
+    // T27：局部字体族（宋体/楷体）。即使系统没有对应字体文件也注册为比例字体别名，
+    // 这样渲染器可以统一使用命名族，不会因族缺失导致文字不可见。
+    let base_list = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    for (family, data_key, candidates) in [
+        (SERIF_FAMILY, "cjk-serif", SERIF_CANDIDATES),
+        (KAI_FAMILY, "cjk-kai", KAI_CANDIDATES),
+        (YAHEI_FAMILY, "cjk-yahei", YAHEI_CANDIDATES),
+    ] {
+        let mut list: Vec<String> = Vec::new();
+        for path in candidates {
+            if let Ok(bytes) = std::fs::read(path) {
+                fonts
+                    .font_data
+                    .insert(data_key.to_owned(), Arc::new(FontData::from_owned(bytes)));
+                list.push(data_key.to_owned());
+                break;
+            }
+        }
+        list.extend(base_list.iter().cloned());
+        fonts
+            .families
+            .insert(FontFamily::Name(Arc::from(family)), list);
     }
     ctx.set_fonts(fonts);
     loaded
@@ -326,5 +466,25 @@ mod tests {
             css_font_family(Some("Bad\"Font")).as_deref(),
             Some("\"BadFont\", sans-serif")
         );
+    }
+
+    #[test]
+    fn t27_局部字体映射到字体族() {
+        assert_eq!(rich_font_family(Some("Consolas")), FontFamily::Monospace);
+        assert_eq!(rich_font_family(Some("等宽")), FontFamily::Monospace);
+        assert_eq!(
+            rich_font_family(Some("SimSun")),
+            FontFamily::Name(Arc::from(SERIF_FAMILY))
+        );
+        assert_eq!(
+            rich_font_family(Some("楷体")),
+            FontFamily::Name(Arc::from(KAI_FAMILY))
+        );
+        assert_eq!(
+            rich_font_family(Some("Microsoft YaHei")),
+            FontFamily::Name(Arc::from(YAHEI_FAMILY))
+        );
+        assert_eq!(rich_font_family(None), FontFamily::Proportional);
+        assert_eq!(rich_font_family(Some("Arial")), FontFamily::Proportional);
     }
 }

@@ -473,7 +473,8 @@ fn read_richcontent(reader: &mut Reader<&[u8]>) -> Result<String> {
 }
 
 /// 从 NOTE 的原始 HTML 片段重新计算纯文本显示（复用旧版段落/列表提取规则）。
-fn note_plain_from_raw(raw: &str) -> String {
+/// T28：常驻备注面板编辑后也用它同步 `note`，保证保存时原样写回富文本。
+pub(crate) fn note_plain_from_raw(raw: &str) -> String {
     let wrapped = format!("<richcontent>{raw}</richcontent>");
     let mut reader = Reader::from_str(&wrapped);
     reader.config_mut().trim_text(false);

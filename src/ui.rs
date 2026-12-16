@@ -3,7 +3,9 @@
 use crate::app::{ExportKind, FreemindApp, ImportKind, TextImportKind};
 use crate::icons;
 use crate::layout::LayoutMode;
-use crate::model::{node_title_plain, ChildSort, Node, NodeId, SearchRange, SearchScope};
+use crate::model::{
+    node_title_plain, AttributeDuplicatePolicy, ChildSort, Node, NodeId, SearchRange, SearchScope,
+};
 use crate::theme::{self, ThemeMode};
 use eframe::egui::{self, Align2, Color32, Context, Key, Sense, Stroke, StrokeKind, Ui, Vec2};
 
@@ -31,6 +33,34 @@ fn export_short_title(text: &str, max_chars: usize) -> String {
         out.push('…');
     }
     out
+}
+
+/// 属性编辑器面板动作（T40）。
+enum AttrPanelAction {
+    /// 设置/更新属性（按重名策略）
+    Set {
+        key: String,
+        value: String,
+        policy: AttributeDuplicatePolicy,
+    },
+    /// 修改指定属性行
+    Update {
+        index: usize,
+        key: String,
+        value: String,
+    },
+    /// 调整属性行顺序
+    Move { index: usize, delta: isize },
+    /// 删除指定属性行
+    Remove { index: usize },
+    /// 删除某键的全部同名属性行
+    RemoveKey { key: String },
+    /// 批量赋值到当前选区
+    Batch {
+        key: String,
+        value: String,
+        policy: AttributeDuplicatePolicy,
+    },
 }
 
 impl FreemindApp {
@@ -1380,6 +1410,16 @@ impl FreemindApp {
         let mut act_del_arrow: Option<usize> = None;
         let mut act_edit_note = false;
         let mut act_open_link = false;
+        // T40：属性编辑器动作先收集，面板绘制结束后再修改地图，避免借用冲突。
+        let mut attr_action: Option<AttrPanelAction> = None;
+        // 切换选区时清理行内编辑草稿，避免把别的节点的行号套到当前节点。
+        if self.attr_editor.node != sel {
+            self.attr_editor.node = sel;
+            self.attr_editor.edit_index = None;
+            self.attr_editor.edit_key.clear();
+            self.attr_editor.edit_value.clear();
+        }
+        let selected_count = self.selected_ids().len();
 
         egui::SidePanel::right("inspector_panel")
             .resizable(true)
@@ -1624,6 +1664,218 @@ impl FreemindApp {
                     }
                     ui.add_space(6.0);
 
+                    // 节点属性（<attribute>；T40）：增删改、顺序、重名策略与批量赋值
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new("节点属性 (<attribute>)")
+                            .small()
+                            .color(muted),
+                    );
+                    if node.attributes.is_empty() {
+                        ui.label(egui::RichText::new("暂无自定义属性").small().color(muted));
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt("inspector_attributes")
+                            .max_height(180.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for (idx, (k, v)) in node.attributes.iter().enumerate() {
+                                    if self.attr_editor.edit_index == Some(idx) {
+                                        ui.horizontal(|ui| {
+                                            ui.label(format!("{}.", idx + 1));
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.attr_editor.edit_key,
+                                                )
+                                                .desired_width(68.0)
+                                                .hint_text("键"),
+                                            );
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.attr_editor.edit_value,
+                                                )
+                                                .desired_width(80.0)
+                                                .hint_text("值"),
+                                            );
+                                        });
+                                        ui.horizontal(|ui| {
+                                            if ui.small_button("保存").clicked() {
+                                                attr_action = Some(AttrPanelAction::Update {
+                                                    index: idx,
+                                                    key: self.attr_editor.edit_key.clone(),
+                                                    value: self.attr_editor.edit_value.clone(),
+                                                });
+                                            }
+                                            if ui.small_button("取消").clicked() {
+                                                self.attr_editor.edit_index = None;
+                                            }
+                                        });
+                                    } else {
+                                        ui.horizontal(|ui| {
+                                            ui.label(format!("{}. {k} = {v}", idx + 1));
+                                            if ui
+                                                .small_button("改")
+                                                .on_hover_text("编辑此行（不合并其它同名项）")
+                                                .clicked()
+                                            {
+                                                self.attr_editor.edit_index = Some(idx);
+                                                self.attr_editor.edit_key = k.clone();
+                                                self.attr_editor.edit_value = v.clone();
+                                            }
+                                            if ui
+                                                .small_button("↑")
+                                                .on_hover_text("上移属性行")
+                                                .clicked()
+                                            {
+                                                attr_action = Some(AttrPanelAction::Move {
+                                                    index: idx,
+                                                    delta: -1,
+                                                });
+                                            }
+                                            if ui
+                                                .small_button("↓")
+                                                .on_hover_text("下移属性行")
+                                                .clicked()
+                                            {
+                                                attr_action = Some(AttrPanelAction::Move {
+                                                    index: idx,
+                                                    delta: 1,
+                                                });
+                                            }
+                                            if ui
+                                                .small_button("删")
+                                                .on_hover_text("删除此行")
+                                                .clicked()
+                                            {
+                                                attr_action =
+                                                    Some(AttrPanelAction::Remove { index: idx });
+                                            }
+                                        });
+                                    }
+                                }
+                            });
+                        // 旧文件可能含重名键：提供一次性删除全部同名项（单行删除仍逐行处理）。
+                        let mut dup_keys: Vec<String> = Vec::new();
+                        for (i, (k, _)) in node.attributes.iter().enumerate() {
+                            if node.attributes[i + 1..].iter().any(|(other, _)| other == k)
+                                && !dup_keys.contains(k)
+                            {
+                                dup_keys.push(k.clone());
+                            }
+                        }
+                        for key in dup_keys {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("重名键「{key}」"))
+                                        .small()
+                                        .color(muted),
+                                );
+                                if ui.small_button("删除全部同名").clicked() {
+                                    attr_action =
+                                        Some(AttrPanelAction::RemoveKey { key: key.clone() });
+                                }
+                            });
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("新增/更新：");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.attr_editor.new_key)
+                                .desired_width(68.0)
+                                .hint_text("键"),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.attr_editor.new_value)
+                                .desired_width(84.0)
+                                .hint_text("值"),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("attr_policy")
+                            .selected_text(match self.attr_editor.policy {
+                                AttributeDuplicatePolicy::Overwrite => "同名覆盖",
+                                AttributeDuplicatePolicy::Append => "允许重名追加",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.attr_editor.policy,
+                                    AttributeDuplicatePolicy::Overwrite,
+                                    "同名覆盖",
+                                );
+                                ui.selectable_value(
+                                    &mut self.attr_editor.policy,
+                                    AttributeDuplicatePolicy::Append,
+                                    "允许重名追加",
+                                );
+                            });
+                        if ui.button("设置属性").clicked() {
+                            attr_action = Some(AttrPanelAction::Set {
+                                key: self.attr_editor.new_key.clone(),
+                                value: self.attr_editor.new_value.clone(),
+                                policy: self.attr_editor.policy,
+                            });
+                        }
+                    });
+                    ui.collapsing(
+                        format!("批量赋值（已选 {selected_count} 个节点）"),
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("键");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.attr_editor.batch_key)
+                                        .desired_width(70.0),
+                                );
+                                ui.label("值");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.attr_editor.batch_value)
+                                        .desired_width(84.0),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                egui::ComboBox::from_id_salt("attr_batch_policy")
+                                    .selected_text(match self.attr_editor.batch_policy {
+                                        AttributeDuplicatePolicy::Overwrite => "同名覆盖",
+                                        AttributeDuplicatePolicy::Append => "允许重名追加",
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut self.attr_editor.batch_policy,
+                                            AttributeDuplicatePolicy::Overwrite,
+                                            "同名覆盖",
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.attr_editor.batch_policy,
+                                            AttributeDuplicatePolicy::Append,
+                                            "允许重名追加",
+                                        );
+                                    });
+                                if ui
+                                    .add_enabled(
+                                        selected_count > 0,
+                                        egui::Button::new(format!(
+                                            "批量赋值到 {selected_count} 个节点"
+                                        )),
+                                    )
+                                    .clicked()
+                                {
+                                    attr_action = Some(AttrPanelAction::Batch {
+                                        key: self.attr_editor.batch_key.clone(),
+                                        value: self.attr_editor.batch_value.clone(),
+                                        policy: self.attr_editor.batch_policy,
+                                    });
+                                }
+                            });
+                            ui.label(
+                                egui::RichText::new(
+                                    "只作用于当前选中的节点，一次撤销；重名策略同上。",
+                                )
+                                .small()
+                                .color(muted),
+                            );
+                        },
+                    );
+                    ui.add_space(6.0);
+
                     // 备注与链接入口
                     ui.separator();
                     ui.horizontal(|ui| {
@@ -1685,6 +1937,27 @@ impl FreemindApp {
         }
         if act_edge_clear {
             self.clear_node_edge(id, ctx);
+        }
+        // T40：应用属性编辑器动作（一次动作一次撤销；与其它样式修改共用撤销栈）。
+        if let Some(action) = attr_action {
+            match action {
+                AttrPanelAction::Set { key, value, policy } => {
+                    self.set_node_attribute(id, &key, &value, policy, ctx)
+                }
+                AttrPanelAction::Update { index, key, value } => {
+                    self.edit_node_attribute(id, index, &key, &value, ctx)
+                }
+                AttrPanelAction::Move { index, delta } => {
+                    self.move_node_attribute(id, index, delta, ctx)
+                }
+                AttrPanelAction::Remove { index } => self.remove_node_attribute(id, index, ctx),
+                AttrPanelAction::RemoveKey { key } => {
+                    self.remove_node_attributes_by_key(id, &key, ctx)
+                }
+                AttrPanelAction::Batch { key, value, policy } => {
+                    self.assign_attribute_to_selected(&key, &value, policy, ctx)
+                }
+            }
         }
         if act_start_link {
             self.linking_from = Some(id);

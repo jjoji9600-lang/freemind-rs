@@ -1743,4 +1743,30 @@ mod tests {
         assert_eq!(map.root.text, "根𠀀");
         assert_eq!(map.root.children[0].text, "子 😀");
     }
+
+    /// T40：旧文件中的重复属性键按原顺序完整保留，写回重开一致。
+    #[test]
+    fn t40_重复属性键顺序保留与往返() {
+        let xml = r##"<map version="1.0.1"><node TEXT="根"><node TEXT="A"><attribute NAME="优先级" VALUE="高"/><attribute NAME="标签" VALUE="x"/><attribute NAME="优先级" VALUE="低"/><attribute NAME="空值" VALUE=""/></node><node TEXT="B"/></node></map>"##;
+        let map = parse(xml.as_bytes()).unwrap();
+        let a = &map.root.children[0];
+        assert_eq!(
+            a.attributes,
+            vec![
+                ("优先级".to_string(), "高".to_string()),
+                ("标签".to_string(), "x".to_string()),
+                ("优先级".to_string(), "低".to_string()),
+                ("空值".to_string(), String::new()),
+            ],
+            "同名重复键与顺序都应保留（T40）"
+        );
+        assert!(map.root.children[1].attributes.is_empty());
+        // 写回后再次解析，键值、重复次数与顺序保持一致
+        let out = to_xml(&map).unwrap();
+        let again = parse(out.as_bytes()).unwrap();
+        assert_eq!(again.root.children[0].attributes, a.attributes);
+        // 单纯读取/写回不新增或丢弃属性节点
+        assert_eq!(out.matches("<attribute ").count(), 4);
+        assert!(out.contains("NAME=\"空值\" VALUE=\"\""));
+    }
 }

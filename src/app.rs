@@ -13,8 +13,10 @@ use crate::import;
 use crate::layout::{Layout, LayoutMode, LayoutStyle};
 use crate::mm;
 use crate::model::{
-    ci_match_ranges, node_title_plain, ArrowLink, ChildSort, EdgeStyle, ExtraXml, MindMap, Node,
-    NodeFont, NodeId, SaveRisk, SearchOptions, SearchRange, SearchScope,
+    apply_attribute_move, apply_attribute_remove_at, apply_attribute_remove_key,
+    apply_attribute_set, apply_attribute_update_at, ci_match_ranges, node_title_plain, ArrowLink,
+    AttributeDuplicatePolicy, ChildSort, EdgeStyle, ExtraXml, MindMap, Node, NodeFont, NodeId,
+    SaveRisk, SearchOptions, SearchRange, SearchScope,
 };
 use crate::text;
 use crate::theme::ThemeMode;
@@ -109,6 +111,25 @@ pub(crate) struct RichEditor {
     pub(crate) html: String,
     /// 对话框内的操作提示
     pub(crate) status: String,
+}
+
+/// 属性编辑器界面状态（T40）：新增/更新属性、行内编辑与批量赋值输入。
+#[derive(Default)]
+pub(crate) struct AttributeEditor {
+    /// 当前行内编辑输入对应的节点；切换选区时清理行内编辑草稿
+    pub(crate) node: Option<NodeId>,
+    /// 新增/更新属性行的输入
+    pub(crate) new_key: String,
+    pub(crate) new_value: String,
+    pub(crate) policy: AttributeDuplicatePolicy,
+    /// 正在行内编辑的属性行下标与草稿
+    pub(crate) edit_index: Option<usize>,
+    pub(crate) edit_key: String,
+    pub(crate) edit_value: String,
+    /// 批量赋值输入（应用到当前选区节点）
+    pub(crate) batch_key: String,
+    pub(crate) batch_value: String,
+    pub(crate) batch_policy: AttributeDuplicatePolicy,
 }
 
 /// 有损保存待确认状态：保存前展示风险，默认不覆盖原文件。
@@ -943,6 +964,8 @@ pub struct FreemindApp {
     pub(crate) note_editor: Option<NoteEditor>,
     /// 富文本编辑器（与备注编辑器互斥使用）
     pub(crate) rich_editor: Option<RichEditor>,
+    /// 属性编辑器界面状态（T40）
+    pub(crate) attr_editor: AttributeEditor,
     /// 有损保存待确认（T04）
     pub(crate) pending_save: Option<PendingSave>,
     /// 当前文件在磁盘上的已知内容指纹（T12）
@@ -1051,6 +1074,7 @@ impl FreemindApp {
             png_need_frame: false,
             note_editor: None,
             rich_editor: None,
+            attr_editor: AttributeEditor::default(),
             pending_save: None,
             backup_root: None,
             draft_recovery: None,
@@ -5142,6 +5166,203 @@ impl FreemindApp {
         self.set_status(ctx, "已删除箭头链接");
     }
 
+    // -----------------------------------------------------------------------
+    // 自定义属性编辑（T40）
+    // -----------------------------------------------------------------------
+
+    /// 设置单个节点的属性键值（T40）。
+    ///
+    /// 键去除首尾空白且不能为空；值保持原样；实际发生变化才产生一次撤销。
+    /// 重名策略由 `policy` 决定：覆盖（保留首处位置并合并重复项）或追加（允许重名）。
+    pub(crate) fn set_node_attribute(
+        &mut self,
+        id: NodeId,
+        key: &str,
+        value: &str,
+        policy: AttributeDuplicatePolicy,
+        ctx: &Context,
+    ) {
+        let key = key.trim();
+        if key.is_empty() {
+            self.set_status(ctx, "属性名不能为空，未修改");
+            return;
+        }
+        let Some(node) = self.map.find(id) else {
+            self.set_status(ctx, "节点已不存在，未修改属性");
+            return;
+        };
+        let mut preview = node.attributes.clone();
+        if !apply_attribute_set(&mut preview, key, value, policy) {
+            self.set_status(ctx, "属性未变化，未修改");
+            return;
+        }
+        self.push_undo();
+        if let Some(node) = self.map.find_mut(id) {
+            node.attributes = preview;
+        }
+        self.touch();
+        self.set_status(ctx, format!("已设置属性「{key}」"));
+    }
+
+    /// 按行编辑属性（T40）：仅修改该行的键值，不合并其它同名项；失败不产生撤销。
+    pub(crate) fn edit_node_attribute(
+        &mut self,
+        id: NodeId,
+        index: usize,
+        key: &str,
+        value: &str,
+        ctx: &Context,
+    ) {
+        let key = key.trim();
+        if key.is_empty() {
+            self.set_status(ctx, "属性名不能为空，未修改");
+            return;
+        }
+        let Some(node) = self.map.find(id) else {
+            self.set_status(ctx, "节点已不存在，未修改属性");
+            return;
+        };
+        let mut preview = node.attributes.clone();
+        if !apply_attribute_update_at(&mut preview, index, key, value) {
+            self.set_status(ctx, "属性未变化或行已不存在，未修改");
+            return;
+        }
+        self.push_undo();
+        if let Some(node) = self.map.find_mut(id) {
+            node.attributes = preview;
+        }
+        self.attr_editor.edit_index = None;
+        self.touch();
+        self.set_status(ctx, format!("已更新属性「{key}」"));
+    }
+
+    /// 调整节点属性行的顺序（`delta < 0` 上移，`delta > 0` 下移；T40）。
+    pub(crate) fn move_node_attribute(
+        &mut self,
+        id: NodeId,
+        index: usize,
+        delta: isize,
+        ctx: &Context,
+    ) {
+        let Some(node) = self.map.find(id) else {
+            self.set_status(ctx, "节点已不存在，未修改属性");
+            return;
+        };
+        let mut preview = node.attributes.clone();
+        if !apply_attribute_move(&mut preview, index, delta) {
+            self.set_status(ctx, "无法移动该属性行");
+            return;
+        }
+        self.push_undo();
+        if let Some(node) = self.map.find_mut(id) {
+            node.attributes = preview;
+        }
+        self.touch();
+        self.set_status(ctx, "已调整属性顺序");
+    }
+
+    /// 删除节点的一行属性（T40；“删”按钮与属性行下标对应）。
+    pub(crate) fn remove_node_attribute(&mut self, id: NodeId, index: usize, ctx: &Context) {
+        let Some(node) = self.map.find(id) else {
+            self.set_status(ctx, "节点已不存在，未修改属性");
+            return;
+        };
+        let mut preview = node.attributes.clone();
+        if !apply_attribute_remove_at(&mut preview, index) {
+            self.set_status(ctx, "属性行已不存在，未修改");
+            return;
+        }
+        self.push_undo();
+        if let Some(node) = self.map.find_mut(id) {
+            node.attributes = preview;
+        }
+        self.attr_editor.edit_index = None;
+        self.touch();
+        self.set_status(ctx, "已删除属性");
+    }
+
+    /// 删除节点的某个属性键的全部同名行（T40；返回删除数量，不改动其它键）。
+    pub(crate) fn remove_node_attributes_by_key(&mut self, id: NodeId, key: &str, ctx: &Context) {
+        let key = key.trim();
+        if key.is_empty() {
+            self.set_status(ctx, "属性名不能为空，未修改");
+            return;
+        }
+        let Some(node) = self.map.find(id) else {
+            self.set_status(ctx, "节点已不存在，未修改属性");
+            return;
+        };
+        let mut preview = node.attributes.clone();
+        if apply_attribute_remove_key(&mut preview, key) == 0 {
+            self.set_status(ctx, "没有同名属性可删除，未修改");
+            return;
+        }
+        self.push_undo();
+        if let Some(node) = self.map.find_mut(id) {
+            node.attributes = preview;
+        }
+        self.attr_editor.edit_index = None;
+        self.touch();
+        self.set_status(ctx, format!("已删除全部同名属性「{key}」"));
+    }
+
+    /// 批量赋值：把属性键值应用到当前选区的全部节点，一次撤销（T40/T09）。
+    ///
+    /// 只处理明确选中的节点；按重名策略执行，未发生变化的节点不重复写入。
+    pub(crate) fn assign_attribute_to_selected(
+        &mut self,
+        key: &str,
+        value: &str,
+        policy: AttributeDuplicatePolicy,
+        ctx: &Context,
+    ) {
+        let key = key.trim();
+        if key.is_empty() {
+            self.set_status(ctx, "属性名不能为空，未修改");
+            return;
+        }
+        let ids = self.selected_ids();
+        if ids.is_empty() {
+            self.set_status(ctx, "请先选择要赋值的节点");
+            return;
+        }
+        // 先在副本上计算每个节点的新属性列表，避免部分写入或“无变化也产生撤销”。
+        let mut plans: Vec<(NodeId, Vec<(String, String)>)> = Vec::new();
+        let mut unchanged = 0usize;
+        for id in &ids {
+            let Some(node) = self.map.find(*id) else {
+                continue;
+            };
+            let mut preview = node.attributes.clone();
+            if apply_attribute_set(&mut preview, key, value, policy) {
+                plans.push((*id, preview));
+            } else {
+                unchanged += 1;
+            }
+        }
+        if plans.is_empty() {
+            self.set_status(ctx, "所选节点的属性均未变化，未修改");
+            return;
+        }
+        let changed = plans.len();
+        self.push_undo();
+        for (id, attributes) in plans {
+            if let Some(node) = self.map.find_mut(id) {
+                node.attributes = attributes;
+            }
+        }
+        self.touch();
+        let extra = if unchanged > 0 {
+            format!("（{unchanged} 个节点未变化）")
+        } else {
+            String::new()
+        };
+        self.set_status(
+            ctx,
+            format!("已为 {changed} 个节点赋值属性「{key}」{extra}"),
+        );
+    }
+
     pub(crate) fn do_undo(&mut self, ctx: &Context) {
         if let Some(prev) = self.undo.pop() {
             // T22：当前地图若含搜索临时展开，进入重做栈前先还原为搜索前折叠状态。
@@ -8392,6 +8613,7 @@ mod tests {
             png_need_frame: false,
             note_editor: None,
             rich_editor: None,
+            attr_editor: AttributeEditor::default(),
             pending_save: None,
             backup_root: None,
             draft_recovery: None,
@@ -13600,5 +13822,276 @@ mod tests {
         app.reset_transient_state();
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T40：属性键值增删改、顺序、重名覆盖/追加与撤销/保存重开一致。
+    #[test]
+    fn t40_属性增删改顺序重名与撤销保存重开() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        app.select_only(a);
+
+        // 空属性名拒绝，不产生撤销
+        app.set_node_attribute(a, "  ", "x", AttributeDuplicatePolicy::Overwrite, &ctx);
+        assert!(app.map.find(a).unwrap().attributes.is_empty());
+        assert!(app.undo.is_empty());
+        assert!(app.status.contains("不能为空"));
+
+        app.set_node_attribute(
+            a,
+            " 优先级 ",
+            "高",
+            AttributeDuplicatePolicy::Overwrite,
+            &ctx,
+        );
+        app.set_node_attribute(
+            a,
+            "状态",
+            "进行中",
+            AttributeDuplicatePolicy::Overwrite,
+            &ctx,
+        );
+        app.set_node_attribute(a, "标签", "x", AttributeDuplicatePolicy::Append, &ctx);
+        app.set_node_attribute(a, "标签", "y", AttributeDuplicatePolicy::Append, &ctx);
+        assert_eq!(
+            app.map.find(a).unwrap().attributes,
+            vec![
+                ("优先级".to_string(), "高".to_string()),
+                ("状态".to_string(), "进行中".to_string()),
+                ("标签".to_string(), "x".to_string()),
+                ("标签".to_string(), "y".to_string()),
+            ]
+        );
+        assert_eq!(app.undo.len(), 4);
+
+        // 同名覆盖：无变化不产生撤销；有变化时合并重复项并保留首处位置
+        app.set_node_attribute(a, "优先级", "高", AttributeDuplicatePolicy::Overwrite, &ctx);
+        assert_eq!(app.undo.len(), 4, "属性未变化不应产生撤销");
+        assert!(app.status.contains("未变化"));
+        app.set_node_attribute(a, "标签", "z", AttributeDuplicatePolicy::Overwrite, &ctx);
+        assert_eq!(
+            app.map.find(a).unwrap().attributes,
+            vec![
+                ("优先级".to_string(), "高".to_string()),
+                ("状态".to_string(), "进行中".to_string()),
+                ("标签".to_string(), "z".to_string()),
+            ]
+        );
+        assert_eq!(app.undo.len(), 5);
+
+        // 顺序调整：上移/下移；越界不产生撤销
+        app.move_node_attribute(a, 2, -1, &ctx);
+        assert_eq!(
+            app.map.find(a).unwrap().attributes,
+            vec![
+                ("优先级".to_string(), "高".to_string()),
+                ("标签".to_string(), "z".to_string()),
+                ("状态".to_string(), "进行中".to_string()),
+            ]
+        );
+        assert_eq!(app.undo.len(), 6);
+        app.move_node_attribute(a, 0, -1, &ctx);
+        assert_eq!(app.undo.len(), 6);
+        assert!(app.status.contains("无法移动"));
+
+        // 行内编辑：空键拒绝；无变化不撤销；成功后可用撤销/重做恢复
+        app.edit_node_attribute(a, 1, "  ", "q", &ctx);
+        assert_eq!(app.map.find(a).unwrap().attributes[1].1, "z");
+        assert_eq!(app.undo.len(), 6);
+        app.edit_node_attribute(a, 1, "标签", "z", &ctx);
+        assert_eq!(app.undo.len(), 6);
+        app.edit_node_attribute(a, 1, "标签", "w", &ctx);
+        assert_eq!(
+            app.map.find(a).unwrap().attributes[1],
+            ("标签".to_string(), "w".to_string())
+        );
+        assert_eq!(app.undo.len(), 7);
+        app.do_undo(&ctx);
+        assert_eq!(app.map.find(a).unwrap().attributes[1].1, "z");
+        app.do_redo(&ctx);
+        assert_eq!(app.map.find(a).unwrap().attributes[1].1, "w");
+
+        // 保存重开一致：属性键值、重复项与顺序保持一致
+        let xml = mm::to_xml(&app.map).unwrap();
+        let reopened = mm::parse(xml.as_bytes()).unwrap();
+        assert_eq!(
+            reopened.root.children[0].attributes,
+            app.map.find(a).unwrap().attributes
+        );
+        assert_eq!(mm::to_xml(&reopened).unwrap(), xml);
+
+        // 删除单行后撤销恢复
+        let before_remove = mm::to_xml(&app.map).unwrap();
+        app.remove_node_attribute(a, 1, &ctx);
+        assert_eq!(
+            app.map.find(a).unwrap().attributes,
+            vec![
+                ("优先级".to_string(), "高".to_string()),
+                ("状态".to_string(), "进行中".to_string()),
+            ]
+        );
+        app.do_undo(&ctx);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before_remove);
+    }
+
+    /// T40：批量赋值只作用于当前选区，一次撤销；重名策略与未变化节点不误写。
+    #[test]
+    fn t40_批量赋值仅作用于选中节点一次撤销() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let c = app.map.add_child(root, "C", None).unwrap();
+
+        app.select_only(a);
+        app.toggle_select_node(b);
+        app.assign_attribute_to_selected(
+            "负责人",
+            "张三",
+            AttributeDuplicatePolicy::Overwrite,
+            &ctx,
+        );
+        assert_eq!(app.map.find(a).unwrap().attributes.len(), 1);
+        assert_eq!(app.map.find(b).unwrap().attributes.len(), 1);
+        assert!(
+            app.map.find(c).unwrap().attributes.is_empty(),
+            "未选中的节点不得被修改"
+        );
+        assert_eq!(app.undo.len(), 1, "批量赋值只产生一次撤销");
+        assert!(app.status.contains("已为 2 个节点赋值"));
+
+        // c、a 单独赋不同值；随后对 a/b/c 覆盖为张三：a、c 变化，b 未变化
+        app.select_only(c);
+        app.assign_attribute_to_selected(
+            "负责人",
+            "李四",
+            AttributeDuplicatePolicy::Overwrite,
+            &ctx,
+        );
+        assert_eq!(
+            app.map.find(c).unwrap().attributes[0],
+            ("负责人".to_string(), "李四".to_string())
+        );
+        assert_eq!(app.undo.len(), 2);
+        app.select_only(a);
+        app.assign_attribute_to_selected(
+            "负责人",
+            "李四",
+            AttributeDuplicatePolicy::Overwrite,
+            &ctx,
+        );
+        assert_eq!(app.undo.len(), 3);
+        app.select_only(a);
+        app.toggle_select_node(b);
+        app.toggle_select_node(c);
+        app.assign_attribute_to_selected(
+            "负责人",
+            "张三",
+            AttributeDuplicatePolicy::Overwrite,
+            &ctx,
+        );
+        assert_eq!(app.undo.len(), 4);
+        assert!(app.status.contains("已为 2 个节点赋值"), "{}", app.status);
+        assert!(app.status.contains("1 个节点未变化"), "{}", app.status);
+        for id in [a, b, c] {
+            assert_eq!(
+                app.map.find(id).unwrap().attribute_values("负责人"),
+                vec!["张三"]
+            );
+        }
+        app.do_undo(&ctx);
+        assert_eq!(
+            app.map.find(c).unwrap().attributes[0],
+            ("负责人".to_string(), "李四".to_string())
+        );
+        assert_eq!(
+            app.map.find(a).unwrap().attributes[0],
+            ("负责人".to_string(), "李四".to_string())
+        );
+
+        // 追加策略允许重名
+        app.select_only(a);
+        app.toggle_select_node(b);
+        app.assign_attribute_to_selected("标签", "x", AttributeDuplicatePolicy::Append, &ctx);
+        app.assign_attribute_to_selected("标签", "y", AttributeDuplicatePolicy::Append, &ctx);
+        assert_eq!(
+            app.map.find(a).unwrap().attribute_values("标签"),
+            vec!["x", "y"]
+        );
+        assert_eq!(
+            app.map.find(b).unwrap().attribute_values("标签"),
+            vec!["x", "y"]
+        );
+        assert!(app.map.find(c).unwrap().attribute_values("标签").is_empty());
+
+        // 空键与空选区拒绝，不产生撤销
+        let undo_before = app.undo.len();
+        app.assign_attribute_to_selected(" ", "v", AttributeDuplicatePolicy::Overwrite, &ctx);
+        app.clear_selection();
+        app.assign_attribute_to_selected("k", "v", AttributeDuplicatePolicy::Overwrite, &ctx);
+        assert_eq!(app.undo.len(), undo_before);
+        assert!(app.status.contains("请先选择"));
+    }
+
+    /// T40：旧文件重复键在行编辑/追加/保存时保留；覆盖策略才合并重复项。
+    #[test]
+    fn t40_旧文件重复键与行编辑覆盖策略() {
+        let ctx = Context::default();
+        let xml = r#"<map version="1.0.1"><node TEXT="根"><node TEXT="旧"><attribute NAME="k" VALUE="v1"/><attribute NAME="a" VALUE="1"/><attribute NAME="k" VALUE="v2"/></node></node></map>"#;
+        let mut app = test_app();
+        app.map = mm::parse(xml.as_bytes()).unwrap();
+        let old = app.map.root.children[0].id;
+        app.select_only(old);
+        let before = mm::to_xml(&app.map).unwrap();
+
+        // 行编辑只改该行，不合并其它同名项；撤销恢复旧文件
+        app.edit_node_attribute(old, 0, "k", "v3", &ctx);
+        assert_eq!(
+            app.map.find(old).unwrap().attributes,
+            vec![
+                ("k".to_string(), "v3".to_string()),
+                ("a".to_string(), "1".to_string()),
+                ("k".to_string(), "v2".to_string()),
+            ]
+        );
+        app.do_undo(&ctx);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before, "撤销应恢复旧重复键");
+
+        // 追加策略保留同名重复项
+        app.set_node_attribute(old, "k", "v3", AttributeDuplicatePolicy::Append, &ctx);
+        assert_eq!(
+            app.map.find(old).unwrap().attribute_values("k"),
+            vec!["v1", "v2", "v3"]
+        );
+
+        // 覆盖策略才合并同名项并保留首处位置
+        app.set_node_attribute(old, "k", "v4", AttributeDuplicatePolicy::Overwrite, &ctx);
+        assert_eq!(
+            app.map.find(old).unwrap().attributes,
+            vec![
+                ("k".to_string(), "v4".to_string()),
+                ("a".to_string(), "1".to_string()),
+            ]
+        );
+        // 保存重开仍一致
+        let saved = mm::to_xml(&app.map).unwrap();
+        let reopened = mm::parse(saved.as_bytes()).unwrap();
+        assert_eq!(
+            reopened.root.children[0].attributes,
+            vec![
+                ("k".to_string(), "v4".to_string()),
+                ("a".to_string(), "1".to_string()),
+            ]
+        );
+        // 删除全部同名键不误删其它键
+        app.set_node_attribute(old, "k", "v5", AttributeDuplicatePolicy::Append, &ctx);
+        app.remove_node_attributes_by_key(old, "k", &ctx);
+        assert_eq!(
+            app.map.find(old).unwrap().attributes,
+            vec![("a".to_string(), "1".to_string())]
+        );
     }
 }

@@ -1862,6 +1862,7 @@ mod tests {
             png_need_frame: false,
             note_editor: None,
             rich_editor: None,
+            attr_editor: crate::app::AttributeEditor::default(),
             pending_save: None,
             backup_root: None,
             draft_recovery: None,

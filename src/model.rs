@@ -355,6 +355,163 @@ impl Node {
             self.save_risks.push(SaveRisk { what, count });
         }
     }
+
+    // -----------------------------------------------------------------------
+    // 自定义属性（`<attribute NAME VALUE>`；T40）
+    // -----------------------------------------------------------------------
+
+    /// 读取指定键的全部属性值（按原有顺序；旧文件可能有同名重复键，T40）。
+    #[allow(dead_code)] // T40 模型便捷接口（app 侧用自由函数在预览副本上执行）
+    pub fn attribute_values(&self, key: &str) -> Vec<&str> {
+        self.attributes
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+            .collect()
+    }
+
+    /// 设置单个属性；重名处理见 `AttributeDuplicatePolicy`（T40）。
+    #[allow(dead_code)]
+    pub fn set_attribute(
+        &mut self,
+        key: &str,
+        value: &str,
+        policy: AttributeDuplicatePolicy,
+    ) -> bool {
+        apply_attribute_set(&mut self.attributes, key, value, policy)
+    }
+
+    /// 按行修改属性（不合并其它同名项；用于编辑旧文件中的重复键，T40）。
+    #[allow(dead_code)]
+    pub fn update_attribute_at(&mut self, index: usize, key: &str, value: &str) -> bool {
+        apply_attribute_update_at(&mut self.attributes, index, key, value)
+    }
+
+    /// 调整属性行顺序（`delta < 0` 上移，`delta > 0` 下移；T40）。
+    #[allow(dead_code)]
+    pub fn move_attribute(&mut self, index: usize, delta: isize) -> bool {
+        apply_attribute_move(&mut self.attributes, index, delta)
+    }
+
+    /// 删除指定行的属性；越界或失败返回 false（T40）。
+    #[allow(dead_code)]
+    pub fn remove_attribute_at(&mut self, index: usize) -> bool {
+        apply_attribute_remove_at(&mut self.attributes, index)
+    }
+
+    /// 删除指定键的全部属性行，返回删除数量（T40）。
+    #[allow(dead_code)]
+    pub fn remove_attributes_by_key(&mut self, key: &str) -> usize {
+        apply_attribute_remove_key(&mut self.attributes, key)
+    }
+}
+
+/// 属性重名处理策略（T40）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum AttributeDuplicatePolicy {
+    /// 同名覆盖：保留首处同名项的位置并更新其值，移除其后同名重复项。
+    #[default]
+    Overwrite,
+    /// 允许重名：在末尾追加一条新属性，不修改已有同名项。
+    Append,
+}
+
+/// 在属性列表上应用“设置属性”（T40）；返回是否发生变化。
+///
+/// - `Overwrite`：更新首处同名项并移除其余同名项（首处位置不变）；
+/// - `Append`：直接追加一条，允许同名键并存。
+pub fn apply_attribute_set(
+    attributes: &mut Vec<(String, String)>,
+    key: &str,
+    value: &str,
+    policy: AttributeDuplicatePolicy,
+) -> bool {
+    match policy {
+        AttributeDuplicatePolicy::Append => {
+            attributes.push((key.to_string(), value.to_string()));
+            true
+        }
+        AttributeDuplicatePolicy::Overwrite => {
+            let mut seen = false;
+            let mut changed = false;
+            let mut index = 0usize;
+            while index < attributes.len() {
+                if attributes[index].0 == key {
+                    if !seen {
+                        seen = true;
+                        if attributes[index].1 != value {
+                            attributes[index].1 = value.to_string();
+                            changed = true;
+                        }
+                        index += 1;
+                    } else {
+                        attributes.remove(index);
+                        changed = true;
+                    }
+                } else {
+                    index += 1;
+                }
+            }
+            if !seen {
+                attributes.push((key.to_string(), value.to_string()));
+                true
+            } else {
+                changed
+            }
+        }
+    }
+}
+
+/// 修改指定行的属性键值；不合并其它同名项（T40）。
+pub fn apply_attribute_update_at(
+    attributes: &mut [(String, String)],
+    index: usize,
+    key: &str,
+    value: &str,
+) -> bool {
+    let Some(item) = attributes.get_mut(index) else {
+        return false;
+    };
+    if item.0 == key && item.1 == value {
+        return false;
+    }
+    item.0 = key.to_string();
+    item.1 = value.to_string();
+    true
+}
+
+/// 调整属性行顺序（T40）；越界、`delta == 0` 或目标越界时返回 false。
+pub fn apply_attribute_move(
+    attributes: &mut Vec<(String, String)>,
+    index: usize,
+    delta: isize,
+) -> bool {
+    if delta == 0 || index >= attributes.len() {
+        return false;
+    }
+    let target = index as isize + delta;
+    if target < 0 || target >= attributes.len() as isize {
+        return false;
+    }
+    let item = attributes.remove(index);
+    attributes.insert(target as usize, item);
+    true
+}
+
+/// 删除指定行的属性（T40）。
+pub fn apply_attribute_remove_at(attributes: &mut Vec<(String, String)>, index: usize) -> bool {
+    if index >= attributes.len() {
+        return false;
+    }
+    attributes.remove(index);
+    true
+}
+
+/// 删除指定键的全部属性行，返回删除数量（T40）。
+pub fn apply_attribute_remove_key(attributes: &mut Vec<(String, String)>, key: &str) -> usize {
+    let before = attributes.len();
+    attributes.retain(|(k, _)| k != key);
+    before - attributes.len()
 }
 
 /// 整张思维导图。
@@ -2013,5 +2170,63 @@ mod tests {
             res2.labels[0], res2.labels[1],
             "同名节点应能通过祖先路径区分"
         );
+    }
+
+    /// T40：属性键值增删改、顺序与重名策略（覆盖/追加）。
+    #[test]
+    fn t40_模型属性顺序与重名策略() {
+        let mut node = Node::new(1, "节点");
+        // 覆盖模式下首次添加
+        assert!(node.set_attribute("优先级", "高", AttributeDuplicatePolicy::Overwrite));
+        assert!(node.set_attribute("状态", "进行中", AttributeDuplicatePolicy::Overwrite));
+        assert!(node.set_attribute("标签", "x", AttributeDuplicatePolicy::Append));
+        // 已存在且值相同：不发生变化
+        assert!(!node.set_attribute("优先级", "高", AttributeDuplicatePolicy::Overwrite));
+        // 覆盖：保留首处位置，更新值
+        assert!(node.set_attribute("优先级", "低", AttributeDuplicatePolicy::Overwrite));
+        assert_eq!(
+            node.attributes,
+            vec![
+                ("优先级".to_string(), "低".to_string()),
+                ("状态".to_string(), "进行中".to_string()),
+                ("标签".to_string(), "x".to_string()),
+            ]
+        );
+        // 追加：允许重名
+        assert!(node.set_attribute("标签", "y", AttributeDuplicatePolicy::Append));
+        assert_eq!(node.attribute_values("标签"), vec!["x", "y"]);
+        // 覆盖：合并重复项并保留首个位置
+        assert!(node.set_attribute("标签", "z", AttributeDuplicatePolicy::Overwrite));
+        assert_eq!(
+            node.attributes,
+            vec![
+                ("优先级".to_string(), "低".to_string()),
+                ("状态".to_string(), "进行中".to_string()),
+                ("标签".to_string(), "z".to_string()),
+            ]
+        );
+        // 行内编辑不合并其它同名项
+        node.attributes
+            .push(("标签".to_string(), "另一个".to_string()));
+        assert!(node.update_attribute_at(2, "标签", "改"));
+        assert_eq!(node.attribute_values("标签"), vec!["改", "另一个"]);
+        assert!(
+            !node.update_attribute_at(2, "标签", "改"),
+            "无变化应返回 false"
+        );
+        assert!(!node.update_attribute_at(99, "x", "y"));
+        // 顺序调整与删除
+        assert!(node.move_attribute(2, -1));
+        assert_eq!(node.attributes[1].0, "标签");
+        assert_eq!(node.attributes[2].0, "状态");
+        assert!(!node.move_attribute(0, -1));
+        assert!(!node.move_attribute(0, 0));
+        assert!(!node.move_attribute(99, 1));
+        assert!(node.remove_attribute_at(1));
+        assert_eq!(node.attribute_values("标签"), vec!["另一个"]);
+        assert!(!node.remove_attribute_at(99));
+        assert_eq!(node.remove_attributes_by_key("标签"), 1);
+        assert!(node.attribute_values("标签").is_empty());
+        assert_eq!(node.remove_attributes_by_key("不存在"), 0);
     }
 }

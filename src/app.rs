@@ -4214,6 +4214,7 @@ impl FreemindApp {
                 start_arrow: Some("None".to_string()),
                 end_arrow: Some("Default".to_string()),
                 color: None,
+                extra_attrs: Vec::new(),
             });
         }
         self.touch();
@@ -8094,6 +8095,7 @@ mod tests {
             start_arrow: None,
             end_arrow: None,
             color: None,
+            extra_attrs: Vec::new(),
         });
         app.map.find_mut(t).unwrap().arrowlinks.push(ArrowLink {
             destination: "ID_U".into(),
@@ -8101,6 +8103,7 @@ mod tests {
             start_arrow: None,
             end_arrow: None,
             color: None,
+            extra_attrs: Vec::new(),
         });
         assert!(app.capture_history_version().is_some());
         let version = app.list_history_versions(&file)[0].path.clone();
@@ -8809,6 +8812,7 @@ mod tests {
                 start_arrow: None,
                 end_arrow: None,
                 color: None,
+                extra_attrs: Vec::new(),
             });
         }
         {
@@ -8820,6 +8824,7 @@ mod tests {
                 start_arrow: None,
                 end_arrow: None,
                 color: None,
+                extra_attrs: Vec::new(),
             });
         }
         app.select_only(a);
@@ -8899,6 +8904,7 @@ mod tests {
                 start_arrow: None,
                 end_arrow: None,
                 color: None,
+                extra_attrs: Vec::new(),
             });
         }
         // 单选与下一个同级合并；两个节点都没有备注，不需要预览。

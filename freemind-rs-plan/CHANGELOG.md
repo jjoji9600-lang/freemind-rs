@@ -2,6 +2,15 @@
 
 > 仓库随本次任务提供的配套文档只有 `AGENTS.md` 与 `../freemind-rs-TODO.md`；ROADMAP.md / COMPATIBILITY.md / TEST_PLAN.md / CHANGELOG.md 模板未随附。本文件从 2026-12-15 起按批次记录交接；`COMPATIBILITY.md` 为 T10 补建的兼容矩阵。任务状态以 `../freemind-rs-TODO.md` 为准。
 
+## 2026-12-16 · T05 真实 FreeMind 1.0.1 交叉验证
+
+- 环境：FreeMind 1.0.1，安装于 `C:\Program Files (x86)\FreeMind`。原 `FreeMind.exe` 是 32 位启动器且未找到可用 JRE；JDK 21 加 `-Djava.security.manager=allow` 能启动，但导图画布空白，不采用。改用 Temurin 64 位 JRE 8u514 便携版直接启动；桌面快捷方式已备份并改为该 JRE 启动，公共开始菜单快捷方式因无管理员权限未改。
+- 真实样例：复制 FreeMind 安装包 `accessories/mm2latex_latin1_TEMPLATE.mm`（原 SHA-256 `46EF57691B1BF668743E7BC30FC0D512D9662D2CB54D9CE66931F356613D10CE`），在 FreeMind 1.0.1 中接受 0.9.0→1.0.1 格式转换，为 `Best Practices`（`ID_1657343694`）添加本地链接 `#ID_769680777` 并保存；样例 SHA-256 `B5C555EAE6F61955D3153D3D26AE62B8231A02B45059E86E26202CB5C98CE443`，含 67 节点/ID、4 个富文本 NODE、4 条备注、3 个箭头、10 个属性、1 个图片、3 个 `linktarget`、4 个 `attribute_layout`。
+- 执行：freemind-rs Release 打开样例副本，搜索 `More to come` 定位 `ID_527613947`，改为 `More to come ... [T05 freemind-rs]`，`Ctrl+S` 后应用状态显示已保存；输出 SHA-256 `75C04FE888C3D04C2E7F9AD0C5F800D4A1FE894AC227D2F657CE698DFECBD808`。
+- 结果：FreeMind 1.0.1 重开输出（接受转换提示，无解析错误），原版查找命中修改文本。逐字段核对 67/67 节点 ID、内部链接、图文、备注、3 个箭头（含 ID、STARTINCLINATION、ENDINCLINATION）、10 个属性、`linktarget`、`attribute_layout`、节点 `CREATED`/`MODIFIED` 均保留；除目标文本修改外，仅 4 个原本无 `TEXT` 的富文本节点被补入纯文本回退。
+- 修复：`ArrowLink` 增加 `extra_attrs`，保留箭头的未知属性；`mm.rs` 新增 `esc_xml_attr`，属性中的换行/回车/制表符以字符引用写出，修复 `ID_1323406791` 标题换行被规范化为空格的问题；新增 `mm::tests::t05_arrowlink_未知属性往返保留` 与 `t05_换行标题经属性字符引用保持`。检查：`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked`（168 项通过）、`git diff --check` 均通过。详见 [T05_REAL_FREEMIND.md](T05_REAL_FREEMIND.md)。
+- 限制：仅验证 FreeMind 1.0.1；其他版本不纳入本轮验收。自动 `Ctrl+Enter` 跟随本地链接未得到可判别跳转截图。改动未提交/未推送；已发布的 v0.4.0 不包含本轮修复。
+
 ## 2026-12-16 · 发布 v0.4.0（GitHub Actions：桌面三平台 + Android）
 
 - GitHub Release [v0.4.0](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.4.0) 已发布，资产：Windows x64、Linux x64、macOS Apple Silicon、Android debug APK（`freemind-rs-0.4.0-android-debug.apk`）。

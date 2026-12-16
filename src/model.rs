@@ -242,6 +242,9 @@ pub struct ArrowLink {
     pub start_arrow: Option<String>,
     pub end_arrow: Option<String>,
     pub color: Option<String>,
+    /// 不认识的 arrowlink 属性（如 FreeMind 的 ID、STARTINCLINATION、ENDINCLINATION）
+    /// 原样保留，避免真实原版导图保存时丢失箭头控制点与箭头自身 ID。
+    pub extra_attrs: Vec<(String, String)>,
 }
 
 /// 保存风险：解析时未能保留的内容，或无法解析目标的箭头链接。

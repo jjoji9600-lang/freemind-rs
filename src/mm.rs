@@ -38,8 +38,18 @@ const KNOWN_ICON_ATTRS: &[&str] = &["BUILTIN"];
 const KNOWN_CLOUD_ATTRS: &[&str] = &["COLOR"];
 const KNOWN_EDGE_ATTRS: &[&str] = &["COLOR", "STYLE", "WIDTH"];
 const KNOWN_ATTRIBUTE_ATTRS: &[&str] = &["NAME", "VALUE"];
-const KNOWN_ARROWLINK_ATTRS: &[&str] = &["DESTINATION", "STARTARROW", "ENDARROW", "COLOR"];
 const KNOWN_RICHCONTENT_ATTRS: &[&str] = &["TYPE"];
+
+/// 转义 XML 属性值（T05）。
+///
+/// XML 解析器会把属性中未转义的换行、回车和制表符规范化为空格；
+/// 使用字符引用才能在 FreeMind 标题换行往返后仍保持原来的换行符。
+fn esc_xml_attr(s: &str) -> String {
+    esc_xml(s)
+        .replace('\n', "&#10;")
+        .replace('\r', "&#13;")
+        .replace('\t', "&#9;")
+}
 
 // ---------------------------------------------------------------------------
 // 解析
@@ -609,13 +619,7 @@ fn parse_node_inner(
                     }
                     "arrowlink" => {
                         let attrs = raw_attrs(&e);
-                        record_unknown_child_attrs(
-                            &mut node,
-                            "arrowlink",
-                            &attrs,
-                            KNOWN_ARROWLINK_ATTRS,
-                        );
-                        if let Some(a) = parse_arrowlink(&attr_map(&e)) {
+                        if let Some(a) = parse_arrowlink(&attrs) {
                             node.arrowlinks.push(a);
                         } else {
                             node.add_save_risk("缺少 DESTINATION 的 arrowlink（未保留）", 1);
@@ -732,13 +736,7 @@ fn parse_node_inner(
                     }
                     "arrowlink" => {
                         let attrs = raw_attrs(&e);
-                        record_unknown_child_attrs(
-                            &mut node,
-                            "arrowlink",
-                            &attrs,
-                            KNOWN_ARROWLINK_ATTRS,
-                        );
-                        if let Some(a) = parse_arrowlink(&attr_map(&e)) {
+                        if let Some(a) = parse_arrowlink(&attrs) {
                             node.arrowlinks.push(a);
                         } else {
                             node.add_save_risk("缺少 DESTINATION 的 arrowlink（未保留）", 1);
@@ -800,14 +798,30 @@ fn parse_edge(a: &HashMap<String, String>) -> EdgeStyle {
     }
 }
 
-fn parse_arrowlink(a: &HashMap<String, String>) -> Option<ArrowLink> {
-    let destination = a.get("DESTINATION")?.clone();
+/// 解析 arrowlink；未知属性保存到 `extra_attrs`，保证 FreeMind 的箭头 ID
+/// 与倾斜控制点等扩展属性不丢失。
+fn parse_arrowlink(attrs: &[(String, String)]) -> Option<ArrowLink> {
+    let mut destination = None;
+    let mut start_arrow = None;
+    let mut end_arrow = None;
+    let mut color = None;
+    let mut extra_attrs = Vec::new();
+    for (k, v) in attrs {
+        match k.to_ascii_uppercase().as_str() {
+            "DESTINATION" => destination = Some(v.clone()),
+            "STARTARROW" => start_arrow = Some(v.clone()),
+            "ENDARROW" => end_arrow = Some(v.clone()),
+            "COLOR" => color = Some(v.clone()),
+            _ => extra_attrs.push((k.clone(), v.clone())),
+        }
+    }
     Some(ArrowLink {
-        destination,
+        destination: destination?,
         target: None,
-        start_arrow: a.get("STARTARROW").cloned(),
-        end_arrow: a.get("ENDARROW").cloned(),
-        color: a.get("COLOR").cloned(),
+        start_arrow,
+        end_arrow,
+        color,
+        extra_attrs,
     })
 }
 
@@ -838,10 +852,10 @@ fn to_xml_with_ids(map: &MindMap, all_ids: bool) -> Result<String> {
     } else {
         map.version.trim()
     };
-    out.push_str(&format!("<map version=\"{}\"", esc_xml(version)));
+    out.push_str(&format!("<map version=\"{}\"", esc_xml_attr(version)));
     for (k, v) in &map.extra_attrs {
         if is_valid_xml_name(k) && !k.eq_ignore_ascii_case("version") {
-            out.push_str(&format!(" {}=\"{}\"", k, esc_xml(v)));
+            out.push_str(&format!(" {}=\"{}\"", k, esc_xml_attr(v)));
         }
     }
     out.push_str(">\n");
@@ -952,14 +966,14 @@ fn write_node(
     let mut attrs = String::new();
 
     if let Some(fid) = ids.get(&n.id) {
-        attrs.push_str(&format!(" ID=\"{}\"", esc_xml(fid)));
+        attrs.push_str(&format!(" ID=\"{}\"", esc_xml_attr(fid)));
     }
-    attrs.push_str(&format!(" TEXT=\"{}\"", esc_xml(&n.text)));
+    attrs.push_str(&format!(" TEXT=\"{}\"", esc_xml_attr(&n.text)));
     // 根节点的 POSITION 无意义，跳过
     if !is_root {
         if let Some(p) = &n.position {
             if p == "left" || p == "right" {
-                attrs.push_str(&format!(" POSITION=\"{}\"", esc_xml(p)));
+                attrs.push_str(&format!(" POSITION=\"{}\"", esc_xml_attr(p)));
             }
         }
     }
@@ -967,20 +981,20 @@ fn write_node(
         attrs.push_str(" FOLDED=\"true\"");
     }
     if let Some(c) = &n.color {
-        attrs.push_str(&format!(" COLOR=\"{}\"", esc_xml(c)));
+        attrs.push_str(&format!(" COLOR=\"{}\"", esc_xml_attr(c)));
     }
     if let Some(c) = &n.background {
-        attrs.push_str(&format!(" BACKGROUND_COLOR=\"{}\"", esc_xml(c)));
+        attrs.push_str(&format!(" BACKGROUND_COLOR=\"{}\"", esc_xml_attr(c)));
     }
     if let Some(l) = &n.link {
-        attrs.push_str(&format!(" LINK=\"{}\"", esc_xml(l)));
+        attrs.push_str(&format!(" LINK=\"{}\"", esc_xml_attr(l)));
     }
     if let Some(s) = &n.style {
-        attrs.push_str(&format!(" STYLE=\"{}\"", esc_xml(s)));
+        attrs.push_str(&format!(" STYLE=\"{}\"", esc_xml_attr(s)));
     }
     for (k, v) in &n.extra_attrs {
         if is_valid_xml_name(k) {
-            attrs.push_str(&format!(" {}=\"{}\"", k, esc_xml(v)));
+            attrs.push_str(&format!(" {}=\"{}\"", k, esc_xml_attr(v)));
         }
     }
 
@@ -994,7 +1008,7 @@ fn write_node(
         let mut s = String::from(&indent);
         s.push_str("  <font");
         if let Some(name) = &f.name {
-            s.push_str(&format!(" NAME=\"{}\"", esc_xml(name)));
+            s.push_str(&format!(" NAME=\"{}\"", esc_xml_attr(name)));
         }
         if let Some(size) = f.size {
             s.push_str(&format!(" SIZE=\"{}\"", num(size)));
@@ -1014,7 +1028,7 @@ fn write_node(
         out.push_str(&format!(
             "{}  <icon BUILTIN=\"{}\"/>\n",
             indent,
-            esc_xml(icon)
+            esc_xml_attr(icon)
         ));
     }
 
@@ -1023,7 +1037,11 @@ fn write_node(
         if c.trim().is_empty() {
             out.push_str(&format!("{}  <cloud/>\n", indent));
         } else {
-            out.push_str(&format!("{}  <cloud COLOR=\"{}\"/>\n", indent, esc_xml(c)));
+            out.push_str(&format!(
+                "{}  <cloud COLOR=\"{}\"/>\n",
+                indent,
+                esc_xml_attr(c)
+            ));
         }
     }
 
@@ -1032,10 +1050,10 @@ fn write_node(
         let mut s = String::from(&indent);
         s.push_str("  <edge");
         if let Some(c) = &e.color {
-            s.push_str(&format!(" COLOR=\"{}\"", esc_xml(c)));
+            s.push_str(&format!(" COLOR=\"{}\"", esc_xml_attr(c)));
         }
         if let Some(st) = &e.style {
-            s.push_str(&format!(" STYLE=\"{}\"", esc_xml(st)));
+            s.push_str(&format!(" STYLE=\"{}\"", esc_xml_attr(st)));
         }
         if let Some(w) = e.width {
             s.push_str(&format!(" WIDTH=\"{}\"", num(w)));
@@ -1061,15 +1079,21 @@ fn write_node(
             continue;
         };
         let mut s = String::from(&indent);
-        s.push_str(&format!("  <arrowlink DESTINATION=\"{}\"", esc_xml(&dest)));
+        s.push_str(&format!(
+            "  <arrowlink DESTINATION=\"{}\"",
+            esc_xml_attr(&dest)
+        ));
         if let Some(v) = &a.start_arrow {
-            s.push_str(&format!(" STARTARROW=\"{}\"", esc_xml(v)));
+            s.push_str(&format!(" STARTARROW=\"{}\"", esc_xml_attr(v)));
         }
         if let Some(v) = &a.end_arrow {
-            s.push_str(&format!(" ENDARROW=\"{}\"", esc_xml(v)));
+            s.push_str(&format!(" ENDARROW=\"{}\"", esc_xml_attr(v)));
         }
         if let Some(v) = &a.color {
-            s.push_str(&format!(" COLOR=\"{}\"", esc_xml(v)));
+            s.push_str(&format!(" COLOR=\"{}\"", esc_xml_attr(v)));
+        }
+        for (k, v) in &a.extra_attrs {
+            s.push_str(&format!(" {}=\"{}\"", k, esc_xml_attr(v)));
         }
         s.push_str("/>\n");
         out.push_str(&s);
@@ -1080,8 +1104,8 @@ fn write_node(
         out.push_str(&format!(
             "{}  <attribute NAME=\"{}\" VALUE=\"{}\"/>\n",
             indent,
-            esc_xml(k),
-            esc_xml(v)
+            esc_xml_attr(k),
+            esc_xml_attr(v)
         ));
     }
 
@@ -1381,6 +1405,7 @@ mod tests {
             start_arrow: None,
             end_arrow: Some("Default".into()),
             color: None,
+            extra_attrs: Vec::new(),
         });
         let out = to_xml(&map).unwrap();
         assert_eq!(out.matches(" ID=\"").count(), 1);
@@ -1570,6 +1595,62 @@ mod tests {
         // 无风险地图不产生提示
         let clean = parse(r#"<map version="1.0.1"><node TEXT="干净"/></map>"#.as_bytes()).unwrap();
         assert!(clean.save_risks().is_empty());
+    }
+
+    #[test]
+    fn t05_arrowlink_未知属性往返保留() {
+        let xml = r##"<map version="1.0.1"><node TEXT="根" ID="ID_root">
+          <node TEXT="源" ID="ID_src">
+            <arrowlink DESTINATION="ID_dst" ENDARROW="Default" ENDINCLINATION="677;0;"
+              ID="Arrow_ID_1401678800" STARTARROW="None" STARTINCLINATION="677;0;"
+              CUSTOM="x"/>
+          </node>
+          <node TEXT="目标" ID="ID_dst"/>
+        </node></map>"##;
+        let map = parse(xml.as_bytes()).unwrap();
+        let arrow = &map.root.children[0].arrowlinks[0];
+        let find = |key: &str| {
+            arrow
+                .extra_attrs
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(find("ID"), Some("Arrow_ID_1401678800"));
+        assert_eq!(find("STARTINCLINATION"), Some("677;0;"));
+        assert_eq!(find("ENDINCLINATION"), Some("677;0;"));
+        assert_eq!(find("CUSTOM"), Some("x"));
+        assert!(
+            map.save_risks()
+                .iter()
+                .all(|r| !r.what.contains("arrowlink")),
+            "真实箭头属性不应再产生保存风险"
+        );
+        let out = to_xml(&map).unwrap();
+        assert!(out.contains("ID=\"Arrow_ID_1401678800\""));
+        assert!(out.contains("STARTINCLINATION=\"677;0;\""));
+        assert!(out.contains("ENDINCLINATION=\"677;0;\""));
+        assert!(out.contains("CUSTOM=\"x\""));
+        let again = parse(out.as_bytes()).unwrap();
+        let arrow2 = &again.root.children[0].arrowlinks[0];
+        assert_eq!(arrow2.extra_attrs, arrow.extra_attrs);
+        assert_eq!(arrow2.target, Some(again.root.children[1].id));
+    }
+
+    #[test]
+    fn t05_换行标题经属性字符引用保持() {
+        let xml = r##"<map version="1.0.1"><node TEXT="根" ID="ID_root">
+          <node TEXT="第一行&#10;第二行" ID="ID_n"/>
+        </node></map>"##;
+        let map = parse(xml.as_bytes()).unwrap();
+        assert_eq!(map.root.children[0].text, "第一行\n第二行");
+        let out = to_xml(&map).unwrap();
+        assert!(
+            out.contains("TEXT=\"第一行&#10;第二行\""),
+            "属性中的换行必须写成字符引用：{out}"
+        );
+        let again = parse(out.as_bytes()).unwrap();
+        assert_eq!(again.root.children[0].text, "第一行\n第二行");
     }
 
     #[test]

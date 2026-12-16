@@ -561,6 +561,7 @@ mod tests {
                 start_arrow: None,
                 end_arrow: None,
                 color: Some("#00aa00".into()),
+                extra_attrs: Vec::new(),
             });
         }
         let style = LayoutStyle::default();

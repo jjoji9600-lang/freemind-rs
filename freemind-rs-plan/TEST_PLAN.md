@@ -37,7 +37,7 @@ git diff --check
 | 渲染优化（T69，部分） | `layout::tests` 新增 2 项、`canvas::tests` 新增 10 项；`src/perf.rs` 同机基准 | 视口裁剪遍历与全量扫描一致且保持文档顺序、父节点在视口外仍遍历到可见子节点、宽树只访问画布附近节点；右键升降级判定与模型等价；树边端点/包围盒裁剪与贝塞尔采样提前停止；缩略图 2px 网格去重槽位；拖拽落点/框选起点与全量判定一致；画布整帧渲染冒烟。同机交错 3 轮：wide 100k GUI drag 约 495–514→63.0–63.4 ms、deep 93.9–99.5→10.6–11.2 ms。剩余增量布局、大纲虚拟化、跨帧文字/缩略图缓存。 |
 | 离线 HTML（T58） | `export::tests::t58_*`（6 项）；headless Chrome/CDP 37 项检查（产物 `target/t58-cli`）；CLI 冒烟 | 单文件自包含结构与离线自包含、静态大纲/交互导图标记；恶意内容严格转义不产生可执行内容；转义函数边界；空标题与深树；无头导出 html 与错误路径；样本库离线 HTML 冒烟。 |
 | JSON/CSV 导入（T53） | `import::tests::t53_*`（11 项） | JSON/CSV 正常导入与顺序、CSV 引号换行、表头顺序大小写与未知列、重复 ID/缺父/成环/多根/无根/非法输入/字段类型约束报行号、JSON 对象包装与行号定位、字节编码与标题兜底、往返保存重开保持中文引号换行与顺序。 |
-| 富文本、图片与 SVG | `rich::tests`、`export::tests`、`t02_*` 与相关截图 | 富文本原文保留、NOTE/NODE 互不覆盖、图片路径/尺寸、SVG 节点/图标/备注/箭头；原版 FreeMind 互操作仍待 T05。 |
+| 富文本、图片与 SVG | `rich::tests`、`export::tests`、`t02_*` 与相关截图 | 富文本原文保留、NOTE/NODE 互不覆盖、图片路径/尺寸、SVG 节点/图标/备注/箭头；FreeMind 1.0.1 原版重开已由 T05 验证（见 T05_REAL_FREEMIND.md）。 |
 | 性能基线（T68） | `src/perf.rs`（`perf` feature）、`perf-baseline.ps1`、`PERF_BASELINE.md` | 宽树/深树 1k/10k/50k/100k 的启动、打开、搜索、布局、无头拖拽重排帧、GUI 拖拽更新帧与 120 步撤销峰值内存；单独进程隔离失败点，默认 6 GiB 安全预算，100k 完整撤销另用 8 GiB 补测。不是自动回归门禁，不进入默认二进制。 |
 
 ## T78 新增的回归
@@ -48,9 +48,13 @@ git diff --check
 - `export::tests::t78_深树导出与布局可完成`：400 层链导出 OPML/Markdown、完成布局与 SVG。
 - `export::tests::t78_导出入口错误与样本冒烟`：无头导出的不支持格式、缺失输入、输出不可写路径，以及样本库 OPML/Markdown 全量冒烟。
 
-当前本地结果：`cargo test --locked` **166 项通过、0 失败**（`cargo test --locked --features perf` 同为 166 项）；fmt / 默认与 `--features perf` clippy / `--features screenshot` 与 `--features "perf screenshot"` 的 check / diff check 通过。测试数：T78 完成后 106→111，T20 后 111→113，T21 后 113→119，T06 后 119→125，批次 17 后 125→162（T22 +8、T69 +12、T58 +6、T53 +11），Android 安全区适配 +2（`platform::tests` 像素换算/面板留白），触屏双指缩放/平移 +2（`围绕触点的缩放保持交点并限幅`、`双指捏合缩放平移并抑制单指交互`）。Android 构建检查（`android/rust` 包装层 `cargo ndk ... build --release`、`gradlew assembleDebug`）通过；用户 2026-12-16 真机反馈中文软键盘输入与候选提交已可用（诊断包 versionCode 2），随后移除诊断浮层；当前 versionCode 4 的 debug 包新增触屏双指缩放/平移与状态栏 + / - / 适应 按钮，尚待真机验证；IME 删除/光标等限制仍待验证。
+当前本地结果：`cargo test --locked` **168 项通过、0 失败**；`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`git diff --check` 通过。测试数：T78 完成后 106→111，T20 后 111→113，T21 后 113→119，T06 后 119→125，批次 17 后 125→162（T22 +8、T69 +12、T58 +6、T53 +11），Android 安全区适配 +2（`platform::tests` 像素换算/面板留白），触屏双指缩放/平移 +2（`围绕触点的缩放保持交点并限幅`、`双指捏合缩放平移并抑制单指交互`）。Android 构建检查（`android/rust` 包装层 `cargo ndk ... build --release`、`gradlew assembleDebug`）通过；用户 2026-12-16 真机反馈中文软键盘输入与候选提交已可用（诊断包 versionCode 2），随后移除诊断浮层；当前 versionCode 4 的 debug 包新增触屏双指缩放/平移与状态栏 + / - / 适应 按钮，尚待真机验证；IME 删除/光标等限制仍待验证。
 
 2026-12-16 发布：v0.4.0 GitHub Actions 构建成功（Ubuntu/Windows/macOS 桌面 + Ubuntu Android debug APK）；CI 三平台通过；Android APK（versionCode 4 / versionName 0.4.0，arm64-v8a + x86_64，v2 签名）已下载校验，SHA-256 `7A9CDD17DE4BE07485BAA17BCB4AC219D3E50D08BA4D8DB0F2C4977F28D587A4`。
+
+## T05 真实 FreeMind 1.0.1 交叉验证
+
+已用 FreeMind 1.0.1 对真实模板样例执行“freemind-rs 打开→改旁支→保存→原版重开”。样例来源、哈希、步骤与逐字段结果见 [T05_REAL_FREEMIND.md](T05_REAL_FREEMIND.md)。结果：67/67 节点 ID、内部链接、4 个富文本节点、4 条备注、1 张图片、3 个箭头（含原 ID/倾斜属性）、10 个属性、3 个 `linktarget`、4 个 `attribute_layout` 与节点 `CREATED`/`MODIFIED` 均保留；原版 FreeMind 1.0.1 重开正常并能搜索到修改文本；4 个原本无 `TEXT` 的富文本节点被补入纯文本回退。修复两个写回缺陷：arrowlink 未知属性保留、XML 属性换行使用字符引用（新增 2 项单测）。
 
 ## T68 性能基线
 
@@ -66,14 +70,13 @@ T68 已完成并记录在 [PERF_BASELINE.md](PERF_BASELINE.md)：当前机器为
 
 ## 尚未自动化或待验证
 
-- T05：真实 FreeMind 1.0.1 的打开→改旁支→保存→原版重开交叉验证，需原版环境。
 - T69：仅完成视口裁剪、树边裁剪批量提交、布局预分配与缩略图网格去重；剩余增量布局（需 app.rs 接口）、大纲虚拟化（ui.rs）、跨帧文字测量缓存（依赖 egui galley 缓存，text.rs 未改）、缩略图跨帧形状缓存。未做真实鼠标 GUI 手测/截图；基准为单机非独占交错 3 轮，before 受并行负载影响。T70（增量撤销、异步加载/保存/导出评估）未实现；T68 的 200 层限制与调试栈溢出未在本批修复。
 - T20：真实鼠标 `Shift`+空白拖动框选、普通空白拖动平移与缩放后的实际手势未做 GUI 手测；框选几何、修饰键追加和范围命令已由测试覆盖。
 - T21：真实鼠标多选拖动、右键/编辑菜单批量入口未做 GUI 手测/截图；拖拽幽灵仍只画锚点节点；系统剪贴板 CRLF 归一化与内部粘贴由测试覆盖，外部文本粘贴分支未改。
 - T06：真实搜索栏按钮点击、替换输入框与范围下拉、富文本降级确认警示未做 GUI 手测/截图；`Ctrl+H`/`Ctrl+F` 由注入键盘事件覆盖，替换与富文本确认核心由 app 测试覆盖。替换固定为整图、不区分大小写的字面量匹配（不支持正则/区分大小写/仅整词）；T23 条件过滤未做。
 - T22：真实搜索栏范围/选项下拉、结果列表条目点击、分支根提示与红色错误提示未做 GUI 手测/截图；核心由 model/app 测试覆盖。正则/区分大小写/当前分支启用时替换禁用为有意设计。
 - T58：真实导出菜单点击与文件对话框未手测；富文本节点/备注按纯文本回退、不内嵌图片；Firefox/Safari/移动端/触摸双指未测；超大图在浏览器中的性能未测。
-- T53：真实导入菜单点击与文件选择器未手测；未支持分号/Tab CSV、UTF-16、富字段；JSON 行号定位器若 schema 扩展需同步维护；标题换行写入 `.mm` 属性可能被严格 XML 外部解析器规范化（既有 `mm.rs` 行为，T05 另行覆盖）。
+- T53：真实导入菜单点击与文件选择器未手测；未支持分号/Tab CSV、UTF-16、富字段；JSON 行号定位器若 schema 扩展需同步维护；标题换行的 `.mm` 属性写出已由 T05 改为字符引用（`&#10;` 等）。
 - 批次 17 新增搜索/导入/导出界面（高级查找选项与结果列表、导出离线 HTML、导入 JSON/CSV）均未做真实 GUI 手工操作与截图。
 - 真实系统中文输入法的预编辑显示与候选交互、真实 `Ctrl+Shift+K` 光标读取与鼠标拖动帧；目前由事件注入或命令级测试覆盖。
 - 三平台远端 CI 尚未运行（改动未提交/推送）；本机为 Windows 11 下的本地验证。

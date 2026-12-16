@@ -12,7 +12,7 @@ use crate::theme;
 use base64::Engine as _;
 use egui::{pos2, vec2, Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -1989,6 +1989,242 @@ pub fn prepare_save_icons(
         }
     }
     Ok(report)
+}
+
+/// 跨图复制（T26 + T37）：为复制子树迁移自定义图标资源（对齐 T31 资源迁移规则）。
+///
+/// 与 [`prepare_save_icons`] 相同的命名/复用/缺失语义，但只处理 `nodes` 复制子树中的
+/// 图标引用（不触碰目标图原有节点；不消费源文档的暂存 token）：
+/// - 目标已保存：
+///   * `pending-icon://…` 写入 `<目标目录>/icons/`（同名同内容复用，不同内容唯一改名），
+///     并把引用改写为 `user:<文件名>`；
+///   * `user:<文件名>`：与源地图同目录时原地保留；不同目录时从源 `icons/` 复制到目标
+///     `icons/`（相同内容复用、不同内容唯一改名并改写引用）；缺失/非法名保留原代码并记入 `missing`；
+/// - 目标未保存：
+///   * 暂存图标与源地图 `icons/` 下本地图标均以相同字节注册为**新的**独立暂存 token 并改写引用
+///     （目标可立即显示，保存时写入自己的 `icons/`；与源文档/源 token 生命周期解耦）；
+///   * 缺失/非法名保留原代码并记入 `missing`；
+/// - 失败（创建目录/复制/写入失败）删除本次新建的全部目标图标文件后返回 `Err`；
+/// - 成功返回 `(代码改写映射, 报告, 本次新建的目标文件列表)`；调用方若后续资源/提交步骤失败，
+///   可删除返回的文件列表回滚图标副作用（源文件永不修改/删除，目标已有文件不覆盖）。
+pub fn migrate_copied_icons(
+    nodes: &[&Node],
+    source_base: Option<&Path>,
+    target_base: Option<&Path>,
+) -> Result<(HashMap<String, String>, IconMigrationReport, Vec<PathBuf>), String> {
+    fn collect(node: &Node, out: &mut Vec<String>) {
+        for code in &node.icons {
+            if is_custom_icon(code) && !out.contains(code) {
+                out.push(code.clone());
+            }
+        }
+        for child in &node.children {
+            collect(child, out);
+        }
+    }
+    fn rollback(created: &[PathBuf]) {
+        for path in created {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    let mut codes: Vec<String> = Vec::new();
+    for node in nodes {
+        collect(node, &mut codes);
+    }
+    let old_norm = source_base
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(crate::media::normalize_path);
+    let mut report = IconMigrationReport::default();
+    let mut mapping: HashMap<String, String> = HashMap::new();
+    let mut created: Vec<PathBuf> = Vec::new();
+
+    let Some(target_base) = target_base else {
+        // 目标未保存：不写文件；为每个自定义图标注册新的独立暂存 token。
+        for code in &codes {
+            if is_pending_icon(code) {
+                if let Some((bytes, name)) = pending_icon_bytes(code) {
+                    let new_code = register_pending_icon(&name, bytes);
+                    if new_code != *code {
+                        mapping.insert(code.clone(), new_code);
+                    }
+                    report.reused += 1;
+                } else {
+                    report.missing.push(code.clone());
+                }
+                continue;
+            }
+            let Some(name) = custom_icon_name(code) else {
+                report.missing.push(code.clone());
+                continue;
+            };
+            let src = old_norm
+                .as_ref()
+                .map(|base| base.join("icons").join(name))
+                .filter(|p| p.is_file());
+            let Some(src) = src else {
+                report.missing.push(code.clone());
+                continue;
+            };
+            let Ok(bytes) = std::fs::read(&src) else {
+                report.missing.push(code.clone());
+                continue;
+            };
+            let new_code = register_pending_icon(name, bytes);
+            mapping.insert(code.clone(), new_code);
+            report.reused += 1;
+        }
+        let mut rewritten = 0usize;
+        if !mapping.is_empty() {
+            fn count(node: &Node, mapping: &HashMap<String, String>, rewritten: &mut usize) {
+                for icon in &node.icons {
+                    if mapping.get(icon).map(|n| n != icon).unwrap_or(false) {
+                        *rewritten += 1;
+                    }
+                }
+                for child in &node.children {
+                    count(child, mapping, rewritten);
+                }
+            }
+            for node in nodes {
+                count(node, &mapping, &mut rewritten);
+            }
+        }
+        report.rewritten = rewritten;
+        return Ok((mapping, report, created));
+    };
+
+    let new_base = if target_base.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        target_base
+    };
+    let new_norm = crate::media::normalize_path(new_base);
+    let icons_dir = new_norm.join("icons");
+    for code in &codes {
+        if is_pending_icon(code) {
+            let Some((bytes, original_name)) = pending_icon_bytes(code) else {
+                report.missing.push(code.clone());
+                continue;
+            };
+            let p = Path::new(&original_name);
+            let stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(sanitize_icon_stem)
+                .unwrap_or_else(|| "icon".to_string());
+            let ext = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .filter(|s| CUSTOM_ICON_EXTS.contains(&s.as_str()))
+                .unwrap_or_else(|| "png".to_string());
+            if let Err(e) = std::fs::create_dir_all(&icons_dir) {
+                rollback(&created);
+                return Err(format!(
+                    "无法创建图标目录 {}：{e}（已回滚本次复制的图标文件）",
+                    icons_dir.display()
+                ));
+            }
+            let mut seq = 1usize;
+            let mut chosen: Option<String> = None;
+            while seq <= 9999 {
+                let name = if seq == 1 {
+                    format!("{stem}.{ext}")
+                } else {
+                    format!("{stem}-{seq}.{ext}")
+                };
+                let dest = icons_dir.join(&name);
+                if dest.exists() {
+                    if std::fs::read(&dest).map(|b| b == bytes).unwrap_or(false) {
+                        report.reused += 1;
+                        chosen = Some(name);
+                        break;
+                    }
+                    seq += 1;
+                    continue;
+                }
+                if let Err(e) = std::fs::write(&dest, &bytes) {
+                    rollback(&created);
+                    return Err(format!(
+                        "写入图标文件 {} 失败：{e}（已回滚本次复制的图标文件）",
+                        dest.display()
+                    ));
+                }
+                created.push(dest);
+                report.copied += 1;
+                chosen = Some(name);
+                break;
+            }
+            match chosen {
+                Some(name) => {
+                    mapping.insert(code.clone(), format!("{CUSTOM_PREFIX}{name}"));
+                }
+                None => report.missing.push(code.clone()),
+            }
+            continue;
+        }
+        let Some(name) = custom_icon_name(code) else {
+            report.missing.push(code.clone());
+            continue;
+        };
+        let src_base = old_norm.as_deref().unwrap_or(new_norm.as_path());
+        let src = src_base.join("icons").join(name);
+        if !src.is_file() {
+            report.missing.push(code.clone());
+            continue;
+        }
+        let dest = icons_dir.join(name);
+        if crate::media::normalize_path(&src) == crate::media::normalize_path(&dest) {
+            // 同目录：原地有效，无需复制。
+            report.reused += 1;
+            continue;
+        }
+        if dest.exists() {
+            if std::fs::read(&dest)
+                .ok()
+                .zip(std::fs::read(&src).ok())
+                .map(|(a, b)| a == b)
+                .unwrap_or(false)
+            {
+                report.reused += 1;
+            } else {
+                let unique = unique_icon_name(&icons_dir, name);
+                let dest2 = icons_dir.join(&unique);
+                if let Err(e) = copy_icon_file(&src, &dest2) {
+                    rollback(&created);
+                    return Err(format!("{e}（已回滚本次复制的图标文件）"));
+                }
+                created.push(dest2);
+                report.copied += 1;
+                mapping.insert(code.clone(), format!("{CUSTOM_PREFIX}{unique}"));
+            }
+        } else {
+            if let Err(e) = copy_icon_file(&src, &dest) {
+                rollback(&created);
+                return Err(format!("{e}（已回滚本次复制的图标文件）"));
+            }
+            created.push(dest);
+            report.copied += 1;
+        }
+    }
+    let mut rewritten = 0usize;
+    if !mapping.is_empty() {
+        fn count(node: &Node, mapping: &HashMap<String, String>, rewritten: &mut usize) {
+            for icon in &node.icons {
+                if mapping.get(icon).map(|n| n != icon).unwrap_or(false) {
+                    *rewritten += 1;
+                }
+            }
+            for child in &node.children {
+                count(child, mapping, rewritten);
+            }
+        }
+        for node in nodes {
+            count(node, &mapping, &mut rewritten);
+        }
+    }
+    report.rewritten = rewritten;
+    Ok((mapping, report, created))
 }
 
 #[cfg(test)]

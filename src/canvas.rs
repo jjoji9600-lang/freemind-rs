@@ -719,6 +719,7 @@ impl FreemindApp {
                             &node_icons,
                             24.0,
                             icon_base_dir.as_deref(),
+                            self.current_doc_uid(),
                         ) {
                             context_action = Some(ContextAction::ToggleIcon(nid, code));
                             ui.close_menu();

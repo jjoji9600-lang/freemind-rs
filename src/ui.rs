@@ -484,7 +484,13 @@ impl FreemindApp {
                             .map(|n| n.icons.clone())
                             .unwrap_or_default();
                         if let Some(code) =
-                            icon_palette_ui(ui, &selected_icons, 26.0, icon_base_dir.as_deref())
+                            icon_palette_ui(
+                                ui,
+                                &selected_icons,
+                                26.0,
+                                icon_base_dir.as_deref(),
+                                self.current_doc_uid(),
+                            )
                         {
                             self.toggle_node_icon(id, &code, ctx);
                             ui.close_menu();
@@ -3702,7 +3708,9 @@ impl FreemindApp {
                     let mut picker_header = egui::CollapsingHeader::new(
                         "图标选择器（内置 + 自定义，检索 / 排序）",
                     )
-                    .id_salt("fm_icon_palette_header")
+                    // T26：图标选择器展开/检索/排序/滚动状态按当前文档 uid 分域，
+                    // 分屏切换焦点窗格或标签页不串检索条件。
+                    .id_salt(("fm_icon_palette_header", self.current_doc_uid()))
                     .default_open(false);
                     // 截图验证辅助：默认展开图标选择器（仅 screenshot 构建）
                     #[cfg(feature = "screenshot")]
@@ -3711,7 +3719,13 @@ impl FreemindApp {
                     }
                     picker_header.show(ui, |ui| {
                         if let Some(code) =
-                            icon_palette_ui(ui, &node.icons, 26.0, icon_base_dir.as_deref())
+                            icon_palette_ui(
+                                ui,
+                                &node.icons,
+                                26.0,
+                                icon_base_dir.as_deref(),
+                                self.current_doc_uid(),
+                            )
                         {
                             icon_click = Some(code);
                         }
@@ -8679,9 +8693,11 @@ pub(crate) fn icon_palette_ui(
     selected: &[String],
     cell: f32,
     base_dir: Option<&Path>,
+    scope: u64,
 ) -> Option<String> {
-    let search_id = egui::Id::new("fm_icon_search");
-    let sort_id = egui::Id::new("fm_icon_sort");
+    // T26：图标选择器的检索/排序/滚动状态按文档 uid 分域，分屏切换焦点窗格或标签页不串检索条件。
+    let search_id = egui::Id::new(("fm_icon_search", scope));
+    let sort_id = egui::Id::new(("fm_icon_sort", scope));
     let mut query = ui.data_mut(|d| d.get_temp_mut_or_default::<String>(search_id).clone());
     let mut sort_idx = ui.data_mut(|d| *d.get_temp_mut_or_default::<u8>(sort_id));
     if sort_idx as usize >= icons::IconSort::ALL.len() {
@@ -8703,7 +8719,7 @@ pub(crate) fn icon_palette_ui(
                 .color(ui.visuals().weak_text_color()),
         )
         .on_hover_text(icons::CATALOG_LICENSE);
-        egui::ComboBox::from_id_salt("fm_icon_sort")
+        egui::ComboBox::from_id_salt(("fm_icon_sort", scope))
             .selected_text(sort.label())
             .width(68.0)
             .show_ui(ui, |ui| {
@@ -8739,7 +8755,7 @@ pub(crate) fn icon_palette_ui(
     // 目录覆盖 FreeMind 1.0.1 全部 75 个内置图标；在面板与菜单中统一限制高度并可滚动，
     // 避免选择器把样式面板/上下文菜单撑出屏幕（T36）。
     egui::ScrollArea::vertical()
-        .id_salt("fm_icon_palette_scroll")
+        .id_salt(("fm_icon_palette_scroll", scope))
         .max_height(240.0)
         .auto_shrink([false, true])
         .show(ui, |ui| {

@@ -25311,6 +25311,20 @@ mod tests {
         app.detach_clone_selected(&ctx);
         assert_eq!(app.map.clone_group_count(), 1);
         assert_eq!(app.map.clone_members_of(c).unwrap(), vec![c, clone_c]);
+        // T33/T37/T47：只读下复制样式快照允许，但套用样式、改背景、改图标（T36/T37）均被拒绝。
+        assert!(app.copy_node_style(b, &ctx), "只读下复制样式快照不写文档");
+        app.select_only(a);
+        assert_eq!(app.apply_style_to_selected(&ctx, false), 0);
+        assert!(app.status.contains("只读模式"));
+        let icons_before = app.map.find(a).unwrap().icons.clone();
+        app.toggle_node_icon(a, "idea", &ctx);
+        app.clear_node_icons(a, &ctx);
+        app.remove_node_icon_at(a, 0, &ctx);
+        app.move_node_icon(a, 0, 1, &ctx);
+        assert_eq!(app.map.find(a).unwrap().icons, icons_before);
+        let bg_before = app.map.find(a).unwrap().background.clone();
+        app.set_node_background(a, Some("#123456"), &ctx);
+        assert_eq!(app.map.find(a).unwrap().background, bg_before);
         // 备注/富文本写入被阻止（T28/T02 只读守卫）。
         assert!(!app.apply_note_edit(a, "只读备注", "#ID_B", true, &ctx));
         app.apply_rich_edit(a, "<b>只读富文本</b>", &ctx);
@@ -25667,5 +25681,203 @@ mod tests {
             app.map.find(a).unwrap().text,
             app.map.find(clone).unwrap().text
         );
+    }
+
+    #[test]
+    fn t33_t34_t37_克隆复制合并保存保留自定义图标主题样式与未知属性() {
+        let ctx = Context::default();
+        let dir = tabs_dir("t37-clone");
+        let map_dir = dir.join("map");
+        std::fs::create_dir_all(&map_dir).unwrap();
+        let source_icon = dir.join("badge.png");
+        std::fs::write(&source_icon, test_png(16, 16, [200, 80, 40, 255])).unwrap();
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.tabs.session_path_override = Some(dir.join("session.json"));
+        app.file_path = Some(map_dir.join("map.mm"));
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "甲", None).unwrap();
+        let _b = app.map.add_child(root, "乙", None).unwrap();
+        // 主题样式（T33/T34 节点外观）、未知属性与自定义图标（T37）。
+        {
+            let n = app.map.find_mut(a).unwrap();
+            n.color = Some("#112233".into());
+            n.background = Some("#f0f0f0".into());
+            n.style = Some("bubble".into());
+            n.max_width = Some(280.0);
+            n.wrap = Some(true);
+            n.padding_x = Some(10.0);
+            n.padding_y = Some(4.0);
+            n.border_color = Some("#445566".into());
+            n.border_width = Some(2.0);
+            n.border_dash = Some("DASHES".into());
+            n.cloud = Some("#eeeeee".into());
+            n.cloud_shape = Some("STAR".into());
+            n.edge = Some(EdgeStyle {
+                color: Some("#334455".into()),
+                style: Some("bezier".into()),
+                width: Some(2.5),
+                dash: Some("DASHES".into()),
+            });
+            n.extra_attrs = vec![
+                ("X-CUSTOM".into(), "keep".into()),
+                ("data-x".into(), "1".into()),
+            ];
+            n.attributes = vec![("tag".into(), "v".into())];
+            n.file_id = Some("ID_THEME".into());
+            n.link = Some("https://example.com/theme".into());
+        }
+        app.select_only(a);
+        let icon_code = app
+            .import_custom_icon_file(&source_icon, &ctx)
+            .expect("导入自定义图标");
+        assert_eq!(icon_code, "user:badge.png");
+        assert!(app
+            .map
+            .find(a)
+            .unwrap()
+            .icons
+            .iter()
+            .any(|i| i == "user:badge.png"));
+        app.toggle_node_icon(a, "idea", &ctx);
+        // 克隆：自定义图标、主题样式与未知属性完整复制。
+        app.select_only(a);
+        app.clone_selected_branch(&ctx);
+        let clone = app.selected.expect("应选中克隆");
+        {
+            let src = app.map.find(a).unwrap();
+            let c = app.map.find(clone).unwrap();
+            assert_eq!(c.icons, src.icons);
+            assert_eq!(c.extra_attrs, src.extra_attrs);
+            assert_eq!(c.attributes, src.attributes);
+            assert_eq!(c.edge, src.edge);
+            assert_eq!(c.cloud_shape, src.cloud_shape);
+            assert_eq!(c.link, src.link);
+            assert_ne!(c.file_id, src.file_id, "克隆应使用独立文件内 ID");
+        }
+        // 源节点修改图标/外观/未知属性，再用公开写入命令触发 touch → 克隆同步。
+        app.toggle_node_icon(a, "star", &ctx);
+        {
+            let n = app.map.find_mut(a).unwrap();
+            n.extra_attrs.push(("X-NEW".into(), "克隆也要有".into()));
+            n.edge.as_mut().unwrap().dash = Some("DOT".into());
+            n.cloud_shape = Some("ARC".into());
+            n.border_color = Some("#778899".into());
+        }
+        app.set_node_background(a, Some("#ffffff"), &ctx);
+        {
+            let src = app.map.find(a).unwrap();
+            let c = app.map.find(clone).unwrap();
+            assert!(c.icons.contains(&"star".to_string()));
+            assert!(c.icons.contains(&"user:badge.png".to_string()));
+            assert_eq!(c.extra_attrs, src.extra_attrs);
+            assert_eq!(c.edge, src.edge);
+            assert_eq!(c.cloud_shape.as_deref(), Some("ARC"));
+            assert_eq!(c.border_color.as_deref(), Some("#778899"));
+        }
+        // 普通复制/粘贴同样保留自定义图标、主题样式与未知属性（且不带克隆关系）。
+        app.select_only(a);
+        app.copy_selected(&ctx);
+        app.select_only(root);
+        app.paste_into_selected(&ctx, None);
+        let pasted = app.selected.expect("粘贴后应选中副本");
+        assert!(!app.map.is_clone_member(pasted));
+        {
+            let src = app.map.find(a).unwrap();
+            let p = app.map.find(pasted).unwrap();
+            assert_eq!(p.icons, src.icons);
+            assert_eq!(p.extra_attrs, src.extra_attrs);
+            assert_eq!(p.edge, src.edge);
+            assert_eq!(p.color, src.color);
+            assert_eq!(p.background, src.background);
+            assert_eq!(p.file_id, None, "普通粘贴不复制文件内 ID");
+        }
+        // 合并：保留第一个节点的主题样式/自定义图标/未知属性，图标合并去重。
+        let m1 = app.map.add_child(root, "M1", None).unwrap();
+        let m2 = app.map.add_child(root, "M2", None).unwrap();
+        {
+            let n = app.map.find_mut(m1).unwrap();
+            n.icons = vec!["user:badge.png".into(), "idea".into()];
+            n.background = Some("#aaeecc".into());
+            n.border_color = Some("#123456".into());
+            n.cloud_shape = Some("ROUND_RECT".into());
+            n.extra_attrs = vec![("X-MERGE".into(), "v".into())];
+            n.edge = Some(EdgeStyle {
+                color: Some("#00aa00".into()),
+                style: None,
+                width: Some(2.0),
+                dash: Some("DASHES".into()),
+            });
+        }
+        {
+            let n = app.map.find_mut(m2).unwrap();
+            n.icons = vec!["idea".into(), "user:badge.png".into(), "star".into()];
+            n.background = Some("#ffdddd".into());
+        }
+        app.select_only(m1);
+        app.toggle_select_node(m2);
+        app.merge_selected_siblings(&ctx);
+        if app.pending_merge.is_some() {
+            app.confirm_merge(&ctx);
+        }
+        let merged = app.map.find(m1).expect("合并保留第一个节点");
+        assert_eq!(merged.text, "M1\nM2");
+        assert!(merged.icons.contains(&"user:badge.png".to_string()));
+        assert!(merged.icons.contains(&"idea".to_string()));
+        assert!(merged.icons.contains(&"star".to_string()));
+        assert_eq!(merged.background.as_deref(), Some("#aaeecc"));
+        assert_eq!(merged.border_color.as_deref(), Some("#123456"));
+        assert_eq!(merged.cloud_shape.as_deref(), Some("ROUND_RECT"));
+        assert_eq!(
+            merged.extra_attrs,
+            vec![("X-MERGE".to_string(), "v".to_string())]
+        );
+        assert_eq!(
+            merged.edge.as_ref().and_then(|e| e.dash.as_deref()),
+            Some("DASHES")
+        );
+        // 保存并重开：自定义图标引用、主题样式与未知属性完整保留。
+        let xml = mm::to_xml(&app.map).unwrap();
+        let reopened = mm::parse(xml.as_bytes()).unwrap();
+        let ra = reopened
+            .root
+            .children
+            .iter()
+            .find(|n| n.text == "甲")
+            .expect("甲应保留");
+        assert!(ra.icons.iter().any(|i| i == "user:badge.png"));
+        assert!(ra.icons.iter().any(|i| i == "star"));
+        assert_eq!(
+            ra.extra_attrs,
+            vec![
+                ("X-CUSTOM".to_string(), "keep".to_string()),
+                ("data-x".to_string(), "1".to_string()),
+                ("X-NEW".to_string(), "克隆也要有".to_string()),
+            ]
+        );
+        assert_eq!(
+            ra.edge.as_ref().and_then(|e| e.dash.as_deref()),
+            Some("DOT")
+        );
+        assert_eq!(ra.cloud_shape.as_deref(), Some("ARC"));
+        assert_eq!(ra.border_color.as_deref(), Some("#778899"));
+        assert_eq!(ra.background.as_deref(), Some("#ffffff"));
+        // 源、克隆、粘贴副本与合并节点都保留自定义图标引用。
+        let with_user_icon = reopened
+            .root
+            .children
+            .iter()
+            .filter(|n| n.icons.iter().any(|i| i == "user:badge.png"))
+            .count();
+        assert!(
+            with_user_icon >= 4,
+            "源、克隆、粘贴副本与合并节点都应保留自定义图标引用，实际 {with_user_icon}"
+        );
+        // 自定义图标文件仍在原地图目录（复制/克隆/合并不删除或改写资源）。
+        assert!(map_dir.join("icons/badge.png").exists());
+        assert!(source_icon.exists());
+        app.reset_transient_state();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

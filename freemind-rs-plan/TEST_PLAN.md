@@ -18,7 +18,7 @@ cargo check --locked --features screenshot
 git diff --check
 ```
 
-`.github/workflows/ci.yml` 在 Linux 上运行 fmt 与 clippy，并在 ubuntu / windows / macos 三平台运行 `cargo test --locked`。T05 提交 `a59d91f` 的 CI run 49793894294 三平台通过；T24/T25/T52/T54 已集成到本地 `main`（`ce84ecd`）但未推送，远端 CI 未运行；T57 等其他未合并项状态未变。
+`.github/workflows/ci.yml` 在 Linux 上运行 fmt 与 clippy，并在 ubuntu / windows / macos 三平台运行 `cargo test --locked`。T05 提交 `a59d91f` 的 CI run 49793894294 三平台通过；T24/T25/T52/T54/T55/T56 已集成到本地 `main`（`4d54a6f`）但未推送，远端 CI 未运行；T57 等其他未合并项状态未变。
 
 ## 自动化覆盖地图
 
@@ -38,8 +38,9 @@ git diff --check
 | 离线 HTML（T58） | `export::tests::t58_*`（6 项）；headless Chrome/CDP 37 项检查（产物 `target/t58-cli`）；CLI 冒烟 | 单文件自包含结构与离线自包含、静态大纲/交互导图标记；恶意内容严格转义不产生可执行内容；转义函数边界；空标题与深树；无头导出 html 与错误路径；样本库离线 HTML 冒烟。 |
 | JSON/CSV 导入（T53） | `import::tests::t53_*`（11 项） | JSON/CSV 正常导入与顺序、CSV 引号换行、表头顺序大小写与未知列、重复 ID/缺父/成环/多根/无根/非法输入/字段类型约束报行号、JSON 对象包装与行号定位、字节编码与标题兜底、往返保存重开保持中文引号换行与顺序。 |
 | 多文档与标签页（T24/T25） | `app::tests::t24_*`（2 项）、`app::tests::t25_*`（8 项） | 标签页文档状态隔离（地图/布局/路径/脏标记/撤销重做/选区/搜索/备注与富文本编辑/待确认对话框/缩放平移/草稿历史时间戳/磁盘指纹/跨实例锁）；标签页栏点击、拖动排序、固定排最前且拒绝关闭与限制排序、× 关闭、新建与恢复最近关闭；`Ctrl+Tab` / `Ctrl+Shift+Tab`、`Ctrl+W`、`Ctrl+Shift+T`（注入快捷键事件）；关闭未保存标签可取消/保存/丢弃；多个未保存标签退出全部保存或中止；会话 JSON 保存/还原顺序、固定、活动页、各页缩放/平移，跳过缺失或损坏文件；再次打开已打开文件切换标签页不重复加载；最近打开与收藏夹分开保存。 |
-| TXT / 结构化 HTML / 目录树（T52） | `import::tests::t52_*`（7 项）、`app::tests::t52_*`（2 项） | TXT 缩进（空格 1 列 / Tab 4 列）与多顶层标题兜底；编码严格识别与有损解码；HTML 嵌套列表/链接/实体、标题层级/段落/空内容；目录预览排序/深度/截断、跳过循环与符号链接、真实文件系统只读；编码失败取消不改图、有损强制导入；目录预览确认后才导入、取消不改图。 |
+| TXT / 结构化 HTML / 目录树（T52） | `import::tests::t52_*`（7 项）、`app::tests::t52_*`（2 项） | TXT 缩进（空格 1 列 / Tab 4 列）与多顶层标题兜底；编码严格识别与有损解码；HTML 嵌套列表/链接/实体、标题层级/段落/空内容；目录预览排序/深度（默认 8，后端上限 64；UI 滑杆 0–16）/截断、跳过循环与符号链接、真实文件系统只读；编码失败取消不改图、有损强制导入；目录预览确认后才导入、取消不改图。 |
 | XMind 只读导入（T54） | `import::tests::t54_*`（4 项）、`app::tests::t54_xmind_*`（1 项） | 自实现 Deflate 块解压与 ZIP 容器错误/边界；XMind JSON 与 XML 字段映射、多画布、未支持报告（主题样式/标签/标记/图片/内部链接等）；多画布预览、确认与取消不改图。 |
+| 统一导出与高清位图（T55/T56） | `export::tests::t55_*`/`t56_*`（7 项）、`app::tests::t55_*`/`t56_*`（7 项）、`lib::tests::t55_*`（2 项） | 导出范围全图/选中分支；折叠 Preserve（旧版默认）/Current/Expanded；备注与 SVG/位图备注附录；分支另存 `.mm` 与内部链接清理；插入导图只改当前文档、源只读、一步撤销；导出设置窗口与多标签页重置；旧版三参数默认语义；离屏 PNG/JPEG 尺寸、透明/白底、编码与超限可行尺寸提示；窗口大小无关；CLI 选项解析与分支标识（先序序号/文件内 ID/唯一标题）。 |
 | 富文本、图片与 SVG | `rich::tests`、`export::tests`、`t02_*` 与相关截图 | 富文本原文保留、NOTE/NODE 互不覆盖、图片路径/尺寸、SVG 节点/图标/备注/箭头；FreeMind 1.0.1 原版重开已由 T05 验证（见 T05_REAL_FREEMIND.md）。 |
 | 性能基线（T68） | `src/perf.rs`（`perf` feature）、`perf-baseline.ps1`、`PERF_BASELINE.md` | 宽树/深树 1k/10k/50k/100k 的启动、打开、搜索、布局、无头拖拽重排帧、GUI 拖拽更新帧与 120 步撤销峰值内存；单独进程隔离失败点，默认 6 GiB 安全预算，100k 完整撤销另用 8 GiB 补测。不是自动回归门禁，不进入默认二进制。 |
 
@@ -51,7 +52,7 @@ git diff --check
 - `export::tests::t78_深树导出与布局可完成`：400 层链导出 OPML/Markdown、完成布局与 SVG。
 - `export::tests::t78_导出入口错误与样本冒烟`：无头导出的不支持格式、缺失输入、输出不可写路径，以及样本库 OPML/Markdown 全量冒烟。
 
-当前本地结果：`cargo test --locked` **192 项通过、0 失败**；`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`git diff --check` 通过。测试数：T78 完成后 106→111，T20 后 111→113，T21 后 113→119，T06 后 119→125，批次 17 后 125→162（T22 +8、T69 +12、T58 +6、T53 +11），Android 安全区适配 +2（`platform::tests` 像素换算/面板留白）、触屏双指缩放/平移 +2（`围绕触点的缩放保持交点并限幅`、`双指捏合缩放平移并抑制单指交互`）、T05 互操作修复 +2（箭头属性保留、属性换行字符引用），合计 168；批次 18 后 168→192（T24/T25 +10、T52 +9、T54 +5）。T05 提交 `a59d91f` 的 CI run 49793894294 三平台通过；T24/T25/T52/T54 已集成到本地 `main` 但未推送、未跑远端 CI，也未发布新版（v0.4.0 不包含 T05 与本批）。Android 构建检查（`android/rust` 包装层 `cargo ndk ... build --release`、`gradlew assembleDebug`）通过；用户 2026-12-16 真机反馈中文软键盘输入与候选提交已可用（诊断包 versionCode 2），随后移除诊断浮层；当前 versionCode 4 的 debug 包新增触屏双指缩放/平移与状态栏 + / - / 适应 按钮，尚待真机验证；IME 删除/光标等限制仍待验证。
+当前本地结果：`cargo test --locked` **208 项通过、0 失败**；`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`git diff --check` 通过。测试数：T78 完成后 106→111，T20 后 111→113，T21 后 113→119，T06 后 119→125，批次 17 后 125→162（T22 +8、T69 +12、T58 +6、T53 +11），Android 安全区适配 +2（`platform::tests` 像素换算/面板留白）、触屏双指缩放/平移 +2（`围绕触点的缩放保持交点并限幅`、`双指捏合缩放平移并抑制单指交互`）、T05 互操作修复 +2（箭头属性保留、属性换行字符引用），合计 168；批次 18 后 168→208（T24/T25 +10、T52 +9、T54 +5、T55/T56 +16）。T05 提交 `a59d91f` 的 CI run 49793894294 三平台通过；T24/T25/T52/T54/T55/T56 已集成到本地 `main` 但未推送、未跑远端 CI，也未发布新版（v0.4.0 不包含 T05 与本批）。Android 构建检查（`android/rust` 包装层 `cargo ndk ... build --release`、`gradlew assembleDebug`）通过；用户 2026-12-16 真机反馈中文软键盘输入与候选提交已可用（诊断包 versionCode 2），随后移除诊断浮层；当前 versionCode 4 的 debug 包新增触屏双指缩放/平移与状态栏 + / - / 适应 按钮，尚待真机验证；IME 删除/光标等限制仍待验证。
 
 2026-12-16 发布：v0.4.0 GitHub Actions 构建成功（Ubuntu/Windows/macOS 桌面 + Ubuntu Android debug APK）；CI 三平台通过；Android APK（versionCode 4 / versionName 0.4.0，arm64-v8a + x86_64，v2 签名）已下载校验，SHA-256 `7A9CDD17DE4BE07485BAA17BCB4AC219D3E50D08BA4D8DB0F2C4977F28D587A4`。
 
@@ -82,7 +83,8 @@ T68 已完成并记录在 [PERF_BASELINE.md](PERF_BASELINE.md)：当前机器为
 - T53：真实导入菜单点击与文件选择器未手测；未支持分号/Tab CSV、UTF-16、富字段；JSON 行号定位器若 schema 扩展需同步维护；标题换行的 `.mm` 属性写出已由 T05 改为字符引用（`&#10;` 等）。
 - 批次 17 新增搜索/导入/导出界面（高级查找选项与结果列表、导出离线 HTML、导入 JSON/CSV）均未做真实 GUI 手工操作与截图。
 - T24/T25：真实鼠标/触屏逐按钮操作（标签页切换、拖动排序、固定/关闭、`Ctrl+Tab`/`Ctrl+W`/`Ctrl+Shift+T` 手按）未逐项手测；仅 Windows 截图（工作树外 `D:\tmp\fm-wt\tabs\target\t25-tabs-shot.png`，不入库）；会话不还原选区/撤销栈/搜索；未命名/未保存标签重启为空页（靠草稿恢复）；仅活动标签自动草稿与定时历史；文本输入或模态时快捷键守卫；Android 真机标签栏/安全区未验证；固定标签不能直接关闭；会话仅空闲落盘，崩溃可能丢最后视图变化。
-- T52：真实鼠标 GUI 未手测；TXT 不剥离 Markdown 符号；结构化 HTML 仅支持已列结构（嵌套列表、`h1`–`h6`、`p`、行内文字、`br`、`a href`、`title`），跳过 `script/style/svg`，不映射富文本/图片/表格，不保证复杂 HTML；不支持 UTF-16 等编码；目录不跟随符号链接/重解析点，循环检测依赖规范化祖先路径。
+- T52：真实鼠标 GUI 未手测；TXT 不剥离 Markdown 符号；结构化 HTML 仅支持已列结构（嵌套列表、`h1`–`h6`、`p`、行内文字、`br`、`a href`、`title`），跳过 `script/style/svg`，不映射富文本/图片/表格，不保证复杂 HTML；不支持 UTF-16 等编码；目录不跟随符号链接/重解析点，循环检测依赖规范化祖先路径；目录预览深度默认 8、后端上限 64，UI 滑杆 0–16。
 - T54：外部真实 XMind 8/2020/2024 导出样本未验证（测试使用 Python 生成夹具）；主题样式/标签/标记/图片/附件/任务/概要/边界/关系/内部链接/内嵌资源等不映射；备注按纯文本；ZIP/DEFLATE 未 fuzz；JSON 主题嵌套受 serde_json 递归限制；UI 真实鼠标未手测；**不承诺完整兼容**。
+- T55/T56：T57 矢量 PDF 未实现（无内置中文字体、无 PDF/字体子集依赖，需后续决策）；GUI 真实鼠标操作与原生文件对话框未手测；插入子树清 `file_id` 与箭头链接且内部箭头不重映射；非根分支另存不复制整图级未知 XML/属性；旧画布截图 PNG 路径保留但导出不再触发；离屏位图上限单边 16384 px/总计 3200 万像素/倍率 16（超限返回可行尺寸），无新增 Cargo 依赖。
 - 真实系统中文输入法的预编辑显示与候选交互、真实 `Ctrl+Shift+K` 光标读取与鼠标拖动帧；目前由事件注入或命令级测试覆盖。
-- 远端 CI：T05 提交 `a59d91f` 的三平台 CI 已通过；T24/T25/T52/T54 改动未推送、未发布新版，仅 Windows 11 本地验证，远端 CI 未运行。
+- 远端 CI：T05 提交 `a59d91f` 的三平台 CI 已通过；T24/T25/T52/T54/T55/T56 改动未推送、未发布新版，仅 Windows 11 本地验证，远端 CI 未运行。

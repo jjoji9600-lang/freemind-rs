@@ -2,9 +2,9 @@
 
 > 仓库随本次任务提供的配套文档只有 `AGENTS.md` 与 `../freemind-rs-TODO.md`；ROADMAP.md / COMPATIBILITY.md / TEST_PLAN.md / CHANGELOG.md 模板未随附。本文件从 2026-12-15 起按批次记录交接；`COMPATIBILITY.md` 为 T10 补建的兼容矩阵。任务状态以 `../freemind-rs-TODO.md` 为准。
 
-## 2026-12-16 · 批次 18（团队并行）：T24/T25 标签页与会话、T52 文本/HTML/目录树导入、T54 XMind 只读导入
+## 2026-12-16 · 批次 18（团队并行）：T24/T25 标签页与会话、T52 文本/HTML/目录树导入、T54 XMind 只读导入、T55/T56 统一导出与高清位图
 
-> 本批在独立 worktree 完成，经 lead 集成到本地 `main`（`ce84ecd7e16a76bc08b3a30b7d3f90dc3110f8da`）。本地 `main` 相对 `origin/main`（`a59d91f`，T05）领先 6 个提交（`7141f9f`、`8cb017c`、`ae31351`、`710e58a`、`6036b3e`、`ce84ecd`），**未推送、未发布新版**；已发布的 v0.4.0 不包含 T05 与本批。T05（`a59d91f`）已推送，GitHub Actions [CI run 49793894294](https://github.com/jjoji9600-lang/freemind-rs/actions/runs/49793894294) 的 ubuntu-latest / windows-latest / macos-latest 三个测试 job 均通过（`gh run view` 核对：conclusion=success，headSha=`a59d91f…`）；原版验证见下一条与 [T05_REAL_FREEMIND.md](T05_REAL_FREEMIND.md)。
+> 本批在独立 worktree 完成，经 lead 集成到本地 `main`（`4d54a6f`，最新 HEAD）。本地 `main` 相对 `origin/main`（`a59d91f`，T05）领先 7 个提交（`7141f9f`、`8cb017c`、`ae31351`、`710e58a`、`6036b3e`、`ce84ecd`、`4d54a6f`），**未推送、未发布新版**；已发布的 v0.4.0 不包含 T05 与本批。T05（`a59d91f`）已推送，GitHub Actions [CI run 49793894294](https://github.com/jjoji9600-lang/freemind-rs/actions/runs/49793894294) 的 ubuntu-latest / windows-latest / macos-latest 三个测试 job 均通过（`gh run view` 核对：conclusion=success，headSha=`a59d91f…`）；原版验证见下一条与 [T05_REAL_FREEMIND.md](T05_REAL_FREEMIND.md)。
 
 ### 完成
 
@@ -36,12 +36,20 @@
   - 界面（lead 接线）：文件 → 导入「XMind 文件 (.xmind)…」→「导入 XMind（选择画布）」→「XMind 导入预览与报告」→「确认导入并替换当前导图 / 返回选择画布 / 取消」；确认前当前导图不变，取消不改图。
   - 测试：`import::tests` 4 项（Deflate 固定动态/存储块解压、XMind JSON 多画布/报告/字段、XMind XML 字段与报告、ZIP 容器错误与边界）+ `app::tests` 1 项（多画布预览/报告/确认与取消不改图），共 5 项。
   - 限制：**不承诺全兼容**；不映射主题样式/标签/标记/图片/任务/概要/边界/关系/内部链接等（逐项计入报告）；备注按纯文本；外部真实 XMind 8 / 2020 / 2024 导出样本未验证（测试使用 Python 生成夹具）；ZIP/DEFLATE 未 fuzz；JSON 主题嵌套受 serde_json 递归限制；UI 真实鼠标未手测。
+- **T55 统一导出范围（已勾选）与 T56 高清位图（已勾选）**：
+  - 导出模型：`export.rs` 新增 `ExportScope::{Whole, Branch(NodeId)}`、`ExportFold::{Preserve, Current, Expanded}`、`ExportOptions { scope, fold, include_notes, notes_appendix }`、`derive_export_map`（始终生成副本，不改原图）。`Preserve` 保持文档折叠原样（旧 CLI/`export_headless` 语义：SVG/位图按折叠隐藏后代并显示折叠标记，OPML/Markdown 列出全部节点，HTML 保留全部节点与初始折叠）；`Current` 保留折叠节点但裁剪其隐藏后代并清除折叠标记；`Expanded` 全部展开并清除折叠标记。`include_notes=false` 清空节点备注（含富文本备注原文）；`notes_appendix` 仅对 SVG/位图生效且需同时包含备注。
+  - 分支与插入：`branch_map`/`branch_to_mm` 生成独立分支地图/文本（保留全部后代、备注与分支内部箭头；移除指向分支外的箭头；清除分支根的 `POSITION`；非根分支重建新图时不复制整图级未知 XML/属性）；App 新增「分支另存为 .mm…」（不修改当前文档）与「插入导图（.mm）…」（外部 `.mm` 作为子树插入当前主选节点下，无选区时插入根节点下，重新分配运行期 ID、清除 `file_id` 与箭头链接，内部箭头不重映射，源文件只读，可一步撤销，失败不改图/不留撤销）。
+  - 导出设置窗口与界面：文件 → 导出菜单现为「PNG 图片…」「JPEG 图片…」「SVG 矢量图…」「OPML 大纲…」「Markdown 文档…」「离线 HTML 网页…」，分隔线后为「分支另存为 .mm…」「插入导图（.mm）…」。导出前先打开「导出设置」窗口：范围（全图 / 选中分支，选中分支按当前主选解析）、折叠处理（全部展开[默认] / 保持当前折叠）、包含备注（大纲备注、备注徽标与备注附录，默认开启；SVG/位图默认追加备注附录）、位图尺寸（按倍率[默认 2×，0.1–16] / 按宽度 / 按高度）、PNG 透明背景；确认后才选择保存路径并原子写入。导出只读取当前活动文档，不修改地图、撤销栈、选区、脏标记与路径；切换/关闭标签页、新建/打开/导入替换会收起并重置导出设置；多标签页只作用活动文档。
+  - T56 离屏位图：`BitmapFormat::{Png, Jpeg}`、`BitmapSize::{Scale(f32), Width(u32), Height(u32)}`（默认 `Scale(2.0)`）、`BitmapOptions { size, transparent }`、`render_export_bitmap` / `encode_bitmap` / `export_bitmap_bytes`；在固定离屏 egui 上下文按目标倍率测量布局并绘制，输出与窗口大小、当前视图缩放/平移无关。PNG 支持透明背景（默认不透明，白底），JPEG 不支持 alpha、按白色合成（质量 90）；单边上限 16384 px、总像素上限 3200 万、倍率上限 16，超限返回含数值的错误（提示当前内容比例下可行的像素尺寸与倍率上限）；按宽/高模式迭代收敛到目标像素。旧画布截图 PNG 字段（`pending_png` 等）保留，但常规导出不再触发该路径（T56 新增标记 `BITMAP_MAX_SIDE`/`BITMAP_MAX_PIXELS`/`BITMAP_MAX_SCALE`）。
+  - CLI：`--export <svg|opml|md|html|png|jpeg> <输入.mm> <输出> [选项]`（`export_map_to_file` 同时接受 `jpg`、`markdown` 别名）；新增 `--branch <标识>`（从 1 开始的先序序号 / 文件内 ID / 唯一节点标题，`resolve_branch_spec` 解析）、`--current-fold`、`--expanded`、`--no-notes`、`--notes-appendix`、`--scale <倍率>`、`--width <像素>`、`--height <像素>`、`--transparent`。旧三参数 `--export svg|opml|md|html` 与 `export_headless` 默认使用 `ExportOptions::legacy()`（全图、保持折叠原样、含备注、SVG 不追加备注附录），输出与旧版语义一致；`--notes-appendix` 默认关闭，需显式开启；未知选项或缺失取值返回退出码 2。
+  - 测试（16 项）：export 7 项（`t55_全图分支折叠与备注选项`、`t55_分支另存mm与内部链接清理`、`t55_svg备注附录与折叠选项`、`t55_旧版导出默认语义保持不变`、`t56_离屏png尺寸内容与透明背景`、`t56_png_jpeg编码`、`t56_指定像素倍率与超限可行尺寸`）；app 7 项（`t55_分支另存不改当前文档`、`t55_插入导图只改目标图且可一步撤销`、`t55_导出设置字节覆盖格式与选项`、`t55_导出设置窗口渲染冒烟`、`t56_位图导出与窗口大小无关`、`t55_多标签页导出使用活动文档并重置导出设置`、`t55_多标签页插入导图只改当前文档且撤销栈隔离`）；lib 2 项（`t55_命令行导出选项解析`、`t55_分支标识解析`）。
+  - 限制：**T57 矢量 PDF 未实现**（无内置中文字体、无 PDF/字体子集依赖，需后续决策）；GUI 鼠标操作与原生文件对话框未手测；插入子树清 `file_id` 与箭头链接且内部箭头不重映射；非根分支另存不复制整图级未知 XML/属性；旧画布截图 PNG 路径仍保留但导出不再触发；无新增 Cargo 依赖（位图编码沿用既有 `image`）。
 
 ### 验证
 
-- 本地：`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked`（**192 项通过**、0 失败）、`git diff --check` 均通过（lead 验证）。测试数 168 → 192：T24/T25 +10、T52 +9、T54 +5。
-- 依赖：**无新增 Cargo 依赖**（T54 的 ZIP/DEFLATE 为自实现，T24/T25 会话使用既有 `serde_json`）。
-- 远端 CI：T05 提交 `a59d91f` 的 [run 49793894294](https://github.com/jjoji9600-lang/freemind-rs/actions/runs/49793894294) 三平台通过（ubuntu/windows/macos；Linux 含 fmt 与 clippy）；T24/T25/T52/T54 仅本地验证，尚未推送，远端 CI 未运行。
+- 本地：`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked`（**208 项通过**、0 失败）、`git diff --check` 均通过（lead 验证）。测试数 168 → 208：T24/T25 +10、T52 +9、T54 +5、T55/T56 +16。
+- 依赖：**无新增 Cargo 依赖**（T54 的 ZIP/DEFLATE 为自实现，T24/T25 会话使用既有 `serde_json`，T56 位图编码沿用既有 `image`）。
+- 远端 CI：T05 提交 `a59d91f` 的 [run 49793894294](https://github.com/jjoji9600-lang/freemind-rs/actions/runs/49793894294) 三平台通过（ubuntu/windows/macos；Linux 含 fmt 与 clippy）；T24/T25/T52/T54/T55/T56 仅本地验证，尚未推送，远端 CI 未运行。
 - 截图：T24/T25 标签页截图证据在 `D:\tmp\fm-wt\tabs\target\t25-tabs-shot.png`（工作树外，不入库，仅 Windows）。
 
 ### 限制与未验证
@@ -49,7 +57,8 @@
 - T24/T25：真实鼠标/触屏逐按钮操作与拖拽排序手势未手测；仅 Windows 截图；会话不还原选区/撤销栈/搜索；未命名/未保存标签重启为空页（靠草稿恢复）；仅活动标签自动草稿与定时历史；文本输入或模态期间屏蔽标签页快捷键；Android 真机标签栏/安全区未验证；固定标签不能直接关闭；会话空闲时落盘，崩溃可能丢最后视图变化。
 - T52：GUI 真实鼠标未手测；TXT 不剥离 Markdown 符号；HTML 仅支持已列结构且不保证复杂 HTML；不支持 UTF-16 等；目录不跟随符号链接/重解析点，循环检测依赖规范化祖先路径。
 - T54：主题样式/标签/标记/图片/附件/任务/概要/边界/关系/内部链接/内嵌资源等不映射；备注按纯文本；外部真实 XMind 导出样本未验证（Python 夹具）；ZIP/DEFLATE 未 fuzz；JSON 主题嵌套受 serde_json 递归限制；UI 未手测；不承诺完整兼容。
-- 三平台远端 CI 仅验证到 T05 提交；T24/T25/T52/T54 改动未推送、未发布新版，仅在 Windows 上本地验证。T57 仍未做（保持 `[?]`），T26 未做。
+- T55/T56 限制：T57 矢量 PDF 未实现（无内置中文字体、无 PDF/字体子集依赖，需后续决策）；GUI 鼠标/原生文件对话框未手测；插入子树清 `file_id` 与箭头且内部箭头不重映射；非根分支另存不复制整图级未知 XML/属性；旧画布截图 PNG 路径保留但导出不再触发；无新增 Cargo 依赖。
+- 三平台远端 CI 仅验证到 T05 提交；T24/T25/T52/T54/T55/T56 改动未推送、未发布新版，仅在 Windows 上本地验证。T57 仍未做（保持 `[?]`），T26 未做。
 
 ### 下一步
 

@@ -7,6 +7,32 @@ use crate::model::{node_title_plain, ChildSort, Node, NodeId, SearchRange, Searc
 use crate::theme::{self, ThemeMode};
 use eframe::egui::{self, Align2, Color32, Context, Key, Sense, Stroke, StrokeKind, Ui, Vec2};
 
+/// 导出设置窗口里的分支名称摘要：折叠空白并限长。
+fn export_short_title(text: &str, max_chars: usize) -> String {
+    let mut collapsed = String::new();
+    let mut last_space = false;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            if !last_space && !collapsed.is_empty() {
+                collapsed.push(' ');
+            }
+            last_space = true;
+        } else {
+            collapsed.push(c);
+            last_space = false;
+        }
+    }
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        return "（空节点）".to_string();
+    }
+    let mut out: String = trimmed.chars().take(max_chars).collect();
+    if trimmed.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
 impl FreemindApp {
     // -----------------------------------------------------------------------
     // 顶部菜单栏与工具栏
@@ -497,23 +523,44 @@ impl FreemindApp {
         });
         ui.menu_button("导出", |ui| {
             if ui.button("PNG 图片…").clicked() {
-                self.export_dialog(ctx, ExportKind::Png);
+                self.open_export_dialog(ExportKind::Png);
+                ui.close_menu();
+            }
+            if ui.button("JPEG 图片…").clicked() {
+                self.open_export_dialog(ExportKind::Jpeg);
                 ui.close_menu();
             }
             if ui.button("SVG 矢量图…").clicked() {
-                self.export_dialog(ctx, ExportKind::Svg);
+                self.open_export_dialog(ExportKind::Svg);
                 ui.close_menu();
             }
             if ui.button("OPML 大纲…").clicked() {
-                self.export_dialog(ctx, ExportKind::Opml);
+                self.open_export_dialog(ExportKind::Opml);
                 ui.close_menu();
             }
             if ui.button("Markdown 文档…").clicked() {
-                self.export_dialog(ctx, ExportKind::Markdown);
+                self.open_export_dialog(ExportKind::Markdown);
                 ui.close_menu();
             }
             if ui.button("离线 HTML 网页…").clicked() {
-                self.export_dialog(ctx, ExportKind::Html);
+                self.open_export_dialog(ExportKind::Html);
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui
+                .button("分支另存为 .mm…")
+                .on_hover_text("把当前选中分支保存为独立 .mm 文件；不改当前文档")
+                .clicked()
+            {
+                self.export_selected_branch_mm(ctx);
+                ui.close_menu();
+            }
+            if ui
+                .button("插入导图（.mm）…")
+                .on_hover_text("把另一个 .mm 文件作为子树插入当前选中节点下；可一步撤销")
+                .clicked()
+            {
+                self.insert_map_dialog(ctx);
                 ui.close_menu();
             }
         });
@@ -1740,7 +1787,175 @@ impl FreemindApp {
     // 弹窗（帮助 / 关于 / 退出确认 / 备注与链接）
     // -----------------------------------------------------------------------
 
+    /// T55/T56 导出设置窗口：范围、折叠、备注与位图参数；确认后才选择保存路径。
+    pub(crate) fn export_dialog_window(&mut self, ctx: &Context) {
+        if self.export_dialog.is_none() {
+            return;
+        }
+        let selected = self.selected.filter(|id| self.map.find(*id).is_some());
+        let selected_title = selected
+            .and_then(|id| self.map.find(id))
+            .map(node_title_plain);
+        // 导出设置只作用于当前活动标签页；切换/关闭标签页时该窗口会由 app 层重置。
+        let active_tab_name = self.tab_display_name(self.tabs.active);
+        let mut open = true;
+        let mut cancel = false;
+        let mut confirm = false;
+        egui::Window::new("导出设置")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                let Some(state) = self.export_dialog.as_mut() else {
+                    return;
+                };
+                let kind_label = match state.kind {
+                    ExportKind::Svg => "SVG 矢量图",
+                    ExportKind::Opml => "OPML 大纲",
+                    ExportKind::Markdown => "Markdown 文档",
+                    ExportKind::Html => "离线 HTML 网页",
+                    ExportKind::Png => "PNG 图片",
+                    ExportKind::Jpeg => "JPEG 图片",
+                };
+                ui.label(format!("格式：{kind_label}"));
+                ui.label(format!("当前标签页：{active_tab_name}"));
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("导出范围：");
+                    ui.radio_value(&mut state.branch_only, false, "全图");
+                    let label = match &selected_title {
+                        Some(t) => format!("选中分支（{}）", export_short_title(t, 16)),
+                        None => "选中分支（未选择节点）".to_string(),
+                    };
+                    ui.add_enabled(
+                        selected.is_some(),
+                        egui::RadioButton::new(state.branch_only, label),
+                    )
+                    .on_disabled_hover_text("请先在画布或大纲中选中一个节点");
+                });
+                if state.branch_only && selected.is_none() {
+                    state.branch_only = false;
+                }
+                ui.horizontal(|ui| {
+                    ui.label("折叠处理：");
+                    ui.radio_value(&mut state.current_fold, false, "全部展开");
+                    ui.radio_value(&mut state.current_fold, true, "保持当前折叠");
+                });
+                ui.label("“保持当前折叠”保留折叠节点本身，但不导出其折叠隐藏的后代。");
+                ui.checkbox(
+                    &mut state.include_notes,
+                    "包含备注（大纲备注、备注徽标与备注附录）",
+                );
+
+                if matches!(state.kind, ExportKind::Png | ExportKind::Jpeg) {
+                    ui.separator();
+                    ui.label("位图尺寸（整图离屏渲染，与窗口大小无关）：");
+                    // 三选一：倍率 / 指定宽度 / 指定高度；用局部状态避免互斥的 Option 被写坏
+                    let mut mode = if state.width_px.is_some() {
+                        1
+                    } else if state.height_px.is_some() {
+                        2
+                    } else {
+                        0
+                    };
+                    let mut width_val = state.width_px.unwrap_or(2000).clamp(1, 100_000);
+                    let mut height_val = state.height_px.unwrap_or(1200).clamp(1, 100_000);
+                    let mut scale = state.scale;
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut mode, 0, "按倍率");
+                        ui.radio_value(&mut mode, 1, "按宽度");
+                        ui.radio_value(&mut mode, 2, "按高度");
+                    });
+                    match mode {
+                        0 => {
+                            ui.horizontal(|ui| {
+                                ui.label("倍率：");
+                                ui.add(
+                                    egui::DragValue::new(&mut scale)
+                                        .range(0.1..=16.0)
+                                        .speed(0.1)
+                                        .suffix("×"),
+                                );
+                            });
+                        }
+                        1 => {
+                            ui.horizontal(|ui| {
+                                ui.label("输出宽度：");
+                                ui.add(
+                                    egui::DragValue::new(&mut width_val)
+                                        .range(1..=100_000)
+                                        .speed(1)
+                                        .suffix(" px"),
+                                );
+                                ui.label("高度按比例自动计算");
+                            });
+                        }
+                        _ => {
+                            ui.horizontal(|ui| {
+                                ui.label("输出高度：");
+                                ui.add(
+                                    egui::DragValue::new(&mut height_val)
+                                        .range(1..=100_000)
+                                        .speed(1)
+                                        .suffix(" px"),
+                                );
+                                ui.label("宽度按比例自动计算");
+                            });
+                        }
+                    }
+                    state.scale = if scale.is_finite() && scale > 0.0 {
+                        scale
+                    } else {
+                        2.0
+                    };
+                    match mode {
+                        0 => {
+                            state.width_px = None;
+                            state.height_px = None;
+                        }
+                        1 => {
+                            state.width_px = Some(width_val);
+                            state.height_px = None;
+                        }
+                        _ => {
+                            state.height_px = Some(height_val);
+                            state.width_px = None;
+                        }
+                    }
+                    if state.kind == ExportKind::Png {
+                        ui.checkbox(&mut state.transparent, "透明背景（PNG 保留透明通道）");
+                    } else {
+                        state.transparent = false;
+                        ui.label("JPEG 不支持透明：透明区域会按白色合成。");
+                    }
+                    ui.label(format!(
+                        "上限：单边 {} px、总计 {} 万像素、倍率 {}；超出时会提示可行尺寸。",
+                        crate::export::BITMAP_MAX_SIDE,
+                        crate::export::BITMAP_MAX_PIXELS / 10_000,
+                        crate::export::BITMAP_MAX_SCALE
+                    ));
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("导出…").clicked() {
+                        confirm = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                    ui.label("导出只读取当前文档，不修改地图或撤销栈。");
+                });
+            });
+        if !open || cancel {
+            self.close_export_dialog();
+        } else if confirm {
+            self.confirm_export_dialog(ctx);
+        }
+    }
+
     pub(crate) fn show_windows(&mut self, ctx: &Context) {
+        self.export_dialog_window(ctx);
         let muted = self.prefs.theme.text_muted();
 
         if self.show_help {

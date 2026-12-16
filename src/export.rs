@@ -6,10 +6,11 @@
 //! - PNG 由 egui 截图得到（见 `save_color_image`）。
 
 use crate::layout::{Layout, LayoutStyle, Side};
-use crate::model::{MindMap, Node};
+use crate::model::{MindMap, Node, NodeId};
 use crate::theme;
 use anyhow::{anyhow, Result};
 use egui::ColorImage;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 // ---------------------------------------------------------------------------
@@ -109,15 +110,262 @@ pub fn to_html(map: &MindMap) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// T55 统一导出范围
+// ---------------------------------------------------------------------------
+
+/// 导出范围：整张导图或某个选中分支（以该节点为根的新图）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportScope {
+    Whole,
+    Branch(NodeId),
+}
+
+/// 折叠处理方式（T55）。
+///
+/// - `Preserve`：保留文档原样（旧 CLI 与 `export_headless` 的兼容语义）。不裁剪隐藏后代、
+///   不清折叠标记：SVG/位图布局按折叠状态隐藏后代并显示折叠标记；OPML/Markdown 列出全部节点；
+///   HTML 保留全部节点与初始折叠状态。与旧版各格式导出输出一致。
+/// - `Current`：保持当前折叠，折叠节点的后代不导出（全部格式一致，随后清除折叠标记）。
+/// - `Expanded`：忽略折叠全部展开（导出全部后代并清除折叠标记）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportFold {
+    Preserve,
+    Current,
+    Expanded,
+}
+
+impl Default for ExportFold {
+    /// 默认全部展开，保证导出不丢失折叠隐藏的内容（与旧版 OPML/Markdown 导出行为一致）。
+    fn default() -> Self {
+        Self::Expanded
+    }
+}
+
+/// 统一导出选项（T55）：范围、折叠与备注。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportOptions {
+    /// 全图或选中分支
+    pub scope: ExportScope,
+    /// 当前折叠或全部展开
+    pub fold: ExportFold,
+    /// 是否包含备注（备注徽标与备注附录/大纲备注随此开关）
+    pub include_notes: bool,
+    /// SVG/位图是否渲染备注附录（与 `include_notes` 同时为 true 才追加；GUI 默认开启，
+    /// 旧版 CLI/`export_headless` 默认关闭以保持原有 SVG 输出）
+    pub notes_appendix: bool,
+}
+
+impl Default for ExportOptions {
+    /// GUI/新导出 API 的默认：全图、全部展开、含备注并追加备注附录。
+    fn default() -> Self {
+        Self {
+            scope: ExportScope::Whole,
+            fold: ExportFold::default(),
+            include_notes: true,
+            notes_appendix: true,
+        }
+    }
+}
+
+impl ExportOptions {
+    /// 兼容旧版 CLI/`export_headless` 的默认：全图、保持折叠原样、含备注但不追加备注附录。
+    ///
+    /// 这样未使用新选项的 `--export svg|opml|md|html` 输出与旧版语义一致（尤其 SVG 不会无提示多出备注附录）。
+    pub fn legacy() -> Self {
+        Self {
+            scope: ExportScope::Whole,
+            fold: ExportFold::Preserve,
+            include_notes: true,
+            notes_appendix: false,
+        }
+    }
+}
+
+/// 生成导出用的派生地图副本（T55），始终不修改原文档：
+/// - `Scope::Branch(id)`：以该节点子树为根的新图；指向分支外的箭头链接被移除（独立文件内已无目标），
+///   分支根节点的 `POSITION` 清空，整图级未知属性不复制；
+/// - `Fold::Current`：折叠节点的后代不导出（随后清除折叠标记）；`Fold::Expanded`：清除全部折叠标记；
+/// - `include_notes == false`：清空全部节点备注（含富文本备注原文），备注徽标/附录随之消失。
+pub fn derive_export_map(map: &MindMap, options: &ExportOptions) -> Result<MindMap> {
+    let mut derived = match options.scope {
+        ExportScope::Whole => map.clone(),
+        ExportScope::Branch(id) => branch_map(map, id)?,
+    };
+    match options.fold {
+        ExportFold::Expanded => clear_folded(&mut derived.root),
+        ExportFold::Current => prune_folded(&mut derived.root),
+        ExportFold::Preserve => {}
+    }
+    if !options.include_notes {
+        clear_notes(&mut derived.root);
+    }
+    Ok(derived)
+}
+
+/// 取出某个分支作为独立地图（保留全部后代、折叠状态、备注与分支内部箭头链接）。
+///
+/// 用于“分支另存 .mm”：不应用导出折叠裁剪，避免隐藏内容在另存时丢失。
+/// 选中根节点时返回整图副本；节点不存在时返回错误。
+pub fn branch_map(map: &MindMap, id: NodeId) -> Result<MindMap> {
+    let node = map
+        .find(id)
+        .ok_or_else(|| anyhow!("分支不存在（节点 id={id}）"))?;
+    if id == map.root.id {
+        return Ok(map.clone());
+    }
+    let mut root = node.clone();
+    let mut ids: HashSet<NodeId> = HashSet::new();
+    fn collect(n: &Node, ids: &mut HashSet<NodeId>) {
+        ids.insert(n.id);
+        for c in &n.children {
+            collect(c, ids);
+        }
+    }
+    collect(&root, &mut ids);
+    fn retain_internal(n: &mut Node, ids: &HashSet<NodeId>) {
+        n.arrowlinks
+            .retain(|a| a.target.map(|t| ids.contains(&t)).unwrap_or(false));
+        for c in &mut n.children {
+            retain_internal(c, ids);
+        }
+    }
+    retain_internal(&mut root, &ids);
+    // 分支根成为新图的根，方位属性不再有意义
+    root.position = None;
+    Ok(MindMap::from_root(root, map.version.clone()))
+}
+
+/// 分支另存 .mm 的文本内容（不修改原文档）。
+pub fn branch_to_mm(map: &MindMap, id: NodeId) -> Result<String> {
+    let branch = branch_map(map, id)?;
+    crate::mm::to_xml(&branch)
+}
+
+fn clear_folded(n: &mut Node) {
+    n.folded = false;
+    for c in &mut n.children {
+        clear_folded(c);
+    }
+}
+
+/// 当前折叠导出：折叠节点保留自身，但其后代全部不导出；随后清除折叠标记。
+fn prune_folded(n: &mut Node) {
+    if n.folded {
+        n.children.clear();
+    }
+    n.folded = false;
+    for c in &mut n.children {
+        prune_folded(c);
+    }
+}
+
+fn clear_notes(n: &mut Node) {
+    n.note = None;
+    n.note_html = None;
+    for c in &mut n.children {
+        clear_notes(c);
+    }
+}
+
+/// 带统一选项的 OPML 导出。
+pub fn to_opml_with_options(map: &MindMap, options: &ExportOptions) -> Result<String> {
+    let derived = derive_export_map(map, options)?;
+    Ok(to_opml(&derived))
+}
+
+/// 带统一选项的 Markdown 导出。
+pub fn to_markdown_with_options(map: &MindMap, options: &ExportOptions) -> Result<String> {
+    let derived = derive_export_map(map, options)?;
+    Ok(to_markdown(&derived))
+}
+
+/// 带统一选项的离线 HTML 导出。
+pub fn to_html_with_options(map: &MindMap, options: &ExportOptions) -> Result<String> {
+    let derived = derive_export_map(map, options)?;
+    Ok(to_html(&derived))
+}
+
+/// 备注附录条目（节点路径, 备注文本），按文档顺序且仅包含给定布局中可见的节点。
+pub fn note_entries(map: &MindMap, layout: &Layout) -> Vec<(String, String)> {
+    fn walk(n: &Node, layout: &Layout, path: &mut Vec<String>, out: &mut Vec<(String, String)>) {
+        if !layout.boxes.contains_key(&n.id) {
+            return;
+        }
+        let title = match n.text.trim() {
+            "" => "（空节点）",
+            t => t,
+        };
+        path.push(title.to_string());
+        if let Some(note) = n.note.as_deref() {
+            if !note.trim().is_empty() {
+                out.push((path.join(" / "), note.to_string()));
+            }
+        }
+        for c in &n.children {
+            walk(c, layout, path, out);
+        }
+        path.pop();
+    }
+    let mut out = Vec::new();
+    let mut path = Vec::new();
+    walk(&map.root, layout, &mut path, &mut out);
+    out
+}
+
+// ---------------------------------------------------------------------------
 // SVG
 // ---------------------------------------------------------------------------
 
 /// 依据布局结果生成完整 SVG 图，并传入 .mm 所在目录以便内嵌富文本中的相对路径图片。
+///
+/// 为保持既有调用方与测试的输出不变，这里不追加备注附录；需要备注附录请用
+/// [`to_svg_with_notes`] 或 [`export_svg_with_options`]。
+#[allow(dead_code)] // 保留旧入口：界面与 CLI 已改用 export_svg_with_options，测试仍用于对照
 pub fn to_svg_with_base(
     map: &MindMap,
     layout: &Layout,
     style: &LayoutStyle,
     base_dir: Option<&Path>,
+) -> String {
+    to_svg_document(map, layout, style, base_dir, false)
+}
+
+/// 生成 SVG：`include_notes` 为 true 时在地图下方追加备注附录（仅布局中可见的节点）。
+pub fn to_svg_with_notes(
+    map: &MindMap,
+    layout: &Layout,
+    style: &LayoutStyle,
+    base_dir: Option<&Path>,
+    include_notes: bool,
+) -> String {
+    to_svg_document(map, layout, style, base_dir, include_notes)
+}
+
+/// 按统一导出选项生成 SVG：内部创建离屏 egui 上下文测量并布局，不依赖窗口大小。
+pub fn export_svg_with_options(
+    map: &MindMap,
+    style: &LayoutStyle,
+    base_dir: Option<&Path>,
+    options: &ExportOptions,
+) -> Result<String> {
+    let derived = derive_export_map(map, options)?;
+    let ctx = export_measure_ctx();
+    let lay = layout_for_export(&ctx, &derived, style, base_dir);
+    Ok(to_svg_with_notes(
+        &derived,
+        &lay,
+        style,
+        base_dir,
+        options.include_notes && options.notes_appendix,
+    ))
+}
+
+fn to_svg_document(
+    map: &MindMap,
+    layout: &Layout,
+    style: &LayoutStyle,
+    base_dir: Option<&Path>,
+    include_notes: bool,
 ) -> String {
     const PAD: f32 = 40.0;
     let b = layout.bounds;
@@ -140,22 +388,125 @@ pub fn to_svg_with_base(
         }
     });
 
-    let mut svg = String::with_capacity(8192);
+    let (appendix, appendix_h) = if include_notes {
+        let entries = note_entries(map, layout);
+        notes_appendix_svg(&entries, width, height)
+    } else {
+        (String::new(), 0.0)
+    };
+    let total_h = (height + appendix_h).ceil();
+
+    let mut svg = String::with_capacity(8192 + appendix.len());
     svg.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     svg.push_str(&format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{:.0}\" height=\"{:.0}\" viewBox=\"0 0 {:.0} {:.0}\">\n",
         width.ceil(),
-        height.ceil(),
+        total_h,
         width.ceil(),
-        height.ceil()
+        total_h
     ));
     svg.push_str("<rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>\n");
     svg.push_str("<g font-family=\"DengXian, Microsoft YaHei, PingFang SC, SimHei, Segoe UI, sans-serif\">\n");
     svg.push_str(&edges);
     svg.push_str(&nodes);
     svg.push_str(&arrows);
-    svg.push_str("</g>\n</svg>\n");
+    svg.push_str("</g>\n");
+    svg.push_str(&appendix);
+    svg.push_str("</svg>\n");
     svg
+}
+
+// 备注附录的排版常量与行模型：SVG 与离屏位图共用同一套折行与高度，保证两种导出观感一致。
+const NOTES_PAD: f32 = 18.0;
+const NOTES_TITLE_H: f32 = 28.0;
+const NOTES_PATH_FS: f32 = 12.0;
+const NOTES_NOTE_FS: f32 = 12.5;
+const NOTES_PATH_LH: f32 = 17.0;
+const NOTES_NOTE_LH: f32 = 18.0;
+const NOTES_GAP: f32 = 8.0;
+
+/// 备注附录的一行：节点路径（灰色小字）、备注正文或条目间空行。
+enum NoteRow {
+    Path(String),
+    Note(String),
+    Blank,
+}
+
+/// 按近似字宽把备注条目折成行（与 SVG 行文本导出共用）。
+fn build_note_rows(entries: &[(String, String)], wrap_w: f32) -> Vec<NoteRow> {
+    let mut rows = Vec::new();
+    for (path, note) in entries {
+        for line in crate::text::wrap_text_approx(path, NOTES_PATH_FS, Some(wrap_w)) {
+            rows.push(NoteRow::Path(line));
+        }
+        for line in crate::text::wrap_text_approx(note, NOTES_NOTE_FS, Some(wrap_w)) {
+            if line.trim().is_empty() {
+                rows.push(NoteRow::Blank);
+            } else {
+                rows.push(NoteRow::Note(line));
+            }
+        }
+        rows.push(NoteRow::Blank);
+    }
+    rows
+}
+
+/// 备注附录占用的总高度（含标题与底部留白）。
+fn note_rows_added_height(rows: &[NoteRow]) -> f32 {
+    let mut content_h = NOTES_TITLE_H;
+    for row in rows {
+        content_h += match row {
+            NoteRow::Path(_) => NOTES_PATH_LH,
+            NoteRow::Note(_) => NOTES_NOTE_LH,
+            NoteRow::Blank => NOTES_GAP,
+        };
+    }
+    content_h + NOTES_PAD
+}
+
+/// 生成 SVG 备注附录：标题“备注”，每条先给节点路径再给备注正文（按近似字宽折行）。
+/// 返回 (SVG 片段, 追加高度)。`top` 是地图区域高度（逻辑坐标）。
+fn notes_appendix_svg(entries: &[(String, String)], width: f32, top: f32) -> (String, f32) {
+    if entries.is_empty() {
+        return (String::new(), 0.0);
+    }
+    let wrap_w = (width - NOTES_PAD * 2.0).max(160.0);
+    let rows = build_note_rows(entries, wrap_w);
+    let added_h = note_rows_added_height(&rows);
+    let mut out = String::new();
+    out.push_str("<g class=\"notes-appendix\" font-family=\"DengXian, Microsoft YaHei, PingFang SC, SimHei, Segoe UI, sans-serif\">\n");
+    out.push_str(&format!(
+        "<line x1=\"{NOTES_PAD:.1}\" y1=\"{top:.1}\" x2=\"{:.1}\" y2=\"{top:.1}\" stroke=\"#cbd5e1\" stroke-width=\"1\"/>\n",
+        width - NOTES_PAD
+    ));
+    out.push_str(&format!(
+        "<text x=\"{NOTES_PAD:.1}\" y=\"{:.1}\" font-size=\"14\" font-weight=\"bold\" fill=\"#334155\">备注</text>\n",
+        top + 4.0 + 16.0
+    ));
+    let mut y = top + 4.0 + NOTES_TITLE_H;
+    for row in &rows {
+        match row {
+            NoteRow::Path(text) => {
+                y += NOTES_PATH_LH;
+                out.push_str(&format!(
+                    "<text x=\"{NOTES_PAD:.1}\" y=\"{:.1}\" font-size=\"{NOTES_PATH_FS:.1}\" fill=\"#64748b\">{}</text>\n",
+                    y - 4.0,
+                    esc_xml(text)
+                ));
+            }
+            NoteRow::Note(text) => {
+                y += NOTES_NOTE_LH;
+                out.push_str(&format!(
+                    "<text x=\"{NOTES_PAD:.1}\" y=\"{:.1}\" font-size=\"{NOTES_NOTE_FS:.1}\" fill=\"#1f2937\">{}</text>\n",
+                    y - 4.0,
+                    esc_xml(text)
+                ));
+            }
+            NoteRow::Blank => y += NOTES_GAP,
+        }
+    }
+    out.push_str("</g>\n");
+    (out, added_h)
 }
 
 fn draw_edges(map: &MindMap, layout: &Layout, node: &Node, ox: f32, oy: f32, out: &mut String) {
@@ -423,42 +774,1069 @@ pub fn save_color_image(
     Ok(())
 }
 
-/// 无窗口导出（命令行使用）：临时创建 egui 上下文来测量文字，
-/// 让 SVG 的节点尺寸与 GUI 中的布局一致。
+// ---------------------------------------------------------------------------
+// T56 高清位图：离屏整图 PNG / JPEG
+// ---------------------------------------------------------------------------
+
+/// 位图文件格式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BitmapFormat {
+    Png,
+    Jpeg,
+}
+
+/// 位图输出尺寸控制：倍率，或指定输出宽度/高度（另一维按比例取整）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BitmapSize {
+    /// 倍率：1.0 表示一个逻辑点对应 1 像素
+    Scale(f32),
+    /// 指定输出宽度（像素）
+    Width(u32),
+    /// 指定输出高度（像素）
+    Height(u32),
+}
+
+/// 位图导出选项（T56）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BitmapOptions {
+    pub size: BitmapSize,
+    /// 透明背景（仅 PNG 生效；JPEG 不支持透明，导出时按白色合成）
+    pub transparent: bool,
+}
+
+impl Default for BitmapOptions {
+    fn default() -> Self {
+        Self {
+            size: BitmapSize::Scale(2.0),
+            transparent: false,
+        }
+    }
+}
+
+/// 位图单边最大像素数。
+pub const BITMAP_MAX_SIDE: u32 = 16_384;
+/// 位图总像素上限（对应约 128 MB 的 RGBA 缓冲）。
+pub const BITMAP_MAX_PIXELS: u64 = 32_000_000;
+/// 位图倍率上限（避免字体图集与内存失控；egui 字体要求 ppp < 100）。
+pub const BITMAP_MAX_SCALE: f32 = 16.0;
+
+/// 离屏渲染结果：RGBA8（非预乘、行优先）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderedBitmap {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// 位图导出用的逻辑尺寸与几何参数。
+struct SceneGeometry {
+    map_w: f32,
+    map_h: f32,
+    total_w: f32,
+    total_h: f32,
+    ox: f32,
+    oy: f32,
+    notes_rows: Vec<NoteRow>,
+}
+
+fn scene_geometry(map: &MindMap, layout: &Layout, include_notes: bool) -> SceneGeometry {
+    const PAD: f32 = 40.0;
+    let b = layout.bounds;
+    let map_w = (b.width() + PAD * 2.0).max(1.0);
+    let map_h = (b.height() + PAD * 2.0).max(1.0);
+    let ox = PAD - b.left();
+    let oy = PAD - b.top();
+    let entries = if include_notes {
+        note_entries(map, layout)
+    } else {
+        Vec::new()
+    };
+    let notes_rows = if entries.is_empty() {
+        Vec::new()
+    } else {
+        let wrap_w = (map_w - NOTES_PAD * 2.0).max(160.0);
+        build_note_rows(&entries, wrap_w)
+    };
+    let added = if notes_rows.is_empty() {
+        0.0
+    } else {
+        note_rows_added_height(&notes_rows)
+    };
+    SceneGeometry {
+        map_w,
+        map_h,
+        total_w: map_w,
+        total_h: map_h + added,
+        ox,
+        oy,
+        notes_rows,
+    }
+}
+
+/// 构造离屏 egui 的输入：固定逻辑屏幕矩形与像素倍率（不读取窗口尺寸）。
+fn export_raw_input(screen: egui::Rect, pixels_per_point: f32) -> egui::RawInput {
+    let mut input = egui::RawInput {
+        screen_rect: Some(screen),
+        // 字体图集允许的最大边长（高倍率导出时容纳更多字形）
+        max_texture_side: Some(8192),
+        ..Default::default()
+    };
+    if let Some(vp) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
+        vp.native_pixels_per_point = Some(pixels_per_point);
+    }
+    input
+}
+
+/// 把缓冲区中的预乘像素与顶点色/纹理色按 sRGB 空间做一次 over 混合。
+fn blend_pixel(buffer: &mut [u8], i: usize, src: [f32; 4]) {
+    let sa = src[3].clamp(0.0, 1.0);
+    if sa <= 0.0 {
+        return;
+    }
+    let inv = 1.0 - sa;
+    for k in 0..4 {
+        let dst = buffer[i + k] as f32 / 255.0;
+        buffer[i + k] = ((src[k] + dst * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+}
+
+/// 把预乘 RGBA 缓冲原地还原为非预乘 RGBA（PNG/JPEG 编码使用）。
+fn unpremultiply_rgba(buffer: &mut [u8]) {
+    for px in buffer.chunks_exact_mut(4) {
+        let a = px[3];
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            let inv = 255.0 / a as f32;
+            for channel in px.iter_mut().take(3) {
+                *channel = (*channel as f32 * inv).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+/// 预乘 sRGBA 纹理（行优先）。
+struct TexImage {
+    width: usize,
+    height: usize,
+    pixels: Vec<[u8; 4]>,
+}
+
+impl TexImage {
+    fn from_font_image(image: &egui::FontImage) -> Self {
+        let [width, height] = image.size;
+        let mut pixels = Vec::with_capacity(width * height);
+        for c in image.srgba_pixels(None) {
+            pixels.push(c.to_array());
+        }
+        Self {
+            width,
+            height,
+            pixels,
+        }
+    }
+
+    /// 双线性采样（UV 为 0..1 归一化坐标），返回预乘 RGBA（0..1）。
+    fn sample(&self, u: f32, v: f32) -> [f32; 4] {
+        if self.width == 0 || self.height == 0 {
+            return [1.0, 1.0, 1.0, 1.0];
+        }
+        let x = (u * self.width as f32 - 0.5).clamp(0.0, (self.width - 1) as f32);
+        let y = (v * self.height as f32 - 0.5).clamp(0.0, (self.height - 1) as f32);
+        let x0 = x.floor() as usize;
+        let y0 = y.floor() as usize;
+        let x1 = (x0 + 1).min(self.width - 1);
+        let y1 = (y0 + 1).min(self.height - 1);
+        let fx = x - x0 as f32;
+        let fy = y - y0 as f32;
+        let p00 = self.pixels[y0 * self.width + x0];
+        let p10 = self.pixels[y0 * self.width + x1];
+        let p01 = self.pixels[y1 * self.width + x0];
+        let p11 = self.pixels[y1 * self.width + x1];
+        let mut out = [0.0f32; 4];
+        for (k, out_k) in out.iter_mut().enumerate() {
+            let top = p00[k] as f32 * (1.0 - fx) + p10[k] as f32 * fx;
+            let bottom = p01[k] as f32 * (1.0 - fx) + p11[k] as f32 * fx;
+            *out_k = (top * (1.0 - fy) + bottom * fy) / 255.0;
+        }
+        out
+    }
+}
+
+fn apply_texture_delta(
+    textures: &mut HashMap<egui::TextureId, TexImage>,
+    id: egui::TextureId,
+    image: &egui::ColorImage,
+    pos: Option<[usize; 2]>,
+) {
+    let [w, h] = image.size;
+    match pos {
+        None => {
+            let pixels = image.pixels.iter().map(|c| c.to_array()).collect();
+            textures.insert(
+                id,
+                TexImage {
+                    width: w,
+                    height: h,
+                    pixels,
+                },
+            );
+        }
+        Some([px, py]) => {
+            if let Some(tex) = textures.get_mut(&id) {
+                if px + w <= tex.width && py + h <= tex.height {
+                    for row in 0..h {
+                        for col in 0..w {
+                            tex.pixels[(py + row) * tex.width + (px + col)] =
+                                image.pixels[row * w + col].to_array();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 边的隐式方程：正值表示 p 位于有向边 a→b 的“内侧”。
+fn edge_fn(a: egui::Pos2, b: egui::Pos2, p: egui::Pos2) -> f32 {
+    (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
+}
+
+/// 像素中心恰好落在三角形边上时的“左上边”规则：只由一个三角形绘制共享边，避免重复混合。
+fn is_top_left(a: egui::Pos2, b: egui::Pos2) -> bool {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    dy < 0.0 || (dy == 0.0 && dx > 0.0)
+}
+
+/// 用软件光栅化绘制一个 egui 网格（三角形），不依赖 GPU 或窗口。
+#[allow(clippy::too_many_arguments)]
+fn rasterize_mesh(
+    mesh: &egui::epaint::Mesh,
+    clip_rect: egui::Rect,
+    ppp: f32,
+    tex: Option<&TexImage>,
+    buffer: &mut [u8],
+    width: usize,
+    height: usize,
+) {
+    let clip_x0 = (clip_rect.min.x * ppp).floor().max(0.0) as i64;
+    let clip_y0 = (clip_rect.min.y * ppp).floor().max(0.0) as i64;
+    let clip_x1 = (clip_rect.max.x * ppp).ceil().min(width as f32) as i64;
+    let clip_y1 = (clip_rect.max.y * ppp).ceil().min(height as f32) as i64;
+    if clip_x1 <= clip_x0 || clip_y1 <= clip_y0 {
+        return;
+    }
+    let vertices = &mesh.vertices;
+    for tri in mesh.indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if i0 >= vertices.len() || i1 >= vertices.len() || i2 >= vertices.len() {
+            continue;
+        }
+        let mut p = [
+            egui::pos2(vertices[i0].pos.x * ppp, vertices[i0].pos.y * ppp),
+            egui::pos2(vertices[i1].pos.x * ppp, vertices[i1].pos.y * ppp),
+            egui::pos2(vertices[i2].pos.x * ppp, vertices[i2].pos.y * ppp),
+        ];
+        let mut col = [
+            vertices[i0].color.to_array(),
+            vertices[i1].color.to_array(),
+            vertices[i2].color.to_array(),
+        ];
+        let mut uv = [vertices[i0].uv, vertices[i1].uv, vertices[i2].uv];
+        let mut area = edge_fn(p[0], p[1], p[2]);
+        if !area.is_finite() || area.abs() < 1e-9 {
+            continue;
+        }
+        if area < 0.0 {
+            p.swap(1, 2);
+            col.swap(1, 2);
+            uv.swap(1, 2);
+            area = -area;
+        }
+        let min_x = (p[0].x.min(p[1].x).min(p[2].x).floor() as i64).max(clip_x0);
+        let max_x = (p[0].x.max(p[1].x).max(p[2].x).ceil() as i64).min(clip_x1);
+        let min_y = (p[0].y.min(p[1].y).min(p[2].y).floor() as i64).max(clip_y0);
+        let max_y = (p[0].y.max(p[1].y).max(p[2].y).ceil() as i64).min(clip_y1);
+        if min_x >= max_x || min_y >= max_y {
+            continue;
+        }
+        let tl = [
+            is_top_left(p[0], p[1]),
+            is_top_left(p[1], p[2]),
+            is_top_left(p[2], p[0]),
+        ];
+        for py in min_y..max_y {
+            let fy = py as f32 + 0.5;
+            for px in min_x..max_x {
+                let q = egui::pos2(px as f32 + 0.5, fy);
+                let e0 = edge_fn(p[0], p[1], q);
+                let e1 = edge_fn(p[1], p[2], q);
+                let e2 = edge_fn(p[2], p[0], q);
+                if e0 < 0.0 || (e0 == 0.0 && !tl[0]) {
+                    continue;
+                }
+                if e1 < 0.0 || (e1 == 0.0 && !tl[1]) {
+                    continue;
+                }
+                if e2 < 0.0 || (e2 == 0.0 && !tl[2]) {
+                    continue;
+                }
+                let l0 = e1 / area;
+                let l1 = e2 / area;
+                let l2 = e0 / area;
+                let mut src = [0.0f32; 4];
+                for k in 0..4 {
+                    src[k] =
+                        (col[0][k] as f32 * l0 + col[1][k] as f32 * l1 + col[2][k] as f32 * l2)
+                            / 255.0;
+                }
+                if let Some(t) = tex {
+                    let u = uv[0].x * l0 + uv[1].x * l1 + uv[2].x * l2;
+                    let v = uv[0].y * l0 + uv[1].y * l1 + uv[2].y * l2;
+                    let s = t.sample(u, v);
+                    for k in 0..4 {
+                        src[k] *= s[k];
+                    }
+                }
+                blend_pixel(buffer, (py as usize * width + px as usize) * 4, src);
+            }
+        }
+    }
+}
+
+/// 把 egui 的裁剪图元整体光栅化到 RGBA8 缓冲（初始内容为白色或透明，见调用方）。
+fn rasterize_primitives(
+    primitives: &[egui::ClippedPrimitive],
+    ppp: f32,
+    textures: &HashMap<egui::TextureId, TexImage>,
+    buffer: &mut [u8],
+    width: usize,
+    height: usize,
+) {
+    for cp in primitives {
+        match &cp.primitive {
+            egui::epaint::Primitive::Mesh(mesh) => {
+                rasterize_mesh(
+                    mesh,
+                    cp.clip_rect,
+                    ppp,
+                    textures.get(&mesh.texture_id),
+                    buffer,
+                    width,
+                    height,
+                );
+            }
+            // 离屏导出不使用自定义绘制回调（3D/外部渲染器），忽略即可
+            egui::epaint::Primitive::Callback(_) => {}
+        }
+    }
+}
+
+/// 画一条二次贝塞尔虚线（用于 `<arrowlink>`）。
+fn paint_quad_dashed_export(
+    painter: &egui::Painter,
+    p0: egui::Pos2,
+    p1: egui::Pos2,
+    p2: egui::Pos2,
+    stroke: egui::Stroke,
+) {
+    const N: usize = 24;
+    let mut prev = p0;
+    for i in 1..=N {
+        let t = i as f32 / N as f32;
+        let u = 1.0 - t;
+        let cur = egui::pos2(
+            u * u * p0.x + 2.0 * u * t * p1.x + t * t * p2.x,
+            u * u * p0.y + 2.0 * u * t * p1.y + t * t * p2.y,
+        );
+        if i % 2 == 1 {
+            painter.line_segment([prev, cur], stroke);
+        }
+        prev = cur;
+    }
+}
+
+fn paint_export_badge(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    r: f32,
+    bg: egui::Color32,
+    label: &str,
+) {
+    painter.circle_filled(center, r, bg);
+    painter.text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional((r * 1.4).max(6.0)),
+        egui::Color32::WHITE,
+    );
+}
+
+/// 画树边（与 SVG 导出相同的端点/贝塞尔规则，浅色主题）。
+fn paint_export_edges(painter: &egui::Painter, map: &MindMap, layout: &Layout, ox: f32, oy: f32) {
+    fn walk(painter: &egui::Painter, node: &Node, layout: &Layout, ox: f32, oy: f32) {
+        let Some(nb) = layout.boxes.get(&node.id) else {
+            return;
+        };
+        for c in &node.children {
+            let Some(cb) = layout.boxes.get(&c.id) else {
+                continue;
+            };
+            let (p1, p2) = if cb.side == Side::Left {
+                (
+                    egui::pos2(nb.rect.left() + ox, nb.rect.center().y + oy),
+                    egui::pos2(cb.rect.right() + ox, cb.rect.center().y + oy),
+                )
+            } else {
+                (
+                    egui::pos2(nb.rect.right() + ox, nb.rect.center().y + oy),
+                    egui::pos2(cb.rect.left() + ox, cb.rect.center().y + oy),
+                )
+            };
+            let width = theme::edge_width_for(c);
+            let stroke = egui::Stroke::new(width, theme::edge_color_for(c, cb.branch));
+            if theme::edge_is_linear(c) {
+                painter.line_segment([p1, p2], stroke);
+            } else {
+                let mid = (p2.x - p1.x).abs() * 0.5;
+                let s = if cb.side == Side::Left { -1.0 } else { 1.0 };
+                let c1 = egui::pos2(p1.x + s * mid, p1.y);
+                let c2 = egui::pos2(p2.x - s * mid, p2.y);
+                painter.add(egui::Shape::CubicBezier(
+                    egui::epaint::CubicBezierShape::from_points_stroke(
+                        [p1, c1, c2, p2],
+                        false,
+                        egui::Color32::TRANSPARENT,
+                        stroke,
+                    ),
+                ));
+            }
+        }
+        for c in &node.children {
+            if layout.boxes.contains_key(&c.id) {
+                walk(painter, c, layout, ox, oy);
+            }
+        }
+    }
+    walk(painter, &map.root, layout, ox, oy);
+}
+
+/// 画箭头链接（`<arrowlink>`）。
+fn paint_export_arrowlinks(
+    painter: &egui::Painter,
+    map: &MindMap,
+    layout: &Layout,
+    ox: f32,
+    oy: f32,
+) {
+    map.for_each(|node| {
+        if node.arrowlinks.is_empty() {
+            return;
+        }
+        let Some(src) = layout.boxes.get(&node.id) else {
+            return;
+        };
+        for a in &node.arrowlinks {
+            let Some(dst) = a.target.and_then(|t| layout.boxes.get(&t)) else {
+                continue;
+            };
+            let p1 = egui::pos2(src.rect.center().x + ox, src.rect.center().y + oy);
+            let p2 = egui::pos2(dst.rect.center().x + ox, dst.rect.center().y + oy);
+            let diff = p2 - p1;
+            let len = diff.length().max(1.0);
+            let bend = (len * 0.18).clamp(24.0, 90.0);
+            let ctrl = egui::pos2(
+                (p1.x + p2.x) * 0.5 - (diff.y / len) * bend,
+                (p1.y + p2.y) * 0.5 + (diff.x / len) * bend,
+            );
+            let color = a
+                .color
+                .as_deref()
+                .and_then(theme::parse_hex)
+                .unwrap_or(theme::DEFAULT_ARROW);
+            let stroke = egui::Stroke::new(1.5, theme::with_alpha(color, 210));
+            paint_quad_dashed_export(painter, p1, ctrl, p2, stroke);
+            let tangent = (p2 - ctrl).normalized();
+            let head = 8.0;
+            let wing = 4.5;
+            let perp = egui::vec2(-tangent.y, tangent.x);
+            let a1 = p2 - tangent * head + perp * wing;
+            let a2 = p2 - tangent * head - perp * wing;
+            painter.add(egui::Shape::convex_polygon(
+                vec![p2, a1, a2],
+                color,
+                egui::Stroke::NONE,
+            ));
+        }
+    });
+}
+
+/// 画单个节点（与画布/ SVG 一致的浅色外观：云框、主体、图标、文字/富文本、徽标、折叠标记）。
+#[allow(clippy::too_many_arguments)]
+fn paint_export_node(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    node: &Node,
+    nb: &crate::layout::NodeBox,
+    style: &LayoutStyle,
+    base_dir: Option<&Path>,
+    ox: f32,
+    oy: f32,
+) {
+    let r = nb.rect;
+    let rect = egui::Rect::from_min_max(
+        egui::pos2(r.left() + ox, r.top() + oy),
+        egui::pos2(r.right() + ox, r.bottom() + oy),
+    );
+    let vis = theme::node_visual(node, nb.branch, nb.depth);
+
+    // 云框（在节点下层，兼容无 COLOR 属性的 <cloud/>）
+    if let Some(cloud_raw) = node.cloud.as_deref() {
+        let cloud = theme::cloud_color(cloud_raw);
+        let cr = rect.expand(6.0);
+        painter.rect_filled(cr, 14.0, theme::with_alpha(cloud, 36));
+        painter.rect_stroke(
+            cr,
+            14.0,
+            egui::Stroke::new(1.5, theme::with_alpha(cloud, 170)),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    // 节点主体
+    painter.rect_filled(rect, 6.0, vis.fill);
+    painter.rect_stroke(
+        rect,
+        6.0,
+        egui::Stroke::new(vis.border.width.max(1.0), vis.border.color),
+        egui::StrokeKind::Inside,
+    );
+
+    // 图标（统一位于节点左侧）
+    for (i, icon) in node.icons.iter().enumerate() {
+        let cx = rect.left() + style.pad_x + i as f32 * style.icon_w + 7.0;
+        crate::icons::paint(painter, egui::pos2(cx, rect.center().y), 14.0, icon);
+    }
+
+    // 文字：支持折行与富文本；统一位于图标右侧
+    let font_size = style.node_font_size(node, nb.depth);
+    let icon_gap = if node.icons.is_empty() { 0.0 } else { 3.0 };
+    let icons_w = style.icons_width(node.icons.len()) + icon_gap;
+    let left = rect.left() + style.pad_x + icons_w;
+    if let Some(html) = node.rich_html.as_deref() {
+        if !html.trim().is_empty() {
+            let doc = crate::rich::parse_html(html);
+            let wrap_width = style.max_text_w;
+            let h = crate::rich::measure_doc(ctx, &doc, font_size, wrap_width, base_dir, 1.0).y;
+            let top = rect.center().y - h / 2.0;
+            crate::rich::paint_doc(
+                ctx,
+                painter,
+                &doc,
+                egui::pos2(left, top),
+                font_size,
+                wrap_width,
+                vis.text,
+                base_dir,
+                1.0,
+            );
+        }
+    } else {
+        let font = egui::FontId::proportional(font_size);
+        let wrap_w = style.max_text_w.unwrap_or(f32::INFINITY);
+        let galley = painter.layout(node.text.clone(), font, vis.text, wrap_w);
+        let pos = egui::pos2(left, rect.center().y - galley.size().y / 2.0);
+        painter.galley(pos, galley, vis.text);
+    }
+
+    // 右侧备注 / 链接状态徽标
+    let has_note = node
+        .note
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let has_link = node
+        .link
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let mut bx = rect.right() - (style.pad_x + 5.0);
+    if has_link {
+        paint_export_badge(
+            painter,
+            egui::pos2(bx, rect.center().y),
+            5.0,
+            theme::LINK_BADGE,
+            "L",
+        );
+        bx -= 13.0;
+    }
+    if has_note {
+        paint_export_badge(
+            painter,
+            egui::pos2(bx, rect.center().y),
+            5.0,
+            theme::NOTE_BADGE,
+            "N",
+        );
+    }
+
+    // 折叠标记（统一选项导出会把折叠标记清除，这里保留以兼容直接传入含折叠布局的调用）
+    if nb.hidden_children > 0 {
+        let c = if nb.side == Side::Left {
+            egui::pos2(rect.left() - 9.0, rect.center().y)
+        } else {
+            egui::pos2(rect.right() + 9.0, rect.center().y)
+        };
+        painter.circle_filled(c, 8.0, egui::Color32::WHITE);
+        painter.circle_stroke(
+            c,
+            8.0,
+            egui::Stroke::new(1.2, theme::branch_color(nb.branch)),
+        );
+        painter.text(
+            c,
+            egui::Align2::CENTER_CENTER,
+            nb.hidden_children.to_string(),
+            egui::FontId::proportional(9.0),
+            theme::branch_color(nb.branch),
+        );
+    }
+}
+
+/// 画备注附录（标题、分隔线与全部条目；行模型与 SVG 附录共用）。
+fn paint_export_notes_appendix(painter: &egui::Painter, rows: &[NoteRow], map_w: f32, top: f32) {
+    let sep = egui::Stroke::new(1.0, egui::Color32::from_rgb(0xcb, 0xd5, 0xe1));
+    painter.line_segment(
+        [
+            egui::pos2(NOTES_PAD, top),
+            egui::pos2((map_w - NOTES_PAD).max(NOTES_PAD), top),
+        ],
+        sep,
+    );
+    painter.text(
+        egui::pos2(NOTES_PAD, top + 4.0),
+        egui::Align2::LEFT_TOP,
+        "备注",
+        egui::FontId::proportional(14.0),
+        egui::Color32::from_rgb(0x33, 0x41, 0x55),
+    );
+    let mut y = top + 4.0 + NOTES_TITLE_H;
+    for row in rows {
+        match row {
+            NoteRow::Path(text) => {
+                painter.text(
+                    egui::pos2(NOTES_PAD, y),
+                    egui::Align2::LEFT_TOP,
+                    text.as_str(),
+                    egui::FontId::proportional(NOTES_PATH_FS),
+                    egui::Color32::from_rgb(0x64, 0x74, 0x8b),
+                );
+                y += NOTES_PATH_LH;
+            }
+            NoteRow::Note(text) => {
+                painter.text(
+                    egui::pos2(NOTES_PAD, y),
+                    egui::Align2::LEFT_TOP,
+                    text.as_str(),
+                    egui::FontId::proportional(NOTES_NOTE_FS),
+                    egui::Color32::from_rgb(0x1f, 0x29, 0x37),
+                );
+                y += NOTES_NOTE_LH;
+            }
+            NoteRow::Blank => y += NOTES_GAP,
+        }
+    }
+}
+
+/// 在离屏 Painter 上绘制整张导图（树边 → 节点 → 箭头链接 → 备注附录）。
+#[allow(clippy::too_many_arguments)]
+fn paint_export_scene(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    map: &MindMap,
+    layout: &Layout,
+    style: &LayoutStyle,
+    base_dir: Option<&Path>,
+    geo: &SceneGeometry,
+) {
+    paint_export_edges(painter, map, layout, geo.ox, geo.oy);
+    map.for_each(|node| {
+        if let Some(nb) = layout.boxes.get(&node.id) {
+            paint_export_node(ctx, painter, node, nb, style, base_dir, geo.ox, geo.oy);
+        }
+    });
+    paint_export_arrowlinks(painter, map, layout, geo.ox, geo.oy);
+    if !geo.notes_rows.is_empty() {
+        paint_export_notes_appendix(painter, &geo.notes_rows, geo.map_w, geo.map_h);
+    }
+}
+
+/// 尺寸超限时的错误：按当前内容比例给出可行的像素尺寸与倍率上限。
+fn bitmap_size_error(geo: &SceneGeometry, requested_scale: f32) -> anyhow::Error {
+    let lw = geo.total_w.max(1.0) as f64;
+    let lh = geo.total_h.max(1.0) as f64;
+    let max_scale = (BITMAP_MAX_SCALE as f64)
+        .min(BITMAP_MAX_SIDE as f64 / lw)
+        .min(BITMAP_MAX_SIDE as f64 / lh)
+        .min(((BITMAP_MAX_PIXELS as f64) / (lw * lh)).sqrt());
+    let feasible_w = ((lw * max_scale).floor() as u32).max(1);
+    let feasible_h = ((lh * max_scale).floor() as u32).max(1);
+    let requested_w = (lw * requested_scale as f64).round().max(1.0) as u64;
+    let requested_h = (lh * requested_scale as f64).round().max(1.0) as u64;
+    anyhow!(
+        "导出尺寸过大：请求约 {requested_w}×{requested_h} 像素（倍率 {requested_scale:.3}），上限为单边 {BITMAP_MAX_SIDE} 像素、总计 {} 万像素、倍率 {BITMAP_MAX_SCALE}；当前内容比例下的可行尺寸约 {feasible_w}×{feasible_h} 像素（倍率不超过 {max_scale:.3}）",
+        BITMAP_MAX_PIXELS / 10_000
+    )
+}
+
+/// 按导出范围选项离屏渲染整张位图（不依赖窗口大小与当前视图），返回 RGBA8 像素。
+///
+/// - 画布只由地图/布局决定：使用固定尺寸的离屏 egui 上下文按目标倍率测量与绘制，与窗口尺寸无关；
+/// - 超出 [`BITMAP_MAX_SIDE`] / [`BITMAP_MAX_PIXELS`] / [`BITMAP_MAX_SCALE`] 时返回错误，
+///   错误信息给出当前内容比例下的可行像素尺寸与倍率上限；
+/// - `transparent` 为 true 时背景透明（RGBA 保留 alpha；JPEG 编码时按白色合成）。
+pub fn render_export_bitmap(
+    map: &MindMap,
+    style: &LayoutStyle,
+    base_dir: Option<&Path>,
+    options: &ExportOptions,
+    bitmap: &BitmapOptions,
+) -> Result<RenderedBitmap> {
+    match bitmap.size {
+        BitmapSize::Scale(s) if !s.is_finite() || s <= 0.0 => {
+            anyhow::bail!("导出倍率必须是大于 0 的有限数值");
+        }
+        BitmapSize::Width(0) => anyhow::bail!("导出像素宽度必须大于 0"),
+        BitmapSize::Height(0) => anyhow::bail!("导出像素高度必须大于 0"),
+        _ => {}
+    }
+    let derived = derive_export_map(map, options)?;
+    let tiny = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1.0, 1.0));
+    let ctx = egui::Context::default();
+    ctx.set_visuals(egui::Visuals::light());
+    crate::text::install_fonts(&ctx);
+
+    // 在指定倍率下端一帧并测量布局（字体按该倍率栅格化，文字与节点框一致）
+    let run_and_layout = |ppp: f32| -> Result<(Layout, SceneGeometry)> {
+        let _ = ctx.run(export_raw_input(tiny, ppp), |_| {});
+        let lay = layout_for_export(&ctx, &derived, style, base_dir);
+        if !lay.bounds.is_finite() || lay.bounds.width() <= 0.0 {
+            anyhow::bail!("没有可导出的内容");
+        }
+        let geo = scene_geometry(
+            &derived,
+            &lay,
+            options.include_notes && options.notes_appendix,
+        );
+        Ok((lay, geo))
+    };
+
+    // 先以倍率 1 估计逻辑尺寸
+    let mut lay;
+    let mut geo;
+    {
+        let (l, g) = run_and_layout(1.0)?;
+        lay = l;
+        geo = g;
+    }
+    let mut target = match bitmap.size {
+        BitmapSize::Scale(s) => s,
+        BitmapSize::Width(w) => w as f32 / geo.total_w.max(1.0),
+        BitmapSize::Height(h) => h as f32 / geo.total_h.max(1.0),
+    };
+    if !target.is_finite() || target <= 0.0 {
+        anyhow::bail!("无法计算导出尺寸：地图尺寸异常");
+    }
+    // 宽度/高度模式迭代到“目标像素 = 该倍率下逻辑尺寸 × 倍率”，通常 2 次内收敛
+    let mut used = 1.0f32;
+    for _ in 0..6 {
+        if target > BITMAP_MAX_SCALE * 1.001 {
+            return Err(bitmap_size_error(&geo, target));
+        }
+        used = target;
+        let (l, g) = run_and_layout(used)?;
+        lay = l;
+        geo = g;
+        if matches!(bitmap.size, BitmapSize::Scale(_)) {
+            break;
+        }
+        let next = match bitmap.size {
+            BitmapSize::Width(w) => w as f32 / geo.total_w.max(1.0),
+            BitmapSize::Height(h) => h as f32 / geo.total_h.max(1.0),
+            BitmapSize::Scale(_) => used,
+        };
+        if (next - used).abs() <= used.abs().max(1.0) * 0.0005 {
+            break;
+        }
+        target = next;
+    }
+    let effective_scale = match bitmap.size {
+        BitmapSize::Scale(s) => s,
+        BitmapSize::Width(w) => w as f32 / geo.total_w.max(1.0),
+        BitmapSize::Height(h) => h as f32 / geo.total_h.max(1.0),
+    };
+    if effective_scale > BITMAP_MAX_SCALE * 1.001 {
+        return Err(bitmap_size_error(&geo, effective_scale));
+    }
+    let out_w_f = match bitmap.size {
+        BitmapSize::Width(w) => w as f64,
+        _ => geo.total_w as f64 * used as f64,
+    };
+    let out_h_f = match bitmap.size {
+        BitmapSize::Height(h) => h as f64,
+        _ => geo.total_h as f64 * used as f64,
+    };
+    let out_w = out_w_f.round().max(1.0).min(u32::MAX as f64) as u32;
+    let out_h = out_h_f.round().max(1.0).min(u32::MAX as f64) as u32;
+    if out_w > BITMAP_MAX_SIDE
+        || out_h > BITMAP_MAX_SIDE
+        || out_w as u64 * out_h as u64 > BITMAP_MAX_PIXELS
+    {
+        return Err(bitmap_size_error(&geo, effective_scale));
+    }
+
+    // 离屏绘制一帧（逻辑坐标 = 输出像素 / 倍率），再自行光栅化
+    let screen_w = out_w as f32 / used;
+    let screen_h = out_h as f32 / used;
+    let input = export_raw_input(
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(screen_w, screen_h)),
+        used,
+    );
+    let output = ctx.run(input, |ctx| {
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Background,
+            egui::Id::new("freemind-export-bitmap"),
+        ));
+        paint_export_scene(ctx, &painter, &derived, &lay, style, base_dir, &geo);
+    });
+    let ppp_out = output.pixels_per_point;
+    let shapes = output.shapes;
+    let textures_delta = output.textures_delta;
+    let primitives = ctx.tessellate(shapes, ppp_out);
+    // 字体图集使用完整图像（不依赖增量 delta），覆盖默认字体纹理
+    let font_image = ctx.fonts(|f| f.image());
+
+    let mut textures: HashMap<egui::TextureId, TexImage> = HashMap::new();
+    for (id, delta) in textures_delta.set.into_iter() {
+        if let egui::epaint::ImageData::Color(image) = delta.image {
+            apply_texture_delta(&mut textures, id, image.as_ref(), delta.pos);
+        }
+    }
+    textures.insert(
+        egui::TextureId::default(),
+        TexImage::from_font_image(&font_image),
+    );
+
+    let (w, h) = (out_w as usize, out_h as usize);
+    let mut buffer = vec![0u8; w * h * 4];
+    if !bitmap.transparent {
+        // 不透明背景：初始白色并保持 alpha = 255（预乘白色就是全 255）
+        buffer.fill(255);
+    }
+    rasterize_primitives(&primitives, ppp_out, &textures, &mut buffer, w, h);
+    unpremultiply_rgba(&mut buffer);
+    Ok(RenderedBitmap {
+        width: out_w,
+        height: out_h,
+        rgba: buffer,
+    })
+}
+
+/// 编码位图（PNG / JPEG）。JPEG 不支持透明，统一以白色为底合成，质量 90。
+pub fn encode_bitmap(bitmap: RenderedBitmap, format: BitmapFormat) -> Result<Vec<u8>> {
+    let RenderedBitmap {
+        width,
+        height,
+        rgba,
+    } = bitmap;
+    if width == 0 || height == 0 {
+        anyhow::bail!("位图尺寸不能为 0");
+    }
+    let mut out = Vec::new();
+    match format {
+        BitmapFormat::Png => {
+            let img = image::RgbaImage::from_raw(width, height, rgba)
+                .ok_or_else(|| anyhow!("位图尺寸与像素数据不匹配（{width}×{height}）"))?;
+            let mut cursor = std::io::Cursor::new(&mut out);
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(&mut cursor, image::ImageFormat::Png)
+                .map_err(|e| anyhow!("编码 PNG 失败：{e}"))?;
+        }
+        BitmapFormat::Jpeg => {
+            let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
+            for px in rgba.chunks_exact(4) {
+                let a = px[3] as f32 / 255.0;
+                for channel in px.iter().take(3) {
+                    let v = *channel as f32 * a + 255.0 * (1.0 - a);
+                    rgb.push(v.round().clamp(0.0, 255.0) as u8);
+                }
+            }
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
+            encoder
+                .encode(&rgb, width, height, image::ExtendedColorType::Rgb8)
+                .map_err(|e| anyhow!("编码 JPEG 失败：{e}"))?;
+        }
+    }
+    Ok(out)
+}
+
+/// 离屏渲染并编码位图（PNG / JPEG），返回文件字节。
+pub fn export_bitmap_bytes(
+    map: &MindMap,
+    style: &LayoutStyle,
+    base_dir: Option<&Path>,
+    options: &ExportOptions,
+    bitmap: &BitmapOptions,
+    format: BitmapFormat,
+) -> Result<Vec<u8>> {
+    let rendered = render_export_bitmap(map, style, base_dir, options, bitmap)?;
+    encode_bitmap(rendered, format)
+}
+
+/// 创建离屏 egui 上下文（安装系统字体并跑过一帧，使字体系统可用），用于无窗口测量/布局。
+fn export_measure_ctx() -> egui::Context {
+    let ctx = egui::Context::default();
+    ctx.set_visuals(egui::Visuals::light());
+    crate::text::install_fonts(&ctx);
+    // egui 的字体系统要跑过一帧后才可用
+    let _ = ctx.run(egui::RawInput::default(), |_| {});
+    ctx
+}
+
+/// 使用离屏上下文按与界面相同的方式测量文本/富文本并完成布局。
+fn layout_for_export(
+    ctx: &egui::Context,
+    map: &MindMap,
+    style: &LayoutStyle,
+    base_dir: Option<&Path>,
+) -> Layout {
+    crate::layout::layout(map, style, |n, font| {
+        if n.rich_html.is_some() {
+            let m = crate::rich::measure_node(ctx, n, font, style.max_text_w, base_dir);
+            if m.y > 0.0 {
+                m
+            } else {
+                crate::text::measure_text(ctx, &n.text, font, style.max_text_w)
+            }
+        } else {
+            crate::text::measure_text(ctx, &n.text, font, style.max_text_w)
+        }
+    })
+}
+
+/// 按导出选项与位图选项，把已解析的地图导出到文件（CLI 与测试使用）。
+///
+/// `kind` 支持 svg / opml / md / markdown / html / png / jpeg / jpg；
+/// `base_dir` 用于解析富文本中的相对图片路径。只读取 `map`，不修改它。
+pub fn export_map_to_file(
+    map: &MindMap,
+    kind: &str,
+    output: &Path,
+    base_dir: Option<&Path>,
+    options: &ExportOptions,
+    bitmap: &BitmapOptions,
+) -> Result<()> {
+    match kind {
+        "opml" => write_text_file(output, &to_opml_with_options(map, options)?),
+        "md" | "markdown" => write_text_file(output, &to_markdown_with_options(map, options)?),
+        "html" => write_text_file(output, &to_html_with_options(map, options)?),
+        "svg" => {
+            let style = LayoutStyle::default();
+            let content = export_svg_with_options(map, &style, base_dir, options)?;
+            write_text_file(output, &content)
+        }
+        "png" | "jpeg" | "jpg" => {
+            let style = LayoutStyle::default();
+            let format = if kind == "png" {
+                BitmapFormat::Png
+            } else {
+                BitmapFormat::Jpeg
+            };
+            let bytes = export_bitmap_bytes(map, &style, base_dir, options, bitmap, format)?;
+            std::fs::write(output, bytes)
+                .map_err(|e| anyhow!("写入 {} 失败：{e}", output.display()))?;
+            Ok(())
+        }
+        other => {
+            anyhow::bail!("不支持的导出格式：{other}（可选 svg / opml / md / html / png / jpeg）")
+        }
+    }
+}
+
+fn write_text_file(output: &Path, content: &str) -> Result<()> {
+    std::fs::write(output, content).map_err(|e| anyhow!("写入 {} 失败：{e}", output.display()))?;
+    Ok(())
+}
+
+/// 解析命令行 `--branch <标识>`：1 开始的先序序号、文件内 ID（如 `ID_123`）或唯一节点标题。
+pub fn resolve_branch_spec(map: &MindMap, spec: &str) -> Result<NodeId> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        anyhow::bail!("分支标识不能为空");
+    }
+    if let Ok(index) = spec.parse::<usize>() {
+        if index >= 1 {
+            let mut nth = 0usize;
+            let mut found: Option<NodeId> = None;
+            map.for_each(|n| {
+                nth += 1;
+                if nth == index {
+                    found = Some(n.id);
+                }
+            });
+            if let Some(id) = found {
+                return Ok(id);
+            }
+            anyhow::bail!(
+                "分支序号 {index} 超出范围（共 {} 个节点）",
+                map.total_nodes()
+            );
+        }
+    }
+    let mut by_file_id = None;
+    map.for_each(|n| {
+        if n.file_id.as_deref() == Some(spec) {
+            by_file_id = Some(n.id);
+        }
+    });
+    if let Some(id) = by_file_id {
+        return Ok(id);
+    }
+    let mut matches = Vec::new();
+    map.for_each(|n| {
+        if n.text == spec {
+            matches.push(n.id);
+        }
+    });
+    match matches.as_slice() {
+        [id] => Ok(*id),
+        [] => {
+            anyhow::bail!("找不到分支：{spec}（可用从 1 开始的先序序号、文件内 ID 或唯一节点标题）")
+        }
+        _ => anyhow::bail!("标题“{spec}”匹配到多个节点，请改用先序序号或文件内 ID"),
+    }
+}
+
+/// 无窗口导出（命令行使用）：按默认导出选项（全图、全部展开、含备注）导出。
+///
+/// 文字测量使用临时创建的离屏 egui 上下文，节点尺寸与 GUI 中的布局一致，不依赖窗口大小。
+#[allow(dead_code)] // 保留旧入口：CLI 已改用 export_map_to_file 以支持选项，测试仍覆盖此入口
 pub fn export_headless(input: &Path, kind: &str, output: &Path) -> Result<()> {
     let bytes = std::fs::read(input).map_err(|e| anyhow!("读取 {} 失败：{e}", input.display()))?;
     let map = crate::mm::parse(&bytes)?;
-    let style = LayoutStyle::default();
-    let content = match kind {
-        "opml" => to_opml(&map),
-        "md" | "markdown" => to_markdown(&map),
-        "html" => to_html(&map),
-        "svg" => {
-            let ctx = egui::Context::default();
-            ctx.set_visuals(egui::Visuals::light());
-            crate::text::install_fonts(&ctx);
-            // egui 的字体系统要跑过一帧后才可用
-            let _ = ctx.run(egui::RawInput::default(), |_| {});
-            // 富文本/图片测量需要字体与图片缓存，沿用与 GUI 相同的测量函数
-            let base_dir = input.parent();
-            let lay = crate::layout::layout(&map, &style, |n, font| {
-                if n.rich_html.is_some() {
-                    let m = crate::rich::measure_node(&ctx, n, font, style.max_text_w, base_dir);
-                    if m.y > 0.0 {
-                        m
-                    } else {
-                        crate::text::measure_text(&ctx, &n.text, font, style.max_text_w)
-                    }
-                } else {
-                    crate::text::measure_text(&ctx, &n.text, font, style.max_text_w)
-                }
-            });
-            to_svg_with_base(&map, &lay, &style, base_dir)
-        }
-        other => anyhow::bail!("不支持的导出格式：{other}（可选 svg / opml / md / html）"),
-    };
-    std::fs::write(output, content).map_err(|e| anyhow!("写入 {} 失败：{e}", output.display()))?;
-    Ok(())
+    export_map_to_file(
+        &map,
+        kind,
+        output,
+        input.parent(),
+        &ExportOptions::legacy(),
+        &BitmapOptions::default(),
+    )
 }
 
 /// XML 文本/属性转义。
@@ -1032,5 +2410,714 @@ mod tests {
         let start = html.find(marker).expect("缺少 fmm-data 数据块") + marker.len();
         let end = html[start..].find("</script>").expect("数据块未闭合") + start;
         &html[start..end]
+    }
+
+    // -----------------------------------------------------------------------
+    // T55 统一导出范围
+    // -----------------------------------------------------------------------
+
+    /// 测试地图：根 → 甲（备注，子节点甲1 带内/外箭头链接）、乙（折叠，子节点乙1）。
+    fn t55_sample() -> (MindMap, NodeId, NodeId, NodeId, NodeId) {
+        let mut m = MindMap::with_root_text("根");
+        let a = m.add_child(1, "甲", None).unwrap();
+        let a1 = m.add_child(a, "甲1", None).unwrap();
+        let b = m.add_child(1, "乙", None).unwrap();
+        let b1 = m.add_child(b, "乙1", None).unwrap();
+        {
+            let n = m.find_mut(a).unwrap();
+            n.note = Some("备注甲 <b>原样文本</b>".into());
+        }
+        {
+            let n = m.find_mut(b).unwrap();
+            n.folded = true;
+        }
+        {
+            let n = m.find_mut(a1).unwrap();
+            // 指向分支外的链接与分支内的链接各一条
+            n.arrowlinks.push(crate::model::ArrowLink {
+                destination: "ID_b".into(),
+                target: Some(b),
+                start_arrow: None,
+                end_arrow: None,
+                color: None,
+                extra_attrs: Vec::new(),
+            });
+            n.arrowlinks.push(crate::model::ArrowLink {
+                destination: "ID_a".into(),
+                target: Some(a),
+                start_arrow: None,
+                end_arrow: None,
+                color: None,
+                extra_attrs: Vec::new(),
+            });
+        }
+        (m, a, a1, b, b1)
+    }
+
+    fn svg_height(svg: &str) -> f32 {
+        let marker = "height=\"";
+        let start = svg.find(marker).unwrap() + marker.len();
+        let end = svg[start..].find('"').unwrap() + start;
+        svg[start..end].parse().unwrap()
+    }
+
+    /// T55：全图/选中分支、当前折叠/全部展开、是否含备注在各文本格式中的语义，
+    /// 并验证导出不修改原文档。
+    #[test]
+    fn t55_全图分支折叠与备注选项() {
+        let (m, a, a1, b, b1) = t55_sample();
+        let before = format!(
+            "{:?}|{:?}|{}|{}",
+            m.root.text,
+            m.root.children.len(),
+            m.find(b1).unwrap().text,
+            m.find(a).unwrap().note.as_deref().unwrap_or("")
+        );
+        let whole_expanded = ExportOptions::default();
+        assert_eq!(whole_expanded.scope, ExportScope::Whole);
+        assert_eq!(whole_expanded.fold, ExportFold::Expanded);
+        assert!(whole_expanded.include_notes);
+
+        // 默认（全图、全部展开、含备注）：折叠的乙1 仍导出
+        let opml = to_opml_with_options(&m, &whole_expanded).unwrap();
+        assert!(opml.contains("text=\"乙1\""));
+        assert!(opml.contains("_note=\"备注甲 &lt;b&gt;原样文本&lt;/b&gt;\""));
+        let md = to_markdown_with_options(&m, &whole_expanded).unwrap();
+        assert!(md.contains("- 乙1"));
+        assert!(md.contains("  > 备注甲 <b>原样文本</b>"));
+        let html = to_html_with_options(&m, &whole_expanded).unwrap();
+        assert!(html.contains("<div class=\"o-title\">乙1</div>"));
+
+        // 当前折叠：乙保留，乙1 不导出；甲及其后代保留
+        let current = ExportOptions {
+            fold: ExportFold::Current,
+            ..Default::default()
+        };
+        let opml_current = to_opml_with_options(&m, &current).unwrap();
+        assert!(opml_current.contains("text=\"乙\""));
+        assert!(!opml_current.contains("乙1"));
+        assert!(!opml_current.contains("\"folded\""));
+        assert!(opml_current.contains("text=\"甲1\""));
+        let md_current = to_markdown_with_options(&m, &current).unwrap();
+        assert!(!md_current.contains("乙1"));
+        let html_current = to_html_with_options(&m, &current).unwrap();
+        // HTML 静态大纲与交互数据都不包含被折叠隐藏的乙1；也不再有初始折叠标记
+        assert!(!html_current.contains("乙1"));
+        assert!(!html_current.contains("<span class=\"o-folded\">"));
+        let data_current = extract_data_block(&html_current);
+        assert!(!data_current.contains("乙1"));
+
+        // 选中分支“甲”：根替换为甲，不再包含根/乙/乙1；标记为 left 的方位属性被清空
+        let branch_opts = ExportOptions {
+            scope: ExportScope::Branch(a),
+            ..Default::default()
+        };
+        let opml_branch = to_opml_with_options(&m, &branch_opts).unwrap();
+        assert!(opml_branch.contains("text=\"甲\""));
+        assert!(opml_branch.contains("text=\"甲1\""));
+        assert!(!opml_branch.contains("text=\"根\""));
+        assert!(!opml_branch.contains("text=\"乙\""));
+        assert!(!opml_branch.contains("乙1"));
+        let md_branch = to_markdown_with_options(&m, &branch_opts).unwrap();
+        assert!(md_branch.starts_with("# 甲\n"));
+        let html_branch = to_html_with_options(&m, &branch_opts).unwrap();
+        assert!(html_branch.contains("<title>甲 - 离线导图</title>"));
+        assert!(!html_branch.contains("乙1"));
+
+        // 不含备注：OPML/Markdown/HTML 都不含备注文本
+        let no_notes = ExportOptions {
+            include_notes: false,
+            ..Default::default()
+        };
+        let opml_no = to_opml_with_options(&m, &no_notes).unwrap();
+        assert!(!opml_no.contains("_note="));
+        assert!(!opml_no.contains("备注甲"));
+        let md_no = to_markdown_with_options(&m, &no_notes).unwrap();
+        assert!(!md_no.contains("备注甲"));
+        let html_no = to_html_with_options(&m, &no_notes).unwrap();
+        assert!(!html_no.contains("备注甲"));
+
+        // 导出不改当前文档：结构、文本、折叠、备注全部保持
+        let after = format!(
+            "{:?}|{:?}|{}|{}",
+            m.root.text,
+            m.root.children.len(),
+            m.find(b1).unwrap().text,
+            m.find(a).unwrap().note.as_deref().unwrap_or("")
+        );
+        assert_eq!(before, after);
+        assert!(!m.find(a).unwrap().folded);
+        assert!(m.find(b).unwrap().folded, "原文档折叠状态应保持");
+        assert_eq!(m.find(a1).unwrap().arrowlinks.len(), 2);
+        assert_eq!(m.find(a).unwrap().children.len(), 1);
+
+        // 缺省选项下旧函数仍按原行为（传入地图原样）输出全部内容
+        assert!(to_markdown(&m).contains("乙1"));
+    }
+
+    /// T55：分支另存 .mm 保留全部后代（含折叠隐藏节点）、备注与内部箭头，清理外指箭头；
+    /// 再次解析后可以稳定往返。
+    #[test]
+    fn t55_分支另存mm与内部链接清理() {
+        let (mut m, a, a1, _b, _b1) = t55_sample();
+        // 让甲成为左分支，验证另存后根节点方位被清空
+        m.find_mut(a).unwrap().position = Some("left".into());
+        // 内部箭头（甲1 → 甲）保留；外指箭头（甲1 → 乙）移除
+        let branch = branch_map(&m, a).unwrap();
+        assert_eq!(branch.root.id, a);
+        assert_eq!(branch.root.text, "甲");
+        assert_eq!(branch.root.position, None);
+        assert_eq!(branch.root.note.as_deref(), Some("备注甲 <b>原样文本</b>"));
+        assert_eq!(branch.root.children.len(), 1);
+        assert_eq!(branch.root.children[0].id, a1);
+        let links = &branch.root.children[0].arrowlinks;
+        assert_eq!(links.len(), 1, "指向分支外的箭头应被清理");
+        assert_eq!(links[0].target, Some(a));
+
+        // 分支另存 .mm：全部后代（含折叠隐藏的乙1）都在
+        let (m2, _a2, a1_2, b2, b1_2) = t55_sample();
+        let xml = branch_to_mm(&m2, a1_2).unwrap();
+        let parsed = crate::mm::parse(xml.as_bytes()).unwrap();
+        assert_eq!(parsed.root.text, "甲1");
+        assert_eq!(parsed.root.children.len(), 0);
+        let xml_b = branch_to_mm(&m2, b2).unwrap();
+        let parsed_b = crate::mm::parse(xml_b.as_bytes()).unwrap();
+        assert_eq!(parsed_b.root.text, "乙");
+        assert_eq!(
+            parsed_b.root.children.len(),
+            1,
+            "另存分支不应丢失折叠隐藏的子节点"
+        );
+        assert_eq!(parsed_b.root.children[0].text, "乙1");
+        assert!(parsed_b.root.folded, "另存分支保留折叠状态");
+        // 根节点另存等价于整图副本
+        let whole = branch_to_mm(&m2, 1).unwrap();
+        let parsed_whole = crate::mm::parse(whole.as_bytes()).unwrap();
+        assert_eq!(parsed_whole.root.text, "根");
+        assert_eq!(parsed_whole.root.children.len(), 2);
+        // 原文档未被修改
+        assert_eq!(m2.find(b1_2).unwrap().text, "乙1");
+        assert!(m2.find(b2).unwrap().folded);
+        // 不存在的分支返回错误
+        let err = branch_to_mm(&m2, 999_999).unwrap_err();
+        assert!(err.to_string().contains("分支不存在"), "{err}");
+        assert!(to_opml_with_options(
+            &m2,
+            &ExportOptions {
+                scope: ExportScope::Branch(999_999),
+                ..Default::default()
+            }
+        )
+        .is_err());
+    }
+
+    /// T55：SVG 备注附录（含路径、折行与转义）与选项开关；导出不依赖窗口。
+    #[test]
+    fn t55_svg备注附录与折叠选项() {
+        let (m, a, _a1, _b, b1) = t55_sample();
+        let style = LayoutStyle::default();
+        let ctx = export_measure_ctx();
+
+        // 当前折叠：折叠节点的隐藏后代不进入布局与 SVG
+        let derived_current = derive_export_map(
+            &m,
+            &ExportOptions {
+                fold: ExportFold::Current,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let lay_current = layout_for_export(&ctx, &derived_current, &style, None);
+        assert!(lay_current.boxes.contains_key(&a));
+        assert!(!lay_current.boxes.contains_key(&b1));
+        let svg_current = to_svg_with_notes(&derived_current, &lay_current, &style, None, true);
+        assert!(!svg_current.contains("乙1"));
+        assert!(svg_current.contains("class=\"notes-appendix\""));
+        assert!(svg_current.contains(">根 / 甲</text>"));
+        assert!(svg_current.contains("备注甲 &lt;b&gt;原样文本&lt;/b&gt;"));
+
+        // 全部展开：乙1 进入布局；含备注附录时高度增加
+        let derived_expanded = derive_export_map(&m, &ExportOptions::default()).unwrap();
+        let lay_expanded = layout_for_export(&ctx, &derived_expanded, &style, None);
+        assert!(lay_expanded.boxes.contains_key(&b1));
+        let svg_expanded = to_svg_with_notes(&derived_expanded, &lay_expanded, &style, None, true);
+        assert!(svg_expanded.contains(">乙1</text>"));
+        let svg_plain = to_svg_with_notes(&derived_expanded, &lay_expanded, &style, None, false);
+        assert!(!svg_plain.contains("notes-appendix"));
+        assert!(!svg_plain.contains("备注甲"));
+        assert!(
+            svg_height(&svg_expanded) > svg_height(&svg_plain),
+            "含备注附录的 SVG 应更高"
+        );
+        // 旧入口 to_svg_with_base 保持不追加附录，与新入口关闭附录时完全一致
+        assert_eq!(
+            to_svg_with_base(&derived_expanded, &lay_expanded, &style, None),
+            svg_plain
+        );
+
+        // 选项入口：直接按范围/折叠/备注生成，不修改原图
+        let svg_branch = export_svg_with_options(
+            &m,
+            &style,
+            None,
+            &ExportOptions {
+                scope: ExportScope::Branch(a),
+                fold: ExportFold::Current,
+                include_notes: true,
+                notes_appendix: true,
+            },
+        )
+        .unwrap();
+        assert!(svg_branch.contains("甲1"));
+        assert!(!svg_branch.contains("乙1"));
+        assert!(svg_branch.contains(">甲</text>"));
+        assert!(!m.find(a).unwrap().folded);
+        assert_eq!(m.find(b1).unwrap().text, "乙1");
+
+        // 不含备注：SVG 既无 N 徽标文案也没有备注附录
+        let no_notes = export_svg_with_options(
+            &m,
+            &style,
+            None,
+            &ExportOptions {
+                include_notes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!no_notes.contains("notes-appendix"));
+        assert!(!no_notes.contains("备注甲"));
+    }
+
+    /// T55/T56：旧版 CLI/无头导出默认语义（legacy）回归——保持折叠原样、含备注但不追加备注附录。
+    #[test]
+    fn t55_旧版导出默认语义保持不变() {
+        let (m, _a, _a1, b, b1) = t55_sample();
+        let style = LayoutStyle::default();
+        let legacy = ExportOptions::legacy();
+        assert_eq!(legacy.scope, ExportScope::Whole);
+        assert_eq!(legacy.fold, ExportFold::Preserve);
+        assert!(legacy.include_notes);
+        assert!(!legacy.notes_appendix);
+
+        // OPML / Markdown / 离线 HTML：与旧版入口（直接传入原图）输出完全一致
+        assert_eq!(
+            to_opml_with_options(&m, &legacy).unwrap(),
+            to_opml(&m),
+            "旧版 OPML 输出应保持不变"
+        );
+        assert_eq!(
+            to_markdown_with_options(&m, &legacy).unwrap(),
+            to_markdown(&m),
+            "旧版 Markdown 输出应保持不变"
+        );
+        assert_eq!(
+            to_html_with_options(&m, &legacy).unwrap(),
+            to_html(&m),
+            "旧版离线 HTML 输出应保持不变（保留折叠状态与隐藏后代）"
+        );
+        let html = to_html_with_options(&m, &legacy).unwrap();
+        assert!(html.contains("乙1"));
+        assert!(html.contains("\"f\":true"));
+
+        // SVG：与旧版 to_svg_with_base 输出完全一致，不追加备注附录
+        let ctx = export_measure_ctx();
+        let lay = layout_for_export(&ctx, &m, &style, None);
+        let old_svg = to_svg_with_base(&m, &lay, &style, None);
+        let legacy_svg = export_svg_with_options(&m, &style, None, &legacy).unwrap();
+        assert_eq!(legacy_svg, old_svg);
+        assert!(!legacy_svg.contains("notes-appendix"));
+        assert!(!legacy_svg.contains("备注甲"));
+        assert!(!legacy_svg.contains("乙1"), "旧 SVG 中折叠隐藏的后代不出现");
+        assert!(legacy_svg.contains(">乙</text>"));
+        // 显式开启备注附录后才追加；显式全部展开后才显示隐藏后代
+        let with_appendix = ExportOptions {
+            notes_appendix: true,
+            ..legacy
+        };
+        let svg_with = export_svg_with_options(&m, &style, None, &with_appendix).unwrap();
+        assert!(svg_with.contains("notes-appendix"));
+        assert!(svg_with.contains("备注甲"));
+        let expanded = ExportOptions {
+            fold: ExportFold::Expanded,
+            ..legacy
+        };
+        let svg_expanded = export_svg_with_options(&m, &style, None, &expanded).unwrap();
+        assert!(svg_expanded.contains("乙1"));
+        assert!(!svg_expanded.contains("notes-appendix"));
+
+        // 位图：legacy 默认不含备注附录；显式开启后才追加（画布更高）
+        let bopt = BitmapOptions {
+            size: BitmapSize::Scale(1.0),
+            transparent: false,
+        };
+        let bmp_legacy = render_export_bitmap(&m, &style, None, &legacy, &bopt).unwrap();
+        let bmp_appendix = render_export_bitmap(&m, &style, None, &with_appendix, &bopt).unwrap();
+        assert!(bmp_appendix.height > bmp_legacy.height);
+        // 原图未被修改（折叠状态与备注保持）
+        assert!(m.find(b).unwrap().folded);
+        assert_eq!(m.find(b1).unwrap().text, "乙1");
+        assert_eq!(
+            m.find(_a).unwrap().note.as_deref(),
+            Some("备注甲 <b>原样文本</b>")
+        );
+
+        // 无头导出入口（旧三参数语义）：比较文件输出与旧版各格式函数
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("t55-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("in.mm");
+        std::fs::write(&input, crate::mm::to_xml(&m).unwrap()).unwrap();
+        let parsed = crate::mm::parse(&std::fs::read(&input).unwrap()).unwrap();
+        let base = input.parent();
+        for (kind, expected) in [
+            ("opml", to_opml(&parsed)),
+            ("md", to_markdown(&parsed)),
+            ("html", to_html(&parsed)),
+        ] {
+            let out = dir.join(format!("out.{kind}"));
+            export_headless(&input, kind, &out).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&out).unwrap(),
+                expected,
+                "旧调用 --export {kind} 的输出应保持不变"
+            );
+        }
+        let ctx = export_measure_ctx();
+        let lay = layout_for_export(&ctx, &parsed, &style, base);
+        let expected_svg = to_svg_with_base(&parsed, &lay, &style, base);
+        let out_svg = dir.join("out.svg");
+        export_headless(&input, "svg", &out_svg).unwrap();
+        let svg = std::fs::read_to_string(&out_svg).unwrap();
+        assert_eq!(svg, expected_svg, "旧调用 --export svg 的输出应保持不变");
+        assert!(
+            !svg.contains("notes-appendix"),
+            "旧调用 --export svg 不应无提示追加备注附录"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // T56 高清位图
+    // -----------------------------------------------------------------------
+
+    fn t56_sample() -> MindMap {
+        let mut m = MindMap::with_root_text("位图导出根");
+        let a = m.add_child(1, "分支甲", None).unwrap();
+        m.add_child(a, "子节点 <一>", None);
+        let b = m.add_child(1, "分支乙", None).unwrap();
+        {
+            let n = m.find_mut(b).unwrap();
+            n.note = Some("备注：位图附录测试\n第二行 & 符号".into());
+            n.link = Some("https://example.com".into());
+        }
+        m
+    }
+
+    /// T56：离屏整图渲染、透明背景、备注附录高度差，以及重复渲染结果一致（不依赖窗口）。
+    #[test]
+    fn t56_离屏png尺寸内容与透明背景() {
+        let m = t56_sample();
+        let style = LayoutStyle::default();
+        let opts = ExportOptions::default();
+        let bmp1 = render_export_bitmap(
+            &m,
+            &style,
+            None,
+            &opts,
+            &BitmapOptions {
+                size: BitmapSize::Scale(1.0),
+                transparent: false,
+            },
+        )
+        .unwrap();
+        assert!(bmp1.width > 100 && bmp1.height > 60);
+        // 不透明背景：四角纯白且 alpha=255
+        for (x, y) in [
+            (0, 0),
+            (bmp1.width - 1, 0),
+            (0, bmp1.height - 1),
+            (bmp1.width - 1, bmp1.height - 1),
+        ] {
+            let i = (y as usize * bmp1.width as usize + x as usize) * 4;
+            assert_eq!(
+                &bmp1.rgba[i..i + 4],
+                &[255, 255, 255, 255],
+                "不透明导出四角应为白色"
+            );
+        }
+        let ink = bmp1
+            .rgba
+            .chunks_exact(4)
+            .filter(|p| p[0] < 240 || p[1] < 240 || p[2] < 240)
+            .count();
+        assert!(ink > 500, "导图内容应绘制到画布上，非白像素={ink}");
+        // 同样参数重复渲染，像素完全一致（离屏固定画布，不读取窗口尺寸）
+        let bmp1b = render_export_bitmap(
+            &m,
+            &style,
+            None,
+            &opts,
+            &BitmapOptions {
+                size: BitmapSize::Scale(1.0),
+                transparent: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(bmp1, bmp1b);
+
+        // 透明背景：四角 alpha=0，内容区域仍有像素；尺寸与不透明导出一致
+        let bmp_t = render_export_bitmap(
+            &m,
+            &style,
+            None,
+            &opts,
+            &BitmapOptions {
+                size: BitmapSize::Scale(1.0),
+                transparent: true,
+            },
+        )
+        .unwrap();
+        assert_eq!((bmp_t.width, bmp_t.height), (bmp1.width, bmp1.height));
+        for (x, y) in [
+            (0, 0),
+            (bmp_t.width - 1, 0),
+            (0, bmp_t.height - 1),
+            (bmp_t.width - 1, bmp_t.height - 1),
+        ] {
+            let i = (y as usize * bmp_t.width as usize + x as usize) * 4;
+            assert_eq!(bmp_t.rgba[i + 3], 0, "透明导出边角 alpha 应为 0");
+        }
+        let opaque = bmp_t.rgba.chunks_exact(4).filter(|p| p[3] > 0).count();
+        assert!(opaque > 500);
+
+        // 是否含备注：含备注时（默认选项）画布更高，关闭备注后变矮
+        let no_notes = render_export_bitmap(
+            &m,
+            &style,
+            None,
+            &ExportOptions {
+                include_notes: false,
+                ..Default::default()
+            },
+            &BitmapOptions {
+                size: BitmapSize::Scale(1.0),
+                transparent: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            bmp1.height > no_notes.height,
+            "含备注附录的位图应更高：{} vs {}",
+            bmp1.height,
+            no_notes.height
+        );
+        // 导出不改原图
+        assert_eq!(
+            m.find(4).unwrap().note.as_deref(),
+            Some("备注：位图附录测试\n第二行 & 符号")
+        );
+    }
+
+    /// T56：PNG 无损失真、JPEG 编码与透明合成白底。
+    #[test]
+    fn t56_png_jpeg编码() {
+        let m = t56_sample();
+        let style = LayoutStyle::default();
+        let opts = ExportOptions::default();
+        let bopt = BitmapOptions {
+            size: BitmapSize::Scale(1.0),
+            transparent: false,
+        };
+        let rendered = render_export_bitmap(&m, &style, None, &opts, &bopt).unwrap();
+        let (w, h) = (rendered.width, rendered.height);
+        let png = export_bitmap_bytes(&m, &style, None, &opts, &bopt, BitmapFormat::Png).unwrap();
+        assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(decoded.dimensions(), (w, h));
+        // PNG 无损：解码后的 RGBA 与离屏渲染缓冲一致
+        assert_eq!(decoded.as_raw().as_slice(), rendered.rgba.as_slice());
+        let jpg = export_bitmap_bytes(&m, &style, None, &opts, &bopt, BitmapFormat::Jpeg).unwrap();
+        assert!(jpg.len() > 1000);
+        assert_eq!(&jpg[..3], &[0xFF, 0xD8, 0xFF]);
+        let jdec = image::load_from_memory(&jpg).unwrap().to_rgb8();
+        assert_eq!(jdec.dimensions(), (w, h));
+        let ink = jdec
+            .pixels()
+            .filter(|p| p[0] < 240 || p[1] < 240 || p[2] < 240)
+            .count();
+        assert!(ink > 500);
+        // 透明位图：PNG 保留 alpha=0；JPEG 不支持透明，透明角落按白色合成
+        let tpng = export_bitmap_bytes(
+            &m,
+            &style,
+            None,
+            &opts,
+            &BitmapOptions {
+                size: BitmapSize::Scale(1.0),
+                transparent: true,
+            },
+            BitmapFormat::Png,
+        )
+        .unwrap();
+        let tdec = image::load_from_memory(&tpng).unwrap().to_rgba8();
+        assert_eq!(tdec.get_pixel(0, 0)[3], 0, "PNG 应保留透明通道");
+        let tjpg = export_bitmap_bytes(
+            &m,
+            &style,
+            None,
+            &opts,
+            &BitmapOptions {
+                size: BitmapSize::Scale(1.0),
+                transparent: true,
+            },
+            BitmapFormat::Jpeg,
+        )
+        .unwrap();
+        let tjdec = image::load_from_memory(&tjpg).unwrap().to_rgb8();
+        let corner = tjdec.get_pixel(0, 0);
+        assert!(
+            corner[0] > 240 && corner[1] > 240 && corner[2] > 240,
+            "JPEG 透明区域应合成白色：{corner:?}"
+        );
+    }
+
+    /// T56：指定像素/倍率导出、非法参数，以及超限错误给出可行尺寸。
+    #[test]
+    fn t56_指定像素倍率与超限可行尺寸() {
+        let m = t56_sample();
+        let style = LayoutStyle::default();
+        let opts = ExportOptions::default();
+        let base = render_export_bitmap(
+            &m,
+            &style,
+            None,
+            &opts,
+            &BitmapOptions {
+                size: BitmapSize::Scale(1.0),
+                transparent: false,
+            },
+        )
+        .unwrap();
+        // 指定宽度：输出宽度精确，高度按比例（允许 1px 取整与布局微差）
+        let wide = render_export_bitmap(
+            &m,
+            &style,
+            None,
+            &opts,
+            &BitmapOptions {
+                size: BitmapSize::Width(600),
+                transparent: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(wide.width, 600, "指定宽度应精确");
+        let expected_h = 600.0 * base.height as f32 / base.width as f32;
+        assert!(
+            (wide.height as f32 - expected_h).abs() <= 8.0,
+            "高度应按比例：{} vs {}",
+            wide.height,
+            expected_h
+        );
+        // 指定高度
+        let tall = render_export_bitmap(
+            &m,
+            &style,
+            None,
+            &opts,
+            &BitmapOptions {
+                size: BitmapSize::Height(400),
+                transparent: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(tall.height, 400);
+        let expected_w = 400.0 * base.width as f32 / base.height as f32;
+        assert!(
+            (tall.width as f32 - expected_w).abs() <= 8.0,
+            "宽度应按比例：{} vs {}",
+            tall.width,
+            expected_w
+        );
+        // 倍率 2.0 约为 1.0 的两倍
+        let dbl = render_export_bitmap(
+            &m,
+            &style,
+            None,
+            &opts,
+            &BitmapOptions {
+                size: BitmapSize::Scale(2.0),
+                transparent: false,
+            },
+        )
+        .unwrap();
+        assert!(dbl.width > (base.width as f32 * 1.9) as u32);
+        assert!(dbl.width < (base.width as f32 * 2.1) as u32);
+        assert!(dbl.height > (base.height as f32 * 1.9) as u32);
+        assert!(dbl.height < (base.height as f32 * 2.1) as u32);
+
+        // 超限：报错并给出可行尺寸（单边 <= 16384、总量 <= 3200 万像素）
+        for (size, label) in [
+            (BitmapSize::Scale(100.0), "超大倍率"),
+            (BitmapSize::Width(100_000), "超大宽度"),
+            (BitmapSize::Height(100_000), "超大高度"),
+        ] {
+            let err = render_export_bitmap(
+                &m,
+                &style,
+                None,
+                &opts,
+                &BitmapOptions {
+                    size,
+                    transparent: false,
+                },
+            )
+            .unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("导出尺寸过大"), "{label}: {msg}");
+            assert!(msg.contains("可行尺寸约"), "{label}: {msg}");
+            assert!(msg.contains("倍率不超过"), "{label}: {msg}");
+            let start = msg.find("可行尺寸约 ").unwrap() + "可行尺寸约 ".len();
+            let rest = &msg[start..];
+            let (w_s, h_s) = rest.split_once('×').unwrap();
+            let h_s = h_s.split(' ').next().unwrap();
+            let fw: u32 = w_s.parse().unwrap();
+            let fh: u32 = h_s.parse().unwrap();
+            assert!(fw >= 1 && fh >= 1);
+            assert!(fw <= BITMAP_MAX_SIDE && fh <= BITMAP_MAX_SIDE, "{fw}×{fh}");
+            assert!(fw as u64 * fh as u64 <= BITMAP_MAX_PIXELS, "{fw}×{fh}");
+        }
+        // 非法参数与不存在的分支
+        for size in [
+            BitmapSize::Scale(0.0),
+            BitmapSize::Scale(f32::NAN),
+            BitmapSize::Width(0),
+            BitmapSize::Height(0),
+        ] {
+            assert!(render_export_bitmap(
+                &m,
+                &style,
+                None,
+                &opts,
+                &BitmapOptions {
+                    size,
+                    transparent: false
+                },
+            )
+            .is_err());
+        }
+        assert!(render_export_bitmap(
+            &m,
+            &style,
+            None,
+            &ExportOptions {
+                scope: ExportScope::Branch(999_999),
+                ..Default::default()
+            },
+            &BitmapOptions::default(),
+        )
+        .is_err());
     }
 }

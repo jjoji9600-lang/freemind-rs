@@ -6,8 +6,11 @@
 //! - `ui.rs`：菜单栏、工具栏、搜索条、左侧大纲面板、右侧样式面板、状态栏与弹窗
 
 use crate::export;
+use crate::export::{
+    BitmapFormat, BitmapOptions, BitmapSize, ExportFold, ExportOptions, ExportScope,
+};
 use crate::import;
-use crate::layout::{self, Layout, LayoutMode, LayoutStyle};
+use crate::layout::{Layout, LayoutMode, LayoutStyle};
 use crate::mm;
 use crate::model::{
     ci_match_ranges, node_title_plain, ArrowLink, ChildSort, EdgeStyle, ExtraXml, MindMap, Node,
@@ -389,13 +392,63 @@ pub(crate) enum NavDir {
 }
 
 /// 导出类型。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExportKind {
     Png,
+    Jpeg,
     Svg,
     Opml,
     Markdown,
     Html,
+}
+
+/// 导出类型对应的保存对话框标题、扩展名与默认文件名（T55/T56）。
+fn export_kind_meta(kind: ExportKind) -> (&'static str, &'static str, &'static str) {
+    match kind {
+        ExportKind::Svg => ("SVG 矢量图", "svg", "思维导图.svg"),
+        ExportKind::Opml => ("OPML 大纲", "opml", "思维导图.opml"),
+        ExportKind::Markdown => ("Markdown 文档", "md", "思维导图.md"),
+        ExportKind::Png => ("PNG 图片", "png", "思维导图.png"),
+        ExportKind::Jpeg => ("JPEG 图片", "jpg", "思维导图.jpg"),
+        ExportKind::Html => ("离线 HTML 网页", "html", "思维导图.html"),
+    }
+}
+
+/// 导出设置窗口状态（T55/T56）：在真正选择保存路径之前统一收集范围、折叠、备注与位图参数。
+#[derive(Clone, Debug)]
+pub(crate) struct ExportDialogState {
+    /// 导出格式
+    pub(crate) kind: ExportKind,
+    /// 仅导出当前选中分支（导出时按主选节点解析）
+    pub(crate) branch_only: bool,
+    /// 保持当前折叠（true）或全部展开（false，默认）
+    pub(crate) current_fold: bool,
+    /// 是否包含备注（大纲备注、备注徽标与 SVG/位图备注附录）
+    pub(crate) include_notes: bool,
+    /// 位图：按倍率导出时使用（默认 2 倍）
+    pub(crate) scale: f32,
+    /// 位图：指定输出宽度（像素）；与 height_px 互斥，优先于 scale
+    pub(crate) width_px: Option<u32>,
+    /// 位图：指定输出高度（像素）；优先于 scale
+    pub(crate) height_px: Option<u32>,
+    /// 位图：透明背景（仅 PNG 生效；JPEG 以白色合成）
+    pub(crate) transparent: bool,
+}
+
+impl ExportDialogState {
+    /// 默认：全图、全部展开、包含备注；位图按 2 倍、不透明。
+    pub(crate) fn new(kind: ExportKind) -> Self {
+        Self {
+            kind,
+            branch_only: false,
+            current_fold: false,
+            include_notes: true,
+            scale: 2.0,
+            width_px: None,
+            height_px: None,
+            transparent: false,
+        }
+    }
 }
 
 /// 导入类型。
@@ -881,6 +934,8 @@ pub struct FreemindApp {
     pub(crate) show_about: bool,
     pub(crate) show_close_dialog: bool,
     pub(crate) allow_close: bool,
+    /// 导出设置窗口状态（T55/T56）；None 表示未打开。替换旧版直接弹出保存框的流程。
+    pub(crate) export_dialog: Option<ExportDialogState>,
     /// 等待保存的 PNG 路径
     pub(crate) pending_png: Option<PathBuf>,
     /// 下一帧画布渲染完成后请求截图（同时在该帧隐藏悬浮覆盖层保证画面纯净）
@@ -991,6 +1046,7 @@ impl FreemindApp {
             show_about: false,
             show_close_dialog: false,
             allow_close: false,
+            export_dialog: None,
             pending_png: None,
             png_need_frame: false,
             note_editor: None,
@@ -1571,6 +1627,8 @@ impl FreemindApp {
     pub(crate) fn reset_transient_state(&mut self) {
         // T22：切换/新建文档前关闭搜索并恢复临时展开，避免旧分支状态套用到新文档。
         self.close_search();
+        // T55：当前文档被加载/新建/替换时关闭导出设置窗口，避免对话框引用旧文档。
+        self.export_dialog = None;
         self.editing = None;
         self.note_editor = None;
         self.rich_editor = None;
@@ -3247,14 +3305,35 @@ impl FreemindApp {
         }
     }
 
-    pub(crate) fn export_dialog(&mut self, ctx: &Context, kind: ExportKind) {
-        let (filter_name, ext, default_name) = match kind {
-            ExportKind::Svg => ("SVG 矢量图", "svg", "思维导图.svg"),
-            ExportKind::Opml => ("OPML 大纲", "opml", "思维导图.opml"),
-            ExportKind::Markdown => ("Markdown 文档", "md", "思维导图.md"),
-            ExportKind::Png => ("PNG 图片", "png", "思维导图.png"),
-            ExportKind::Html => ("离线 HTML 网页", "html", "思维导图.html"),
+    /// 打开导出设置窗口（T55/T56）：先选范围/折叠/备注/位图参数，确认后再选择保存位置。
+    pub(crate) fn open_export_dialog(&mut self, kind: ExportKind) {
+        self.export_dialog = Some(ExportDialogState::new(kind));
+    }
+
+    /// 关闭导出设置窗口（取消或点右上角关闭）。
+    pub(crate) fn close_export_dialog(&mut self) {
+        self.export_dialog = None;
+    }
+
+    /// 按导出设置执行导出：选择保存路径后写出文件（T55/T56）。
+    ///
+    /// 只读取当前文档并导出派生副本，不修改地图、撤销栈、选中、脏标记与路径；
+    /// SVG/位图按统一选项（范围/折叠/备注）在离屏上下文中测量布局，位图为离屏整图渲染，
+    /// 与窗口大小和当前视图无关。
+    pub(crate) fn confirm_export_dialog(&mut self, ctx: &Context) {
+        let Some(state) = self.export_dialog.take() else {
+            return;
         };
+        if state.branch_only
+            && self
+                .selected
+                .filter(|id| self.map.find(*id).is_some())
+                .is_none()
+        {
+            self.set_status(ctx, "请先选择要导出的分支节点");
+            return;
+        }
+        let (filter_name, ext, default_name) = export_kind_meta(state.kind);
         let Some(path) = crate::platform::save_file(filter_name, &[ext], default_name, None) else {
             return;
         };
@@ -3263,56 +3342,192 @@ impl FreemindApp {
         } else {
             path
         };
-        match kind {
-            ExportKind::Png => {
-                // 先适应窗口，并在截图帧隐藏缩略图/搜索浮层，保证 PNG 画面纯净
-                self.fit_pending = true;
-                self.png_need_frame = true;
-                self.pending_png = Some(path);
-                ctx.request_repaint();
+        // 富文本节点里的相对图片路径以当前 .mm 所在目录为基准
+        let base_dir = self
+            .file_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_path_buf());
+        let content = self.export_dialog_bytes(&state, base_dir.as_deref());
+        match content
+            .and_then(|bytes| write_file_atomic(&path, &bytes).map_err(|e| anyhow::anyhow!("{e}")))
+        {
+            Ok(()) => self.set_status(ctx, format!("已导出 {}", path.display())),
+            Err(e) => self.set_status(ctx, format!("导出失败：{e}")),
+        }
+    }
+
+    /// 按导出设置生成文件字节（不选择路径、不修改文档；分支选项按当前主选解析）。
+    ///
+    /// 供 [`Self::confirm_export_dialog`] 与自动测试复用，覆盖全部导出格式与范围/折叠/备注/位图选项。
+    pub(crate) fn export_dialog_bytes(
+        &self,
+        state: &ExportDialogState,
+        base_dir: Option<&Path>,
+    ) -> anyhow::Result<Vec<u8>> {
+        let scope = if state.branch_only {
+            match self.selected.filter(|id| self.map.find(*id).is_some()) {
+                Some(id) => ExportScope::Branch(id),
+                None => anyhow::bail!("请先选择要导出的分支节点"),
             }
-            _ => {
-                let base_dir = self
-                    .file_path
-                    .as_ref()
-                    .and_then(|p| p.parent())
-                    .map(|p| p.to_path_buf());
-                let l = layout::layout(&self.map, &self.style, |n, font| {
-                    if n.rich_html.is_some() {
-                        let m = crate::rich::measure_node(
-                            ctx,
-                            n,
-                            font,
-                            self.style.max_text_w,
-                            base_dir.as_deref(),
-                        );
-                        if m.y > 0.0 {
-                            m
-                        } else {
-                            text::measure_text(ctx, &n.text, font, self.style.max_text_w)
-                        }
-                    } else {
-                        text::measure_text(ctx, &n.text, font, self.style.max_text_w)
-                    }
-                });
-                let content = match kind {
-                    ExportKind::Svg => Ok(export::to_svg_with_base(
-                        &self.map,
-                        &l,
-                        &self.style,
-                        base_dir.as_deref(),
-                    )),
-                    ExportKind::Opml => Ok(export::to_opml(&self.map)),
-                    ExportKind::Markdown => Ok(export::to_markdown(&self.map)),
-                    ExportKind::Html => Ok(export::to_html(&self.map)),
-                    ExportKind::Png => unreachable!(),
+        } else {
+            ExportScope::Whole
+        };
+        let options = ExportOptions {
+            scope,
+            fold: if state.current_fold {
+                ExportFold::Current
+            } else {
+                ExportFold::Expanded
+            },
+            include_notes: state.include_notes,
+            // GUI 默认开启备注附录；取消“包含备注”时备注连同附录一起不导出
+            notes_appendix: state.include_notes,
+        };
+        match state.kind {
+            ExportKind::Svg => {
+                export::export_svg_with_options(&self.map, &self.style, base_dir, &options)
+                    .map(String::into_bytes)
+            }
+            ExportKind::Opml => {
+                export::to_opml_with_options(&self.map, &options).map(String::into_bytes)
+            }
+            ExportKind::Markdown => {
+                export::to_markdown_with_options(&self.map, &options).map(String::into_bytes)
+            }
+            ExportKind::Html => {
+                export::to_html_with_options(&self.map, &options).map(String::into_bytes)
+            }
+            ExportKind::Png | ExportKind::Jpeg => {
+                let size = if let Some(w) = state.width_px {
+                    BitmapSize::Width(w)
+                } else if let Some(h) = state.height_px {
+                    BitmapSize::Height(h)
+                } else {
+                    BitmapSize::Scale(state.scale)
                 };
-                match content.and_then(|c| {
-                    write_file_atomic(&path, c.as_bytes()).map_err(|e| anyhow::anyhow!("{e}"))
-                }) {
-                    Ok(_) => self.set_status(ctx, format!("已导出 {}", path.display())),
-                    Err(e) => self.set_status(ctx, format!("导出失败：{e}")),
+                let bitmap = BitmapOptions {
+                    size,
+                    transparent: state.transparent,
+                };
+                let format = if state.kind == ExportKind::Png {
+                    BitmapFormat::Png
+                } else {
+                    BitmapFormat::Jpeg
+                };
+                export::export_bitmap_bytes(
+                    &self.map,
+                    &self.style,
+                    base_dir,
+                    &options,
+                    &bitmap,
+                    format,
+                )
+            }
+        }
+    }
+
+    /// T55：把当前主选分支另存为独立 `.mm` 文件。
+    ///
+    /// 不修改当前文档（地图、路径、脏标记、撤销栈、选中均保持不变），只读取并克隆分支；
+    /// 分支保留全部后代（含折叠隐藏的节点）、备注与分支内部箭头链接，指向分支外的箭头链接会被清理。
+    pub(crate) fn export_selected_branch_mm(&mut self, ctx: &Context) {
+        let Some(id) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
+            self.set_status(ctx, "请先选择要另存的分支节点");
+            return;
+        };
+        let title = self
+            .map
+            .find(id)
+            .map(|n| n.text.clone())
+            .unwrap_or_default();
+        let default_name = format!("{}.mm", safe_branch_file_stem(&title));
+        let Some(path) = crate::platform::save_file("FreeMind 分支", &["mm"], &default_name, None)
+        else {
+            return;
+        };
+        let path = if path.extension().is_none() {
+            path.with_extension("mm")
+        } else {
+            path
+        };
+        let written = self.export_branch_mm_to_path(id, &path);
+        match written {
+            Ok(()) => self.set_status(
+                ctx,
+                format!("已另存分支：{}（当前文档未改动）", path.display()),
+            ),
+            Err(e) => self.set_status(ctx, format!("另存分支失败：{e}")),
+        }
+    }
+
+    /// T55：把主选分支的 `.mm` 文本写入指定路径（不修改当前文档状态）。供“分支另存”与测试复用。
+    pub(crate) fn export_branch_mm_to_path(&self, id: NodeId, path: &Path) -> anyhow::Result<()> {
+        let xml = export::branch_to_mm(&self.map, id)?;
+        write_file_atomic(path, xml.as_bytes()).map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    /// T55：把另一个 `.mm` 文件作为子树插入当前导图（仅修改当前目标图，可一步撤销）。
+    pub(crate) fn insert_map_dialog(&mut self, ctx: &Context) {
+        let Some(path) = crate::platform::pick_file("插入导图（.mm）", &["mm"]) else {
+            return;
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.set_status(ctx, format!("读取 {} 失败：{e}", path.display()));
+                return;
+            }
+        };
+        let external = match mm::parse(&bytes) {
+            Ok(m) => m,
+            Err(e) => {
+                self.set_status(ctx, format!("插入导图失败：不是有效的 .mm 文件：{e}"));
+                return;
+            }
+        };
+        let count = external.total_nodes();
+        if self.insert_external_map(external).is_some() {
+            self.set_status(
+                ctx,
+                format!(
+                    "已插入导图：{}（{count} 个节点，可一步撤销）",
+                    path.display()
+                ),
+            );
+        } else {
+            self.set_status(ctx, "插入导图失败，未修改文档");
+        }
+    }
+
+    /// T55：把外部导图（解析结果）的根子树插入当前选中节点下（无选区时为根节点下）。
+    ///
+    /// 只改当前目标图：经 `insert_subtree` 重新分配运行期 ID 并清理文件内 ID 与箭头链接，
+    /// 内容保留（备注、富文本、属性等）；插入节点作为新的主选并展开可见。
+    /// 成功后可用一次撤销还原；失败时不改地图、不留下撤销记录。
+    pub(crate) fn insert_external_map(&mut self, external: MindMap) -> Option<NodeId> {
+        let parent = self
+            .selected
+            .filter(|id| self.map.find(*id).is_some())
+            .unwrap_or(self.map.root.id);
+        self.map.find(parent)?;
+        let mut root = external.root;
+        // 被插入的根作为普通子节点：方位不继承、自身折叠展开，避免插入后看不到内容
+        root.position = None;
+        root.folded = false;
+        self.push_undo();
+        match self.map.insert_subtree(parent, root, None) {
+            Some(new_id) => {
+                self.touch();
+                self.select_only(new_id);
+                self.ensure_visible_pending = Some(new_id);
+                Some(new_id)
+            }
+            None => {
+                if let Some(prev) = self.undo.pop() {
+                    self.map = prev;
                 }
+                None
             }
         }
     }
@@ -6245,6 +6460,8 @@ impl FreemindApp {
 
     /// 把给定文档状态写入扁平字段（覆盖当前占位值）。
     fn put_active_doc(&mut self, doc: Document) {
+        // T55：切换/载入其他文档时关闭导出设置窗口，避免对话框继续引用旧文档的范围与选区。
+        self.export_dialog = None;
         let Document {
             map,
             layout,
@@ -6569,6 +6786,8 @@ impl FreemindApp {
         if idx >= self.tabs.entries.len() {
             return;
         }
+        // T55：关闭标签页（含关闭非活动标签页）时收起导出设置窗口，避免停留在已变化的标签页集合上。
+        self.export_dialog = None;
         let was_active = idx == self.tabs.active;
         if was_active {
             // 先把活动标签页的实时状态写入条目，再移除，确保恢复快照是最新内容。
@@ -7512,6 +7731,25 @@ pub(crate) fn write_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()>
     Ok(())
 }
 
+/// 分支另存 `.mm` 的默认文件名主干：去掉文件系统不可用字符并限长，空标题回退为“分支”。
+fn safe_branch_file_stem(title: &str) -> String {
+    let cleaned: String = title
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.').trim();
+    if trimmed.is_empty() {
+        return "分支".to_string();
+    }
+    trimmed.chars().take(40).collect()
+}
+
 /// 64 位 FNV-1a：用于内容指纹与锁文件键（T12）。
 fn content_hash(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -8149,6 +8387,7 @@ mod tests {
             show_about: false,
             show_close_dialog: false,
             allow_close: false,
+            export_dialog: None,
             pending_png: None,
             png_need_frame: false,
             note_editor: None,
@@ -10646,7 +10885,7 @@ mod tests {
             eframe::egui::vec2(2000.0, 1500.0),
         );
         app.canvas = canvas;
-        app.layout = layout::layout(&app.map, &app.style, |n, f| {
+        app.layout = crate::layout::layout(&app.map, &app.style, |n, f| {
             eframe::egui::vec2(n.text.chars().count() as f32 * f * 0.6, f * 1.2)
         });
         let leaf = a1a;
@@ -12843,5 +13082,523 @@ mod tests {
         app.confirm_xmind_import(&ctx);
         assert_eq!(app.map.root.text, before);
         assert!(app.status.contains("尚未生成预览"), "{}", app.status);
+    }
+
+    // -----------------------------------------------------------------------
+    // T55 分支另存与导图插入
+    // -----------------------------------------------------------------------
+
+    /// 构造带备注/链接的目标图与选中分支。
+    fn t55_app_with_map() -> (FreemindApp, NodeId, NodeId) {
+        let mut map = MindMap::with_root_text("目标根");
+        let a = map.add_child(1, "目标分支", None).unwrap();
+        let a1 = map.add_child(a, "目标子节点", None).unwrap();
+        map.find_mut(a).unwrap().note = Some("目标备注".into());
+        map.find_mut(a1).unwrap().link = Some("https://example.com".into());
+        let mut app = test_app();
+        app.map = map;
+        app.selected = Some(a);
+        app.multi_selected = vec![a];
+        app.selection_anchor = Some(a);
+        (app, a, a1)
+    }
+
+    /// 外部导图：根 → 外部子（备注、文件内 ID 与指向根的箭头链接）。
+    fn t55_external_map() -> MindMap {
+        let mut m = MindMap::with_root_text("外部根");
+        let x = m.add_child(1, "外部子", None).unwrap();
+        {
+            let n = m.find_mut(x).unwrap();
+            n.note = Some("外部备注".into());
+            n.file_id = Some("ID_external".into());
+            n.arrowlinks.push(ArrowLink {
+                destination: "ID_other".into(),
+                target: Some(1),
+                start_arrow: None,
+                end_arrow: None,
+                color: None,
+                extra_attrs: Vec::new(),
+            });
+        }
+        m
+    }
+
+    /// T55：分支另存 .mm 写出独立分支（保留后代/备注/链接），当前文档状态完全不变。
+    #[test]
+    fn t55_分支另存不改当前文档() {
+        let (app, a, a1) = t55_app_with_map();
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("t55-branch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("branch.mm");
+        let before_dirty = app.dirty;
+        let before_undo = app.undo.len();
+        let before_redo = app.redo.len();
+        let before_selected = app.selected;
+        let before_multi = app.multi_selected.clone();
+        let before_path = app.file_path.clone();
+        let before_total = app.map.total_nodes();
+
+        app.export_branch_mm_to_path(a, &path).unwrap();
+        let xml = std::fs::read_to_string(&path).unwrap();
+        let parsed = mm::parse(xml.as_bytes()).unwrap();
+        assert_eq!(parsed.root.text, "目标分支");
+        assert_eq!(parsed.root.children.len(), 1);
+        assert_eq!(parsed.root.note.as_deref(), Some("目标备注"));
+        assert_eq!(parsed.root.children[0].text, "目标子节点");
+        assert_eq!(
+            parsed.root.children[0].link.as_deref(),
+            Some("https://example.com")
+        );
+        assert!(!xml.contains("目标根"), "另存分支不应包含分支之外的祖先");
+        // 当前文档与界面状态完全未变（导出不改当前文档）
+        assert_eq!(app.selected, before_selected);
+        assert_eq!(app.multi_selected, before_multi);
+        assert_eq!(app.dirty, before_dirty);
+        assert_eq!(app.undo.len(), before_undo);
+        assert_eq!(app.redo.len(), before_redo);
+        assert_eq!(app.file_path, before_path);
+        assert_eq!(app.map.total_nodes(), before_total);
+        assert_eq!(app.map.find(a).unwrap().children.len(), 1);
+        assert_eq!(app.map.find(a1).unwrap().text, "目标子节点");
+        assert_eq!(app.map.find(1).unwrap().text, "目标根");
+
+        // 不存在的分支不写出文件、不改变状态
+        let bad = dir.join("bad.mm");
+        let err = app.export_branch_mm_to_path(999_999, &bad).unwrap_err();
+        assert!(err.to_string().contains("分支不存在"));
+        assert!(!bad.exists());
+        // 根节点另存等价于整图副本
+        let whole = dir.join("whole.mm");
+        app.export_branch_mm_to_path(1, &whole).unwrap();
+        assert_eq!(
+            mm::parse(&std::fs::read(&whole).unwrap())
+                .unwrap()
+                .root
+                .text,
+            "目标根"
+        );
+        // 默认文件名主干：清理非法字符、限长、空标题回退
+        assert_eq!(safe_branch_file_stem("a/b:c*?"), "a_b_c__");
+        assert_eq!(safe_branch_file_stem("  ..  "), "分支");
+        assert_eq!(safe_branch_file_stem("   "), "分支");
+        assert!(safe_branch_file_stem(&"长".repeat(80)).chars().count() <= 40);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T55：插入导图只修改当前目标图（源文件不变）、重映射 ID/清理外部关联，并可一步撤销/重做。
+    #[test]
+    fn t55_插入导图只改目标图且可一步撤销() {
+        let (mut app, a, a1) = t55_app_with_map();
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("t55-insert-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source_path = dir.join("external.mm");
+        std::fs::write(&source_path, mm::to_xml(&t55_external_map()).unwrap()).unwrap();
+        let source_bytes = std::fs::read(&source_path).unwrap();
+
+        let external = mm::parse(&source_bytes).unwrap();
+        let total_before = app.map.total_nodes();
+        let external_total = external.total_nodes();
+        let map_rev_before = app.map_rev;
+        let new_id = app.insert_external_map(external).expect("插入应成功");
+        // 目标图包含源图全部节点，插入节点挂在选中分支下并成为新的主选
+        assert_eq!(app.map.total_nodes(), total_before + external_total);
+        assert_eq!(app.map.parent_of(new_id), Some(a));
+        assert_eq!(app.selected, Some(new_id));
+        assert_eq!(app.multi_selected, vec![new_id]);
+        let inserted = app.map.find(new_id).unwrap();
+        assert_eq!(inserted.text, "外部根");
+        assert_eq!(inserted.children.len(), 1);
+        let child = inserted.children[0].clone();
+        assert_eq!(child.text, "外部子");
+        assert_eq!(child.note.as_deref(), Some("外部备注"));
+        // 副本不继承文件内 ID 与箭头链接（沿用 insert_subtree 的复制规则），运行期 ID 唯一
+        assert_eq!(child.file_id, None);
+        assert!(child.arrowlinks.is_empty());
+        assert_ne!(child.id, new_id);
+        // 原有节点 ID 与内容保持不变
+        assert_eq!(app.map.parent_of(a1), Some(a));
+        assert_eq!(app.map.find(a).unwrap().note.as_deref(), Some("目标备注"));
+        assert_eq!(
+            app.map.find(a1).unwrap().link.as_deref(),
+            Some("https://example.com")
+        );
+        // 一次撤销记录；文档标记为已修改；源文件只读未变
+        assert_eq!(app.undo.len(), 1);
+        assert!(app.dirty);
+        assert_eq!(app.map_rev, map_rev_before + 1);
+        assert_eq!(std::fs::read(&source_path).unwrap(), source_bytes);
+
+        // 一步撤销：目标图完全还原，插入子树消失；重做可恢复整棵子树
+        let ctx = egui::Context::default();
+        app.do_undo(&ctx);
+        assert_eq!(app.map.total_nodes(), total_before);
+        assert!(app.map.find(new_id).is_none());
+        assert_eq!(app.map.find(a1).unwrap().text, "目标子节点");
+        assert_eq!(
+            app.map.find(a1).unwrap().link.as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(app.undo.len(), 0);
+        assert_eq!(app.redo.len(), 1);
+        app.do_redo(&ctx);
+        assert_eq!(app.map.total_nodes(), total_before + external_total);
+        assert!(app.map.find(new_id).is_some());
+
+        // 没有有效选区时插入到根节点下
+        let mut app2 = test_app();
+        app2.selected = None;
+        app2.multi_selected.clear();
+        let ext2 = t55_external_map();
+        let root_child = app2.insert_external_map(ext2).expect("应插入根下");
+        assert_eq!(app2.map.parent_of(root_child), Some(1));
+        assert_eq!(app2.map.find(root_child).unwrap().text, "外部根");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T55/T56：按导出设置生成全部格式的字节（范围/折叠/备注/位图透明与像素），且不修改文档状态。
+    #[test]
+    fn t55_导出设置字节覆盖格式与选项() {
+        let (mut app, a, _a1) = t55_app_with_map();
+        // 让“目标分支”折叠（隐藏其子节点），验证导出选项与文档折叠状态互不干扰
+        app.map.find_mut(a).unwrap().folded = true;
+        app.open_export_dialog(ExportKind::Opml);
+        let mut state = app.export_dialog.clone().unwrap();
+        // 默认：全图、全部展开、含备注
+        let text = String::from_utf8(app.export_dialog_bytes(&state, None).unwrap()).unwrap();
+        assert!(text.contains("text=\"目标根\""));
+        assert!(text.contains("text=\"目标子节点\""));
+        assert!(text.contains("_note=\"目标备注\""));
+        // 全图 + 当前折叠：折叠分支的后代不导出，折叠节点本身保留
+        state.current_fold = true;
+        let text = String::from_utf8(app.export_dialog_bytes(&state, None).unwrap()).unwrap();
+        assert!(text.contains("text=\"目标分支\""));
+        assert!(!text.contains("目标子节点"));
+        // 选中分支 + 不含备注
+        state.branch_only = true;
+        state.include_notes = false;
+        let text = String::from_utf8(app.export_dialog_bytes(&state, None).unwrap()).unwrap();
+        assert!(text.contains("text=\"目标分支\""));
+        assert!(!text.contains("目标根"));
+        assert!(!text.contains("_note="));
+        // 设置窗口状态不会因生成字节而改变
+        assert!(app.export_dialog.is_some());
+        app.close_export_dialog();
+        assert!(app.export_dialog.is_none());
+
+        // 其他文本格式：Markdown / 离线 HTML / SVG
+        let md = String::from_utf8(
+            app.export_dialog_bytes(&ExportDialogState::new(ExportKind::Markdown), None)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(md.starts_with("# 目标根"));
+        let html = String::from_utf8(
+            app.export_dialog_bytes(&ExportDialogState::new(ExportKind::Html), None)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(html.contains("<!DOCTYPE html>"));
+        let svg = String::from_utf8(
+            app.export_dialog_bytes(&ExportDialogState::new(ExportKind::Svg), None)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(svg.contains("<svg"));
+        assert!(svg.contains("notes-appendix"), "SVG 默认包含备注附录");
+
+        // PNG：透明背景 + 指定宽度
+        let mut png = ExportDialogState::new(ExportKind::Png);
+        png.transparent = true;
+        png.width_px = Some(320);
+        let bytes = app.export_dialog_bytes(&png, None).unwrap();
+        let img = image::load_from_memory(&bytes).unwrap();
+        assert_eq!(img.width(), 320);
+        let rgba = img.to_rgba8();
+        assert_eq!(rgba.get_pixel(0, 0)[3], 0, "透明 PNG 角落应为透明");
+
+        // JPEG：指定高度 + 透明选项（按白色合成，不报错）
+        let mut jpg = ExportDialogState::new(ExportKind::Jpeg);
+        jpg.height_px = Some(240);
+        jpg.transparent = true;
+        let bytes = app.export_dialog_bytes(&jpg, None).unwrap();
+        assert_eq!(&bytes[..3], &[0xFF, 0xD8, 0xFF]);
+        assert_eq!(image::load_from_memory(&bytes).unwrap().height(), 240);
+
+        // 导出只读当前文档：折叠、节点数、备注、撤销栈、脏标记均不变
+        assert!(app.map.find(a).unwrap().folded);
+        assert_eq!(app.map.total_nodes(), 3);
+        assert_eq!(app.map.find(a).unwrap().note.as_deref(), Some("目标备注"));
+        assert_eq!(app.undo.len(), 0);
+        assert!(!app.dirty);
+
+        // 选中分支但主选无效时报错
+        let mut state = ExportDialogState::new(ExportKind::Opml);
+        state.branch_only = true;
+        app.selected = None;
+        let err = app.export_dialog_bytes(&state, None).unwrap_err();
+        assert!(err.to_string().contains("请先选择要导出的分支节点"));
+    }
+
+    /// T55/T56：导出设置窗口在各格式下无头渲染不 panic。
+    #[test]
+    fn t55_导出设置窗口渲染冒烟() {
+        let ctx = egui::Context::default();
+        for kind in [
+            ExportKind::Png,
+            ExportKind::Jpeg,
+            ExportKind::Svg,
+            ExportKind::Opml,
+            ExportKind::Markdown,
+            ExportKind::Html,
+        ] {
+            let mut app = test_app();
+            app.open_export_dialog(kind);
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                app.export_dialog_window(ctx);
+            });
+            assert!(app.export_dialog.is_some(), "仅渲染不应关闭设置窗口");
+            app.close_export_dialog();
+            assert!(app.export_dialog.is_none());
+        }
+    }
+
+    /// T56：同一导出设置在不同窗口/画布尺寸与缩放平移的两个应用实例上得到完全一致的 PNG/JPEG 字节。
+    #[test]
+    fn t56_位图导出与窗口大小无关() {
+        let mut state = ExportDialogState::new(ExportKind::Png);
+        state.scale = 1.5;
+        let (mut small, _, _) = t55_app_with_map();
+        small.canvas = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(320.0, 200.0));
+        small.view = View {
+            pan: egui::vec2(123.0, -45.0),
+            zoom: 0.35,
+        };
+        let (mut large, _, _) = t55_app_with_map();
+        large.canvas = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(2560.0, 1440.0));
+        large.view = View {
+            pan: egui::vec2(-999.0, 777.0),
+            zoom: 3.8,
+        };
+        let a = small.export_dialog_bytes(&state, None).unwrap();
+        let b = large.export_dialog_bytes(&state, None).unwrap();
+        assert_eq!(a, b, "离屏整图导出不应受窗口/画布尺寸或当前缩放平移影响");
+        // JPEG 同样一致
+        let mut jstate = ExportDialogState::new(ExportKind::Jpeg);
+        jstate.scale = 1.5;
+        assert_eq!(
+            small.export_dialog_bytes(&jstate, None).unwrap(),
+            large.export_dialog_bytes(&jstate, None).unwrap()
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // T55：多标签页下的导出与插入（T24/T25 集成）
+    // -----------------------------------------------------------------------
+
+    fn t55_tab_xml_a() -> &'static str {
+        r#"<map version="1.0.1"><node TEXT="A根"><node TEXT="A分支"><richcontent TYPE="NOTE"><html><head></head><body><p>A备注</p></body></html></richcontent><node TEXT="A子"/></node><node TEXT="A折叠" FOLDED="true"><node TEXT="A隐藏"/></node></node></map>"#
+    }
+
+    fn t55_tab_xml_b() -> &'static str {
+        r#"<map version="1.0.1"><node TEXT="B根"><node TEXT="B分支"><richcontent TYPE="NOTE"><html><head></head><body><p>B备注</p></body></html></richcontent><node TEXT="B子"/></node></node></map>"#
+    }
+
+    /// T55：导出设置与导出字节只使用当前活动标签页的地图/选区/撤销栈；切换或关闭标签页会重置设置窗口。
+    #[test]
+    fn t55_多标签页导出使用活动文档并重置导出设置() {
+        let ctx = Context::default();
+        let dir = tabs_dir("export-tabs");
+        let a_path = dir.join("a.mm");
+        let b_path = dir.join("b.mm");
+        std::fs::write(&a_path, t55_tab_xml_a()).unwrap();
+        std::fs::write(&b_path, t55_tab_xml_b()).unwrap();
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.tabs.session_path_override = Some(dir.join("session.json"));
+        app.open_path_with_backup(&a_path, &ctx);
+        app.open_path_with_backup(&b_path, &ctx);
+        assert_eq!(app.tabs.entries.len(), 2);
+        assert_eq!(app.tabs.active, 1, "B 应为活动标签页");
+
+        // 活动标签页 B：分支导出只读 B 的地图与选区
+        let b_branch = app.map.root.children[0].id;
+        app.select_only(b_branch);
+        let mut state = ExportDialogState::new(ExportKind::Opml);
+        state.branch_only = true;
+        let out = String::from_utf8(app.export_dialog_bytes(&state, None).unwrap()).unwrap();
+        assert!(out.contains("text=\"B分支\""));
+        assert!(out.contains("B备注"));
+        assert!(!out.contains("A根") && !out.contains("A分支"));
+
+        // 打开导出设置窗口后切换标签页：设置窗口被重置，不会带着旧文档范围继续导出
+        app.open_export_dialog(ExportKind::Png);
+        assert!(app.export_dialog.is_some());
+        app.switch_tab(0, &ctx);
+        assert_eq!(app.tabs.active, 0);
+        assert!(app.export_dialog.is_none(), "切换标签页应重置导出设置");
+
+        // 活动标签页 A：全图当前折叠导出不含 A 隐藏后代，也不串入 B 的内容
+        let a_branch = app.map.root.children[0].id;
+        app.select_only(a_branch);
+        let mut whole = ExportDialogState::new(ExportKind::Html);
+        whole.current_fold = true;
+        let html = String::from_utf8(app.export_dialog_bytes(&whole, None).unwrap()).unwrap();
+        assert!(html.contains("A根"));
+        assert!(html.contains("A子"));
+        assert!(
+            !html.contains("A隐藏"),
+            "A 当前折叠导出不应包含折叠隐藏的后代"
+        );
+        assert!(!html.contains("B根") && !html.contains("B分支"));
+        // 分支导出只含 A 分支（根为 A分支，含 A子 与 A备注）
+        let mut branch = ExportDialogState::new(ExportKind::Opml);
+        branch.branch_only = true;
+        let out = String::from_utf8(app.export_dialog_bytes(&branch, None).unwrap()).unwrap();
+        assert!(out.contains("text=\"A分支\""));
+        assert!(out.contains("A备注"));
+        assert!(out.contains("text=\"A子\""));
+        assert!(!out.contains("A根"));
+        assert!(!out.contains("B根"));
+        // 导出不改动 A 的选区/撤销栈/脏标记
+        assert_eq!(app.selected, Some(a_branch));
+        assert_eq!(app.undo.len(), 0);
+        assert!(!app.dirty);
+
+        // 切回 B：B 的选区与内容保持不变（T24），导出仍只读 B
+        app.switch_tab(1, &ctx);
+        assert_eq!(app.selected, Some(b_branch));
+        assert_eq!(app.map.root.text, "B根");
+        let out = String::from_utf8(app.export_dialog_bytes(&branch, None).unwrap()).unwrap();
+        assert!(out.contains("text=\"B分支\""));
+        assert!(!out.contains("A分支"));
+
+        // 关闭非活动标签页（A）时收起导出设置窗口；仅剩 B
+        app.open_export_dialog(ExportKind::Markdown);
+        app.close_tab_request(0, &ctx);
+        assert!(
+            app.export_dialog.is_none(),
+            "关闭其他标签页也应重置导出设置"
+        );
+        assert_eq!(app.tabs.entries.len(), 1);
+        assert_eq!(app.tabs.active, 0);
+        assert_eq!(app.map.root.text, "B根");
+
+        // 关闭活动标签页（B）同样重置；最后一个标签页关闭后回退为空白文档
+        app.open_export_dialog(ExportKind::Svg);
+        app.close_active_tab(&ctx);
+        assert!(app.export_dialog.is_none(), "关闭活动标签页应重置导出设置");
+        assert_eq!(app.tabs.entries.len(), 1);
+        assert_eq!(app.map.root.text, "中心主题");
+
+        // T52/T54 导入替换当前文档：导出设置重置，标签页与另一个标签页的文档状态保留（T24/T25）
+        app.open_path_with_backup(&a_path, &ctx);
+        app.open_path_with_backup(&b_path, &ctx);
+        assert_eq!(app.tabs.entries.len(), 2);
+        assert_eq!(app.tabs.active, 1);
+        app.open_export_dialog(ExportKind::Html);
+        app.start_text_import(
+            dir.join("import.txt"),
+            "导入根\n  导入子\n".as_bytes().to_vec(),
+            ImportKind::Txt,
+            &ctx,
+        );
+        assert!(
+            app.export_dialog.is_none(),
+            "导入替换当前文档应重置导出设置"
+        );
+        assert!(
+            app.pending_text_decode(&ctx).is_none(),
+            "导入完成后不应残留待处理的文本编码对话框"
+        );
+        assert_eq!(app.tabs.entries.len(), 2, "导入替换不应丢失其他标签页");
+        assert_eq!(app.tabs.active, 1, "导入替换应留在当前标签页");
+        assert_eq!(app.map.root.text, "导入根");
+        assert_eq!(app.map.total_nodes(), 2);
+        assert!(app.undo.is_empty());
+        assert_eq!(app.file_path, None);
+        assert!(app.dirty);
+        // 另一个标签页 A 保持原内容；切回导入后的标签页，新内容仍在
+        app.switch_tab(0, &ctx);
+        assert_eq!(app.map.root.text, "A根");
+        assert_eq!(app.map.total_nodes(), 5);
+        app.switch_tab(1, &ctx);
+        assert_eq!(app.map.root.text, "导入根");
+        assert_eq!(app.tabs.entries.len(), 2);
+        app.reset_transient_state();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T55：插入导图只修改当前活动标签页的文档（一次撤销可还原），不影响其他标签页的地图与撤销栈。
+    #[test]
+    fn t55_多标签页插入导图只改当前文档且撤销栈隔离() {
+        let ctx = Context::default();
+        let dir = tabs_dir("insert-tabs");
+        let a_path = dir.join("a.mm");
+        let b_path = dir.join("b.mm");
+        std::fs::write(&a_path, t55_tab_xml_a()).unwrap();
+        std::fs::write(&b_path, t55_tab_xml_b()).unwrap();
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.tabs.session_path_override = Some(dir.join("session.json"));
+        app.open_path_with_backup(&a_path, &ctx);
+        app.open_path_with_backup(&b_path, &ctx);
+        app.switch_tab(0, &ctx);
+        assert_eq!(app.tabs.active, 0);
+        let a_branch = app.map.root.children[0].id;
+        app.select_only(a_branch);
+        let a_total = app.map.total_nodes();
+        let new_id = app
+            .insert_external_map(t55_external_map())
+            .expect("插入应成功");
+        assert_eq!(app.map.total_nodes(), a_total + 2);
+        assert_eq!(app.map.parent_of(new_id), Some(a_branch));
+        assert_eq!(app.map.find(new_id).unwrap().text, "外部根");
+        assert_eq!(app.undo.len(), 1);
+        assert!(app.dirty);
+
+        // 切到 B：B 的地图、撤销栈、脏标记与选区均未被 A 的插入改动
+        app.switch_tab(1, &ctx);
+        let b_root = app.map.root.id;
+        assert_eq!(app.map.root.text, "B根");
+        assert_eq!(app.map.total_nodes(), 3);
+        assert!(app.undo.is_empty(), "插入导图不应改动其他标签页的撤销栈");
+        assert!(!app.dirty);
+        assert_eq!(app.selected, Some(b_root));
+        let b_total = app.map.total_nodes();
+        // 在 B 上导出也不包含 A 插入的子树
+        let state = ExportDialogState::new(ExportKind::Markdown);
+        let md = String::from_utf8(app.export_dialog_bytes(&state, None).unwrap()).unwrap();
+        assert!(md.starts_with("# B根"));
+        assert!(!md.contains("外部根"));
+
+        // 切回 A：插入内容仍在且只有 A 的 1 条撤销记录；一步撤销只还原 A
+        app.switch_tab(0, &ctx);
+        assert_eq!(app.map.total_nodes(), a_total + 2);
+        assert_eq!(app.undo.len(), 1);
+        app.do_undo(&ctx);
+        assert_eq!(app.map.total_nodes(), a_total);
+        assert!(app.map.find(new_id).is_none());
+        assert_eq!(app.undo.len(), 0);
+        assert_eq!(app.redo.len(), 1);
+
+        // B 再次切换仍保持原样
+        app.switch_tab(1, &ctx);
+        assert_eq!(app.map.total_nodes(), b_total);
+        assert_eq!(app.map.root.text, "B根");
+        assert!(app.undo.is_empty());
+        // 在 B 上打开导出设置后切换标签页会被重置
+        app.open_export_dialog(ExportKind::Png);
+        app.switch_tab(0, &ctx);
+        assert!(app.export_dialog.is_none());
+        app.reset_transient_state();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

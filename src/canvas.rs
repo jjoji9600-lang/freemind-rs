@@ -1857,6 +1857,7 @@ mod tests {
             show_about: false,
             show_close_dialog: false,
             allow_close: false,
+            export_dialog: None,
             pending_png: None,
             png_need_frame: false,
             note_editor: None,

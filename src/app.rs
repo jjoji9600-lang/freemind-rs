@@ -1306,6 +1306,16 @@ pub(crate) struct Document {
     /// 样式面板颜色输入缓冲与外观编辑草稿（T32/T26；按文档隔离，避免未提交的
     /// HEX/RGB 文本或错误标记串到另一标签页/窗格）。
     pub(crate) color_inputs: StyleColorInputs,
+    /// 节点链接管理窗口（T38；按文档隔离，切焦/换入换出保存恢复各自编辑态）
+    pub(crate) link_editor: Option<LinkEditorState>,
+    /// 打开外部资源前的确认状态（T38；按文档隔离）
+    pub(crate) pending_link_open: Option<PendingLinkOpen>,
+    /// 链接/导航提示（T38；按文档隔离，避免提示串到另一窗格文档）
+    pub(crate) link_notice: Option<String>,
+    /// 箭头编辑窗口（T39；按文档隔离）
+    pub(crate) arrow_editor: Option<ArrowEditorState>,
+    /// 克隆同步解除/冲突提示（T42；按文档隔离）
+    pub(crate) clone_notice: Option<String>,
     pub(crate) fit_pending: bool,
     pub(crate) ensure_visible_pending: Option<NodeId>,
     pub(crate) center_node_pending: Option<NodeId>,
@@ -1366,6 +1376,11 @@ impl Document {
             time_baseline,
             filter: FilterState::default(),
             color_inputs: StyleColorInputs::default(),
+            link_editor: None,
+            pending_link_open: None,
+            link_notice: None,
+            arrow_editor: None,
+            clone_notice: None,
             fit_pending: true,
             ensure_visible_pending: None,
             center_node_pending: None,
@@ -2271,6 +2286,11 @@ impl FreemindApp {
                 doc.note_panel.status.clear();
                 doc.note_panel.link_url.clear();
                 doc.color_inputs = StyleColorInputs::default();
+                // T38/T39/T26：另一窗格/后台文档的链接/箭头编辑窗口与待确认外部打开
+                // 同样按全局只读关闭，避免切回后写入或误开外部资源。
+                doc.link_editor = None;
+                doc.arrow_editor = None;
+                doc.pending_link_open = None;
             }
             self.set_status(ctx, "已开启只读模式：禁止修改、撤销重做与保存");
         } else {
@@ -3709,6 +3729,12 @@ impl FreemindApp {
         self.pending_cleanup = None;
         // T33：格式刷快照属于当前文档交互，替换文档时清除，避免把旧图样式套到新图。
         self.style_brush = None;
+        // T38/T39/T42：链接/箭头编辑窗口、待确认外部打开与链接/克隆提示属于被替换文档。
+        self.link_editor = None;
+        self.arrow_editor = None;
+        self.pending_link_open = None;
+        self.link_notice = None;
+        self.clone_notice = None;
         self.clear_view_modes_transient();
     }
 
@@ -12243,6 +12269,11 @@ impl FreemindApp {
             time_baseline: std::mem::take(&mut self.time_baseline),
             filter: std::mem::take(&mut self.filter),
             color_inputs: std::mem::take(&mut self.color_inputs),
+            link_editor: self.link_editor.take(),
+            pending_link_open: self.pending_link_open.take(),
+            link_notice: self.link_notice.take(),
+            arrow_editor: self.arrow_editor.take(),
+            clone_notice: self.clone_notice.take(),
             fit_pending: std::mem::replace(&mut self.fit_pending, false),
             ensure_visible_pending: self.ensure_visible_pending.take(),
             center_node_pending: self.center_node_pending.take(),
@@ -12297,6 +12328,11 @@ impl FreemindApp {
             time_baseline,
             filter,
             color_inputs,
+            link_editor,
+            pending_link_open,
+            link_notice,
+            arrow_editor,
+            clone_notice,
             fit_pending,
             ensure_visible_pending,
             center_node_pending,
@@ -12344,6 +12380,11 @@ impl FreemindApp {
         self.time_baseline = time_baseline;
         self.filter = filter;
         self.color_inputs = color_inputs;
+        self.link_editor = link_editor;
+        self.pending_link_open = pending_link_open;
+        self.link_notice = link_notice;
+        self.arrow_editor = arrow_editor;
+        self.clone_notice = clone_notice;
         self.fit_pending = fit_pending;
         self.ensure_visible_pending = ensure_visible_pending;
         self.center_node_pending = center_node_pending;
@@ -12372,13 +12413,8 @@ impl FreemindApp {
         self.style_brush = None;
         self.touch_gesture_suppress = false;
         self.clear_view_modes_transient();
-        // 链接/箭头编辑窗口、外部打开确认与提示都绑定当前文档节点，切标签前清理（T38/T39）。
-        self.link_editor = None;
-        self.arrow_editor = None;
-        self.pending_link_open = None;
-        self.link_notice = None;
-        // 克隆同步提示只属于当前文档的最近一次编辑，切标签时清理，避免串到另一张图。
-        self.clone_notice = None;
+        // 链接/箭头编辑窗口、待确认外部打开、链接/克隆提示已按文档存入 Document
+        // （T38/T39/T42 + T26）：切焦点/换入换出时随文档保存恢复，不在此清除。
     }
 
     /// 标签页对应的磁盘路径（活动标签页读取扁平字段，其余读取快照）。
@@ -34551,6 +34587,845 @@ mod tests {
         app.commit_edit(&ctx);
         assert_eq!(app.map.find(b1).unwrap().text, "B一再");
         assert_eq!(app.tabs.entries[0].doc.map.find(a1).unwrap().text, "A一改");
+        app.reset_transient_state();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t26_分屏格式刷仅作用焦点文档且切焦清理与只读阻止套用清除() {
+        use eframe::egui::{pos2, vec2, RawInput, Rect};
+        let ctx = Context::default();
+        crate::text::install_fonts(&ctx);
+        let dir = cross_dir("style-brush-split");
+        let a = write_tab_file(&dir, "a.mm", "A根", &["A一", "A二", "A三"]);
+        let b = write_tab_file(&dir, "b.mm", "B根", &["B一", "B二"]);
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.tabs.session_path_override = Some(dir.join("session.json"));
+        open_split_pair(&mut app, &ctx, &a, &b);
+        let a1 = node_id_by_text(&app.map, "A一");
+        let a2 = node_id_by_text(&app.map, "A二");
+        let a3 = node_id_by_text(&app.map, "A三");
+        let b_before = mm::to_xml(&app.tabs.entries[1].doc.map).unwrap();
+
+        // A：给 A一 设置外观并复制格式刷；分屏帧渲染另一窗格时格式刷瞬态保留且不影响 B。
+        app.select_only(a1);
+        app.update_node_look(a1, "设红底", &ctx, |n| {
+            n.background = Some("#ff0000".into());
+        });
+        assert!(app.copy_node_style(a1, &ctx));
+        assert!(app.style_brush.is_some());
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 800.0));
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.0),
+                focused: true,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if app.split_enabled() {
+                        app.split_canvas_ui(ui, ctx);
+                    } else {
+                        app.canvas_ui(ui, ctx);
+                    }
+                });
+                app.apply_pending_pane_focus(ctx);
+            },
+        );
+        assert!(
+            app.style_brush.is_some(),
+            "分屏帧渲染不应丢失焦点文档格式刷"
+        );
+        assert_eq!(mm::to_xml(&app.tabs.entries[1].doc.map).unwrap(), b_before);
+        // 在 A 内套用到 A二：只改 A二，B 不变。
+        app.select_only(a2);
+        assert_eq!(app.apply_style_to_selected(&ctx, false), 1);
+        assert_eq!(
+            app.map.find(a2).unwrap().background.as_deref(),
+            Some("#ff0000")
+        );
+        assert_eq!(mm::to_xml(&app.tabs.entries[1].doc.map).unwrap(), b_before);
+
+        // 再次复制格式刷后切焦点到 B：格式刷按文档切换清理，B 无法套用 A 的样式；
+        // A 文档与撤销栈不被 B 的操作污染。
+        app.select_only(a1);
+        assert!(app.copy_node_style(a1, &ctx));
+        let a_before_switch = mm::to_xml(&app.map).unwrap();
+        let a_undo_before = app.undo.len();
+        app.toggle_focus_pane(&ctx);
+        assert_eq!(app.focused_pane(), PaneSide::Right);
+        assert_eq!(app.map.root.text, "B根");
+        assert!(app.style_brush.is_none(), "切焦必须清理格式刷瞬态");
+        let b1 = node_id_by_text(&app.map, "B一");
+        app.select_only(b1);
+        assert_eq!(app.apply_style_to_selected(&ctx, false), 0);
+        assert!(app.status.contains("尚未复制样式"), "{}", app.status);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), b_before);
+        assert_eq!(
+            mm::to_xml(&app.tabs.entries[0].doc.map).unwrap(),
+            a_before_switch
+        );
+        assert_eq!(app.tabs.entries[0].doc.undo.len(), a_undo_before);
+
+        // 切回 A：无残留格式刷；进入只读会清理瞬态；只读允许复制样式查看但阻止套用/清除。
+        app.toggle_focus_pane(&ctx);
+        assert_eq!(app.focused_pane(), PaneSide::Left);
+        assert!(app.style_brush.is_none());
+        app.select_only(a1);
+        assert!(app.copy_node_style(a1, &ctx));
+        app.toggle_read_only(&ctx);
+        assert!(app.prefs.read_only);
+        assert!(app.style_brush.is_none(), "进入只读清理格式刷瞬态");
+        assert!(app.copy_node_style(a1, &ctx), "只读仍可复制样式查看");
+        assert!(app.style_brush.is_some());
+        app.select_only(a3);
+        let ro_before = mm::to_xml(&app.map).unwrap();
+        let ro_undo = app.undo.len();
+        assert_eq!(app.apply_style_to_selected(&ctx, false), 0);
+        assert!(
+            app.status.contains("只读模式") && app.status.contains("套用格式刷"),
+            "{}",
+            app.status
+        );
+        app.clear_style_brush(&ctx);
+        assert!(
+            app.status.contains("只读模式") && app.status.contains("取消格式刷"),
+            "{}",
+            app.status
+        );
+        assert!(app.style_brush.is_some(), "只读阻止清除格式刷");
+        assert_eq!(mm::to_xml(&app.map).unwrap(), ro_before);
+        assert_eq!(app.undo.len(), ro_undo);
+        assert!(app.map.find(a3).unwrap().background.is_none());
+        assert_eq!(mm::to_xml(&app.tabs.entries[1].doc.map).unwrap(), b_before);
+
+        // 退出只读后可清除并重新套用到 A三；B 始终不变。
+        app.toggle_read_only(&ctx);
+        assert!(!app.prefs.read_only);
+        app.clear_style_brush(&ctx);
+        assert!(app.style_brush.is_none());
+        assert!(app.copy_node_style(a1, &ctx));
+        app.select_only(a3);
+        assert_eq!(app.apply_style_to_selected(&ctx, false), 1);
+        assert_eq!(
+            app.map.find(a3).unwrap().background.as_deref(),
+            Some("#ff0000")
+        );
+        assert_eq!(mm::to_xml(&app.tabs.entries[1].doc.map).unwrap(), b_before);
+        app.reset_transient_state();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t26_分屏模板新建与导图主题共享且保留其它窗格文档() {
+        use eframe::egui::{pos2, vec2, RawInput, Rect};
+        let ctx = Context::default();
+        crate::text::install_fonts(&ctx);
+        let dir = cross_dir("theme-template-split");
+        let a = write_tab_file(&dir, "a.mm", "A根", &["A一"]);
+        let b = write_tab_file(&dir, "b.mm", "B根", &["B一"]);
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.tabs.session_path_override = Some(dir.join("session.json"));
+        open_split_pair(&mut app, &ctx, &a, &b);
+        let a_xml = mm::to_xml(&app.map).unwrap();
+        let b_xml = mm::to_xml(&app.tabs.entries[1].doc.map).unwrap();
+
+        // T34 导图主题/自定义配色是共享应用偏好：两窗格渲染一致，不改文档/撤销/时间。
+        let ui_theme_before = app.prefs.theme;
+        app.set_map_theme(&ctx, MapTheme::Business);
+        assert_eq!(app.prefs.map_theme, MapTheme::Business);
+        assert_eq!(app.style.map_theme, MapTheme::Business);
+        let bg = egui::Color32::from_rgb(0x11, 0x22, 0x33);
+        let root_fill = egui::Color32::from_rgb(0x44, 0x55, 0x66);
+        let accent = egui::Color32::from_rgb(0x77, 0x88, 0x99);
+        app.set_custom_map_colors(&ctx, bg, root_fill, accent);
+        assert_eq!(app.prefs.map_theme, MapTheme::Custom);
+        assert_eq!(app.style.map_theme, MapTheme::Custom);
+        assert_eq!(
+            app.prefs.custom_map_theme.background,
+            crate::theme::to_hex(bg)
+        );
+        assert_eq!(
+            app.style.custom_map_theme.background,
+            crate::theme::to_hex(bg)
+        );
+        assert_eq!(
+            app.style.custom_map_theme.root_fill,
+            crate::theme::to_hex(root_fill)
+        );
+        assert_eq!(
+            app.style.custom_map_theme.accent,
+            crate::theme::to_hex(accent)
+        );
+        assert_eq!(app.prefs.theme, ui_theme_before, "导图主题与界面深浅独立");
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 800.0));
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.0),
+                focused: true,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if app.split_enabled() {
+                        app.split_canvas_ui(ui, ctx);
+                    } else {
+                        app.canvas_ui(ui, ctx);
+                    }
+                });
+                app.apply_pending_pane_focus(ctx);
+            },
+        );
+        assert_eq!(app.prefs.map_theme, MapTheme::Custom);
+        assert_eq!(app.style.map_theme, MapTheme::Custom);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), a_xml);
+        assert_eq!(mm::to_xml(&app.tabs.entries[1].doc.map).unwrap(), b_xml);
+        // 切焦到 B：主题共享偏好保持；文档与选中/编辑状态各自隔离。
+        app.toggle_focus_pane(&ctx);
+        assert_eq!(app.prefs.map_theme, MapTheme::Custom);
+        assert_eq!(app.style.map_theme, MapTheme::Custom);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), b_xml);
+        app.toggle_focus_pane(&ctx);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), a_xml);
+
+        // T34 模板新建：当前非空白页 → 追加新的未保存副本并聚焦；原 A/B 标签页与分屏另一窗格不变。
+        app.action_new_from_template(TemplateKind::Meeting, &ctx);
+        assert_eq!(app.tabs.entries.len(), 3);
+        assert_eq!(app.tabs.active, 2);
+        assert!(app.split_enabled());
+        assert_eq!(app.split_other_idx(), Some(1));
+        assert_eq!(mm::to_xml(&app.tabs.entries[0].doc.map).unwrap(), a_xml);
+        assert_eq!(mm::to_xml(&app.tabs.entries[1].doc.map).unwrap(), b_xml);
+        assert!(app.file_path.is_none() && app.dirty && app.undo.is_empty());
+        assert_eq!(app.tabs.entries[1].doc.undo.len(), 0);
+        assert_eq!(app.tabs.entries[0].doc.dirty, false);
+        let tpl1 = mm::to_xml(&app.map).unwrap();
+        assert_ne!(app.map.root.text, "A根");
+        // 同一模板再次新建：追加另一副本，模板定义不被前一副本修改影响。
+        app.action_new_from_template(TemplateKind::Meeting, &ctx);
+        assert_eq!(app.tabs.entries.len(), 4);
+        assert_eq!(app.tabs.active, 3);
+        assert!(app.split_enabled());
+        assert_eq!(app.split_other_idx(), Some(1));
+        assert_eq!(mm::to_xml(&app.tabs.entries[2].doc.map).unwrap(), tpl1);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), tpl1);
+        assert_eq!(mm::to_xml(&app.tabs.entries[0].doc.map).unwrap(), a_xml);
+        assert_eq!(mm::to_xml(&app.tabs.entries[1].doc.map).unwrap(), b_xml);
+
+        // 空白未命名标签页：模板直接填充该页（不新增标签页），其它标签与另一窗格 B 保留。
+        let blank_idx = app.append_fresh_tab(false);
+        assert_eq!(app.tabs.active, blank_idx);
+        assert_eq!(app.tabs.entries.len(), 5);
+        assert!(app.split_enabled());
+        assert_eq!(app.split_other_idx(), Some(1));
+        app.action_new_from_template(TemplateKind::Project, &ctx);
+        assert_eq!(app.tabs.entries.len(), 5, "空白页从模板新建不新增标签页");
+        assert_eq!(app.tabs.active, blank_idx);
+        assert!(app.split_enabled());
+        assert_eq!(app.split_other_idx(), Some(1));
+        let expected_project = mm::to_xml(&crate::templates::build(TemplateKind::Project)).unwrap();
+        assert_eq!(mm::to_xml(&app.map).unwrap(), expected_project);
+        assert_eq!(mm::to_xml(&app.tabs.entries[2].doc.map).unwrap(), tpl1);
+        assert_eq!(mm::to_xml(&app.tabs.entries[0].doc.map).unwrap(), a_xml);
+        assert_eq!(mm::to_xml(&app.tabs.entries[1].doc.map).unwrap(), b_xml);
+        app.reset_transient_state();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t26_跨图复制自定义图标迁移与只读阻止导入及未保存目标注册独立token() {
+        use crate::icons;
+        let ctx = Context::default();
+        let dir = cross_dir("custom-icons");
+        let src_dir = dir.join("src");
+        let dst_dir = dir.join("dst");
+        let upload = dir.join("upload");
+        std::fs::create_dir_all(src_dir.join("icons")).unwrap();
+        std::fs::create_dir_all(dst_dir.join("icons")).unwrap();
+        std::fs::create_dir_all(&upload).unwrap();
+        let png1 = test_png(8, 8, [200, 30, 30, 255]);
+        let png2 = test_png(8, 8, [30, 30, 200, 255]);
+        let png_pend = test_png(8, 8, [30, 200, 30, 255]);
+        let upload_shot = upload.join("shot.png");
+        let upload_pend = upload.join("pend.png");
+        std::fs::write(&upload_shot, &png1).unwrap();
+        std::fs::write(&upload_pend, &png_pend).unwrap();
+        // 目标已有同名图标但内容不同：不得覆盖。
+        std::fs::write(dst_dir.join("icons").join("shot.png"), &png2).unwrap();
+        let a = write_tab_file(&src_dir, "a.mm", "A根", &["图标节点", "待定图标"]);
+        let b = write_tab_file(&dst_dir, "b.mm", "B根", &["B一"]);
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.tabs.session_path_override = Some(dir.join("session.json"));
+        open_split_pair(&mut app, &ctx, &a, &b);
+        let source_uid = app.tabs.entries[0].uid;
+        let target_idx = app.split_other_idx().unwrap();
+        let icon_node = node_id_by_text(&app.map, "图标节点");
+        let pend_node = node_id_by_text(&app.map, "待定图标");
+        let b_root = app.tabs.entries[target_idx].doc.map.root.id;
+
+        // A：导入本地自定义图标到已保存地图 → icons/shot.png；并追加缺失图标与暂存图标引用。
+        app.select_only(icon_node);
+        let code = app
+            .import_custom_icon_file(&upload_shot, &ctx)
+            .expect("应导入本地自定义图标");
+        assert_eq!(code, "user:shot.png");
+        assert_eq!(
+            std::fs::read(src_dir.join("icons").join("shot.png")).unwrap(),
+            png1
+        );
+        app.map
+            .find_mut(icon_node)
+            .unwrap()
+            .icons
+            .push("user:missing.png".into());
+        let pending = icons::import_custom_icon(None, &upload_pend).unwrap();
+        let pend_tok = pending.code.clone();
+        assert!(icons::is_pending_icon(&pend_tok));
+        app.map
+            .find_mut(pend_node)
+            .unwrap()
+            .icons
+            .push(pend_tok.clone());
+        let a_xml = mm::to_xml(&app.map).unwrap();
+        let a_undo = app.undo.len();
+
+        // 1) 已保存目标：本地图标复制并因同名不同内容改名（图标代码改写），缺失保留并报告；
+        //    暂存图标物化到目标 icons/ 并改写为 user:，源 token 不消费，源文档不变。
+        app.select_only(icon_node);
+        simulate_cross_drag(
+            &mut app,
+            &ctx,
+            true,
+            source_uid,
+            icon_node,
+            b_root,
+            DropZone::Into,
+        );
+        assert!(app.status.contains("已跨图复制"), "{}", app.status);
+        assert!(app.status.contains("自定义图标"), "{}", app.status);
+        assert!(app.status.contains("复制 1"), "{}", app.status);
+        assert!(app.status.contains("缺失 1"), "{}", app.status);
+        {
+            let tgt = &app.tabs.entries[target_idx].doc;
+            let copied = tgt.map.find(node_id_by_text(&tgt.map, "图标节点")).unwrap();
+            assert_eq!(
+                copied.icons,
+                vec![
+                    "user:shot-2.png".to_string(),
+                    "user:missing.png".to_string()
+                ]
+            );
+            assert_eq!(tgt.undo.len(), 1);
+            assert_eq!(tgt.map.root.children[0].text, "B一", "目标原节点保留");
+            assert_eq!(tgt.map.root.children.len(), 2);
+        }
+        assert_eq!(
+            std::fs::read(dst_dir.join("icons").join("shot.png")).unwrap(),
+            png2,
+            "目标已有同名不同内容图标不得被覆盖"
+        );
+        assert_eq!(
+            std::fs::read(dst_dir.join("icons").join("shot-2.png")).unwrap(),
+            png1
+        );
+        assert_eq!(
+            std::fs::read(src_dir.join("icons").join("shot.png")).unwrap(),
+            png1,
+            "源图标文件不变"
+        );
+        assert_eq!(mm::to_xml(&app.map).unwrap(), a_xml, "源图不变");
+        assert_eq!(app.undo.len(), a_undo);
+        assert_eq!(
+            app.map.find(icon_node).unwrap().icons,
+            vec!["user:shot.png".to_string(), "user:missing.png".to_string()]
+        );
+
+        app.select_only(pend_node);
+        simulate_cross_drag(
+            &mut app,
+            &ctx,
+            true,
+            source_uid,
+            pend_node,
+            b_root,
+            DropZone::Into,
+        );
+        assert!(app.status.contains("自定义图标"), "{}", app.status);
+        {
+            let tgt = &app.tabs.entries[target_idx].doc;
+            let copied = tgt.map.find(node_id_by_text(&tgt.map, "待定图标")).unwrap();
+            assert_eq!(copied.icons.len(), 1);
+            let copied_code = &copied.icons[0];
+            assert_eq!(copied_code, "user:pend.png");
+            assert_eq!(
+                std::fs::read(dst_dir.join("icons").join("pend.png")).unwrap(),
+                png_pend
+            );
+            assert_eq!(tgt.undo.len(), 2);
+        }
+        assert!(
+            icons::pending_icon_bytes(&pend_tok).is_some(),
+            "物化到目标后源暂存 token 仍可用"
+        );
+        assert!(app.map.find(pend_node).unwrap().icons.contains(&pend_tok));
+        assert_eq!(mm::to_xml(&app.map).unwrap(), a_xml);
+
+        // T47 只读阻止导入自定义图标，不写文件、不改文档/撤销栈。
+        app.select_only(icon_node);
+        app.map
+            .find_mut(icon_node)
+            .unwrap()
+            .icons
+            .push("user:only-a.png".into());
+        // 为避免上方“源图不变”断言受直接测试夹具影响，先记录当前源图与撤销。
+        let ro_src_before = mm::to_xml(&app.map).unwrap();
+        let ro_undo = app.undo.len();
+        app.toggle_read_only(&ctx);
+        assert!(app.prefs.read_only);
+        assert!(
+            app.import_custom_icon_file(&upload_pend, &ctx).is_none(),
+            "只读阻止图标导入"
+        );
+        assert!(
+            app.status.contains("只读模式") && app.status.contains("导入自定义图标"),
+            "{}",
+            app.status
+        );
+        assert!(!src_dir.join("icons").join("pend.png").exists());
+        assert_eq!(mm::to_xml(&app.map).unwrap(), ro_src_before);
+        assert_eq!(app.undo.len(), ro_undo);
+        app.toggle_read_only(&ctx);
+        assert!(!app.prefs.read_only);
+
+        // 2) 未保存目标：本地图标与源暂存图标都注册为新的独立 token（可显示；保存时物化），
+        //    不共享源文档/源 token 生命周期。
+        let mut app2 = test_app();
+        app2.backup_root = Some(dir.join("backups2"));
+        app2.tabs.session_path_override = Some(dir.join("session.json"));
+        app2.open_path_with_backup(&a, &ctx);
+        let icon_node2 = node_id_by_text(&app2.map, "图标节点");
+        let pend_node2 = node_id_by_text(&app2.map, "待定图标");
+        app2.select_only(icon_node2);
+        assert_eq!(
+            app2.import_custom_icon_file(&upload_shot, &ctx).as_deref(),
+            Some("user:shot.png")
+        );
+        let tok2 = icons::import_custom_icon(None, &upload_pend).unwrap().code;
+        app2.map
+            .find_mut(pend_node2)
+            .unwrap()
+            .icons
+            .push(tok2.clone());
+        let src_before2 = mm::to_xml(&app2.map).unwrap();
+        let src_uid2 = app2.tabs.entries[0].uid;
+        app2.set_split_enabled(true, &ctx);
+        assert_eq!(app2.tabs.entries.len(), 2);
+        app2.toggle_focus_pane(&ctx);
+        assert_eq!(app2.focused_pane(), PaneSide::Right);
+        assert!(app2.file_path.is_none());
+        let target_root = app2.map.root.id;
+        app2.tabs.entries[0].doc.selected = Some(icon_node2);
+        app2.tabs.entries[0].doc.multi_selected = vec![icon_node2];
+        app2.tabs.entries[0].doc.selection_anchor = Some(icon_node2);
+        simulate_cross_drag(
+            &mut app2,
+            &ctx,
+            false,
+            src_uid2,
+            icon_node2,
+            target_root,
+            DropZone::Into,
+        );
+        assert!(app2.status.contains("已跨图复制"), "{}", app2.status);
+        assert!(app2.status.contains("自定义图标"), "{}", app2.status);
+        let copied_icon = app2
+            .map
+            .find(node_id_by_text(&app2.map, "图标节点"))
+            .unwrap();
+        assert_eq!(copied_icon.icons.len(), 1);
+        let new_tok_a = copied_icon.icons[0].clone();
+        assert!(icons::is_pending_icon(&new_tok_a));
+        assert_ne!(new_tok_a, "user:shot.png");
+        assert_eq!(icons::pending_icon_bytes(&new_tok_a).unwrap().0, png1);
+        assert_eq!(
+            app2.tabs.entries[0].doc.map.find(icon_node2).unwrap().icons,
+            vec!["user:shot.png".to_string()]
+        );
+        assert_eq!(app2.undo.len(), 1);
+
+        app2.tabs.entries[0].doc.selected = Some(pend_node2);
+        app2.tabs.entries[0].doc.multi_selected = vec![pend_node2];
+        app2.tabs.entries[0].doc.selection_anchor = Some(pend_node2);
+        simulate_cross_drag(
+            &mut app2,
+            &ctx,
+            false,
+            src_uid2,
+            pend_node2,
+            target_root,
+            DropZone::Into,
+        );
+        assert!(app2.status.contains("自定义图标"), "{}", app2.status);
+        let copied_pend = app2
+            .map
+            .find(node_id_by_text(&app2.map, "待定图标"))
+            .unwrap();
+        let new_tok_b = copied_pend.icons[0].clone();
+        assert!(icons::is_pending_icon(&new_tok_b));
+        assert_ne!(new_tok_b, tok2, "未保存目标应使用独立暂存 token");
+        assert_eq!(icons::pending_icon_bytes(&new_tok_b).unwrap().0, png_pend);
+        assert!(
+            icons::pending_icon_bytes(&tok2).is_some(),
+            "源 token 不被消费"
+        );
+        assert_eq!(app2.undo.len(), 2);
+        assert_eq!(
+            mm::to_xml(&app2.tabs.entries[0].doc.map).unwrap(),
+            src_before2,
+            "源文档不变"
+        );
+        assert!(app2.tabs.entries[0]
+            .doc
+            .map
+            .find(pend_node2)
+            .unwrap()
+            .icons
+            .contains(&tok2));
+        // 目标保存时（prepare_save_icons）新 token 物化到目标 icons/ 并改写为 user:。
+        let out_dir = dir.join("unsaved-out");
+        let report = icons::prepare_save_icons(&mut app2.map, None, &out_dir, true).unwrap();
+        assert!(report.copied >= 2, "应写入新 token 图标：{report:?}");
+        assert_eq!(
+            std::fs::read(out_dir.join("icons").join("shot.png")).unwrap(),
+            png1
+        );
+        assert_eq!(
+            std::fs::read(out_dir.join("icons").join("pend.png")).unwrap(),
+            png_pend
+        );
+        let saved_icon = app2
+            .map
+            .find(node_id_by_text(&app2.map, "图标节点"))
+            .unwrap();
+        assert_eq!(saved_icon.icons, vec!["user:shot.png".to_string()]);
+        let saved_pend = app2
+            .map
+            .find(node_id_by_text(&app2.map, "待定图标"))
+            .unwrap();
+        assert_eq!(saved_pend.icons, vec!["user:pend.png".to_string()]);
+        assert!(
+            icons::pending_icon_bytes(&tok2).is_some(),
+            "物化目标新 token 不影响源 token"
+        );
+        app.reset_transient_state();
+        app2.reset_transient_state();
+        drop(app);
+        drop(app2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t26_分屏链接箭头编辑克隆与链接历史按文档隔离及只读守卫() {
+        use eframe::egui::{pos2, vec2, RawInput, Rect};
+        let ctx = Context::default();
+        crate::text::install_fonts(&ctx);
+        let dir = cross_dir("links-clone-split");
+        let a = write_tab_file(&dir, "a.mm", "A根", &["A一", "A二"]);
+        let b = write_tab_file(&dir, "b.mm", "B根", &["B一", "B二"]);
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.tabs.session_path_override = Some(dir.join("session.json"));
+        open_split_pair(&mut app, &ctx, &a, &b);
+        let source_uid = app.tabs.entries[0].uid;
+        let target_idx = app.split_other_idx().unwrap();
+        let a1 = node_id_by_text(&app.map, "A一");
+        let a2 = node_id_by_text(&app.map, "A二");
+
+        // A：链接管理窗口 + 箭头编辑窗口 + 克隆组 + 提示/外部打开确认。
+        app.select_only(a1);
+        app.open_link_editor(&ctx);
+        assert!(app.link_editor.is_some());
+        app.link_editor.as_mut().unwrap().new_link = "#A草稿".into();
+        assert!(app.add_node_link(a1, "https://a.example", &ctx));
+        app.select_only(a1);
+        app.add_arrowlink(a1, a2, &ctx);
+        app.open_arrow_editor(a1, 0, &ctx);
+        assert!(app.arrow_editor.is_some());
+        app.arrow_editor.as_mut().unwrap().color = "#123456".into();
+        app.link_notice = Some("A链接提示".into());
+        app.pending_link_open = Some(PendingLinkOpen {
+            kind: LinkOpenKind::Url,
+            raw: "https://a.example".into(),
+            target: "https://a.example".into(),
+            path: None,
+        });
+        app.select_only(a1);
+        app.clone_selected_branch(&ctx);
+        let a_clone = app.selected.expect("A 应选中新克隆");
+        assert_ne!(a_clone, a1);
+        assert_eq!(app.map.clone_group_count(), 1);
+        app.clone_notice = Some("A克隆提示".into());
+        let a_state_xml = mm::to_xml(&app.map).unwrap();
+
+        // 切焦点到 B：B 不继承 A 的链接/箭头编辑窗口、提示、外部打开确认与克隆关系；
+        // A 的这些状态保存在自身 Document 条目中。
+        app.toggle_focus_pane(&ctx);
+        assert_eq!(app.focused_pane(), PaneSide::Right);
+        assert_eq!(app.map.root.text, "B根");
+        assert!(app.link_editor.is_none());
+        assert!(app.arrow_editor.is_none());
+        assert!(app.pending_link_open.is_none());
+        assert!(app.link_notice.is_none());
+        assert!(app.clone_notice.is_none());
+        assert_eq!(app.map.clone_group_count(), 0);
+        {
+            let a_doc = &app.tabs.entries[0].doc;
+            assert_eq!(
+                a_doc.link_editor.as_ref().map(|e| e.new_link.as_str()),
+                Some("#A草稿")
+            );
+            assert_eq!(
+                a_doc.arrow_editor.as_ref().map(|e| e.color.as_str()),
+                Some("#123456")
+            );
+            assert_eq!(
+                a_doc.pending_link_open.as_ref().map(|p| p.target.as_str()),
+                Some("https://a.example")
+            );
+            assert_eq!(a_doc.link_notice.as_deref(), Some("A链接提示"));
+            assert_eq!(a_doc.clone_notice.as_deref(), Some("A克隆提示"));
+            assert_eq!(a_doc.map.clone_group_count(), 1);
+            assert_eq!(mm::to_xml(&a_doc.map).unwrap(), a_state_xml);
+        }
+
+        // B：建立自己的链接/箭头编辑窗口、提示与克隆组。
+        let b1 = node_id_by_text(&app.map, "B一");
+        let b2 = node_id_by_text(&app.map, "B二");
+        app.select_only(b1);
+        app.open_link_editor(&ctx);
+        app.link_editor.as_mut().unwrap().new_link = "#B草稿".into();
+        app.add_node_link(b1, "https://b.example", &ctx);
+        app.select_only(b1);
+        app.add_arrowlink(b1, b2, &ctx);
+        app.open_arrow_editor(b1, 0, &ctx);
+        app.arrow_editor.as_mut().unwrap().color = "#654321".into();
+        app.link_notice = Some("B链接提示".into());
+        app.select_only(b2);
+        app.clone_selected_branch(&ctx);
+        let b_clone = app.selected.expect("B 应选中新克隆");
+        assert_eq!(app.map.clone_group_count(), 1);
+        app.clone_notice = Some("B克隆提示".into());
+        let b_state_xml = mm::to_xml(&app.map).unwrap();
+
+        // 分屏整帧渲染（临时换入 A 渲染另一窗格）：两侧编辑窗口/提示/克隆关系保持各自文档。
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 800.0));
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.0),
+                focused: true,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if app.split_enabled() {
+                        app.split_canvas_ui(ui, ctx);
+                    } else {
+                        app.canvas_ui(ui, ctx);
+                    }
+                });
+                app.apply_pending_pane_focus(ctx);
+            },
+        );
+        assert_eq!(app.map.root.text, "B根");
+        assert_eq!(
+            app.link_editor.as_ref().map(|e| e.new_link.as_str()),
+            Some("#B草稿")
+        );
+        assert_eq!(
+            app.arrow_editor.as_ref().map(|e| e.color.as_str()),
+            Some("#654321")
+        );
+        assert_eq!(app.link_notice.as_deref(), Some("B链接提示"));
+        assert_eq!(app.clone_notice.as_deref(), Some("B克隆提示"));
+        assert_eq!(app.map.clone_group_count(), 1);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), b_state_xml);
+        {
+            let a_doc = &app.tabs.entries[0].doc;
+            assert_eq!(
+                a_doc.link_editor.as_ref().map(|e| e.new_link.as_str()),
+                Some("#A草稿")
+            );
+            assert_eq!(
+                a_doc.arrow_editor.as_ref().map(|e| e.color.as_str()),
+                Some("#123456")
+            );
+            assert_eq!(a_doc.link_notice.as_deref(), Some("A链接提示"));
+            assert_eq!(a_doc.clone_notice.as_deref(), Some("A克隆提示"));
+            assert_eq!(mm::to_xml(&a_doc.map).unwrap(), a_state_xml);
+        }
+
+        // T38 链接历史跨标签页共享但跳转作用对象是活动文档：从 B 后退到 A（A 正在另一窗格）
+        // 应切换焦点到左窗格 A 并定位目标，A 的编辑窗口/克隆关系随文档恢复，B 状态保留。
+        app.link_history.back.push(LinkLocation {
+            path: Some(a.clone()),
+            file_id: None,
+            runtime_id: a1,
+            title: "A一".into(),
+        });
+        app.link_back(&ctx);
+        assert_eq!(app.focused_pane(), PaneSide::Left);
+        assert_eq!(app.tabs.active, 0);
+        assert_eq!(app.map.root.text, "A根");
+        assert_eq!(app.selected, Some(a1));
+        assert!(app.status.contains("链接后退到"), "{}", app.status);
+        assert!(app.link_history.back.is_empty());
+        assert!(!app.link_history.forward.is_empty());
+        assert_eq!(
+            app.link_editor.as_ref().map(|e| e.new_link.as_str()),
+            Some("#A草稿")
+        );
+        assert_eq!(
+            app.arrow_editor.as_ref().map(|e| e.color.as_str()),
+            Some("#123456")
+        );
+        assert_eq!(
+            app.pending_link_open.as_ref().map(|p| p.target.as_str()),
+            Some("https://a.example")
+        );
+        assert_eq!(app.link_notice.as_deref(), Some("A链接提示"));
+        assert_eq!(app.map.clone_group_count(), 1);
+        assert_eq!(
+            mm::to_xml(&app.tabs.entries[target_idx].doc.map).unwrap(),
+            b_state_xml,
+            "B 文档与编辑状态不因 A 的跳转改变"
+        );
+        // 前进回 B：同样聚焦另一窗格中的 B 并恢复其选中与状态。
+        app.link_forward(&ctx);
+        assert_eq!(app.focused_pane(), PaneSide::Right);
+        assert_eq!(app.map.root.text, "B根");
+        assert_eq!(app.selected, Some(b_clone));
+        assert_eq!(
+            app.link_editor.as_ref().map(|e| e.new_link.as_str()),
+            Some("#B草稿")
+        );
+
+        // T47 只读：关闭两侧链接/箭头编辑窗口与待确认外部打开；阻止克隆/解除/链接/箭头写入，
+        // 导航/查看/复制仍可用；两侧文档、撤销栈、克隆关系不变。
+        let ro_before = mm::to_xml(&app.map).unwrap();
+        let ro_undo = app.undo.len();
+        app.toggle_read_only(&ctx);
+        assert!(app.prefs.read_only);
+        assert!(app.link_editor.is_none());
+        assert!(app.arrow_editor.is_none());
+        assert!(app.pending_link_open.is_none());
+        {
+            let a_doc = &app.tabs.entries[0].doc;
+            assert!(a_doc.link_editor.is_none());
+            assert!(a_doc.arrow_editor.is_none());
+            assert!(a_doc.pending_link_open.is_none());
+        }
+        app.select_only(b2);
+        app.clone_selected_branch(&ctx);
+        assert!(
+            app.status.contains("只读模式") && app.status.contains("创建克隆节点"),
+            "{}",
+            app.status
+        );
+        app.detach_clone_selected(&ctx);
+        assert!(
+            app.status.contains("只读模式") && app.status.contains("解除克隆关系"),
+            "{}",
+            app.status
+        );
+        assert!(!app.add_node_link(b1, "https://ro.example", &ctx));
+        assert!(
+            app.status.contains("只读模式") && app.status.contains("添加节点链接"),
+            "{}",
+            app.status
+        );
+        assert!(!app.remove_node_link(b1, 0, &ctx));
+        assert!(
+            app.status.contains("只读模式") && app.status.contains("删除节点链接"),
+            "{}",
+            app.status
+        );
+        // 只读可打开箭头窗口查看，但提交表单被阻止且不改文档。
+        app.open_arrow_editor(b1, 0, &ctx);
+        let state = app.arrow_editor.clone().expect("只读可查看箭头编辑窗口");
+        assert!(!app.apply_arrow_editor_form(&ctx, &state));
+        assert!(
+            app.status.contains("只读模式") && app.status.contains("编辑箭头链接"),
+            "{}",
+            app.status
+        );
+        assert_eq!(mm::to_xml(&app.map).unwrap(), ro_before);
+        assert_eq!(app.undo.len(), ro_undo);
+        assert_eq!(app.map.clone_group_count(), 1);
+        // 只读下链接历史导航仍可切换焦点到另一窗格文档。
+        app.link_history.back.push(LinkLocation {
+            path: Some(a.clone()),
+            file_id: None,
+            runtime_id: a1,
+            title: "A一".into(),
+        });
+        app.link_back(&ctx);
+        assert_eq!(app.focused_pane(), PaneSide::Left);
+        assert_eq!(app.map.root.text, "A根");
+        assert_eq!(app.selected, Some(a1));
+
+        // 退出只读后可继续克隆；跨图复制含克隆成员的节点按普通复制处理：
+        // 目标副本不加入克隆组、不同步源，源克隆关系/文档不变。
+        app.toggle_read_only(&ctx);
+        assert!(!app.prefs.read_only);
+        let a_groups_before = app.map.clone_group_count();
+        app.select_only(a2);
+        app.clone_selected_branch(&ctx);
+        assert_eq!(app.map.clone_group_count(), a_groups_before + 1);
+        let a_after_clone = mm::to_xml(&app.map).unwrap();
+        let a_undo_after = app.undo.len();
+        app.select_only(a_clone);
+        let b_root = app.tabs.entries[target_idx].doc.map.root.id;
+        let b_groups_before = app.tabs.entries[target_idx].doc.map.clone_group_count();
+        let b_undo_before = app.tabs.entries[target_idx].doc.undo.len();
+        simulate_cross_drag(
+            &mut app,
+            &ctx,
+            true,
+            source_uid,
+            a_clone,
+            b_root,
+            DropZone::Into,
+        );
+        assert!(app.status.contains("已跨图复制"), "{}", app.status);
+        assert_eq!(
+            mm::to_xml(&app.map).unwrap(),
+            a_after_clone,
+            "源图与克隆关系不变"
+        );
+        assert_eq!(app.undo.len(), a_undo_after);
+        {
+            let tgt = &app.tabs.entries[target_idx].doc;
+            assert_eq!(
+                tgt.map.clone_group_count(),
+                b_groups_before,
+                "跨图复制不把目标副本加入克隆组"
+            );
+            let copied = tgt.map.find(node_id_by_text(&tgt.map, "A一")).unwrap();
+            assert!(
+                !tgt.map.is_clone_member(copied.id),
+                "目标副本为普通独立节点"
+            );
+            assert_eq!(tgt.undo.len(), b_undo_before + 1);
+        }
         app.reset_transient_state();
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);

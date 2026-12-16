@@ -2,6 +2,14 @@
 
 > 仓库随本次任务提供的配套文档只有 `AGENTS.md` 与 `../freemind-rs-TODO.md`；ROADMAP.md / COMPATIBILITY.md / TEST_PLAN.md / CHANGELOG.md 模板未随附。本文件从 2026-12-15 起按批次记录交接；`COMPATIBILITY.md` 为 T10 补建的兼容矩阵。任务状态以 `../freemind-rs-TODO.md` 为准。
 
+## 2026-12-16 · 发布 v0.4.0（GitHub Actions：桌面三平台 + Android）
+
+- GitHub Release [v0.4.0](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.4.0) 已发布，资产：Windows x64、Linux x64、macOS Apple Silicon、Android debug APK（`freemind-rs-0.4.0-android-debug.apk`）。
+- Release workflow 新增 Ubuntu Android job：使用 GitHub runner 预装 Android SDK，通过 `sdkmanager` 安装 platform 36 / build-tools 36 / NDK 27.3，配合 JDK 21、Android Rust targets 与 cargo-ndk 4.1.2 构建双 ABI 原生库和 Gradle debug APK。首次运行因 `android-actions/setup-android@v3` 安装已下线的 legacy `tools` 包失败，改为直接使用预装 SDK 后通过；`android/gradlew` 补充可执行位。
+- 修复 Ubuntu Clippy 因新版 Rust `float_literal_f32_fallback` 失败：`canvas.rs` / `rich.rs` / `ui.rs` 共 6 处 `Stroke::new` 字面量补 `_f32`；main CI 三平台通过。
+- 版权与 Git 提交身份统一为 `jjoji9600-lang`（GitHub noreply 邮箱），历史提交与 `v0.2.0` 标签已重写并清理本地旧对象。
+- 验证：从 Release 下载 Android APK 并校验：versionCode 4 / versionName 0.4.0、arm64-v8a + x86_64、v2 签名、无诊断浮层标记；SHA-256 `7A9CDD17DE4BE07485BAA17BCB4AC219D3E50D08BA4D8DB0F2C4977F28D587A4`。桌面三平台打包成功。T79/T80/T81 验收项仍未全部勾选（T05 原版互操作等仍待完成）。
+
 ## 2026-12-16 · Android：新增触屏双指缩放/平移与状态栏缩放按钮
 
 - 问题：用户反馈 Android 上“没有缩放功能”。排查：画布此前只处理鼠标滚轮（`smooth_scroll_delta`）、快捷键与视图菜单，不读取 egui 的 `multi_touch()`；Android 单指触摸由 egui-winit 模拟成鼠标指针，不会产生缩放；底部“缩放 %”是只读标签。egui 0.31 已通过 `Event::Touch` 计算 `MultiTouchInfo`。

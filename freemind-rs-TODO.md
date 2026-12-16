@@ -190,6 +190,8 @@
 - [~] **T80 打包验证**：核实当前 Windows x64、Linux x64、macOS ARM 包；干净环境运行、中文路径、示例和许可证、校验和，明确签名状态。
 - [?] **T81 安装和升级**（T80）：保留便携版，额外安装包可选关联 .mm；升级保留设置和文档，卸载不删用户数据。发布需 T79 和用户授权。
 
+**2026-12-16 发布 v0.4.0**：GitHub Actions 构建并发布 [v0.4.0](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.4.0)，资产为 Windows x64、Linux x64、macOS Apple Silicon 压缩包与 Android debug APK（`freemind-rs-0.4.0-android-debug.apk`，versionCode 4 / versionName 0.4.0，arm64-v8a + x86_64，debug 签名；下载校验 SHA-256 `7A9CDD17DE4BE07485BAA17BCB4AC219D3E50D08BA4D8DB0F2C4977F28D587A4`）。CI 三平台通过；T79/T80/T81（T05 原版互操作、干净环境运行、安装升级等）仍未全部勾选，本次为用户明确要求下的阶段性发布。
+
 ## 30 可选扩展 · P3 · 仅经明确授权后立项
 
 - [?] **T82 AI 辅助**：本地模型优先，生成/扩展/总结/翻译/去重/任务提取预览后应用；默认关闭，无授权不外发，整次可撤销。

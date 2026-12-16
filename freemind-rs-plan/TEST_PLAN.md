@@ -50,6 +50,8 @@ git diff --check
 
 当前本地结果：`cargo test --locked` **166 项通过、0 失败**（`cargo test --locked --features perf` 同为 166 项）；fmt / 默认与 `--features perf` clippy / `--features screenshot` 与 `--features "perf screenshot"` 的 check / diff check 通过。测试数：T78 完成后 106→111，T20 后 111→113，T21 后 113→119，T06 后 119→125，批次 17 后 125→162（T22 +8、T69 +12、T58 +6、T53 +11），Android 安全区适配 +2（`platform::tests` 像素换算/面板留白），触屏双指缩放/平移 +2（`围绕触点的缩放保持交点并限幅`、`双指捏合缩放平移并抑制单指交互`）。Android 构建检查（`android/rust` 包装层 `cargo ndk ... build --release`、`gradlew assembleDebug`）通过；用户 2026-12-16 真机反馈中文软键盘输入与候选提交已可用（诊断包 versionCode 2），随后移除诊断浮层；当前 versionCode 4 的 debug 包新增触屏双指缩放/平移与状态栏 + / - / 适应 按钮，尚待真机验证；IME 删除/光标等限制仍待验证。
 
+2026-12-16 发布：v0.4.0 GitHub Actions 构建成功（Ubuntu/Windows/macOS 桌面 + Ubuntu Android debug APK）；CI 三平台通过；Android APK（versionCode 4 / versionName 0.4.0，arm64-v8a + x86_64，v2 签名）已下载校验，SHA-256 `7A9CDD17DE4BE07485BAA17BCB4AC219D3E50D08BA4D8DB0F2C4977F28D587A4`。
+
 ## T68 性能基线
 
 T68 已完成并记录在 [PERF_BASELINE.md](PERF_BASELINE.md)：当前机器为 i7-8750H / 23.88 GiB / Windows 11 Build 26300，release 配置 `opt-level="z"` + LTO。可加载的 1k/10k/50k/100k 宽树与深树均完成无头与 GUI 测量。主要结论：100k 宽树 GUI 拖拽更新帧约 406 ms（仅 update，不含 GPU 呈现/垂直同步）；100k 完整 120 步撤销峰值工作集约 6.66 GiB，6 GiB 安全预算会停在 111 步；纯链超过 200 层被解析器拒绝，调试构建在 200 层深树解析时曾栈溢出（release 成功）。配套的基准脚本、原始日志位置、失败点和复现命令见该报告。基准数据是单机非独占测量，不是自动回归门禁。

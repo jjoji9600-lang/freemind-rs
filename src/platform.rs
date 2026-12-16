@@ -167,6 +167,48 @@ pub fn pick_folder(_title: &str) -> Option<PathBuf> {
     None
 }
 
+/// 用系统默认程序打开本地文件或目录（T38）。
+///
+/// 只在用户明确确认打开外部资源后调用；只接受已存在资源的路径。
+/// 桌面平台通过系统启动器异步打开（不等待退出）；Android 暂不支持。
+pub fn open_local_path(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("资源不存在：{}", path.display()));
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = path;
+        Err("当前平台暂不支持打开本地资源".to_string())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // 经 cmd 的 start 交给系统按文件关联打开；空字符串参数是 start 的窗口标题占位，
+        // 避免带空格的路径被当作窗口标题。
+        std::process::Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("打开本地资源失败：{e}"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("打开本地资源失败：{e}"))
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("打开本地资源失败：{e}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

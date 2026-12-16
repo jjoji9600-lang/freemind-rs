@@ -711,6 +711,18 @@ fn parse_node_inner(
                         }
                         skip_element(reader)?;
                     }
+                    "freemind-rs-links" => {
+                        // T38 多链接扩展：先完整读取原文，再尝试按已知结构解析；
+                        // 结构不符时按未知元素原样保留（不静默丢失）。
+                        let raw = read_element_raw(reader, e)?;
+                        match parse_extra_links_from_raw(&raw) {
+                            Some(links) => node.extra_links.extend(links),
+                            None => node.extra_xml.push(ExtraXml {
+                                after_children: node.children.len(),
+                                raw,
+                            }),
+                        }
+                    }
                     "richcontent" => {
                         let ty = attr_of(&e, "TYPE").unwrap_or_default().to_uppercase();
                         if ty != "NODE" && ty != "NOTE" {
@@ -828,6 +840,14 @@ fn parse_node_inner(
                             node.add_save_risk("缺少 DESTINATION 的 arrowlink（未保留）", 1);
                         }
                     }
+                    "freemind-rs-links" => {
+                        // 空扩展元素不含额外链接；原样保留以便无损往返。
+                        let raw = raw_empty(e)?;
+                        node.extra_xml.push(ExtraXml {
+                            after_children: node.children.len(),
+                            raw,
+                        });
+                    }
                     "richcontent" => {
                         let ty = attr_of(&e, "TYPE").unwrap_or_default().to_uppercase();
                         if ty != "NODE" && ty != "NOTE" {
@@ -856,6 +876,73 @@ fn parse_node_inner(
             _ => {}
         }
     }
+}
+
+/// 解析 freemind-rs 多链接扩展元素原文（T38）。
+///
+/// 仅当结构完全符合 `<freemind-rs-links><link VALUE="..."/>...</freemind-rs-links>` 时
+/// 返回 `Some`；根/子元素属性、未知子元素或非空白文本都会返回 `None`，由调用方按
+/// 未知元素原样保留，避免静默丢弃扩展数据。
+fn parse_extra_links_from_raw(raw: &str) -> Option<Vec<String>> {
+    let mut reader = Reader::from_str(raw);
+    reader.config_mut().trim_text(true);
+    let mut links = Vec::new();
+    // 0 = 根元素之外，1 = 根元素内、link 之外，>=2 不允许
+    let mut depth = 0usize;
+    loop {
+        match reader.read_event().ok()? {
+            Event::Start(e) => {
+                let name = local_name(e.name().as_ref());
+                if depth == 0 {
+                    if name != "freemind-rs-links" || e.attributes().count() != 0 {
+                        return None;
+                    }
+                } else if depth == 1 {
+                    if name != "link" {
+                        return None;
+                    }
+                    let attrs = raw_attrs(&e);
+                    if attrs.len() != 1 || !attrs[0].0.eq_ignore_ascii_case("VALUE") {
+                        return None;
+                    }
+                    links.push(attrs[0].1.clone());
+                } else {
+                    return None;
+                }
+                depth += 1;
+            }
+            Event::Empty(e) => {
+                let name = local_name(e.name().as_ref());
+                if depth != 1 || name != "link" {
+                    return None;
+                }
+                let attrs = raw_attrs(&e);
+                if attrs.len() != 1 || !attrs[0].0.eq_ignore_ascii_case("VALUE") {
+                    return None;
+                }
+                links.push(attrs[0].1.clone());
+            }
+            Event::End(_) => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
+            Event::Text(t) => {
+                // 仅允许空白文本（缩进/换行）。
+                if t.iter().any(|b| !b.is_ascii_whitespace()) {
+                    return None;
+                }
+            }
+            Event::Comment(_) | Event::Decl(_) | Event::PI(_) => {}
+            Event::CData(_) | Event::DocType(_) => return None,
+            Event::Eof => break,
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    Some(links)
 }
 
 fn apply_font(node: &mut Node, a: &HashMap<String, String>) {
@@ -1227,6 +1314,20 @@ fn write_node(
         }
         s.push_str("/>\n");
         out.push_str(&s);
+    }
+
+    // T38 额外链接：FreeMind 1.0 的 LINK 只能保存一条，其余链接写入 freemind-rs 扩展，
+    // 由本程序读取时恢复为额外链接；原版软件读取时忽略该未知元素（不破坏 XML）。
+    if !n.extra_links.is_empty() {
+        out.push_str(&format!("{}  <freemind-rs-links>\n", indent));
+        for link in &n.extra_links {
+            out.push_str(&format!(
+                "{}    <link VALUE=\"{}\"/>\n",
+                indent,
+                esc_xml_attr(link)
+            ));
+        }
+        out.push_str(&format!("{}  </freemind-rs-links>\n", indent));
     }
 
     // 自定义属性
@@ -2216,5 +2317,184 @@ mod tests {
         assert_eq!(again.root.modified, root.modified);
         assert_eq!(again.root.icons, root.icons);
         assert_eq!(again.root.children[0].edge, child.edge);
+    }
+
+    #[test]
+    fn t38_多链接扩展往返与异常保留() {
+        let mut map = MindMap::with_root_text("根");
+        let root = map.root.id;
+        let id = map.add_child(root, "多链接", None).unwrap();
+        {
+            let node = map.find_mut(id).unwrap();
+            node.link = Some("https://example.com".into());
+            node.extra_links = vec!["#ID_other".into(), "docs/说明.md".into()];
+        }
+        let out = to_xml(&map).unwrap();
+        assert!(out.contains("LINK=\"https://example.com\""));
+        assert!(out.contains("<freemind-rs-links>"));
+        assert!(out.contains("<link VALUE=\"#ID_other\"/>"));
+        assert!(out.contains("<link VALUE=\"docs/说明.md\"/>"));
+        let again = parse(out.as_bytes()).unwrap();
+        let n = again
+            .root
+            .children
+            .iter()
+            .find(|n| n.text == "多链接")
+            .unwrap();
+        assert_eq!(n.link.as_deref(), Some("https://example.com"));
+        assert_eq!(
+            n.extra_links,
+            vec!["#ID_other".to_string(), "docs/说明.md".to_string()]
+        );
+        assert_eq!(
+            n.all_links(),
+            vec!["https://example.com", "#ID_other", "docs/说明.md"]
+        );
+        // 已知多链接扩展不记为保存风险；二次写出稳定
+        assert!(again.save_risks().is_empty(), "{:?}", again.save_risks());
+        let out2 = to_xml(&again).unwrap();
+        assert_eq!(out, out2, "多链接扩展应幂等往返");
+        // 自由文本/特殊字符转义后仍可完整回读
+        let mut map2 = MindMap::with_root_text("根");
+        let root2 = map2.root.id;
+        let id2 = map2.add_child(root2, "转义", None).unwrap();
+        map2.find_mut(id2).unwrap().link = Some("https://example.com/?a=1&b=\"2\"".into());
+        map2.find_mut(id2).unwrap().extra_links =
+            vec!["<weird> & \"quoted\"".into(), "路径/带 空格.mm#ID_x".into()];
+        let out = to_xml(&map2).unwrap();
+        let back = parse(out.as_bytes()).unwrap();
+        let n2 = back
+            .root
+            .children
+            .iter()
+            .find(|n| n.text == "转义")
+            .unwrap();
+        assert_eq!(n2.link.as_deref(), Some("https://example.com/?a=1&b=\"2\""));
+        assert_eq!(
+            n2.extra_links,
+            vec![
+                "<weird> & \"quoted\"".to_string(),
+                "路径/带 空格.mm#ID_x".to_string()
+            ]
+        );
+        assert_eq!(to_xml(&back).unwrap(), out);
+
+        // 结构异常的扩展元素按未知元素原样保留（不解析、不静默丢弃）
+        let weird = r##"<map version="1.0.1"><node TEXT="根"><node TEXT="异常" LINK="#ID_a">
+          <freemind-rs-links extra="1"><link VALUE="x"/></freemind-rs-links>
+        </node></node></map>"##;
+        let m = parse(weird.as_bytes()).unwrap();
+        let n = &m.root.children[0];
+        assert!(n.extra_links.is_empty());
+        assert!(n
+            .extra_xml
+            .iter()
+            .any(|x| x.raw.contains("freemind-rs-links") && x.raw.contains("extra=\"1\"")));
+        let out = to_xml(&m).unwrap();
+        assert!(out.contains("freemind-rs-links"));
+        assert!(out.contains("extra=\"1\""));
+        // 缺少 VALUE 的 link 子元素同样按未知元素保留
+        let bad = r##"<map version="1.0.1"><node TEXT="根"><node TEXT="缺值">
+          <freemind-rs-links><link/></freemind-rs-links>
+        </node></node></map>"##;
+        let m = parse(bad.as_bytes()).unwrap();
+        assert!(m.root.children[0].extra_links.is_empty());
+        assert!(m.root.children[0]
+            .extra_xml
+            .iter()
+            .any(|x| x.raw.contains("<link/>")));
+        // 空扩展元素原样保留
+        let empty = r##"<map version="1.0.1"><node TEXT="根"><node TEXT="空扩展"><freemind-rs-links/></node></node></map>"##;
+        let m = parse(empty.as_bytes()).unwrap();
+        assert!(m.root.children[0]
+            .extra_xml
+            .iter()
+            .any(|x| x.raw.contains("freemind-rs-links")));
+        // 未知属性/子元素不因多链接解析而消失
+        let xml = r##"<map version="1.0.1"><node TEXT="根"><node TEXT="n" custom="v"><freemind-rs-links><link VALUE="#ID_1"/><link VALUE="https://b"/></freemind-rs-links><unknown a="b"/></node></node></map>"##;
+        let m = parse(xml.as_bytes()).unwrap();
+        let n = &m.root.children[0];
+        assert_eq!(
+            n.extra_links,
+            vec!["#ID_1".to_string(), "https://b".to_string()]
+        );
+        assert!(n.extra_attrs.iter().any(|(k, v)| k == "custom" && v == "v"));
+        assert!(n.extra_xml.iter().any(|x| x.raw.contains("<unknown")));
+        let out = to_xml(&m).unwrap();
+        let back = parse(out.as_bytes()).unwrap();
+        let n = &back.root.children[0];
+        // 已知扩展按已知位置写出，未知元素仍原样保留
+        assert_eq!(n.extra_links.len(), 2);
+        assert!(n.extra_attrs.iter().any(|(k, v)| k == "custom" && v == "v"));
+        assert!(n.extra_xml.iter().any(|x| x.raw.contains("<unknown")));
+    }
+
+    #[test]
+    fn t39_箭头形状控制点与未知属性往返() {
+        let xml = r##"<map version="1.0.1"><node TEXT="根" ID="ID_root">
+          <node TEXT="源" ID="ID_src">
+            <arrowlink DESTINATION="ID_dst" STARTARROW="Default" ENDARROW="None" COLOR="#112233"
+              SHAPE="FLOW" STARTINCLINATION="-120;45;" ENDINCLINATION="240;-15.5;"
+              ID="Arrow_ID_9" CUSTOM="保留"/>
+          </node>
+          <node TEXT="目标" ID="ID_dst"/>
+        </node></map>"##;
+        let mut map = parse(xml.as_bytes()).unwrap();
+        let src_id = map.root.children[0].id;
+        let target_id = map.root.children[1].id;
+        {
+            let a = &map.root.children[0].arrowlinks[0];
+            assert_eq!(a.target, Some(target_id));
+            assert_eq!(a.destination, "ID_dst");
+            assert_eq!(a.start_arrow.as_deref(), Some("Default"));
+            assert_eq!(a.end_arrow.as_deref(), Some("None"));
+            assert_eq!(a.color.as_deref(), Some("#112233"));
+            assert_eq!(a.shape(), Some("FLOW"));
+            assert_eq!(a.start_inclination(), Some((-120.0, 45.0)));
+            assert_eq!(a.end_inclination(), Some((240.0, -15.5)));
+            assert_eq!(a.extra_value("ID"), Some("Arrow_ID_9"));
+            assert_eq!(a.extra_value("CUSTOM"), Some("保留"));
+        }
+        // 写回保留全部属性，二次往返稳定，且无保存风险
+        let out = to_xml(&map).unwrap();
+        for needle in [
+            "SHAPE=\"FLOW\"",
+            "STARTINCLINATION=\"-120;45;\"",
+            "ENDINCLINATION=\"240;-15.5;\"",
+            "ID=\"Arrow_ID_9\"",
+            "CUSTOM=\"保留\"",
+        ] {
+            assert!(out.contains(needle), "缺少 {needle}：{out}");
+        }
+        let again = parse(out.as_bytes()).unwrap();
+        assert_eq!(to_xml(&again).unwrap(), out);
+        assert!(again.save_risks().is_empty(), "{:?}", again.save_risks());
+        // 编辑颜色/形状/控制点后，未知属性与 DESTINATION/目标保持
+        let edit = crate::model::ArrowLinkEdit {
+            start_arrow: Some("None".into()),
+            end_arrow: Some("Default".into()),
+            color: Some("#aabbcc".into()),
+            shape: Some("LINE".into()),
+            start_inclination: Some("-10;-20;".into()),
+            end_inclination: Some("30;40;".into()),
+        };
+        let arrow = map.find_mut(src_id).unwrap().arrowlinks.get_mut(0).unwrap();
+        assert!(edit.apply(arrow));
+        assert_eq!(arrow.extra_value("ID"), Some("Arrow_ID_9"));
+        assert_eq!(arrow.extra_value("CUSTOM"), Some("保留"));
+        assert_eq!(arrow.target, Some(target_id));
+        let out = to_xml(&map).unwrap();
+        assert!(out.contains("SHAPE=\"LINE\""));
+        assert!(out.contains("ID=\"Arrow_ID_9\""));
+        assert!(out.contains("CUSTOM=\"保留\""));
+        assert!(out.contains("STARTARROW=\"None\""));
+        let back = parse(out.as_bytes()).unwrap();
+        let a = &back.root.children[0].arrowlinks[0];
+        assert_eq!(a.shape(), Some("LINE"));
+        assert_eq!(a.start_inclination(), Some((-10.0, -20.0)));
+        assert_eq!(a.end_inclination(), Some((30.0, 40.0)));
+        assert_eq!(a.extra_value("ID"), Some("Arrow_ID_9"));
+        assert_eq!(a.target, Some(back.root.children[1].id));
+        assert!(back.save_risks().is_empty());
     }
 }

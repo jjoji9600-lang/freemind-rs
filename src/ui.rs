@@ -1,12 +1,16 @@
 //! 顶部菜单与工具栏、搜索条、左侧大纲面板、右侧样式属性面板、底部状态栏与弹窗。
 
-use crate::app::{node_time_label, ExportKind, FreemindApp, ImportKind, TextImportKind};
+use crate::app::{
+    classify_link, node_time_label, ArrowEditorState, ExportKind, FreemindApp, ImportKind,
+    LinkOpenKind, LinkTarget, TextImportKind,
+};
 use crate::i18n::{tr, Language, UiLocale};
 use crate::icons;
 use crate::layout::LayoutMode;
 use crate::model::{
-    node_title_plain, AttributeDuplicatePolicy, ChildSort, FilterColorField, FilterCondition,
-    FilterLogic, FilterTimeField, FilterTimeOp, Node, NodeFont, NodeId, SearchRange, SearchScope,
+    node_title_plain, ArrowDirection, ArrowLink, AttributeDuplicatePolicy, ChildSort,
+    FilterColorField, FilterCondition, FilterLogic, FilterTimeField, FilterTimeOp, Node, NodeFont,
+    NodeId, SearchRange, SearchScope,
 };
 use crate::templates::TemplateKind;
 use crate::theme::{self, MapTheme, ThemeMode};
@@ -172,6 +176,32 @@ fn normalize_edge(n: &mut Node) {
         if e.color.is_none() && e.style.is_none() && e.width.is_none() && e.dash.is_none() {
             n.edge = None;
         }
+    }
+}
+
+/// 链接管理窗口动作（T38；窗口绘制后统一应用，避免借用冲突）。
+enum LinkWindowAction {
+    Add(String),
+    Remove(usize),
+    Promote(usize),
+    Open(String),
+    LinkTo(NodeId),
+    CopyLocal,
+    CopyCross,
+    Close,
+}
+
+/// 链接解析结果的简短类型标签（链接管理窗口显示用）。
+fn link_kind_label(target: LinkTarget) -> &'static str {
+    match target {
+        LinkTarget::LocalNode { .. } => "图内节点",
+        LinkTarget::CrossMapNode { .. } => "跨图节点",
+        LinkTarget::MapFile { .. } => "导图文件",
+        LinkTarget::Url(_) => "外部网址",
+        LinkTarget::LocalPath { .. } => "本地资源（需确认）",
+        LinkTarget::RelativeWithoutBase { .. } => "相对路径（文档未保存）",
+        LinkTarget::Unsafe { .. } => "已阻止的链接",
+        LinkTarget::Invalid { .. } => "无效链接",
     }
 }
 
@@ -1271,6 +1301,90 @@ impl FreemindApp {
             .clicked()
         {
             self.open_link(ctx);
+            ui.close_menu();
+        }
+        ui.separator();
+        ui.menu_button("链接与导航", |ui| {
+            if ui
+                .add_enabled(has_sel, egui::Button::new("链接管理…"))
+                .clicked()
+            {
+                self.open_link_editor(ctx);
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(has_sel, egui::Button::new("复制节点链接（图内 #ID）"))
+                .clicked()
+            {
+                self.copy_node_link_local(ctx);
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(
+                    has_sel,
+                    egui::Button::new("复制跨图相对链接（文件名.mm#ID）"),
+                )
+                .clicked()
+            {
+                self.copy_node_link_cross_map(ctx);
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui
+                .add_enabled(
+                    !self.link_history.back.is_empty(),
+                    egui::Button::new("链接后退 (Ctrl+Shift+←)"),
+                )
+                .clicked()
+            {
+                self.link_back(ctx);
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(
+                    !self.link_history.forward.is_empty(),
+                    egui::Button::new("链接前进 (Ctrl+Shift+→)"),
+                )
+                .clicked()
+            {
+                self.link_forward(ctx);
+                ui.close_menu();
+            }
+            ui.separator();
+            let has_arrows = sel_valid
+                .and_then(|id| self.map.find(id))
+                .map(|n| !n.arrowlinks.is_empty())
+                .unwrap_or(false);
+            if ui
+                .add_enabled(has_arrows, egui::Button::new("编辑箭头链接…"))
+                .on_hover_text("编辑首条箭头的方向、颜色、形状与倾斜控制点")
+                .clicked()
+            {
+                if let Some(id) = sel_valid {
+                    self.open_arrow_editor(id, 0, ctx);
+                }
+                ui.close_menu();
+            }
+        });
+        let clone_member = sel_valid
+            .map(|id| self.map.is_clone_member(id))
+            .unwrap_or(false);
+        if ui
+            .add_enabled(
+                not_root,
+                egui::Button::new("创建克隆节点（双向同步） (Ctrl+Shift+D)"),
+            )
+            .on_hover_text("与普通复制分开：克隆与源节点双向同步子树；关系仅当前会话有效")
+            .clicked()
+        {
+            self.clone_selected_branch(ctx);
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(clone_member, egui::Button::new("解除克隆（转为独立节点）"))
+            .clicked()
+        {
+            self.detach_clone_selected(ctx);
             ui.close_menu();
         }
     }
@@ -2824,19 +2938,63 @@ impl FreemindApp {
         } else if sel.is_none() {
             self.color_inputs.node = None;
         }
-        let arrow_labels: Vec<(usize, String)> = snap
+        let sel_clone_members = sel.and_then(|id| self.map.clone_members_of(id));
+        let sel_clone_member_of = sel.and_then(|id| self.map.clone_involvement(id));
+        let arrow_labels: Vec<(usize, String, String)> = snap
             .as_ref()
             .map(|n| {
                 n.arrowlinks
                     .iter()
                     .enumerate()
                     .map(|(idx, a)| {
-                        let title = a
-                            .target
-                            .and_then(|t| self.map.find(t))
-                            .map(|t| t.text.clone())
-                            .unwrap_or_else(|| a.destination.clone());
-                        (idx, title)
+                        let (title, missing) = match a.target {
+                            Some(t) => match self.map.find(t) {
+                                Some(tn) => (tn.text.clone(), false),
+                                None => (a.destination.clone(), true),
+                            },
+                            None => (a.destination.clone(), true),
+                        };
+                        let target_text = if missing {
+                            format!("{title}（目标缺失，保留 DESTINATION）")
+                        } else {
+                            title
+                        };
+                        // T39：摘要显示方向、颜色、形状、控制点与保留的未知扩展属性数量。
+                        let mut parts: Vec<String> = Vec::new();
+                        if let Some(dir) = ArrowDirection::from_link(a) {
+                            parts.push(dir.label().to_string());
+                        } else {
+                            parts.push(format!(
+                                "方向自定义（起点={}，终点={}）",
+                                a.start_arrow.as_deref().unwrap_or("（空）"),
+                                a.end_arrow.as_deref().unwrap_or("（空）")
+                            ));
+                        }
+                        if let Some(c) = &a.color {
+                            parts.push(format!("颜色 {c}"));
+                        }
+                        if let Some(sh) = a.shape() {
+                            parts.push(format!("形状 {sh}"));
+                        }
+                        if let Some((x, y)) = a.start_inclination() {
+                            parts.push(format!("起点控制点 {x};{y}"));
+                        }
+                        if let Some((x, y)) = a.end_inclination() {
+                            parts.push(format!("终点控制点 {x};{y}"));
+                        }
+                        let unknown = a
+                            .extra_attrs
+                            .iter()
+                            .filter(|(k, _)| {
+                                !["SHAPE", "STARTINCLINATION", "ENDINCLINATION"]
+                                    .iter()
+                                    .any(|known| k.eq_ignore_ascii_case(known))
+                            })
+                            .count();
+                        if unknown > 0 {
+                            parts.push(format!("保留扩展属性 {unknown} 项"));
+                        }
+                        (idx, target_text, parts.join(" · "))
                     })
                     .collect()
             })
@@ -2877,9 +3035,12 @@ impl FreemindApp {
         let brush_targets = self.style_brush_targets(false).len();
         let brush_level_targets = self.style_brush_targets(true).len();
         let mut start_link = false;
+        let mut edit_arrow: Option<usize> = None;
         let mut del_arrow: Option<usize> = None;
         let mut edit_note = false;
         let mut open_link = false;
+        let mut manage_links = false;
+        let mut detach_clone = false;
 
         egui::SidePanel::right("inspector_panel")
             .resizable(true)
@@ -3828,13 +3989,24 @@ impl FreemindApp {
                     if ui.button("＋ 连接到画布节点…").clicked() {
                         start_link = true;
                     }
-                    for (idx, target_text) in &arrow_labels {
-                        ui.horizontal(|ui| {
+                    if arrow_labels.is_empty() {
+                        ui.label(egui::RichText::new("暂无箭头链接").small().color(muted));
+                    }
+                    for (idx, target_text, summary) in &arrow_labels {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(format!("→ {target_text}"));
+                            if ui
+                                .small_button("改")
+                                .on_hover_text("编辑方向 / 颜色 / 形状 / 控制点")
+                                .clicked()
+                            {
+                                edit_arrow = Some(*idx);
+                            }
                             if ui.small_button("删").clicked() {
                                 del_arrow = Some(*idx);
                             }
                         });
+                        ui.label(egui::RichText::new(summary).small().color(muted));
                     }
                     ui.add_space(6.0);
 
@@ -4056,10 +4228,70 @@ impl FreemindApp {
                         if ui.button("编辑备注 / 链接").clicked() {
                             edit_note = true;
                         }
-                        if node.link.is_some() && ui.button("打开链接").clicked() {
+                        if node.primary_link().is_some() && ui.button("打开链接").clicked() {
                             open_link = true;
                         }
                     });
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button("管理链接…")
+                            .on_hover_text("多链接、目标节点选择、复制节点链接、图内/跨图跳转")
+                            .clicked()
+                        {
+                            manage_links = true;
+                        }
+                        if !node.extra_links.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "共 {} 条链接（额外 {} 条）",
+                                    node.all_links().len(),
+                                    node.extra_links.len()
+                                ))
+                                .small()
+                                .color(muted),
+                            );
+                        }
+                    });
+                    if let Some(members) = &sel_clone_members {
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "克隆节点：与另外 {} 个成员双向同步子树",
+                                members.len().saturating_sub(1)
+                            ))
+                            .small()
+                            .color(theme::LINK_BADGE),
+                        );
+                        if ui
+                            .small_button("解除克隆（转为独立）")
+                            .on_hover_text("解除后该节点成为独立副本；其余成员继续同步")
+                            .clicked()
+                        {
+                            detach_clone = true;
+                        }
+                        ui.label(
+                            egui::RichText::new(
+                                "同步关系仅当前会话有效；保存后各成员保留完整数据，重开为独立节点",
+                            )
+                            .small()
+                            .color(muted),
+                        );
+                    } else if let Some(member) = sel_clone_member_of {
+                        ui.separator();
+                        let member_title = self
+                            .map
+                            .find(member)
+                            .map(node_title_plain)
+                            .unwrap_or_default();
+                        let brief: String = member_title.chars().take(18).collect();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "位于克隆子树内：随成员「{brief}」同步（不能单独解除）"
+                            ))
+                            .small()
+                            .color(theme::LINK_BADGE),
+                        );
+                    }
                 });
             });
 
@@ -4139,11 +4371,20 @@ impl FreemindApp {
         if let Some(idx) = del_arrow {
             self.remove_arrowlink(id, idx, ctx);
         }
+        if let Some(idx) = edit_arrow {
+            self.open_arrow_editor(id, idx, ctx);
+        }
         if edit_note {
             self.open_note_editor(ctx);
         }
         if open_link {
             self.open_link(ctx);
+        }
+        if manage_links {
+            self.open_link_editor(ctx);
+        }
+        if detach_clone {
+            self.detach_clone_selected(ctx);
         }
     }
 
@@ -4411,6 +4652,9 @@ impl FreemindApp {
                     );
                 } else if now < self.status_until && !self.status.is_empty() {
                     ui.colored_label(theme::SELECTION, self.status.as_str());
+                } else if let Some(notice) = self.clone_notice.clone() {
+                    // T42：克隆同步因冲突/失效被解除时的提示（不伪装同步成功）。
+                    ui.colored_label(Color32::from_rgb(0xd9, 0x77, 0x06), notice);
                 } else {
                     ui.label(
                         egui::RichText::new(
@@ -4641,7 +4885,484 @@ impl FreemindApp {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // 链接、箭头与克隆窗口（T38/T39/T42）
+    // -----------------------------------------------------------------------
+
+    /// 外部资源确认、链接提示、链接管理与箭头编辑窗口（T38/T39）。
+    ///
+    /// 窗口绘制期间只收集动作，绘制结束后再调用 app 层命令，避免借用冲突；
+    /// 所有确认/取消/校验失败路径都不修改节点上的链接与箭头数据。
+    pub(crate) fn link_windows(&mut self, ctx: &Context) {
+        let muted = self.prefs.theme.text_muted();
+        let warning = Color32::from_rgb(0xd9, 0x77, 0x06);
+        let error = Color32::from_rgb(0xb4, 0x1c, 0x1c);
+
+        // 打开外部资源前的确认（T38）：确认前不启动浏览器/系统程序。
+        if let Some(pending) = self.pending_link_open.clone() {
+            let mut open = true;
+            let mut confirm = false;
+            let mut cancel = false;
+            egui::Window::new("确认打开外部资源")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    let heading = if pending.kind == LinkOpenKind::Url {
+                        "即将在系统浏览器中打开以下外部链接："
+                    } else {
+                        "即将交给系统默认程序打开以下本地文件/目录："
+                    };
+                    ui.label(heading);
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&pending.target).monospace()).wrap(),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("节点上的链接原文：{}", pending.raw))
+                            .small()
+                            .color(muted),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "仅在你确认后才打开；取消不会修改或删除节点上的链接。外部程序的行为由系统及其关联应用决定。",
+                        )
+                        .small()
+                        .color(muted),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("打开").clicked() {
+                            confirm = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if !open || cancel {
+                self.cancel_link_open(ctx);
+            } else if confirm {
+                self.confirm_link_open(ctx);
+            }
+        }
+
+        // 缺失目标 / 危险链接等提示（T38）：只提示，不改写或删除链接。
+        if let Some(msg) = self.link_notice.clone() {
+            let mut open = true;
+            let mut dismiss = false;
+            egui::Window::new("链接提示")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(msg.as_str());
+                    ui.label(
+                        egui::RichText::new(
+                            "链接本身未被修改或删除；可在「管理链接…」中修正目标。",
+                        )
+                        .small()
+                        .color(muted),
+                    );
+                    if ui.button("知道了").clicked() {
+                        dismiss = true;
+                    }
+                });
+            if !open || dismiss {
+                self.dismiss_link_notice();
+            }
+        }
+
+        // 链接管理窗口（T38）：多链接、目标选择、复制节点链接、打开指定链接。
+        if self.link_editor.is_some() {
+            let mut open = true;
+            let (id, mut new_link, mut target_filter, status) = match self.link_editor.as_ref() {
+                Some(e) => (
+                    e.id,
+                    e.new_link.clone(),
+                    e.target_filter.clone(),
+                    e.status.clone(),
+                ),
+                None => (0, String::new(), String::new(), String::new()),
+            };
+            let node_present = self.map.find(id).is_some();
+            let node_title = self.map.find(id).map(node_title_plain).unwrap_or_default();
+            let links: Vec<String> = self
+                .map
+                .find(id)
+                .map(|n| n.all_links().into_iter().map(str::to_string).collect())
+                .unwrap_or_default();
+            let base_dir = self
+                .file_path
+                .as_ref()
+                .and_then(|p| p.parent())
+                .map(std::path::Path::to_path_buf);
+            let link_kinds: Vec<&'static str> = links
+                .iter()
+                .map(|l| link_kind_label(classify_link(l, base_dir.as_deref())))
+                .collect();
+            let mut candidates: Vec<(NodeId, String)> = Vec::new();
+            {
+                let filter_lower = target_filter.to_lowercase();
+                fn walk(
+                    n: &Node,
+                    depth: usize,
+                    self_id: NodeId,
+                    filter: &str,
+                    out: &mut Vec<(NodeId, String)>,
+                ) {
+                    if out.len() >= 120 {
+                        return;
+                    }
+                    let title = node_title_plain(n);
+                    if n.id != self_id
+                        && (filter.is_empty() || title.to_lowercase().contains(filter))
+                    {
+                        let mut label = "· ".repeat(depth.min(6));
+                        if title.trim().is_empty() {
+                            label.push_str("（空节点）");
+                        } else {
+                            label.push_str(&title.chars().take(30).collect::<String>());
+                        }
+                        out.push((n.id, label));
+                    }
+                    for c in &n.children {
+                        walk(c, depth + 1, self_id, filter, out);
+                    }
+                }
+                walk(&self.map.root, 0, id, &filter_lower, &mut candidates);
+            }
+            let mut action: Option<LinkWindowAction> = None;
+            egui::Window::new("链接管理")
+                .open(&mut open)
+                .default_size([580.0, 540.0])
+                .show(ctx, |ui| {
+                    if !node_present {
+                        ui.label("节点已不存在，链接管理窗口已失效。");
+                        return;
+                    }
+                    let shown_title = if node_title.trim().is_empty() {
+                        "（空节点）"
+                    } else {
+                        node_title.as_str()
+                    };
+                    ui.label(format!("节点：{shown_title}"));
+                    ui.label(
+                        egui::RichText::new(
+                            "主链接写入 FreeMind 的 LINK；额外链接保存在 freemind-rs 扩展 <freemind-rs-links> 中（本程序完整往返，FreeMind 1.0 只读取主链接）。",
+                        )
+                        .small()
+                        .color(muted),
+                    );
+                    ui.separator();
+                    ui.label(egui::RichText::new("已有链接").strong());
+                    if links.is_empty() {
+                        ui.label(egui::RichText::new("（无链接）").color(muted));
+                    }
+                    for (idx, link) in links.iter().enumerate() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}. [{}] {}",
+                                    idx + 1,
+                                    link_kinds[idx],
+                                    link
+                                ))
+                                .monospace(),
+                            );
+                            if ui.small_button("打开").clicked() {
+                                action = Some(LinkWindowAction::Open(link.clone()));
+                            }
+                            if idx > 0 && ui.small_button("设为主链接").clicked() {
+                                action = Some(LinkWindowAction::Promote(idx));
+                            }
+                            if ui.small_button("删除").clicked() {
+                                action = Some(LinkWindowAction::Remove(idx));
+                            }
+                        });
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label("新链接：");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut new_link)
+                                .hint_text("https://…、#ID、相对路径.mm#ID 或本地文件/目录")
+                                .desired_width(320.0),
+                        );
+                        if ui.button("添加").clicked() {
+                            action = Some(LinkWindowAction::Add(new_link.trim().to_string()));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("复制节点链接（图内 #ID）").clicked() {
+                            action = Some(LinkWindowAction::CopyLocal);
+                        }
+                        if ui.button("复制跨图相对链接").clicked() {
+                            action = Some(LinkWindowAction::CopyCross);
+                        }
+                    });
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(
+                            "选择目标节点（添加图内 #ID 链接；目标缺少 ID 时自动分配唯一 ID）",
+                        )
+                        .strong(),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("筛选：");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut target_filter)
+                                .hint_text("按标题包含筛选")
+                                .desired_width(200.0),
+                        );
+                    });
+                    egui::ScrollArea::vertical()
+                        .id_salt("link_editor_targets")
+                        .max_height(170.0)
+                        .show(ui, |ui| {
+                            for (cid, label) in &candidates {
+                                if ui.selectable_label(false, label).clicked() {
+                                    action = Some(LinkWindowAction::LinkTo(*cid));
+                                }
+                            }
+                        });
+                    if !status.is_empty() {
+                        ui.colored_label(error, status.as_str());
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("关闭").clicked() {
+                            action = Some(LinkWindowAction::Close);
+                        }
+                    });
+                });
+            if !open || matches!(action, Some(LinkWindowAction::Close)) {
+                self.close_link_editor();
+            } else {
+                let mut clear_new = false;
+                match action {
+                    Some(LinkWindowAction::Add(raw)) => {
+                        if self.add_node_link(id, &raw, ctx) {
+                            clear_new = true;
+                        }
+                    }
+                    Some(LinkWindowAction::Remove(idx)) => {
+                        self.remove_node_link(id, idx, ctx);
+                    }
+                    Some(LinkWindowAction::Promote(idx)) => {
+                        self.promote_node_link(id, idx, ctx);
+                    }
+                    Some(LinkWindowAction::Open(link)) => {
+                        self.open_link_value(&link, ctx);
+                    }
+                    Some(LinkWindowAction::LinkTo(target)) => {
+                        self.add_internal_link_to_node(id, target, ctx);
+                    }
+                    Some(LinkWindowAction::CopyLocal) => {
+                        self.select_only(id);
+                        self.copy_node_link_local(ctx);
+                    }
+                    Some(LinkWindowAction::CopyCross) => {
+                        self.select_only(id);
+                        self.copy_node_link_cross_map(ctx);
+                    }
+                    Some(LinkWindowAction::Close) | None => {}
+                }
+                if let Some(e) = self.link_editor.as_mut() {
+                    e.new_link = if clear_new { String::new() } else { new_link };
+                    e.target_filter = target_filter;
+                    e.status = self.status.clone();
+                }
+            }
+        }
+
+        // 箭头编辑窗口（T39）：方向、颜色、形状、控制点均可编辑并回读。
+        if self.arrow_editor.is_some() {
+            let mut open = true;
+            let mut state = match self.arrow_editor.as_ref() {
+                Some(e) => e.clone(),
+                None => ArrowEditorState::default(),
+            };
+            let mut save = false;
+            let mut cancel = false;
+            let target_info = match self
+                .map
+                .find(state.from)
+                .and_then(|n| n.arrowlinks.get(state.index))
+            {
+                Some(a) => {
+                    let title = a
+                        .target
+                        .and_then(|t| self.map.find(t))
+                        .map(node_title_plain);
+                    Some((a.destination.clone(), title, a.target.is_none()))
+                }
+                None => None,
+            };
+            egui::Window::new("编辑箭头链接")
+                .open(&mut open)
+                .collapsible(false)
+                .default_size([500.0, 470.0])
+                .show(ctx, |ui| {
+                    let Some((destination, target_title, unresolved)) = target_info.as_ref()
+                    else {
+                        ui.label("箭头链接已不存在。");
+                        return;
+                    };
+                    ui.label(format!(
+                        "目标：{}（DESTINATION={}）",
+                        target_title.as_deref().unwrap_or("（无法解析）"),
+                        destination
+                    ));
+                    if *unresolved {
+                        ui.colored_label(
+                            warning,
+                            "目标无法解析：保留原 DESTINATION，不静默删除；保存前由保存风险提示（T04）列出。",
+                        );
+                    }
+                    ui.separator();
+                    ui.label(egui::RichText::new("方向（起点 / 终点箭头）").strong());
+                    let probe = ArrowLink {
+                        start_arrow: if state.start_arrow.trim().is_empty() {
+                            None
+                        } else {
+                            Some(state.start_arrow.clone())
+                        },
+                        end_arrow: if state.end_arrow.trim().is_empty() {
+                            None
+                        } else {
+                            Some(state.end_arrow.clone())
+                        },
+                        ..Default::default()
+                    };
+                    let current_dir = ArrowDirection::from_link(&probe);
+                    ui.horizontal_wrapped(|ui| {
+                        for dir in ArrowDirection::all() {
+                            if ui.radio(current_dir == Some(dir), dir.label()).clicked() {
+                                state.start_arrow = dir.start_arrow().to_string();
+                                state.end_arrow = dir.end_arrow().to_string();
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("起点箭头：");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.start_arrow)
+                                .desired_width(110.0)
+                                .hint_text("None / Default"),
+                        );
+                        ui.label("终点箭头：");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.end_arrow)
+                                .desired_width(110.0)
+                                .hint_text("None / Default"),
+                        );
+                    });
+                    ui.separator();
+                    ui.label(egui::RichText::new("颜色（COLOR）").strong());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.color)
+                                .desired_width(100.0)
+                                .hint_text("#rrggbb"),
+                        );
+                        for (name, hex) in theme::PRESET_COLORS {
+                            if ui.small_button(*name).on_hover_text(*hex).clicked() {
+                                state.color = (*hex).to_string();
+                            }
+                        }
+                        if ui.small_button("恢复默认颜色").clicked() {
+                            state.color.clear();
+                        }
+                    });
+                    ui.separator();
+                    ui.label(egui::RichText::new("形状（SHAPE）").strong());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.shape)
+                                .desired_width(140.0)
+                                .hint_text("CUBIC_CURVE / LINE / FLOW"),
+                        );
+                        for (label, value) in [
+                            ("默认曲线", "CUBIC_CURVE"),
+                            ("直线", "LINE"),
+                            ("流动", "FLOW"),
+                        ] {
+                            if ui.small_button(label).clicked() {
+                                state.shape = value.to_string();
+                            }
+                        }
+                        if ui.small_button("恢复默认形状").clicked() {
+                            state.shape.clear();
+                        }
+                    });
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new("控制点 / 倾斜（STARTINCLINATION、ENDINCLINATION）")
+                            .strong(),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "格式 “x;y” 或 “x;y;”（地图坐标偏移；留空使用默认曲线控制点）",
+                        )
+                        .small()
+                        .color(muted),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("起点：");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.start_inclination)
+                                .desired_width(110.0)
+                                .hint_text("x;y"),
+                        );
+                        ui.label("终点：");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.end_inclination)
+                                .desired_width(110.0)
+                                .hint_text("x;y"),
+                        );
+                    });
+                    ui.label(
+                        egui::RichText::new(
+                            "DESTINATION、运行期目标与未知扩展属性（如箭头 ID）在编辑时原样保留。",
+                        )
+                        .small()
+                        .color(muted),
+                    );
+                    if !state.status.is_empty() {
+                        ui.colored_label(error, state.status.as_str());
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("保存").clicked() {
+                            save = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if !open || cancel {
+                self.close_arrow_editor();
+            } else {
+                // 先把本次输入写回窗口状态，校验失败或未保存时不丢输入。
+                if let Some(e) = self.arrow_editor.as_mut() {
+                    e.start_arrow = state.start_arrow.clone();
+                    e.end_arrow = state.end_arrow.clone();
+                    e.color = state.color.clone();
+                    e.shape = state.shape.clone();
+                    e.start_inclination = state.start_inclination.clone();
+                    e.end_inclination = state.end_inclination.clone();
+                    e.status = state.status.clone();
+                }
+                if save {
+                    let _ = self.apply_arrow_editor_form(ctx, &state);
+                }
+            }
+        }
+    }
+
     pub(crate) fn show_windows(&mut self, ctx: &Context) {
+        self.link_windows(ctx);
         self.export_dialog_window(ctx);
         let muted = self.prefs.theme.text_muted();
 
@@ -4703,6 +5424,21 @@ impl FreemindApp {
                         "顶部「图标」菜单或右侧样式面板：按分类给节点添加/移除图标（可叠加多个）",
                     );
                     ui.label("Ctrl+E：编辑选中节点的备注与链接；Ctrl+Enter：安全打开链接");
+                    ui.label(
+                        "链接导航：Ctrl+Enter 打开首选链接；支持图内 #ID、跨图 相对路径.mm#ID、相对文件/目录与 url；外部资源打开前先确认",
+                    );
+                    ui.label(
+                        "链接管理：编辑菜单「链接与导航」或右侧面板「管理链接…」可添加/删除/设为主链接（多链接）并选择目标节点；Ctrl+Shift+←/→ 链接后退/前进",
+                    );
+                    ui.label(
+                        "箭头编辑：右侧面板箭头「改」或编辑菜单「编辑箭头链接…」；可编辑方向（起/终点箭头）、颜色、形状与控制点（倾斜），折叠后展开自动恢复显示，无法解析的目标保留 DESTINATION 并交保存风险提示",
+                    );
+                    ui.label(
+                        "克隆节点：Ctrl+Shift+D 创建与普通复制分开的同步副本，双向同步子树；解除后独立，禁止嵌套/循环；无法兼容时只保留各成员原数据并解除关系",
+                    );
+                    ui.label(
+                        "边界：多链接的额外链接保存在 freemind-rs 扩展中，FreeMind 1.0 只读取主 LINK；克隆同步关系仅当前会话有效，保存后的每个克隆节点都含完整子树，重开或原版软件中为独立节点",
+                    );
                     ui.separator();
                     ui.strong("导航与视图");
                     ui.label(

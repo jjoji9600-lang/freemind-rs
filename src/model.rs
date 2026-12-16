@@ -256,6 +256,249 @@ pub struct ArrowLink {
     pub extra_attrs: Vec<(String, String)>,
 }
 
+/// 解析 FreeMind 箭头的倾斜/控制点属性（`STARTINCLINATION` / `ENDINCLINATION`）。
+///
+/// 原版格式为 `"x;y;"`（两个浮点数，分号分隔）；也接受缺少末尾分号的写法。
+/// 非法或非有限数返回 `None`，调用方应保留原属性文本而不覆盖（T39/T05）。
+pub fn parse_inclination(raw: &str) -> Option<(f32, f32)> {
+    let mut parts = raw.split(';');
+    let x = parts.next()?.trim().parse::<f32>().ok()?;
+    let y = parts.next()?.trim().parse::<f32>().ok()?;
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    Some((x, y))
+}
+
+/// 把倾斜/控制点格式化为 FreeMind 使用的 `"x;y;"` 文本（T39）。
+#[allow(dead_code)] // T39 测试与界面辅助：写回规范格式
+pub fn format_inclination(point: (f32, f32)) -> String {
+    fn fmt_num(v: f32) -> String {
+        if v.abs() < 1_000_000_000.0 && (v - v.round()).abs() < 1e-4 {
+            format!("{}", v.round() as i64)
+        } else {
+            let s = format!("{v:.3}");
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        }
+    }
+    format!("{};{};", fmt_num(point.0), fmt_num(point.1))
+}
+
+/// 箭头方向预设（T39）：用起止两端是否显示箭头来表达方向。
+///
+/// FreeMind 1.0 的 `STARTARROW` / `ENDARROW` 常用 `None` 与 `Default`；
+/// 判定时对大小写不敏感，缺失起点箭头按 `None`、缺失终点箭头按 `Default` 处理，
+/// 以保持旧文件（只写一个端点）的默认外观不变。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArrowDirection {
+    /// 正向：只在目标端显示箭头
+    Forward,
+    /// 反向：只在起点端显示箭头
+    Backward,
+    /// 双向：两端都显示箭头
+    Both,
+    /// 无箭头：两端都不显示
+    None,
+}
+
+impl ArrowDirection {
+    /// 该方向对应的 `STARTARROW` 属性值。
+    pub fn start_arrow(self) -> &'static str {
+        match self {
+            ArrowDirection::Forward | ArrowDirection::None => "None",
+            ArrowDirection::Backward | ArrowDirection::Both => "Default",
+        }
+    }
+
+    /// 该方向对应的 `ENDARROW` 属性值。
+    pub fn end_arrow(self) -> &'static str {
+        match self {
+            ArrowDirection::Forward | ArrowDirection::Both => "Default",
+            ArrowDirection::Backward | ArrowDirection::None => "None",
+        }
+    }
+
+    /// 界面显示标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            ArrowDirection::Forward => "正向（指向目标）",
+            ArrowDirection::Backward => "反向（指向起点）",
+            ArrowDirection::Both => "双向",
+            ArrowDirection::None => "无箭头",
+        }
+    }
+
+    /// 全部方向预设（界面按此顺序展示）。
+    pub fn all() -> [ArrowDirection; 4] {
+        [
+            ArrowDirection::Forward,
+            ArrowDirection::Backward,
+            ArrowDirection::Both,
+            ArrowDirection::None,
+        ]
+    }
+
+    /// 从现有箭头识别方向；自定义/未知的箭头类型返回 `None`（界面仍允许手工编辑）。
+    pub fn from_link(link: &ArrowLink) -> Option<ArrowDirection> {
+        // 仅识别 FreeMind 的 None/Default 组合；缺失起点按 None、缺失终点按 Default，
+        // 其它自定义类型（如 Diamond/Forward）交回界面按原文编辑，不强行归类。
+        fn kind(v: Option<&str>, default: &str) -> Option<&'static str> {
+            let t = v
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(default);
+            if t.eq_ignore_ascii_case("none") {
+                Some("none")
+            } else if t.eq_ignore_ascii_case("default") {
+                Some("default")
+            } else {
+                None
+            }
+        }
+        let start = kind(link.start_arrow.as_deref(), "None")?;
+        let end = kind(link.end_arrow.as_deref(), "Default")?;
+        match (start, end) {
+            ("none", "default") => Some(ArrowDirection::Forward),
+            ("default", "none") => Some(ArrowDirection::Backward),
+            ("default", "default") => Some(ArrowDirection::Both),
+            ("none", "none") => Some(ArrowDirection::None),
+            _ => None,
+        }
+    }
+}
+
+impl ArrowLink {
+    /// 读取不认识的 arrowlink 扩展属性（大小写不敏感；如 `ID`、`SHAPE`、倾斜控制点）。
+    pub fn extra_value(&self, key: &str) -> Option<&str> {
+        self.extra_attrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// 设置或移除一个 arrowlink 扩展属性，保留其它未知属性的内容与顺序（T05/T39）。
+    ///
+    /// - `Some(v)`：已有同名属性时只更新值（保留原始键名大小写），否则追加到末尾；
+    /// - `None`：删除全部同名属性；
+    ///
+    /// 返回是否实际发生变化。
+    pub fn set_extra_value(&mut self, key: &str, value: Option<&str>) -> bool {
+        match value {
+            Some(v) => {
+                if let Some((_, old)) = self
+                    .extra_attrs
+                    .iter_mut()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                {
+                    if old == v {
+                        return false;
+                    }
+                    *old = v.to_string();
+                    true
+                } else {
+                    self.extra_attrs.push((key.to_string(), v.to_string()));
+                    true
+                }
+            }
+            None => {
+                let before = self.extra_attrs.len();
+                self.extra_attrs
+                    .retain(|(k, _)| !k.eq_ignore_ascii_case(key));
+                self.extra_attrs.len() != before
+            }
+        }
+    }
+
+    /// 起点倾斜/控制点（`STARTINCLINATION`）；缺失或格式不合法返回 `None`。
+    pub fn start_inclination(&self) -> Option<(f32, f32)> {
+        self.extra_value("STARTINCLINATION")
+            .and_then(parse_inclination)
+    }
+
+    /// 终点倾斜/控制点（`ENDINCLINATION`）；缺失或格式不合法返回 `None`。
+    pub fn end_inclination(&self) -> Option<(f32, f32)> {
+        self.extra_value("ENDINCLINATION")
+            .and_then(parse_inclination)
+    }
+
+    /// 箭头连线形状（`SHAPE` 扩展属性；未设置返回 `None`，默认曲线）。
+    pub fn shape(&self) -> Option<&str> {
+        self.extra_value("SHAPE").filter(|s| !s.trim().is_empty())
+    }
+
+    /// 起点端是否绘制箭头：缺失按不显示；显式 `None`/空串不显示，其它值显示。
+    pub fn start_arrow_visible(&self) -> bool {
+        match self.start_arrow.as_deref() {
+            None => false,
+            Some(s) => {
+                let t = s.trim();
+                !t.is_empty() && !t.eq_ignore_ascii_case("none")
+            }
+        }
+    }
+
+    /// 终点端是否绘制箭头：缺失按显示（FreeMind 默认终点箭头）；显式 `None` 不显示。
+    pub fn end_arrow_visible(&self) -> bool {
+        match self.end_arrow.as_deref() {
+            None => true,
+            Some(s) => {
+                let t = s.trim();
+                !t.is_empty() && !t.eq_ignore_ascii_case("none")
+            }
+        }
+    }
+}
+
+/// 箭头编辑表单（T39）：只包含可编辑字段；`DESTINATION`、运行期目标与未知扩展属性
+/// 由 [`ArrowLinkEdit::apply`] 原样保留，避免编辑时丢失 T05 兼容数据。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ArrowLinkEdit {
+    /// `STARTARROW`；`None` 表示移除该属性。
+    pub start_arrow: Option<String>,
+    /// `ENDARROW`；`None` 表示移除该属性。
+    pub end_arrow: Option<String>,
+    /// `COLOR`；`None` 表示恢复默认颜色。
+    pub color: Option<String>,
+    /// `SHAPE` 扩展属性；`None` 表示移除（恢复默认曲线）。
+    pub shape: Option<String>,
+    /// `STARTINCLINATION` 原文；`None` 表示移除（调用方先校验格式）。
+    pub start_inclination: Option<String>,
+    /// `ENDINCLINATION` 原文；`None` 表示移除（调用方先校验格式）。
+    pub end_inclination: Option<String>,
+}
+
+impl ArrowLinkEdit {
+    /// 把表单应用到现有箭头；返回是否发生变化。
+    ///
+    /// 只改可编辑字段与对应的已知扩展属性；`destination`、`target` 以及其余未知属性
+    /// （如 FreeMind 的箭头 `ID`）保持不变（T05/T39）。
+    pub fn apply(&self, arrow: &mut ArrowLink) -> bool {
+        let mut changed = false;
+        if arrow.start_arrow != self.start_arrow {
+            arrow.start_arrow = self.start_arrow.clone();
+            changed = true;
+        }
+        if arrow.end_arrow != self.end_arrow {
+            arrow.end_arrow = self.end_arrow.clone();
+            changed = true;
+        }
+        if arrow.color != self.color {
+            arrow.color = self.color.clone();
+            changed = true;
+        }
+        if arrow.set_extra_value("SHAPE", self.shape.as_deref()) {
+            changed = true;
+        }
+        if arrow.set_extra_value("STARTINCLINATION", self.start_inclination.as_deref()) {
+            changed = true;
+        }
+        if arrow.set_extra_value("ENDINCLINATION", self.end_inclination.as_deref()) {
+            changed = true;
+        }
+        changed
+    }
+}
+
 /// 保存风险：解析时未能保留的内容，或无法解析目标的箭头链接。
 /// 仅用于保存前提示用户，不代表当前文档内容本身。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -300,6 +543,9 @@ pub struct Node {
     pub background: Option<String>,
     /// 超链接 `LINK`
     pub link: Option<String>,
+    /// 额外链接（T38；FreeMind 1.0 的 `LINK` 只能保存一条，主链接写回 `LINK`，
+    /// 其余链接由 `mm` 模块写入 freemind-rs 扩展 `<freemind-rs-links>` 以免丢失）
+    pub extra_links: Vec<String>,
     /// 节点样式 `STYLE`，如 `bubble`
     pub style: Option<String>,
     /// 节点最大宽度（Freeplane `MAX_WIDTH`，None 表示使用全局折行宽度；T32）
@@ -361,6 +607,7 @@ impl Node {
             color: None,
             background: None,
             link: None,
+            extra_links: Vec::new(),
             style: None,
             max_width: None,
             wrap: None,
@@ -446,6 +693,73 @@ impl Node {
     #[allow(dead_code)]
     pub fn remove_attributes_by_key(&mut self, key: &str) -> usize {
         apply_attribute_remove_key(&mut self.attributes, key)
+    }
+
+    // -----------------------------------------------------------------------
+    // 节点链接（T38）：主链接 + 额外链接
+    // -----------------------------------------------------------------------
+
+    /// 节点全部链接（主链接在最前，随后是额外链接；忽略空白项）。
+    pub fn all_links(&self) -> Vec<&str> {
+        self.link
+            .as_deref()
+            .into_iter()
+            .chain(self.extra_links.iter().map(String::as_str))
+            .filter(|s| !s.trim().is_empty())
+            .collect()
+    }
+
+    /// 首选打开/显示的链接：主链接为空时退回第一条额外链接。
+    pub fn primary_link(&self) -> Option<&str> {
+        self.all_links().into_iter().next()
+    }
+
+    /// 添加一条链接（去重；主链接为空时写入 `LINK`，否则追加为额外链接）。
+    /// 返回是否发生了变化。
+    pub fn add_link_value(&mut self, link: &str) -> bool {
+        let link = link.trim();
+        if link.is_empty() || self.all_links().iter().any(|l| l.trim() == link) {
+            return false;
+        }
+        match self.link.as_deref().map(str::trim) {
+            None | Some("") => self.link = Some(link.to_string()),
+            Some(_) => self.extra_links.push(link.to_string()),
+        }
+        true
+    }
+
+    /// 移除指定链接（`0` 为主链接）。主链接被移除时提升第一条额外链接，
+    /// 避免出现“主链接为空但仍有额外链接”的显示缺口。越界返回 false。
+    pub fn remove_link_at(&mut self, index: usize) -> bool {
+        let mut links: Vec<String> = self.all_links().into_iter().map(str::to_string).collect();
+        if index >= links.len() {
+            return false;
+        }
+        links.remove(index);
+        // 重建主链接/额外链接：第一条写回 LINK，其余进入扩展。
+        let mut iter = links.into_iter();
+        self.link = iter.next();
+        self.extra_links = iter.collect();
+        true
+    }
+
+    /// 把指定链接提升为主链接（`LINK`）；其余链接顺序不变。越界或已是主链接返回 false。
+    pub fn promote_link(&mut self, index: usize) -> bool {
+        let links: Vec<String> = self.all_links().into_iter().map(str::to_string).collect();
+        if index == 0 || index >= links.len() {
+            return false;
+        }
+        let mut reordered = Vec::with_capacity(links.len());
+        reordered.push(links[index].clone());
+        for (i, l) in links.into_iter().enumerate() {
+            if i != index {
+                reordered.push(l);
+            }
+        }
+        let mut iter = reordered.into_iter();
+        self.link = iter.next();
+        self.extra_links = iter.collect();
+        true
     }
 }
 
@@ -600,6 +914,7 @@ impl Node {
             && self.color == other.color
             && self.background == other.background
             && self.link == other.link
+            && self.extra_links == other.extra_links
             && self.style == other.style
             && self.max_width == other.max_width
             && self.wrap == other.wrap
@@ -959,6 +1274,21 @@ impl FilterPreset {
     }
 }
 
+/// 克隆组（T42）：多个成员根节点保持子树内容同步。
+///
+/// 只存在于当前会话的运行期模型中，**不写入** `.mm` 文件：每个成员节点都保存完整子树，
+/// 但与 FreeMind/Freeplane 的互操作格式没有“同步关系”字段；保存后重新打开或由原版
+/// 软件读取时各成员是独立节点（见 `clone_node_after` / `sync_clones` 说明）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CloneGroup {
+    /// 运行期组编号
+    pub id: u64,
+    /// 成员根节点运行期 ID（第一个成员为创建克隆时的源节点）
+    pub members: Vec<NodeId>,
+    /// 上次同步完成时各成员子树的规范化签名（与 `members` 同序）
+    pub signatures: Vec<String>,
+}
+
 /// 整张思维导图。
 #[derive(Clone, Debug)]
 pub struct MindMap {
@@ -972,6 +1302,10 @@ pub struct MindMap {
     pub extra_xml_before: Vec<String>,
     /// 根节点之后的未知 map 级子元素原文
     pub extra_xml_after: Vec<String>,
+    /// 克隆组（T42；仅运行期关系，不参与序列化）
+    clone_groups: Vec<CloneGroup>,
+    /// 下一个克隆组编号
+    next_clone_group: u64,
     next_id: NodeId,
 }
 
@@ -990,6 +1324,8 @@ impl MindMap {
             extra_attrs: Vec::new(),
             extra_xml_before: Vec::new(),
             extra_xml_after: Vec::new(),
+            clone_groups: Vec::new(),
+            next_clone_group: 0,
             next_id: 2,
         };
         // 给一个可直接上手的初始结构，用户可随时删改
@@ -1008,6 +1344,8 @@ impl MindMap {
             extra_attrs: Vec::new(),
             extra_xml_before: Vec::new(),
             extra_xml_after: Vec::new(),
+            clone_groups: Vec::new(),
+            next_clone_group: 0,
             next_id: 2,
         }
     }
@@ -1020,6 +1358,8 @@ impl MindMap {
             extra_attrs: Vec::new(),
             extra_xml_before: Vec::new(),
             extra_xml_after: Vec::new(),
+            clone_groups: Vec::new(),
+            next_clone_group: 0,
             next_id: 1,
         };
         map.refresh_next_id();
@@ -2073,6 +2413,742 @@ impl MindMap {
         }
         rec(&mut self.root, &map);
     }
+
+    /// 按文件内 ID（`ID_xxx`）查找节点（T38 内部链接/跨图跳转使用）。
+    pub fn find_by_file_id(&self, file_id: &str) -> Option<NodeId> {
+        let file_id = file_id.trim();
+        if file_id.is_empty() {
+            return None;
+        }
+        let mut found = None;
+        self.for_each(|n| {
+            if found.is_none() && n.file_id.as_deref() == Some(file_id) {
+                found = Some(n.id);
+            }
+        });
+        found
+    }
+
+    /// 确保节点具有文件内 ID（用于内部/跨图链接目标，T38）。
+    ///
+    /// 已有 ID 原样返回；否则分配不与现有 ID 冲突的 `ID_<运行期 id>` 并写入 `file_id`。
+    /// 节点不存在返回 `None`。只有“被链接/箭头引用”的节点才会通过本方法补 ID，
+    /// 不改变 T01“不为无 ID 且未被引用的节点批量补 ID”的保存规则。
+    pub fn ensure_file_id(&mut self, id: NodeId) -> Option<String> {
+        if let Some(existing) = self
+            .find(id)
+            .and_then(|n| n.file_id.clone())
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Some(existing);
+        }
+        let mut used: HashSet<String> = self.build_file_id_map().into_keys().collect();
+        let base = format!("ID_{id}");
+        let mut candidate = base.clone();
+        let mut i = 1;
+        while !used.insert(candidate.clone()) {
+            candidate = format!("{base}_{i}");
+            i += 1;
+        }
+        let node = self.find_mut(id)?;
+        node.file_id = Some(candidate.clone());
+        Some(candidate)
+    }
+
+    // -----------------------------------------------------------------------
+    // 克隆节点（T42）
+    // -----------------------------------------------------------------------
+
+    /// 当前克隆组数量（界面与测试状态）。
+    #[allow(dead_code)] // T42 测试/界面状态查询
+    pub fn clone_group_count(&self) -> usize {
+        self.clone_groups.len()
+    }
+
+    /// 节点作为成员所属的克隆组：返回全部成员根节点（含自身）；不是成员返回 `None`。
+    pub fn clone_members_of(&self, id: NodeId) -> Option<Vec<NodeId>> {
+        self.clone_groups
+            .iter()
+            .find(|g| g.members.contains(&id))
+            .map(|g| g.members.clone())
+    }
+
+    /// 节点是否处于克隆关系中：是成员返回该成员根；位于某成员子树内返回该成员根。
+    pub fn clone_involvement(&self, id: NodeId) -> Option<NodeId> {
+        for g in &self.clone_groups {
+            for &m in &g.members {
+                if m == id || self.is_descendant_of(id, m) {
+                    return Some(m);
+                }
+            }
+        }
+        None
+    }
+
+    /// 节点是否为某个克隆组的成员根节点。
+    pub fn is_clone_member(&self, id: NodeId) -> bool {
+        self.clone_groups.iter().any(|g| g.members.contains(&id))
+    }
+
+    /// 解除指定节点的克隆关系；其余成员继续同步，组内不足两个成员时移除整组。
+    /// 只对成员根节点有效；返回是否发生变化。
+    pub fn detach_clone(&mut self, id: NodeId) -> bool {
+        let mut changed = false;
+        let mut i = 0;
+        while i < self.clone_groups.len() {
+            let group = &mut self.clone_groups[i];
+            if let Some(pos) = group.members.iter().position(|m| *m == id) {
+                group.members.remove(pos);
+                if pos < group.signatures.len() {
+                    group.signatures.remove(pos);
+                }
+                changed = true;
+                if group.members.len() < 2 {
+                    self.clone_groups.remove(i);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        changed
+    }
+
+    /// 在 `source` 之后插入一个克隆兄弟节点（T42，与普通复制分开）。
+    ///
+    /// 克隆得到源子树的完整独立副本（新的运行期 ID、新的唯一文件内 ID；子树内部
+    /// `LINK="#ID"`、额外链接与 `arrowlink` 目标改指副本中的对应节点），并在当前会话
+    /// 建立双向同步关系。非根节点且不与已有克隆组发生嵌套/重叠时才会成功；
+    /// 失败不修改任何数据。同步关系不写入 `.mm`（见 [`CloneGroup`]）。
+    /// 预检源节点能否创建克隆（不修改文档，T42）。
+    ///
+    /// 根节点、不存在的节点、位于已有克隆组内或包含已有克隆成员的分支都会被拒绝；
+    /// 界面在压入撤销记录前调用，避免失败操作清空重做栈。
+    pub fn can_clone_node(&self, source: NodeId) -> Result<(), String> {
+        if self.is_root(source) {
+            return Err("根节点不能创建克隆节点".into());
+        }
+        if self.find(source).is_none() {
+            return Err("源节点已不存在".into());
+        }
+        // 禁止嵌套/重叠克隆：源节点位于已有克隆组内，或源子树包含已有克隆成员，
+        // 都会让两个克隆组互相包含，形成无法安全同步的循环关系。
+        for g in &self.clone_groups {
+            for &m in &g.members {
+                if m == source
+                    || self.is_descendant_of(source, m)
+                    || self.is_descendant_of(m, source)
+                {
+                    return Err("源节点位于已有克隆组内（或包含克隆成员），暂不支持嵌套克隆".into());
+                }
+            }
+        }
+        let Some(parent) = self.parent_of(source) else {
+            return Err("源节点没有父节点".into());
+        };
+        if self.index_of(parent, source).is_none() {
+            return Err("源节点位置已变化".into());
+        }
+        Ok(())
+    }
+
+    pub fn clone_node_after(&mut self, source: NodeId) -> Result<NodeId, String> {
+        self.can_clone_node(source)?;
+        let Some(source_node) = self.find(source).cloned() else {
+            return Err("源节点已不存在".into());
+        };
+        let Some(parent) = self.parent_of(source) else {
+            return Err("源节点没有父节点".into());
+        };
+        let Some(index) = self.index_of(parent, source) else {
+            return Err("源节点位置已变化".into());
+        };
+        let mut used: HashSet<String> = self.build_file_id_map().into_keys().collect();
+        let mut next_id = self.next_id;
+        let copy = build_clone_copy(&source_node, &mut next_id, &mut used);
+        let new_id = copy.id;
+        self.next_id = next_id;
+        {
+            let Some(p) = self.find_mut(parent) else {
+                return Err("父节点已不存在".into());
+            };
+            p.children.insert((index + 1).min(p.children.len()), copy);
+        }
+        self.next_clone_group += 1;
+        let group_id = self.next_clone_group;
+        let src_sig = self.find(source).map(clone_signature).unwrap_or_default();
+        let new_sig = self.find(new_id).map(clone_signature).unwrap_or_default();
+        self.clone_groups.push(CloneGroup {
+            id: group_id,
+            members: vec![source, new_id],
+            signatures: vec![src_sig, new_sig],
+        });
+        Ok(new_id)
+    }
+
+    /// 同步所有克隆组，返回需要告知用户的提示（例如因冲突/失效而解除克隆关系）。
+    ///
+    /// 规则：
+    /// - 成员子树内容一致：无操作；
+    /// - 仅一个成员相对上次基线改变：把它的子树镜像到其余成员（内部引用按对应节点
+    ///   重映射，保留各成员自身的运行期 ID、文件内 ID、位置与折叠状态）；
+    /// - 多个成员同时改为**相同**内容：接受为基线；
+    /// - 多个成员改为不同内容、成员丢失、成员子树重叠/成环、或镜像后校验不一致：
+    ///   不猜测、不覆盖，解除克隆组并保留各成员当前数据，同时返回中文提示。
+    pub fn sync_clones(&mut self) -> Vec<String> {
+        let mut notices: Vec<String> = Vec::new();
+        if self.clone_groups.is_empty() {
+            return notices;
+        }
+        // 第一轮：校验组成员有效性；无效组直接解除（保留当前数据）。
+        let mut invalid_reasons: HashMap<usize, String> = HashMap::new();
+        for (i, g) in self.clone_groups.iter().enumerate() {
+            if g.members.len() < 2 {
+                invalid_reasons.insert(i, "成员不足两个".to_string());
+                continue;
+            }
+            if g.members.iter().any(|m| self.find(*m).is_none()) {
+                invalid_reasons.insert(i, "成员节点已不存在".to_string());
+                continue;
+            }
+            let mut overlap = false;
+            for a in 0..g.members.len() {
+                for b in (a + 1)..g.members.len() {
+                    let (ma, mb) = (g.members[a], g.members[b]);
+                    if ma == mb || self.is_descendant_of(ma, mb) || self.is_descendant_of(mb, ma) {
+                        overlap = true;
+                    }
+                }
+            }
+            if overlap {
+                invalid_reasons.insert(i, "成员子树相互重叠（可能形成了循环）".to_string());
+            }
+        }
+        for i in 0..self.clone_groups.len() {
+            for j in (i + 1)..self.clone_groups.len() {
+                let mut overlap = false;
+                'pairs: for &a in &self.clone_groups[i].members {
+                    for &b in &self.clone_groups[j].members {
+                        if a == b || self.is_descendant_of(a, b) || self.is_descendant_of(b, a) {
+                            overlap = true;
+                            break 'pairs;
+                        }
+                    }
+                }
+                if overlap {
+                    invalid_reasons
+                        .entry(i)
+                        .or_insert_with(|| "与另一克隆组子树重叠".to_string());
+                    invalid_reasons
+                        .entry(j)
+                        .or_insert_with(|| "与另一克隆组子树重叠".to_string());
+                }
+            }
+        }
+        if !invalid_reasons.is_empty() {
+            let old = std::mem::take(&mut self.clone_groups);
+            let mut removed = 0usize;
+            let mut reasons: Vec<String> = Vec::new();
+            for (idx, group) in old.into_iter().enumerate() {
+                if let Some(reason) = invalid_reasons.get(&idx) {
+                    removed += 1;
+                    if !reasons.contains(reason) {
+                        reasons.push(reason.clone());
+                    }
+                } else {
+                    self.clone_groups.push(group);
+                }
+            }
+            notices.push(format!(
+                "有 {removed} 个克隆组已解除（{}），各节点保留当前数据，不再自动同步",
+                reasons.join("、")
+            ));
+        }
+        // 第二轮：逐组检测并同步。
+        let mut i = 0usize;
+        while i < self.clone_groups.len() {
+            let members = self.clone_groups[i].members.clone();
+            let stored = self.clone_groups[i].signatures.clone();
+            let current: Vec<String> = members
+                .iter()
+                .map(|m| self.find(*m).map(clone_signature).unwrap_or_default())
+                .collect();
+            if stored.len() != members.len() {
+                // 基线缺失/损坏时只重建基线，不擅自覆盖成员数据。
+                self.clone_groups[i].signatures = current;
+                i += 1;
+                continue;
+            }
+            let changed: Vec<usize> = current
+                .iter()
+                .enumerate()
+                .filter(|(j, s)| stored.get(*j) != Some(*s))
+                .map(|(j, _)| j)
+                .collect();
+            if changed.is_empty() {
+                i += 1;
+                continue;
+            }
+            if current.iter().all(|s| *s == current[0]) {
+                // 所有成员内容一致（含多成员被同时改为相同内容）：更新基线即可。
+                self.clone_groups[i].signatures = current;
+                i += 1;
+                continue;
+            }
+            if changed.len() != 1 {
+                notices.push(
+                    "克隆组多个成员同时被改为不同内容，无法自动合并；已解除克隆关系并保留各成员当前数据"
+                        .to_string(),
+                );
+                self.clone_groups.remove(i);
+                continue;
+            }
+            let src_idx = changed[0];
+            let source = members[src_idx];
+            let targets: Vec<NodeId> = members
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != src_idx)
+                .map(|(_, m)| *m)
+                .collect();
+            // 先备份目标子树：镜像失败或结果校验不一致时恢复原数据，绝不伪装同步成功。
+            let backups: Vec<(NodeId, Node)> = targets
+                .iter()
+                .filter_map(|t| self.find(*t).cloned().map(|n| (*t, n)))
+                .collect();
+            let mut ok = backups.len() == targets.len();
+            if ok {
+                for t in &targets {
+                    if !self.apply_clone_from(source, *t) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                let after: Vec<String> = members
+                    .iter()
+                    .map(|m| self.find(*m).map(clone_signature).unwrap_or_default())
+                    .collect();
+                if after.iter().all(|s| s == &after[0]) {
+                    self.clone_groups[i].signatures = after;
+                    i += 1;
+                    continue;
+                }
+            }
+            for (t, old) in backups {
+                let mut opt = Some(old);
+                let _ = replace_node_in_place(&mut self.root, t, &mut opt);
+            }
+            notices.push("克隆同步无法兼容当前结构；已保留各成员原数据并解除克隆关系".to_string());
+            self.clone_groups.remove(i);
+        }
+        notices
+    }
+
+    /// 把 `source` 成员子树镜像到 `target` 成员（内部引用按位置对应重映射）。
+    ///
+    /// 目标成员保留自身的运行期 ID、文件内 ID、位置与折叠状态；源/目标成员必须存在
+    /// 且子树互不包含。任何前置校验失败返回 `false` 且不修改地图。
+    fn apply_clone_from(&mut self, source: NodeId, target: NodeId) -> bool {
+        if source == target {
+            return false;
+        }
+        if self.find(source).is_none() || self.find(target).is_none() {
+            return false;
+        }
+        if self.is_descendant_of(target, source) || self.is_descendant_of(source, target) {
+            return false;
+        }
+        let Some(source_root) = self.find(source).cloned() else {
+            return false;
+        };
+        let Some(target_root) = self.find(target).cloned() else {
+            return false;
+        };
+        let src_paths = collect_subtree_paths(&source_root);
+        let src_by_path: HashMap<Vec<usize>, Node> = src_paths.iter().cloned().collect();
+        let tgt_by_path: HashMap<Vec<usize>, Node> =
+            collect_subtree_paths(&target_root).into_iter().collect();
+        let mut used: HashSet<String> = self.build_file_id_map().into_keys().collect();
+        let mut next_id = self.next_id;
+        // 目标节点标识：已有路径复用目标原有 ID（保持外部引用有效），新路径分配新 ID。
+        let mut target_ids: HashMap<Vec<usize>, NodeId> = HashMap::new();
+        for (path, _) in &src_paths {
+            let id = match tgt_by_path.get(path) {
+                Some(tn) => tn.id,
+                None => {
+                    let id = next_id;
+                    next_id += 1;
+                    id
+                }
+            };
+            target_ids.insert(path.clone(), id);
+        }
+        // 源子树内部 `LINK="#ID"` 引用的目标文件内 ID（镜像后目标成员也必须可解析）。
+        let mut needed: HashSet<String> = HashSet::new();
+        for (_, n) in &src_paths {
+            for l in n.all_links() {
+                if let Some(rest) = l.trim().strip_prefix('#') {
+                    let id = rest.trim();
+                    if !id.is_empty() {
+                        needed.insert(id.to_string());
+                    }
+                }
+            }
+        }
+        // 每个路径对应的目标文件内 ID：保留已有目标的 ID；新节点按需分配新的唯一 ID。
+        let mut target_file_ids: HashMap<Vec<usize>, Option<String>> = HashMap::new();
+        for (path, src_n) in &src_paths {
+            let existing = tgt_by_path
+                .get(path)
+                .and_then(|n| n.file_id.clone())
+                .filter(|s| !s.trim().is_empty());
+            let src_fid = src_n.file_id.clone().filter(|s| !s.trim().is_empty());
+            let needs_id = src_fid.is_some()
+                || src_fid
+                    .as_deref()
+                    .map(|f| needed.contains(f))
+                    .unwrap_or(false);
+            let tfid = match existing {
+                Some(f) => Some(f),
+                None if needs_id => {
+                    let tid = target_ids.get(path).copied().unwrap_or(0);
+                    Some(alloc_clone_file_id(tid, &mut used))
+                }
+                None => None,
+            };
+            target_file_ids.insert(path.clone(), tfid);
+        }
+        let mut node_map: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut file_map: HashMap<String, String> = HashMap::new();
+        let mut target_runtime_file: HashMap<NodeId, String> = HashMap::new();
+        for (path, src_n) in &src_paths {
+            let tid = target_ids[path];
+            node_map.insert(src_n.id, tid);
+            if let Some(tf) = target_file_ids.get(path).and_then(|x| x.as_ref()) {
+                target_runtime_file.insert(tid, tf.clone());
+            }
+            if let (Some(sf), Some(tf)) = (
+                src_n.file_id.as_deref(),
+                target_file_ids.get(path).and_then(|x| x.as_deref()),
+            ) {
+                if !sf.trim().is_empty() {
+                    file_map.insert(sf.to_string(), tf.to_string());
+                }
+            }
+        }
+        let mirror = MirrorData {
+            src_by_path,
+            tgt_by_path,
+            target_ids,
+            target_file_ids,
+            node_map,
+            file_map,
+            target_runtime_file,
+        };
+        let mut new_root = mirror.build(&[], &source_root);
+        // 目标成员自身的位置、折叠状态与解析风险提示不随内容同步。
+        new_root.position = target_root.position.clone();
+        new_root.folded = target_root.folded;
+        new_root.save_risks = target_root.save_risks.clone();
+        self.next_id = next_id;
+        let mut replacement = Some(new_root);
+        replace_node_in_place(&mut self.root, target, &mut replacement)
+    }
+}
+
+/// 克隆镜像所需的路径对应关系与引用映射（T42）。
+struct MirrorData {
+    src_by_path: HashMap<Vec<usize>, Node>,
+    tgt_by_path: HashMap<Vec<usize>, Node>,
+    target_ids: HashMap<Vec<usize>, NodeId>,
+    target_file_ids: HashMap<Vec<usize>, Option<String>>,
+    node_map: HashMap<NodeId, NodeId>,
+    file_map: HashMap<String, String>,
+    target_runtime_file: HashMap<NodeId, String>,
+}
+
+impl MirrorData {
+    /// 按源子树结构递归构造目标成员子树（保留已有目标节点的运行期/文件内 ID）。
+    fn build(&self, path: &[usize], src_n: &Node) -> Node {
+        let key = path.to_vec();
+        let mut n = src_n.clone();
+        if let Some(&id) = self.target_ids.get(&key) {
+            n.id = id;
+        }
+        n.file_id = self.target_file_ids.get(&key).cloned().flatten();
+        // 折叠/时间戳/过滤隐藏属于各成员自身的运行期状态：已有目标保持自己的值，
+        // 新节点默认展开并由应用按 T41 补记时间戳（不把源节点的时间戳复制过去）。
+        match self.tgt_by_path.get(&key) {
+            Some(t) => {
+                n.folded = t.folded;
+                n.created = t.created.clone();
+                n.modified = t.modified.clone();
+            }
+            None => {
+                n.folded = false;
+                n.created = None;
+                n.modified = None;
+            }
+        }
+        n.filter_hidden = false;
+        n.position = None;
+        n.save_risks.clear();
+        if let Some(link) = n.link.as_mut() {
+            *link = remap_clone_link(link, &self.file_map);
+        }
+        for l in &mut n.extra_links {
+            *l = remap_clone_link(l, &self.file_map);
+        }
+        for a in &mut n.arrowlinks {
+            if let Some(t) = a.target {
+                if let Some(&nt) = self.node_map.get(&t) {
+                    a.target = Some(nt);
+                    if let Some(tf) = self.target_runtime_file.get(&nt) {
+                        a.destination = tf.clone();
+                    }
+                }
+            }
+        }
+        let child_count = src_n.children.len();
+        n.children = Vec::with_capacity(child_count);
+        for i in 0..child_count {
+            let mut child_path = path.to_vec();
+            child_path.push(i);
+            let Some(child_src) = self.src_by_path.get(&child_path) else {
+                continue;
+            };
+            n.children.push(self.build(&child_path, child_src));
+        }
+        n
+    }
+}
+
+/// 收集子树全部节点及其相对路径（先序；路径为从根开始的下标序列，T42）。
+fn collect_subtree_paths(root: &Node) -> Vec<(Vec<usize>, Node)> {
+    fn rec(n: &Node, path: &mut Vec<usize>, out: &mut Vec<(Vec<usize>, Node)>) {
+        out.push((path.clone(), n.clone()));
+        for (i, c) in n.children.iter().enumerate() {
+            path.push(i);
+            rec(c, path, out);
+            path.pop();
+        }
+    }
+    let mut out = Vec::new();
+    let mut path = Vec::new();
+    rec(root, &mut path, &mut out);
+    out
+}
+
+/// 分配一个不与现有 ID 冲突的克隆文件内 ID（T42）。
+fn alloc_clone_file_id(runtime: NodeId, used: &mut HashSet<String>) -> String {
+    let base = format!("ID_{runtime}");
+    let mut candidate = base.clone();
+    let mut i = 1;
+    while !used.insert(candidate.clone()) {
+        candidate = format!("{base}_{i}");
+        i += 1;
+    }
+    candidate
+}
+
+/// 按原则替换树中指定运行期 ID 的节点（保留其所在位置，T42 回滚/镜像）。
+fn replace_node_in_place(node: &mut Node, id: NodeId, replacement: &mut Option<Node>) -> bool {
+    if node.id == id {
+        if let Some(r) = replacement.take() {
+            *node = r;
+            return true;
+        }
+        return false;
+    }
+    for c in &mut node.children {
+        if replace_node_in_place(c, id, replacement) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 重量化克隆复制链接：`#文件内ID` 指向副本中对应节点时改成新的文件内 ID（T42）。
+fn remap_clone_link(link: &str, file_map: &HashMap<String, String>) -> String {
+    if let Some(rest) = link.trim().strip_prefix('#') {
+        if let Some(new_id) = file_map.get(rest.trim()) {
+            return format!("#{new_id}");
+        }
+    }
+    link.to_string()
+}
+
+/// 构造克隆节点的完整副本（新的运行期 ID 与唯一文件内 ID；内部链接/箭头改指副本对应节点）。
+///
+/// 与普通复制（`insert_subtree` 清除文件 ID 与箭头）分开：克隆副本必须保留可解析的
+/// 内部引用，才能与源节点保持同样的内容语义。
+fn build_clone_copy(
+    original: &Node,
+    next_id: &mut NodeId,
+    used_file_ids: &mut HashSet<String>,
+) -> Node {
+    let mut node_map: HashMap<NodeId, NodeId> = HashMap::new();
+    let mut file_map: HashMap<String, String> = HashMap::new();
+    let mut runtime_file: HashMap<NodeId, String> = HashMap::new();
+    fn allocate(
+        src: &Node,
+        next_id: &mut NodeId,
+        used: &mut HashSet<String>,
+        node_map: &mut HashMap<NodeId, NodeId>,
+        file_map: &mut HashMap<String, String>,
+        runtime_file: &mut HashMap<NodeId, String>,
+    ) -> Node {
+        let mut dst = src.clone();
+        dst.id = *next_id;
+        *next_id += 1;
+        // 过滤隐藏是当前文档的临时视图状态，不复制到克隆。
+        dst.filter_hidden = false;
+        node_map.insert(src.id, dst.id);
+        dst.save_risks.clear();
+        dst.file_id = None;
+        if let Some(old_fid) = src.file_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            let new_fid = alloc_clone_file_id(dst.id, used);
+            dst.file_id = Some(new_fid.clone());
+            file_map.insert(old_fid.to_string(), new_fid.clone());
+            runtime_file.insert(dst.id, new_fid);
+        }
+        dst.children = src
+            .children
+            .iter()
+            .map(|c| allocate(c, next_id, used, node_map, file_map, runtime_file))
+            .collect();
+        dst
+    }
+    let mut copy = allocate(
+        original,
+        next_id,
+        used_file_ids,
+        &mut node_map,
+        &mut file_map,
+        &mut runtime_file,
+    );
+    fn remap(
+        n: &mut Node,
+        node_map: &HashMap<NodeId, NodeId>,
+        file_map: &HashMap<String, String>,
+        runtime_file: &HashMap<NodeId, String>,
+    ) {
+        if let Some(link) = n.link.as_mut() {
+            *link = remap_clone_link(link, file_map);
+        }
+        for l in &mut n.extra_links {
+            *l = remap_clone_link(l, file_map);
+        }
+        for a in &mut n.arrowlinks {
+            if let Some(t) = a.target {
+                if let Some(&nt) = node_map.get(&t) {
+                    a.target = Some(nt);
+                    if let Some(tf) = runtime_file.get(&nt) {
+                        a.destination = tf.clone();
+                    }
+                }
+            }
+        }
+        for c in &mut n.children {
+            remap(c, node_map, file_map, runtime_file);
+        }
+    }
+    remap(&mut copy, &node_map, &file_map, &runtime_file);
+    copy
+}
+
+/// 克隆子树规范化签名（T42）：忽略运行期 ID、文件内 ID 具体值、折叠、位置、时间戳与
+/// 解析风险，把子树内部的 `LINK="#ID"` 与箭头解析目标规范化为相对路径，便于比较
+/// 多个成员的内容是否一致（即使它们各自拥有不同的文件内 ID）。
+fn clone_signature(root: &Node) -> String {
+    use std::fmt::Write as _;
+    let mut id_paths: HashMap<NodeId, String> = HashMap::new();
+    let mut file_paths: HashMap<String, String> = HashMap::new();
+    fn collect(
+        n: &Node,
+        path: &str,
+        ids: &mut HashMap<NodeId, String>,
+        files: &mut HashMap<String, String>,
+    ) {
+        ids.insert(n.id, path.to_string());
+        if let Some(f) = n.file_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            files.insert(f.to_string(), path.to_string());
+        }
+        for (i, c) in n.children.iter().enumerate() {
+            collect(c, &format!("{path}/{i}"), ids, files);
+        }
+    }
+    collect(root, "", &mut id_paths, &mut file_paths);
+    fn normalize_link(link: &str, files: &HashMap<String, String>) -> String {
+        if let Some(rest) = link.trim().strip_prefix('#') {
+            if let Some(p) = files.get(rest.trim()) {
+                return format!("in:{p}");
+            }
+        }
+        format!("raw:{link:?}")
+    }
+    fn write(
+        n: &Node,
+        path: &str,
+        ids: &HashMap<NodeId, String>,
+        files: &HashMap<String, String>,
+        out: &mut String,
+    ) {
+        let _ = writeln!(out, "node@{path}");
+        let _ = writeln!(out, "text={:?}", n.text);
+        let _ = writeln!(out, "color={:?}", n.color);
+        let _ = writeln!(out, "background={:?}", n.background);
+        let _ = writeln!(out, "style={:?}", n.style);
+        // T32/T35：外观、连线与云框字段同样参与克隆同步比较。
+        let _ = writeln!(out, "max_width={:?}", n.max_width);
+        let _ = writeln!(out, "wrap={:?}", n.wrap);
+        let _ = writeln!(out, "padding_x={:?}", n.padding_x);
+        let _ = writeln!(out, "padding_y={:?}", n.padding_y);
+        let _ = writeln!(out, "border_color={:?}", n.border_color);
+        let _ = writeln!(out, "border_width={:?}", n.border_width);
+        let _ = writeln!(out, "border_dash={:?}", n.border_dash);
+        let _ = writeln!(out, "font={:?}", n.font);
+        let _ = writeln!(out, "icons={:?}", n.icons);
+        let _ = writeln!(out, "cloud={:?}", n.cloud);
+        let _ = writeln!(out, "cloud_shape={:?}", n.cloud_shape);
+        let _ = writeln!(out, "edge={:?}", n.edge);
+        let _ = writeln!(out, "note={:?}", n.note);
+        let _ = writeln!(out, "note_html={:?}", n.note_html);
+        let _ = writeln!(out, "rich_html={:?}", n.rich_html);
+        let _ = writeln!(out, "attributes={:?}", n.attributes);
+        let _ = writeln!(out, "extra_attrs={:?}", n.extra_attrs);
+        let _ = writeln!(out, "extra_xml={:?}", n.extra_xml);
+        for l in n.all_links() {
+            let _ = writeln!(out, "link={}", normalize_link(l, files));
+        }
+        for a in &n.arrowlinks {
+            let target = match a.target {
+                Some(t) => ids
+                    .get(&t)
+                    .map(|p| format!("in:{p}"))
+                    .unwrap_or_else(|| format!("out:{t}")),
+                None => "unresolved".to_string(),
+            };
+            let destination = if a.target.is_some() && a.target.and_then(|t| ids.get(&t)).is_some()
+            {
+                String::new()
+            } else {
+                a.destination.clone()
+            };
+            let _ = writeln!(
+                out,
+                "arrow={target}|{:?}|{:?}|{:?}|{:?}|{:?}",
+                destination, a.start_arrow, a.end_arrow, a.color, a.extra_attrs
+            );
+        }
+        for (i, c) in n.children.iter().enumerate() {
+            write(c, &format!("{path}/{i}"), ids, files, out);
+        }
+    }
+    let mut out = String::new();
+    write(root, "", &id_paths, &file_paths, &mut out);
+    out
 }
 
 fn find_in(n: &Node, id: NodeId) -> Option<&Node> {
@@ -3503,5 +4579,405 @@ mod tests {
             .kind_label(),
             "属性"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // T38 多链接 / T39 箭头编辑 / T42 克隆节点
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn t39_箭头编辑保留未知属性并规范化控制点() {
+        assert_eq!(parse_inclination("677;0;"), Some((677.0, 0.0)));
+        assert_eq!(parse_inclination("-12.5; 3.25"), Some((-12.5, 3.25)));
+        assert!(parse_inclination("abc;1").is_none());
+        assert!(parse_inclination("NaN;0").is_none());
+        assert!(parse_inclination("1").is_none());
+        assert_eq!(format_inclination((677.0, 0.0)), "677;0;");
+        assert_eq!(format_inclination((-12.5, 3.25)), "-12.5;3.25;");
+
+        let mut arrow = ArrowLink {
+            destination: "ID_target".into(),
+            target: Some(7),
+            start_arrow: Some("None".into()),
+            end_arrow: Some("Default".into()),
+            color: None,
+            extra_attrs: vec![
+                ("ID".into(), "Arrow_ID_1".into()),
+                ("SHAPE".into(), "LINE".into()),
+                ("STARTINCLINATION".into(), "10;0;".into()),
+                ("ENDINCLINATION".into(), "20;0;".into()),
+                ("CUSTOM".into(), "keep".into()),
+            ],
+        };
+        assert_eq!(
+            ArrowDirection::from_link(&arrow),
+            Some(ArrowDirection::Forward)
+        );
+        assert!(!arrow.start_arrow_visible());
+        assert!(arrow.end_arrow_visible());
+
+        let edit = ArrowLinkEdit {
+            start_arrow: Some("Default".into()),
+            end_arrow: Some("Default".into()),
+            color: Some("#ff0000".into()),
+            shape: Some("CUBIC_CURVE".into()),
+            start_inclination: Some(format_inclination((-30.0, 12.0))),
+            end_inclination: Some(format_inclination((40.0, -8.0))),
+        };
+        assert!(edit.apply(&mut arrow));
+        assert_eq!(
+            ArrowDirection::from_link(&arrow),
+            Some(ArrowDirection::Both)
+        );
+        assert_eq!(arrow.color.as_deref(), Some("#ff0000"));
+        assert_eq!(arrow.shape(), Some("CUBIC_CURVE"));
+        assert_eq!(arrow.start_inclination(), Some((-30.0, 12.0)));
+        assert_eq!(arrow.end_inclination(), Some((40.0, -8.0)));
+        assert_eq!(arrow.destination, "ID_target");
+        assert_eq!(arrow.target, Some(7));
+        assert_eq!(arrow.extra_value("ID"), Some("Arrow_ID_1"));
+        assert_eq!(arrow.extra_value("CUSTOM"), Some("keep"));
+        assert!(arrow.extra_attrs.iter().any(|(k, _)| k == "ID"));
+        // 相同内容再次应用不发生变化
+        assert!(!edit.apply(&mut arrow));
+        // 未知属性顺序与内容保持；只改指定扩展属性
+        let keys: Vec<&str> = arrow.extra_attrs.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "ID",
+                "SHAPE",
+                "STARTINCLINATION",
+                "ENDINCLINATION",
+                "CUSTOM"
+            ]
+        );
+        // 清空可编辑字段：恢复默认/移除，但未知属性原样保留
+        let clear = ArrowLinkEdit::default();
+        assert!(clear.apply(&mut arrow));
+        assert!(arrow.color.is_none());
+        assert!(arrow.shape().is_none());
+        assert_eq!(arrow.start_inclination(), None);
+        assert_eq!(arrow.end_inclination(), None);
+        assert_eq!(arrow.start_arrow, None);
+        assert_eq!(arrow.end_arrow, None);
+        assert_eq!(arrow.extra_value("ID"), Some("Arrow_ID_1"));
+        assert_eq!(arrow.extra_value("CUSTOM"), Some("keep"));
+        assert_eq!(arrow.destination, "ID_target");
+
+        // 方向预设与默认箭头显示规则
+        assert_eq!(ArrowDirection::Backward.start_arrow(), "Default");
+        assert_eq!(ArrowDirection::Backward.end_arrow(), "None");
+        let mut none_arrow = ArrowLink {
+            start_arrow: Some("None".into()),
+            end_arrow: Some("None".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            ArrowDirection::from_link(&none_arrow),
+            Some(ArrowDirection::None)
+        );
+        assert!(!none_arrow.end_arrow_visible());
+        // 缺失终点箭头属性按 FreeMind 默认显示箭头；缺失起点不显示
+        none_arrow.end_arrow = None;
+        assert!(none_arrow.end_arrow_visible());
+        assert!(!none_arrow.start_arrow_visible());
+        // Freeplane 大写的 NONE 同样视为不显示
+        let upper = ArrowLink {
+            start_arrow: Some("NONE".into()),
+            end_arrow: Some("NONE".into()),
+            ..Default::default()
+        };
+        assert!(!upper.start_arrow_visible() && !upper.end_arrow_visible());
+        // 自定义箭头类型（如 Forward/Diamond）视为显示，不参与四预设识别
+        let custom = ArrowLink {
+            start_arrow: Some("Diamond".into()),
+            end_arrow: Some("Forward".into()),
+            ..Default::default()
+        };
+        assert!(custom.start_arrow_visible() && custom.end_arrow_visible());
+        assert_eq!(ArrowDirection::from_link(&custom), None);
+    }
+
+    #[test]
+    fn t38_节点多链接模型操作() {
+        let mut node = Node::new(1, "n");
+        assert!(node.add_link_value("https://a"));
+        assert_eq!(node.link.as_deref(), Some("https://a"));
+        assert!(node.add_link_value("#ID_b"));
+        assert_eq!(node.extra_links, vec!["#ID_b".to_string()]);
+        assert!(!node.add_link_value("https://a"));
+        assert!(!node.add_link_value("   "));
+        assert_eq!(node.all_links(), vec!["https://a", "#ID_b"]);
+        assert_eq!(node.primary_link(), Some("https://a"));
+        // 提升第二条为主链接
+        assert!(node.promote_link(1));
+        assert_eq!(node.link.as_deref(), Some("#ID_b"));
+        assert_eq!(node.extra_links, vec!["https://a".to_string()]);
+        assert!(!node.promote_link(0));
+        assert!(!node.promote_link(9));
+        // 删除主链接后自动提升额外链接
+        assert!(node.remove_link_at(0));
+        assert_eq!(node.link.as_deref(), Some("https://a"));
+        assert!(node.extra_links.is_empty());
+        assert!(node.remove_link_at(0));
+        assert!(node.link.is_none());
+        assert!(!node.remove_link_at(0));
+        // 额外链接参与节点内容比较（T41 时间戳更新依据）
+        let mut a = Node::new(1, "同");
+        let mut b = Node::new(2, "同");
+        a.extra_links = vec!["x".into()];
+        assert!(!a.same_own_content(&b));
+        b.extra_links = vec!["x".into()];
+        assert!(a.same_own_content(&b));
+    }
+
+    #[test]
+    fn t42_克隆节点创建双向同步与内部引用重映射() {
+        let mut map = MindMap::with_root_text("根");
+        let root = map.root.id;
+        let a = map.add_child(root, "源分支", None).unwrap();
+        let a1 = map.add_child(a, "源子", None).unwrap();
+        let external = map.add_child(root, "外部", None).unwrap();
+        map.find_mut(a).unwrap().file_id = Some("ID_A".into());
+        map.find_mut(a1).unwrap().file_id = Some("ID_A1".into());
+        map.find_mut(external).unwrap().file_id = Some("ID_EXT".into());
+        map.find_mut(a1).unwrap().note = Some("备注".into());
+        map.find_mut(a).unwrap().link = Some("#ID_A1".into());
+        map.find_mut(a1).unwrap().extra_links = vec!["https://example.com".into()];
+        map.find_mut(a1).unwrap().arrowlinks.push(ArrowLink {
+            destination: "ID_EXT".into(),
+            target: Some(external),
+            start_arrow: Some("None".into()),
+            end_arrow: Some("Default".into()),
+            color: Some("#00ff00".into()),
+            extra_attrs: vec![
+                ("ID".into(), "Arrow_ID_1".into()),
+                ("STARTINCLINATION".into(), "10;0;".into()),
+            ],
+        });
+        map.find_mut(a).unwrap().arrowlinks.push(ArrowLink {
+            destination: "ID_A1".into(),
+            target: Some(a1),
+            start_arrow: Some("None".into()),
+            end_arrow: Some("Default".into()),
+            color: None,
+            extra_attrs: Vec::new(),
+        });
+
+        let clone_id = map.clone_node_after(a).unwrap();
+        assert_ne!(clone_id, a);
+        assert_eq!(map.clone_group_count(), 1);
+        assert_eq!(map.clone_members_of(a).unwrap(), vec![a, clone_id]);
+        assert_eq!(map.clone_members_of(clone_id).unwrap(), vec![a, clone_id]);
+        assert!(!map.is_clone_member(a1), "成员后代不是成员根");
+        assert_eq!(map.clone_involvement(a1), Some(a));
+        // 克隆插在源节点之后
+        let root_children = &map.root.children;
+        let pos_src = root_children.iter().position(|n| n.id == a).unwrap();
+        assert_eq!(root_children[pos_src + 1].id, clone_id);
+        let clone = map.find(clone_id).unwrap().clone();
+        let source = map.find(a).unwrap().clone();
+        assert_eq!(clone.text, "源分支");
+        assert!(clone.file_id.is_some());
+        assert_ne!(
+            clone.file_id, source.file_id,
+            "克隆必须获得新的唯一文件内 ID"
+        );
+        assert_eq!(clone.children.len(), 1);
+        let clone_child = clone.children[0].clone();
+        assert_eq!(clone_child.text, "源子");
+        assert_eq!(clone_child.note.as_deref(), Some("备注"));
+        assert_ne!(clone_child.id, a1);
+        assert_ne!(clone_child.file_id, map.find(a1).unwrap().file_id);
+        // 内部 LINK 改指克隆子树中的对应节点；外部额外链接不变
+        assert_eq!(
+            clone.link.as_deref(),
+            Some(format!("#{}", clone_child.file_id.clone().unwrap()).as_str())
+        );
+        assert_eq!(
+            clone_child.extra_links,
+            vec!["https://example.com".to_string()]
+        );
+        // 外部箭头保持目标；内部箭头改指克隆子节点；未知扩展属性保留
+        assert_eq!(clone_child.arrowlinks[0].target, Some(external));
+        assert_eq!(
+            clone_child.arrowlinks[0].extra_value("ID"),
+            Some("Arrow_ID_1")
+        );
+        assert_eq!(
+            clone_child.arrowlinks[0].extra_value("STARTINCLINATION"),
+            Some("10;0;")
+        );
+        assert_eq!(clone.arrowlinks[0].target, Some(clone_child.id));
+        assert_eq!(
+            map.find(a).unwrap().arrowlinks[0].target,
+            Some(a1),
+            "源节点自身引用不应被克隆改写"
+        );
+        assert_eq!(
+            map.find(a).unwrap().children[0].id,
+            a1,
+            "源子树节点未被替换"
+        );
+        // 成员内容一致时同步无操作
+        assert!(map.sync_clones().is_empty());
+        assert_eq!(map.find(clone_id).unwrap().text, "源分支");
+        let clone_fid = clone.file_id.clone();
+        let clone_child_id = clone_child.id;
+        let clone_child_fid = clone_child.file_id.clone();
+
+        // 1) 编辑源子树 -> 同步到克隆
+        map.find_mut(a).unwrap().text = "源分支改".into();
+        map.find_mut(a1).unwrap().text = "源子改".into();
+        let notes = map.sync_clones();
+        assert!(notes.is_empty(), "notes={notes:?}");
+        assert_eq!(map.find(clone_id).unwrap().text, "源分支改");
+        assert_eq!(map.find(clone_id).unwrap().children[0].text, "源子改");
+        assert_eq!(map.find(clone_id).unwrap().file_id, clone_fid);
+        assert_eq!(map.find(clone_id).unwrap().children[0].id, clone_child_id);
+        assert_eq!(
+            map.find(clone_id).unwrap().children[0].file_id,
+            clone_child_fid
+        );
+        assert_eq!(
+            map.find(clone_id).unwrap().children[0].arrowlinks[0].target,
+            Some(external)
+        );
+
+        // 2) 在克隆子树新增子节点并编辑 -> 反向同步回源（源原有子节点 ID 不变）
+        let clone_new = map.add_child(clone_id, "克隆新增", None).unwrap();
+        let notes = map.sync_clones();
+        assert!(notes.is_empty(), "notes={notes:?}");
+        assert_eq!(map.find(a).unwrap().children.len(), 2);
+        assert_eq!(map.find(a).unwrap().children[1].text, "克隆新增");
+        assert_eq!(map.find(a).unwrap().children[0].id, a1);
+        assert_ne!(map.find(a).unwrap().children[1].id, clone_new);
+        map.find_mut(clone_new).unwrap().text = "克隆新增改".into();
+        let notes = map.sync_clones();
+        assert!(notes.is_empty(), "notes={notes:?}");
+        assert_eq!(map.find(a).unwrap().children[1].text, "克隆新增改");
+        // 源一侧再改，克隆仍跟随
+        map.find_mut(a).unwrap().children[1].text = "源新增改".into();
+        assert!(map.sync_clones().is_empty());
+        assert_eq!(map.find(clone_id).unwrap().children[1].text, "源新增改");
+    }
+
+    #[test]
+    fn t42_克隆解除独立禁止嵌套与冲突保留原数据() {
+        let mut map = MindMap::with_root_text("根");
+        let root = map.root.id;
+        let a = map.add_child(root, "A", None).unwrap();
+        let a1 = map.add_child(a, "A1", None).unwrap();
+        map.find_mut(a).unwrap().file_id = Some("ID_A".into());
+        map.find_mut(a1).unwrap().file_id = Some("ID_A1".into());
+        let c = map.clone_node_after(a).unwrap();
+        assert_eq!(map.clone_members_of(a).unwrap().len(), 2);
+
+        // 禁止嵌套/循环：成员、成员后代、包含成员的分支都拒绝，失败不修改文档
+        let before = map.total_nodes();
+        assert!(map.clone_node_after(c).is_err());
+        assert!(map.clone_node_after(a1).is_err());
+        assert!(map.clone_node_after(root).is_err());
+        // 新建一个包裹源节点的父节点后，再克隆该父节点也会因包含成员而被拒绝
+        let wrapper = map.insert_parent(a, "包裹").unwrap();
+        assert!(map.clone_node_after(wrapper).is_err());
+        assert_eq!(map.total_nodes(), before + 1);
+        assert_eq!(map.clone_group_count(), 1);
+
+        // 解除克隆：克隆成为独立节点，双向修改不再同步
+        assert!(map.detach_clone(c));
+        assert_eq!(map.clone_group_count(), 0);
+        assert!(!map.is_clone_member(c));
+        map.find_mut(c).unwrap().text = "独立改".into();
+        assert!(map.sync_clones().is_empty());
+        assert_eq!(map.find(a).unwrap().text, "A");
+        assert_eq!(map.find(c).unwrap().text, "独立改");
+        map.find_mut(a).unwrap().text = "A改".into();
+        assert!(map.sync_clones().is_empty());
+        assert_eq!(map.find(c).unwrap().text, "独立改");
+
+        // 重新克隆后，从组内移除源节点（只剩一个成员）时整组移除
+        let d = map.clone_node_after(a).unwrap();
+        assert!(map.is_clone_member(a) && map.is_clone_member(d));
+        assert!(map.detach_clone(a));
+        assert_eq!(map.clone_group_count(), 0);
+        assert!(!map.is_clone_member(d));
+
+        // 多个成员同时改为不同内容：不猜测、不覆盖，解除并保留各自数据
+        let mut m2 = MindMap::with_root_text("根");
+        let r2 = m2.root.id;
+        let x = m2.add_child(r2, "X", None).unwrap();
+        let y = m2.clone_node_after(x).unwrap();
+        m2.find_mut(x).unwrap().text = "X改".into();
+        m2.find_mut(y).unwrap().text = "Y改".into();
+        let notes = m2.sync_clones();
+        assert!(!notes.is_empty());
+        assert!(notes[0].contains("解除"), "notes={notes:?}");
+        assert_eq!(m2.clone_group_count(), 0);
+        assert_eq!(m2.find(x).unwrap().text, "X改");
+        assert_eq!(m2.find(y).unwrap().text, "Y改");
+
+        // 成员被删除：同步时解除克隆组，保留其余成员当前数据（不伪装同步成功）
+        let mut m3 = MindMap::with_root_text("根");
+        let r3 = m3.root.id;
+        let p = m3.add_child(r3, "P", None).unwrap();
+        let q = m3.clone_node_after(p).unwrap();
+        m3.find_mut(p).unwrap().text = "P改".into();
+        assert!(m3.remove_node(q).is_some());
+        let notes = m3.sync_clones();
+        assert!(!notes.is_empty());
+        assert_eq!(m3.clone_group_count(), 0);
+        assert_eq!(m3.find(p).unwrap().text, "P改");
+        assert!(!m3.is_clone_member(p));
+
+        // 成员子树重叠（把克隆移入源子树形成循环）：解除并保留各节点数据
+        let mut m4 = MindMap::with_root_text("根");
+        let r4 = m4.root.id;
+        let u = m4.add_child(r4, "U", None).unwrap();
+        let v = m4.clone_node_after(u).unwrap();
+        m4.find_mut(u).unwrap().text = "U改".into();
+        m4.find_mut(v).unwrap().text = "V改".into();
+        assert!(m4.move_node(v, u, 0));
+        let notes = m4.sync_clones();
+        assert!(!notes.is_empty());
+        assert_eq!(m4.clone_group_count(), 0);
+        assert_eq!(m4.find(u).unwrap().text, "U改");
+        assert_eq!(m4.find(v).unwrap().text, "V改");
+        assert_eq!(m4.parent_of(v), Some(u), "同步失败不改动已有结构");
+    }
+
+    #[test]
+    fn t42_克隆同步关系仅运行期保存为完整独立数据() {
+        let mut map = MindMap::with_root_text("根");
+        let root = map.root.id;
+        let a = map.add_child(root, "源", None).unwrap();
+        let _a1 = map.add_child(a, "子", None).unwrap();
+        map.find_mut(a).unwrap().file_id = Some("ID_SRC".into());
+        let c = map.clone_node_after(a).unwrap();
+        map.find_mut(a).unwrap().text = "源改".into();
+        assert!(map.sync_clones().is_empty());
+        assert_eq!(map.find(c).unwrap().text, "源改");
+        // 保存格式不包含克隆关系元数据；两个成员都写出完整子树
+        let xml = crate::mm::to_xml(&map).unwrap();
+        assert!(!xml.contains("clone"));
+        assert!(!xml.contains("克隆"));
+        let mut again = crate::mm::parse(xml.as_bytes()).unwrap();
+        assert_eq!(again.clone_group_count(), 0);
+        let src = again.find_by_file_id("ID_SRC").expect("源节点 ID 保留");
+        assert_eq!(again.root.children[0].id, src);
+        assert_eq!(again.root.children[0].text, "源改");
+        assert_eq!(again.root.children[0].children[0].text, "子");
+        let sib_id = again.root.children[1].id;
+        assert_eq!(again.root.children[1].text, "源改");
+        assert_eq!(again.root.children[1].children.len(), 1);
+        assert_eq!(again.root.children[1].children[0].text, "子");
+        assert!(again.root.children[1].file_id.is_some());
+        assert_ne!(again.root.children[1].file_id.as_deref(), Some("ID_SRC"));
+        // 重开后各自独立，不再同步
+        again.find_mut(src).unwrap().text = "重开改".into();
+        assert!(again.sync_clones().is_empty());
+        assert_eq!(again.find(sib_id).unwrap().text, "源改");
+        assert_eq!(again.find(src).unwrap().text, "重开改");
     }
 }

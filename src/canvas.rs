@@ -3,7 +3,7 @@
 use crate::app::{Dragging, DropTarget, DropZone, FreemindApp, Marquee, View};
 use crate::icons;
 use crate::layout::{self, Layout, NodeBox, Side};
-use crate::model::{ChildSort, Node, NodeId};
+use crate::model::{ArrowLink, ChildSort, Node, NodeId};
 use crate::text;
 use crate::theme;
 use eframe::egui::{
@@ -298,6 +298,7 @@ impl FreemindApp {
                 let node_can_demote = index > 0;
                 let node_in_selection = selection_ids.contains(&nid);
                 let batch_context = node_in_selection && selection_count > 1;
+                let node_is_clone_member = self.map.is_clone_member(nid);
                 resp.context_menu(|ui| {
                     if ui.button("＋ 添加子节点 (Tab / Insert)").clicked() {
                         context_action = Some(ContextAction::AddChild(nid));
@@ -436,8 +437,21 @@ impl FreemindApp {
                         context_action = Some(ContextAction::OpenLink(nid));
                         ui.close_menu();
                     }
+                    if ui.button("链接管理…").clicked() {
+                        context_action = Some(ContextAction::ManageLinks(nid));
+                        ui.close_menu();
+                    }
                     if ui.button("连接到另一节点（箭头）…").clicked() {
                         context_action = Some(ContextAction::StartArrowLink(nid));
+                        ui.close_menu();
+                    }
+                    if ui.button("创建克隆节点（双向同步）").clicked() {
+                        context_action = Some(ContextAction::CloneNode(nid));
+                        ui.close_menu();
+                    }
+                    if node_is_clone_member && ui.button("解除克隆（转为独立）").clicked()
+                    {
+                        context_action = Some(ContextAction::DetachClone(nid));
                         ui.close_menu();
                     }
                     let color_label = if node_in_selection && selection_count > 1 {
@@ -927,6 +941,18 @@ impl FreemindApp {
                 self.select_only(id);
                 self.open_link(ctx);
             }
+            ContextAction::ManageLinks(id) => {
+                self.select_only(id);
+                self.open_link_editor(ctx);
+            }
+            ContextAction::CloneNode(id) => {
+                self.select_only(id);
+                self.clone_selected_branch(ctx);
+            }
+            ContextAction::DetachClone(id) => {
+                self.select_only(id);
+                self.detach_clone_selected(ctx);
+            }
             ContextAction::StartArrowLink(id) => {
                 self.select_only(id);
                 self.linking_from = Some(id);
@@ -1111,38 +1137,36 @@ impl FreemindApp {
             let Some(src) = self.layout.boxes.get(&node.id) else {
                 return;
             };
+            let src_rect = self.view.rect_to_screen(canvas, src.rect);
             for a in &node.arrowlinks {
                 let Some(dst) = a.target.and_then(|t| self.layout.boxes.get(&t)) else {
                     continue;
                 };
-                let p1 = self.view.to_screen(canvas, src.rect.center());
-                let p2 = self.view.to_screen(canvas, dst.rect.center());
-                let diff = p2 - p1;
-                let len = diff.length().max(1.0);
-                let bend = (len * 0.18).clamp(24.0 * z, 90.0 * z);
-                let ctrl = pos2(
-                    (p1.x + p2.x) * 0.5 - (diff.y / len) * bend,
-                    (p1.y + p2.y) * 0.5 + (diff.x / len) * bend,
-                );
+                let dst_rect = self.view.rect_to_screen(canvas, dst.rect);
+                let g = arrow_geometry(a, src_rect, dst_rect, z);
                 let color = a
                     .color
                     .as_deref()
                     .and_then(theme::parse_hex)
                     .unwrap_or(theme::DEFAULT_ARROW);
                 let stroke = Stroke::new((1.5 * z).max(1.0), theme::with_alpha(color, 210));
-                paint_quad_dashed(painter, p1, ctrl, p2, stroke);
-
-                let tangent = (p2 - ctrl).normalized();
-                let head = (8.0 * z).max(5.0);
-                let wing = (4.5 * z).max(3.0);
-                let perp = vec2(-tangent.y, tangent.x);
-                let a1 = p2 - tangent * head + perp * wing;
-                let a2 = p2 - tangent * head - perp * wing;
-                painter.add(egui::Shape::convex_polygon(
-                    vec![p2, a1, a2],
-                    color,
-                    Stroke::NONE,
-                ));
+                if g.cubic {
+                    paint_cubic_dashed(painter, g.p0, g.c1, g.c2, g.p3, stroke);
+                } else {
+                    paint_line_dashed(painter, g.p0, g.p3, stroke);
+                }
+                // T39：方向由起点/终点箭头属性决定；缺省保持旧外观（仅终点箭头）。
+                let (end_dir, start_dir) = if g.cubic {
+                    (g.p3 - g.c2, g.p0 - g.c1)
+                } else {
+                    (g.p3 - g.p0, g.p0 - g.p3)
+                };
+                if a.end_arrow_visible() {
+                    paint_arrow_head(painter, g.p3, end_dir, color, z);
+                }
+                if a.start_arrow_visible() {
+                    paint_arrow_head(painter, g.p0, start_dir, color, z);
+                }
             }
         });
     }
@@ -1715,6 +1739,9 @@ enum ContextAction {
     InsertTime(NodeId),
     ConvertPlain(NodeId),
     OpenLink(NodeId),
+    ManageLinks(NodeId),
+    CloneNode(NodeId),
+    DetachClone(NodeId),
     StartArrowLink(NodeId),
     SetBg(NodeId, Option<&'static str>),
     ToggleIcon(NodeId, String),
@@ -1979,6 +2006,145 @@ fn paint_quad_dashed(painter: &egui::Painter, p0: Pos2, p1: Pos2, p2: Pos2, stro
     }
 }
 
+/// 箭头连线几何（T39）：`cubic` 为真时是三次贝塞尔 `p0,c1,c2,p3`，否则是直线 `p0→p3`。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ArrowGeometry {
+    pub(crate) p0: Pos2,
+    pub(crate) c1: Pos2,
+    pub(crate) c2: Pos2,
+    pub(crate) p3: Pos2,
+    pub(crate) cubic: bool,
+}
+
+/// 安全归一化向量：长度为 0/非有限时回退到水平单位向量，避免箭头方向出现 NaN。
+fn safe_direction(v: egui::Vec2) -> egui::Vec2 {
+    let len = v.length();
+    if len.is_finite() && len > 1e-4 {
+        v / len
+    } else {
+        vec2(1.0, 0.0)
+    }
+}
+
+/// 根据形状、倾斜控制点与缩放计算箭头曲线（屏幕坐标；T39）。
+///
+/// - `LINE`：直线（忽略倾斜控制点）；
+/// - `FLOW`：水平“流动”三次曲线（默认控制点在两端之间水平延伸）；
+/// - 其它/缺省（`CUBIC_CURVE`）：默认使用与旧版一致的弯曲弧度，存在
+///   `STARTINCLINATION`/`ENDINCLINATION` 时把对应控制点替换为端点加世界坐标偏移×缩放。
+pub(crate) fn arrow_geometry(link: &ArrowLink, src: Rect, dst: Rect, zoom: f32) -> ArrowGeometry {
+    let p0 = src.center();
+    let p3 = dst.center();
+    let shape = link
+        .shape()
+        .unwrap_or("CUBIC_CURVE")
+        .trim()
+        .to_ascii_uppercase();
+    match shape.as_str() {
+        "LINE" => ArrowGeometry {
+            p0,
+            c1: p0,
+            c2: p3,
+            p3,
+            cubic: false,
+        },
+        "FLOW" => {
+            let d = p3 - p0;
+            ArrowGeometry {
+                p0,
+                c1: p0 + vec2(d.x * 0.45, 0.0),
+                c2: p3 - vec2(d.x * 0.45, 0.0),
+                p3,
+                cubic: true,
+            }
+        }
+        _ => {
+            let diff = p3 - p0;
+            let len = diff.length().max(1.0);
+            let bend = (len * 0.18).clamp(24.0 * zoom, 90.0 * zoom);
+            let ctrl = pos2(
+                (p0.x + p3.x) * 0.5 - (diff.y / len) * bend,
+                (p0.y + p3.y) * 0.5 + (diff.x / len) * bend,
+            );
+            // 二次贝塞尔控制点转换为等价三次贝塞尔控制点。
+            let mut c1 = p0 + (ctrl - p0) * (2.0 / 3.0);
+            let mut c2 = p3 + (ctrl - p3) * (2.0 / 3.0);
+            if let Some((x, y)) = link.start_inclination() {
+                c1 = p0 + vec2(x, y) * zoom;
+            }
+            if let Some((x, y)) = link.end_inclination() {
+                c2 = p3 + vec2(x, y) * zoom;
+            }
+            ArrowGeometry {
+                p0,
+                c1,
+                c2,
+                p3,
+                cubic: true,
+            }
+        }
+    }
+}
+
+/// 绘制三次贝塞尔虚线（T39 箭头曲线，沿用 24 段间隔虚线的视觉风格）。
+fn paint_cubic_dashed(
+    painter: &egui::Painter,
+    p0: Pos2,
+    c1: Pos2,
+    c2: Pos2,
+    p3: Pos2,
+    stroke: Stroke,
+) {
+    const N: usize = 24;
+    let mut prev = p0;
+    for i in 1..=N {
+        let t = i as f32 / N as f32;
+        let u = 1.0 - t;
+        let cur = pos2(
+            u * u * u * p0.x + 3.0 * u * u * t * c1.x + 3.0 * u * t * t * c2.x + t * t * t * p3.x,
+            u * u * u * p0.y + 3.0 * u * u * t * c1.y + 3.0 * u * t * t * c2.y + t * t * t * p3.y,
+        );
+        if i % 2 == 1 {
+            painter.line_segment([prev, cur], stroke);
+        }
+        prev = cur;
+    }
+}
+
+/// 绘制直线虚线（T39 `SHAPE="LINE"`）。
+fn paint_line_dashed(painter: &egui::Painter, p0: Pos2, p3: Pos2, stroke: Stroke) {
+    const N: usize = 24;
+    for i in (0..N).step_by(2) {
+        let t0 = i as f32 / N as f32;
+        let t1 = (i + 1) as f32 / N as f32;
+        let a = pos2(p0.x + (p3.x - p0.x) * t0, p0.y + (p3.y - p0.y) * t0);
+        let b = pos2(p0.x + (p3.x - p0.x) * t1, p0.y + (p3.y - p0.y) * t1);
+        painter.line_segment([a, b], stroke);
+    }
+}
+
+/// 在 `tip` 处按 `dir` 方向画实心三角箭头（T39；起点/终点共用）。
+fn paint_arrow_head(
+    painter: &egui::Painter,
+    tip: Pos2,
+    dir: egui::Vec2,
+    color: Color32,
+    zoom: f32,
+) {
+    let tangent = safe_direction(dir);
+    let head = (8.0 * zoom).max(5.0);
+    let wing = (4.5 * zoom).max(3.0);
+    let perp = vec2(-tangent.y, tangent.x);
+    let back = tip - tangent * head;
+    let a1 = back + perp * wing;
+    let a2 = back - perp * wing;
+    painter.add(egui::Shape::convex_polygon(
+        vec![tip, a1, a2],
+        color,
+        Stroke::NONE,
+    ));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2128,6 +2294,12 @@ mod tests {
             pending_merge: None,
             search: SearchState::default(),
             filter: crate::app::FilterState::default(),
+            link_history: crate::app::LinkHistory::default(),
+            link_editor: None,
+            pending_link_open: None,
+            link_notice: None,
+            arrow_editor: None,
+            clone_notice: None,
             prefs: AppPrefs::default(),
             color_inputs: crate::app::StyleColorInputs::default(),
             style_brush: None,
@@ -3003,5 +3175,173 @@ mod tests {
             app.cancel_edit(&ctx);
             assert_eq!(app.map.find(a).unwrap().text, "项目");
         }
+    }
+
+    #[test]
+    fn t39_箭头几何形状控制点与方向() {
+        use crate::model::{parse_inclination, ArrowLink};
+        let src = Rect::from_min_size(pos2(100.0, 100.0), vec2(80.0, 40.0));
+        let dst = Rect::from_min_size(pos2(400.0, 220.0), vec2(80.0, 40.0));
+        let link = ArrowLink::default();
+        let g = arrow_geometry(&link, src, dst, 1.0);
+        assert!(g.cubic);
+        assert_eq!(g.p0, src.center());
+        assert_eq!(g.p3, dst.center());
+        // 默认曲线沿用旧版弯曲控制点（由二次转三次）
+        assert!((g.c1 - g.p0).length() > 1.0);
+        assert!((g.c2 - g.p3).length() > 1.0);
+        // 直线：cubic=false，控制点退化为端点
+        let line = ArrowLink {
+            extra_attrs: vec![("SHAPE".into(), "LINE".into())],
+            ..Default::default()
+        };
+        let gl = arrow_geometry(&line, src, dst, 1.0);
+        assert!(!gl.cubic);
+        assert_eq!((gl.p0, gl.p3), (src.center(), dst.center()));
+        // FLOW：水平控制点（大小写不敏感）
+        let flow = ArrowLink {
+            extra_attrs: vec![("SHAPE".into(), "flow".into())],
+            ..Default::default()
+        };
+        let gf = arrow_geometry(&flow, src, dst, 1.0);
+        assert!(gf.cubic);
+        assert_eq!(gf.c1.y, gf.p0.y);
+        assert_eq!(gf.c2.y, gf.p3.y);
+        assert_eq!(gf.c1.x, gf.p0.x + (gf.p3.x - gf.p0.x) * 0.45);
+        // 倾斜控制点：端点 + 向量 × 缩放
+        let incl = ArrowLink {
+            extra_attrs: vec![
+                ("STARTINCLINATION".into(), "50;10;".into()),
+                ("ENDINCLINATION".into(), "-20;-5;".into()),
+            ],
+            ..Default::default()
+        };
+        let gi = arrow_geometry(&incl, src, dst, 2.0);
+        assert_eq!(gi.c1, gi.p0 + vec2(100.0, 20.0));
+        assert_eq!(gi.c2, gi.p3 + vec2(-40.0, -10.0));
+        let gi1 = arrow_geometry(&incl, src, dst, 1.0);
+        assert_eq!(gi1.c1, gi1.p0 + vec2(50.0, 10.0));
+        // 非法倾斜文本不影响几何（按默认曲线），原属性另行保留
+        let bad = ArrowLink {
+            extra_attrs: vec![("STARTINCLINATION".into(), "oops".into())],
+            ..Default::default()
+        };
+        let gb = arrow_geometry(&bad, src, dst, 1.0);
+        assert!((gb.c1 - g.c1).length() < 1e-3);
+        // 方向：缺省仅终点箭头；显式设置两端/无箭头
+        assert!(!link.start_arrow_visible() && link.end_arrow_visible());
+        let backward = ArrowLink {
+            start_arrow: Some("Default".into()),
+            end_arrow: Some("None".into()),
+            ..Default::default()
+        };
+        assert!(backward.start_arrow_visible() && !backward.end_arrow_visible());
+        let both = ArrowLink {
+            start_arrow: Some("Default".into()),
+            end_arrow: Some("Default".into()),
+            ..Default::default()
+        };
+        assert!(both.start_arrow_visible() && both.end_arrow_visible());
+        assert_eq!(parse_inclination("50;10;"), Some((50.0, 10.0)));
+    }
+
+    #[test]
+    fn t39_箭头目标折叠后恢复且属性不丢失() {
+        use crate::model::{ArrowLink, NodeId};
+        // 根 -> A（带箭头指向 T）；根 -> C(folded) -> T
+        let mut map = MindMap::with_root_text("根");
+        let root = map.root.id;
+        let a = map.add_child(root, "A", None).unwrap();
+        let c = map.add_child(root, "C", None).unwrap();
+        let t = map.add_child(c, "T", None).unwrap();
+        map.find_mut(c).unwrap().folded = true;
+        map.find_mut(a).unwrap().file_id = Some("ID_A".into());
+        map.find_mut(t).unwrap().file_id = Some("ID_T".into());
+        map.find_mut(a).unwrap().arrowlinks.push(ArrowLink {
+            destination: "ID_T".into(),
+            target: Some(t),
+            start_arrow: Some("Default".into()),
+            end_arrow: Some("None".into()),
+            color: Some("#0ea5e9".into()),
+            extra_attrs: vec![
+                ("ID".into(), "Arrow_ID_fold".into()),
+                ("SHAPE".into(), "FLOW".into()),
+                ("STARTINCLINATION".into(), "12;34;".into()),
+                ("ENDINCLINATION".into(), "-56;-78;".into()),
+                ("CUSTOM".into(), "keep".into()),
+            ],
+        });
+        let mut app = test_app(map);
+        let ctx = egui::Context::default();
+        // T32：画布文字使用自定义粗体族，渲染测试需先安装字体。
+        crate::text::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0));
+        let input = || egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let render = |app: &mut FreemindApp, ctx: &egui::Context| {
+            ctx.run(input(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.canvas_ui(ui, ctx));
+            })
+        };
+        // 折叠时目标节点不在布局中，箭头不绘制但数据完整保留
+        let _ = render(&mut app, &ctx);
+        assert!(app.layout.boxes.contains_key(&a));
+        assert!(
+            !app.layout.boxes.contains_key(&t),
+            "折叠后目标不应出现在布局中"
+        );
+        let check_attrs = |app: &FreemindApp| {
+            let arrow = &app.map.find(a).unwrap().arrowlinks[0];
+            assert_eq!(arrow.destination, "ID_T");
+            assert_eq!(arrow.target, Some(t));
+            assert_eq!(arrow.color.as_deref(), Some("#0ea5e9"));
+            assert_eq!(arrow.shape(), Some("FLOW"));
+            assert_eq!(arrow.start_inclination(), Some((12.0, 34.0)));
+            assert_eq!(arrow.end_inclination(), Some((-56.0, -78.0)));
+            assert_eq!(arrow.extra_value("ID"), Some("Arrow_ID_fold"));
+            assert_eq!(arrow.extra_value("CUSTOM"), Some("keep"));
+            assert_eq!(arrow.start_arrow.as_deref(), Some("Default"));
+            assert_eq!(arrow.end_arrow.as_deref(), Some("None"));
+        };
+        check_attrs(&app);
+        // 展开：目标重新进入布局，箭头属性不变（恢复显示）
+        app.map.find_mut(c).unwrap().folded = false;
+        app.map_rev += 1;
+        let _ = render(&mut app, &ctx);
+        assert!(
+            app.layout.boxes.contains_key(&t),
+            "展开后目标应重新进入布局"
+        );
+        check_attrs(&app);
+        // 折叠回去再次渲染也不丢属性
+        app.map.find_mut(c).unwrap().folded = true;
+        app.map_rev += 1;
+        let _ = render(&mut app, &ctx);
+        assert!(!app.layout.boxes.contains_key(&t));
+        check_attrs(&app);
+        // 多种形状/颜色/双向箭头整帧渲染冒烟
+        let root_id: NodeId = app.map.root.id;
+        let b = app.map.add_child(root_id, "B", None).unwrap();
+        app.map.find_mut(a).unwrap().arrowlinks.push(ArrowLink {
+            destination: "ID_T".into(),
+            target: Some(t),
+            start_arrow: Some("Default".into()),
+            end_arrow: Some("Default".into()),
+            color: Some("#ff0000".into()),
+            extra_attrs: vec![("SHAPE".into(), "LINE".into())],
+        });
+        app.map.find_mut(b).unwrap().arrowlinks.push(ArrowLink {
+            destination: "ID_A".into(),
+            target: Some(a),
+            start_arrow: Some("None".into()),
+            end_arrow: Some("Default".into()),
+            color: Some("#00ff00".into()),
+            extra_attrs: vec![("SHAPE".into(), "FLOW".into())],
+        });
+        app.map_rev += 1;
+        let out = render(&mut app, &ctx);
+        assert!(!out.shapes.is_empty());
     }
 }

@@ -4947,6 +4947,8 @@ impl FreemindApp {
                     self.dirty = false;
                     // 解析阶段未保留内容已随本次写入丢弃；无法解析的箭头仍由 save_risks() 动态提示
                     self.map.clear_save_risks();
+                    // T37：保存成功后才丢弃已物化的暂存图标；写入失败时内存暂存保留可重试。
+                    crate::icons::discard_pending_icons_in_map(&map_before);
                     // T41：保存时写入/迁移图片资源并改写相对路径不代表用户编辑节点内容，
                     // 同步时间基线，避免下次编辑误把改写过 src 的节点标成已修改。
                     self.time_baseline = self.map.clone();
@@ -4974,6 +4976,18 @@ impl FreemindApp {
                         msg.push_str(&format!(
                             "；{} 个图片引用缺失未复制",
                             resource_report.missing.len()
+                        ));
+                    }
+                    if resource_report.icons_copied > 0 || resource_report.icons_reused > 0 {
+                        msg.push_str(&format!(
+                            "（自定义图标：复制/写入 {} 个，复用 {} 个）",
+                            resource_report.icons_copied, resource_report.icons_reused
+                        ));
+                    }
+                    if !resource_report.icons_missing.is_empty() {
+                        msg.push_str(&format!(
+                            "；{} 个自定义图标缺失未复制（名称与顺序保留）",
+                            resource_report.icons_missing.len()
                         ));
                     }
                     self.set_status(ctx, msg);
@@ -6960,6 +6974,77 @@ impl FreemindApp {
         self.set_status(ctx, "已清除节点图标");
     }
 
+    /// 选择并导入一个用户自定义图标（T37）；通过文件对话框选择位图文件。
+    ///
+    /// 只读模式拒绝；取消选择无副作用。
+    pub(crate) fn import_custom_icon_dialog(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, "导入自定义图标") {
+            return;
+        }
+        let Some(path) =
+            crate::platform::pick_file("导入自定义图标", crate::icons::CUSTOM_ICON_EXTS)
+        else {
+            return;
+        };
+        self.import_custom_icon_file(&path, ctx);
+    }
+
+    /// 导入自定义图标并添加到当前选中节点（T37）。
+    ///
+    /// - 已保存文档：校验后复制到 `<地图目录>/icons/`，不改用户原件；
+    /// - 未保存文档：暂存内存，保存时写入 `icons/` 并把引用改写为 `user:<文件名>`；
+    /// - 同名不同内容自动改名、不覆盖；只接受位图，拒绝 SVG/脚本/超大文件；
+    /// - 只在导入成功且节点尚未有该图标时产生一次撤销并更新 MODIFIED；只读模式拒绝。
+    pub(crate) fn import_custom_icon_file(&mut self, path: &Path, ctx: &Context) -> Option<String> {
+        if !self.ensure_writable(ctx, "导入自定义图标") {
+            return None;
+        }
+        let Some(id) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
+            self.set_status(ctx, "请先选择要添加自定义图标的节点");
+            return None;
+        };
+        let base = self.map_base_dir();
+        match crate::icons::import_custom_icon(base.as_deref(), path) {
+            Ok(imported) => {
+                let code = imported.code.clone();
+                let already = self
+                    .map
+                    .find(id)
+                    .map(|n| n.icons.contains(&code))
+                    .unwrap_or(false);
+                if already {
+                    self.set_status(
+                        ctx,
+                        format!(
+                            "已导入自定义图标：{}（{}；当前节点已有此图标）",
+                            imported.name,
+                            imported.state.label()
+                        ),
+                    );
+                    return Some(code);
+                }
+                self.push_undo();
+                if let Some(n) = self.map.find_mut(id) {
+                    n.icons.push(code.clone());
+                }
+                self.touch();
+                self.set_status(
+                    ctx,
+                    format!(
+                        "已导入自定义图标：{}（{}）并添加到当前节点（可撤销）",
+                        imported.name,
+                        imported.state.label()
+                    ),
+                );
+                Some(code)
+            }
+            Err(e) => {
+                self.set_status(ctx, format!("导入自定义图标失败：{e}"));
+                None
+            }
+        }
+    }
+
     /// 设置节点背景色（`None` 恢复主题默认）。T47 只读拒绝；颜色未变化不写撤销/时间。
     pub(crate) fn set_node_background(&mut self, id: NodeId, hex: Option<&str>, ctx: &Context) {
         if !self.ensure_writable(ctx, "修改节点背景") {
@@ -8391,7 +8476,7 @@ impl FreemindApp {
                     );
                     if !summary.missing.is_empty() {
                         msg.push_str(&format!(
-                            "；{} 个缺失图片未纳入：{}",
+                            "；{} 个缺失资源未纳入：{}",
                             summary.missing.len(),
                             summary.missing.join("、")
                         ));
@@ -13807,6 +13892,177 @@ mod tests {
             .any(|c| c.text.contains("Strengths")));
         assert!(blank.dirty);
         assert!(blank.file_path.is_none());
+    }
+
+    fn t37_png_fixture(color: [u8; 3], size: u32) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(
+            size,
+            size,
+            image::Rgba([color[0], color[1], color[2], 255]),
+        );
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn t37_自定义图标导入保存迁移缺失回退与打包() {
+        let ctx = Context::default();
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("t37-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("a");
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = base.join("badge.png");
+        std::fs::write(&src, t37_png_fixture([10, 20, 30], 8)).unwrap();
+
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        app.select_only(a);
+        app.file_path = Some(dir.join("map.mm"));
+        app.map.find_mut(a).unwrap().created = Some("100".into());
+        app.map.find_mut(a).unwrap().modified = Some("200".into());
+        app.time_baseline = app.map.clone();
+        let code = app
+            .import_custom_icon_file(&src, &ctx)
+            .expect("导入自定义图标应成功");
+        assert_eq!(code, "user:badge.png");
+        assert_eq!(app.map.find(a).unwrap().icons, vec![code.clone()]);
+        assert!(
+            dir.join("icons/badge.png").is_file(),
+            "已保存地图应写入 icons/"
+        );
+        assert!(src.is_file(), "不移动/删除用户原件");
+        assert_eq!(app.undo.len(), 1, "导入并附加图标只产生一次撤销");
+        {
+            let n = app.map.find(a).unwrap();
+            assert_eq!(n.text, "A");
+            assert_eq!(n.created.as_deref(), Some("100"));
+            assert_ne!(
+                n.modified.as_deref(),
+                Some("200"),
+                "新增图标应更新 MODIFIED"
+            );
+        }
+        // 只读模式拒绝导入：不改图标/撤销/文档。
+        app.prefs.read_only = true;
+        let before = mm::to_xml(&app.map).unwrap();
+        assert!(app.import_custom_icon_file(&src, &ctx).is_none());
+        assert_eq!(app.undo.len(), 1);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+        assert!(app.status.contains("只读模式"), "{}", app.status);
+        app.prefs.read_only = false;
+
+        // 保存到地图目录：图标代码与顺序写回，重新解析仍保留。
+        let map_path = dir.join("map.mm");
+        assert!(app.save_as_path(&map_path, &ctx));
+        let parsed = mm::parse(&std::fs::read(&map_path).unwrap()).unwrap();
+        assert_eq!(parsed.root.children[0].icons, vec![code.clone()]);
+
+        // 缺失图标 + 未知图标：另存到新目录时迁移已有图标、保留缺失引用与原顺序，不阻塞保存。
+        let dir2 = base.join("b");
+        std::fs::create_dir_all(&dir2).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        app.map.find_mut(b).unwrap().icons = vec![
+            "user:gone.png".into(),
+            "idea".into(),
+            "custom-unknown".into(),
+        ];
+        app.select_only(b);
+        let map2_path = dir2.join("map2.mm");
+        assert!(app.save_as_path(&map2_path, &ctx));
+        assert!(
+            dir2.join("icons/badge.png").is_file(),
+            "另存应复制自定义图标"
+        );
+        assert!(!dir2.join("icons/gone.png").exists());
+        assert!(
+            app.status.contains("自定义图标缺失"),
+            "保存状态应提示缺失图标：{}",
+            app.status
+        );
+        let parsed2 = mm::parse(&std::fs::read(&map2_path).unwrap()).unwrap();
+        let b2 = parsed2
+            .root
+            .children
+            .iter()
+            .find(|n| n.text == "B")
+            .unwrap();
+        assert_eq!(
+            b2.icons,
+            vec![
+                "user:gone.png".to_string(),
+                "idea".to_string(),
+                "custom-unknown".to_string()
+            ],
+            "缺失自定义图标与未知图标保留名称与顺序"
+        );
+        // 无图标文件时仍能重新打开并再次保存。
+        let mut reopened = test_app();
+        assert!(reopened.load_file(&map2_path, &ctx));
+        let tmp_path = dir2.join("again.mm");
+        assert!(reopened.save_as_path(&tmp_path, &ctx));
+        assert!(tmp_path.is_file());
+
+        // ZIP 打包/解包：自定义图标随 T31 资源一起进入压缩包并可离线打开。
+        let (zip, summary) =
+            crate::media::pack_map_zip(&reopened.map, Some(dir2.as_path()), "map2.mm").unwrap();
+        assert!(summary.entry_count >= 2, "ZIP 应包含 .mm 与图标");
+        assert!(
+            summary.missing.iter().any(|s| s.contains("gone.png")),
+            "打包摘要应列出缺失图标：{:?}",
+            summary.missing
+        );
+        let unpack_dir = base.join("unpacked");
+        let result = crate::media::unpack_zip_bytes(&zip, &unpack_dir).unwrap();
+        assert!(
+            result.files.iter().any(|f| f == "icons/badge.png"),
+            "解包文件：{:?}",
+            result.files
+        );
+        let unpacked_mm = result
+            .mm_files
+            .iter()
+            .find(|f| !f.contains('/'))
+            .cloned()
+            .expect("ZIP 应包含 .mm");
+        let unpacked_map =
+            mm::parse(&std::fs::read(unpack_dir.join(unpacked_mm)).unwrap()).unwrap();
+        assert!(unpacked_map
+            .root
+            .children
+            .iter()
+            .any(|n| n.icons.iter().any(|i| i == "user:badge.png")));
+
+        // 未命名地图：导入先暂存，首次保存时物化到 icons/ 并改写引用。
+        let mut blank = test_app();
+        blank.select_only(blank.map.root.id);
+        let pending = blank
+            .import_custom_icon_file(&src, &ctx)
+            .expect("未命名地图导入应暂存");
+        assert!(pending.starts_with(crate::icons::PENDING_ICON_PREFIX));
+        assert!(blank.map.root.icons[0].starts_with("pending-icon://"));
+        let dir3 = base.join("c");
+        std::fs::create_dir_all(&dir3).unwrap();
+        let pending_path = dir3.join("pending.mm");
+        assert!(blank.save_as_path(&pending_path, &ctx));
+        let saved_icons = &blank.map.root.icons;
+        assert_eq!(saved_icons.len(), 1);
+        assert!(saved_icons[0].starts_with("user:"), "{:?}", saved_icons);
+        assert!(dir3
+            .join("icons")
+            .join(saved_icons[0].trim_start_matches("user:"))
+            .is_file());
+        assert!(
+            crate::icons::pending_icon_bytes(&pending).is_none(),
+            "保存成功后暂存应清理"
+        );
+        let parsed3 = mm::parse(&std::fs::read(&pending_path).unwrap()).unwrap();
+        assert_eq!(parsed3.root.icons, *saved_icons);
     }
 
     #[test]

@@ -7,8 +7,14 @@
 //!
 //! 坐标约定：以图标中心为原点，`1.0` 等于图标半径，范围约 `[-1, 1]`。
 
+use crate::model::{MindMap, Node, NodeId};
 use crate::theme;
-use egui::{vec2, Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind};
+use base64::Engine as _;
+use egui::{pos2, vec2, Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// 图标分组，用于样式面板里的分类展示。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1190,6 +1196,801 @@ pub fn svg(code: &str, cx: f32, cy: f32, size: f32) -> String {
     out
 }
 
+// ---------------------------------------------------------------------------
+// 自定义用户图标（T37）
+// ---------------------------------------------------------------------------
+//
+// 存储与互操作约定：
+// - 节点 `<icon BUILTIN="user:<文件名>"/>` 引用地图目录下 `icons/<文件名>`；
+// - 未命名文档导入的图标先暂存内存（`pending-icon://…`），保存时写入 `icons/` 并改写引用；
+// - 另存为/ZIP 打包时随 T31 资源迁移复制（目标同名不同内容时改名并改写引用，不覆盖）；
+// - 图标文件缺失或名称非法时回退通用图形，原名称与顺序原样保留，不阻塞打开/保存；
+// - 仅接受 PNG/JPEG/GIF/WebP/BMP 位图，拒绝 SVG 等可能携带脚本的格式；限制体积与像素尺寸。
+// - 许可边界：图标完全由用户导入，项目不自带第三方图标资源；用户需确保有权使用所导入图标。
+
+/// 自定义图标引用前缀（写回 FreeMind `BUILTIN` 属性，旧版/未知图标读取器会原样保留）。
+pub const CUSTOM_PREFIX: &str = "user:";
+/// 未保存文档中暂存图标的引用前缀（仅在内存中有效，保存时物化）。
+pub const PENDING_ICON_PREFIX: &str = "pending-icon://";
+/// 允许导入的自定义图标位图扩展名（与图片资源一致，不含 SVG）。
+pub const CUSTOM_ICON_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp"];
+/// 单个图标文件大小上限（2 MB）。
+pub const CUSTOM_ICON_MAX_BYTES: u64 = 2 * 1024 * 1024;
+/// 自定义图标最大边长（像素），防止解码超大图片耗尽内存。
+pub const CUSTOM_ICON_MAX_DIM: u32 = 1024;
+/// 送入 GPU 纹理前的最大边长（超出时等比缩小，减小显存与每帧开销）。
+const ICON_TEXTURE_MAX: u32 = 256;
+
+/// 自定义图标状态（界面提示与缺失回退）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CustomIconState {
+    /// 地图 `icons/` 下的本地文件存在
+    Local,
+    /// 未保存文档的内存暂存图标
+    Pending,
+    /// 文件缺失、名称非法或格式不支持
+    Missing,
+}
+
+impl CustomIconState {
+    pub fn label(self) -> &'static str {
+        match self {
+            CustomIconState::Local => "本地",
+            CustomIconState::Pending => "待保存",
+            CustomIconState::Missing => "缺失",
+        }
+    }
+}
+
+/// 一个自定义图标条目（供图标选择器/样式面板展示）。
+#[derive(Clone, Debug)]
+pub struct CustomIconInfo {
+    /// 节点上保存的完整代码（`user:<文件名>` 或暂存 token）
+    pub code: String,
+    /// 用户可读名称（文件名）
+    pub name: String,
+    pub state: CustomIconState,
+}
+
+/// 一个内存中待保存的自定义图标。
+struct PendingIcon {
+    name: String,
+    bytes: Vec<u8>,
+}
+
+static PENDING_ICONS: OnceLock<Mutex<HashMap<String, PendingIcon>>> = OnceLock::new();
+static PENDING_ICON_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn pending_icons() -> &'static Mutex<HashMap<String, PendingIcon>> {
+    PENDING_ICONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 图标文件允许的扩展名（不区分大小写）。
+fn has_icon_ext(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| CUSTOM_ICON_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+/// 校验自定义图标文件名：只允许单层文件名、安全字符与位图扩展名，拒绝路径穿越。
+pub fn is_safe_icon_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && has_icon_ext(name)
+}
+
+/// 解析 `user:<文件名>` 为已校验的文件名；非法名称返回 None（按缺失/未知回退）。
+pub fn custom_icon_name(code: &str) -> Option<&str> {
+    let name = code.strip_prefix(CUSTOM_PREFIX)?;
+    is_safe_icon_name(name).then_some(name)
+}
+
+/// 取得 `user:` 前缀后的原始文本（不校验，用于界面显示保留的原名称）。
+pub fn custom_icon_raw_name(code: &str) -> Option<&str> {
+    code.strip_prefix(CUSTOM_PREFIX)
+}
+
+/// 是否为暂存自定义图标引用。
+pub fn is_pending_icon(code: &str) -> bool {
+    code.strip_prefix(PENDING_ICON_PREFIX)
+        .map(|t| !t.is_empty())
+        .unwrap_or(false)
+}
+
+/// 是否为自定义图标引用（包括暂存与缺失/非法名称）。
+pub fn is_custom_icon(code: &str) -> bool {
+    code.starts_with(CUSTOM_PREFIX) || is_pending_icon(code)
+}
+
+/// 自定义图标的当前状态（用于缺失提示与回退）。
+pub fn custom_icon_state(base_dir: Option<&Path>, code: &str) -> CustomIconState {
+    if is_pending_icon(code) {
+        let exists = pending_icons()
+            .lock()
+            .map(|m| m.contains_key(code))
+            .unwrap_or(false);
+        return if exists {
+            CustomIconState::Pending
+        } else {
+            CustomIconState::Missing
+        };
+    }
+    let Some(name) = custom_icon_name(code) else {
+        return CustomIconState::Missing;
+    };
+    let Some(base) = base_dir else {
+        return CustomIconState::Missing;
+    };
+    let path = base.join("icons").join(name);
+    if path.is_file() {
+        CustomIconState::Local
+    } else {
+        CustomIconState::Missing
+    }
+}
+
+/// 列出当前地图目录 `icons/` 与内存暂存中可供选择的自定义图标（按代码排序）。
+pub fn available_custom_icons(base_dir: Option<&Path>) -> Vec<CustomIconInfo> {
+    let mut out: Vec<CustomIconInfo> = Vec::new();
+    if let Some(base) = base_dir {
+        let dir = base.join("icons");
+        if let Ok(read_dir) = std::fs::read_dir(&dir) {
+            for entry in read_dir.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !is_safe_icon_name(name) {
+                    continue;
+                }
+                out.push(CustomIconInfo {
+                    code: format!("{CUSTOM_PREFIX}{name}"),
+                    name: name.to_string(),
+                    state: CustomIconState::Local,
+                });
+            }
+        }
+    }
+    if let Ok(guard) = pending_icons().lock() {
+        for (token, icon) in guard.iter() {
+            out.push(CustomIconInfo {
+                code: token.clone(),
+                name: icon.name.clone(),
+                state: CustomIconState::Pending,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.code.cmp(&b.code));
+    out
+}
+
+/// 全图实际引用的自定义图标（按文档顺序去重；含缺失/暂存状态与引用节点，供样式面板展示）。
+#[derive(Clone, Debug)]
+pub struct CustomIconUsage {
+    pub code: String,
+    /// 用户可读名称（`user:` 后的文件名或暂存图标的建议名）
+    pub name: String,
+    pub state: CustomIconState,
+    /// 引用它的节点（文档顺序、去重）
+    pub nodes: Vec<NodeId>,
+    /// 引用次数
+    pub references: usize,
+}
+
+/// 扫描地图中所有自定义图标引用及状态（不修改任何数据、不访问网络）。
+pub fn collect_custom_icons(map: &MindMap, base_dir: Option<&Path>) -> Vec<CustomIconUsage> {
+    let mut out: Vec<CustomIconUsage> = Vec::new();
+    map.for_each(|node| {
+        for code in &node.icons {
+            if !is_custom_icon(code) {
+                continue;
+            }
+            let idx = match out.iter().position(|e| &e.code == code) {
+                Some(i) => i,
+                None => {
+                    let name = if is_pending_icon(code) {
+                        pending_icon_bytes(code)
+                            .map(|(_, n)| n)
+                            .unwrap_or_else(|| code.clone())
+                    } else {
+                        custom_icon_raw_name(code).unwrap_or(code).to_string()
+                    };
+                    out.push(CustomIconUsage {
+                        code: code.clone(),
+                        name,
+                        state: custom_icon_state(base_dir, code),
+                        nodes: Vec::new(),
+                        references: 0,
+                    });
+                    out.len() - 1
+                }
+            };
+            out[idx].references += 1;
+            if !out[idx].nodes.contains(&node.id) {
+                out[idx].nodes.push(node.id);
+            }
+        }
+    });
+    out
+}
+
+/// 导出 SVG 时内嵌自定义图标的 MIME 类型（由文件名推断）。
+fn icon_mime(name: &str) -> &'static str {
+    match Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("bmp") => "image/bmp",
+        _ => "image/png",
+    }
+}
+
+/// 解码后的自定义图标（纹理像素与原始字节均缓存）。
+struct LoadedIcon {
+    /// 缓存键（含文件元数据或暂存 token）
+    key: String,
+    /// 原始文件字节（SVG 导出内嵌 data URI 用）
+    bytes: Vec<u8>,
+    mime: &'static str,
+    /// 纹理尺寸（超过 256 时等比缩小）
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+static CUSTOM_ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<LoadedIcon>>>>> =
+    OnceLock::new();
+
+fn custom_icon_cache() -> &'static Mutex<HashMap<String, Option<Arc<LoadedIcon>>>> {
+    CUSTOM_ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 读取并解码自定义图标；缺失/非法/解码失败返回 None（由调用方回退通用图形）。
+fn load_custom_icon(base_dir: Option<&Path>, code: &str) -> Option<Arc<LoadedIcon>> {
+    let (key, bytes, mime) = if is_pending_icon(code) {
+        let (bytes, name) = pending_icon_bytes(code)?;
+        let key = format!("pending|{code}|{}", bytes.len());
+        (key, bytes, icon_mime(&name))
+    } else {
+        let name = custom_icon_name(code)?;
+        let base = base_dir?;
+        let path = base.join("icons").join(name);
+        let meta = std::fs::metadata(&path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let key = format!("file|{}|{}|{}", path.display(), meta.len(), mtime);
+        let bytes = std::fs::read(&path).ok()?;
+        (key, bytes, icon_mime(name))
+    };
+    if let Ok(cache) = custom_icon_cache().lock() {
+        if let Some(cached) = cache.get(&key) {
+            return cached.clone();
+        }
+    }
+    let decoded = image::load_from_memory(&bytes).ok().and_then(|img| {
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let (w, h, rgba) = if w > ICON_TEXTURE_MAX || h > ICON_TEXTURE_MAX {
+            let thumb = image::imageops::thumbnail(&rgba, ICON_TEXTURE_MAX, ICON_TEXTURE_MAX);
+            let (tw, th) = thumb.dimensions();
+            (tw, th, thumb.into_raw())
+        } else {
+            (w, h, rgba.into_raw())
+        };
+        Some(Arc::new(LoadedIcon {
+            key: key.clone(),
+            bytes: bytes.clone(),
+            mime,
+            width: w,
+            height: h,
+            rgba,
+        }))
+    });
+    if let Ok(mut cache) = custom_icon_cache().lock() {
+        if cache.len() > 256 {
+            cache.clear();
+        }
+        cache.insert(key, decoded.clone());
+    }
+    decoded
+}
+
+/// 为自定义图标准备 egui 纹理（按 Context 临时存储缓存）。
+fn custom_icon_texture(ctx: &egui::Context, img: &LoadedIcon) -> Option<egui::TextureHandle> {
+    let map_id = egui::Id::new("fm_custom_icon_textures");
+    let existing: Option<egui::TextureHandle> = ctx.data_mut(|d| {
+        d.get_temp_mut_or_insert_with::<HashMap<String, egui::TextureHandle>>(map_id, HashMap::new)
+            .get(&img.key)
+            .cloned()
+    });
+    if let Some(handle) = existing {
+        return Some(handle);
+    }
+    let color_image = egui::ColorImage::from_rgba_unmultiplied(
+        [img.width as usize, img.height as usize],
+        &img.rgba,
+    );
+    let handle = ctx.load_texture(
+        format!("fm-custom-icon-{}", img.key),
+        color_image,
+        egui::TextureOptions::LINEAR,
+    );
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_insert_with::<HashMap<String, egui::TextureHandle>>(map_id, HashMap::new)
+            .insert(img.key.clone(), handle.clone());
+    });
+    Some(handle)
+}
+
+/// 在画布/面板绘制节点图标（T37）：内置图标走矢量绘制，自定义图标加载位图；
+/// 自定义图标缺失或不可解码时回退通用图形并加一个琥珀色提示点，原代码保持不变。
+pub fn paint_node_icon(
+    ctx: &egui::Context,
+    painter: &Painter,
+    center: Pos2,
+    size: f32,
+    code: &str,
+    base_dir: Option<&Path>,
+) {
+    if !is_custom_icon(code) {
+        paint(painter, center, size, code);
+        return;
+    }
+    if let Some(img) = load_custom_icon(base_dir, code) {
+        if let Some(tex) = custom_icon_texture(ctx, &img) {
+            let s = size.max(1.0);
+            let scale = (s / img.width.max(1) as f32).min(s / img.height.max(1) as f32);
+            let w = (img.width as f32 * scale).max(1.0);
+            let h = (img.height as f32 * scale).max(1.0);
+            let rect = Rect::from_center_size(center, vec2(w, h));
+            painter.image(
+                tex.id(),
+                rect,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            return;
+        }
+    }
+    // 缺失/非法回退：通用图形 + 琥珀色提示点
+    paint(painter, center, size, "generic");
+    let warn_r = (size * 0.13).max(1.5);
+    painter.circle_filled(
+        center + vec2(size * 0.32, -size * 0.32),
+        warn_r,
+        Color32::from_rgb(0xF5, 0x9E, 0x0B),
+    );
+}
+
+/// 生成自定义图标的 SVG 片段（T37）：存在且格式可识别时内嵌 base64 data URI；
+/// 缺失/损坏/过大时回退通用矢量图形，不因缺失文件导致导出失败。
+pub fn svg_node_icon(code: &str, cx: f32, cy: f32, size: f32, base_dir: Option<&Path>) -> String {
+    if !is_custom_icon(code) {
+        return svg(code, cx, cy, size);
+    }
+    if let Some(img) = load_custom_icon(base_dir, code) {
+        if img.bytes.len() <= CUSTOM_ICON_MAX_BYTES as usize
+            && image::guess_format(&img.bytes)
+                .map(|f| {
+                    matches!(
+                        f,
+                        image::ImageFormat::Png
+                            | image::ImageFormat::Jpeg
+                            | image::ImageFormat::Gif
+                            | image::ImageFormat::WebP
+                            | image::ImageFormat::Bmp
+                    )
+                })
+                .unwrap_or(false)
+        {
+            let half = (size * 0.5).max(1.0);
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&img.bytes);
+            return format!(
+                "<image x=\"{:.1}\" y=\"{:.1}\" width=\"{size:.1}\" height=\"{size:.1}\" preserveAspectRatio=\"xMidYMid meet\" href=\"data:{};base64,{b64}\"/>\n",
+                cx - half,
+                cy - half,
+                img.mime
+            );
+        }
+    }
+    svg("generic", cx, cy, size)
+}
+
+/// 暂存一个自定义图标到内存，返回 `pending-icon://…` 引用。
+fn register_pending_icon(name: &str, bytes: Vec<u8>) -> String {
+    let seq = PENDING_ICON_SEQ.fetch_add(1, Ordering::Relaxed);
+    let token = format!("{PENDING_ICON_PREFIX}icon-{}-{seq}", std::process::id());
+    if let Ok(mut guard) = pending_icons().lock() {
+        guard.insert(
+            token.clone(),
+            PendingIcon {
+                name: name.to_string(),
+                bytes,
+            },
+        );
+    }
+    token
+}
+
+/// 读取暂存图标（字节与原始建议文件名）。
+pub fn pending_icon_bytes(code: &str) -> Option<(Vec<u8>, String)> {
+    let guard = pending_icons().lock().ok()?;
+    let icon = guard.get(code)?;
+    Some((icon.bytes.clone(), icon.name.clone()))
+}
+
+/// 保存成功后丢弃不再被引用的暂存图标（按保存前地图中的引用清理）。
+pub fn discard_pending_icons_in_map(map: &MindMap) {
+    let mut tokens: Vec<String> = Vec::new();
+    map.for_each(|n| {
+        for code in &n.icons {
+            if is_pending_icon(code) && !tokens.contains(code) {
+                tokens.push(code.clone());
+            }
+        }
+    });
+    if tokens.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = pending_icons().lock() {
+        for token in tokens {
+            guard.remove(&token);
+        }
+    }
+}
+
+/// 导入自定义图标的结果。
+#[derive(Clone, Debug)]
+pub struct ImportedIcon {
+    /// 写入节点图标列表的代码（`user:<文件名>` 或暂存 token）
+    pub code: String,
+    /// 文件名/显示名
+    pub name: String,
+    pub state: CustomIconState,
+}
+
+/// 把文件名主干清理为安全字符，供新图标命名。
+fn sanitize_icon_stem(raw: &str) -> String {
+    let s: String = raw
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+        .take(48)
+        .collect();
+    if s.is_empty() {
+        "icon".to_string()
+    } else {
+        s
+    }
+}
+
+/// 生成 `icons/` 目录内不冲突的新文件名（不存在的名字）。
+fn unique_icon_name(dir: &Path, preferred: &str) -> String {
+    let p = Path::new(preferred);
+    let stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(sanitize_icon_stem)
+        .unwrap_or_else(|| "icon".to_string());
+    let ext = p
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| CUSTOM_ICON_EXTS.contains(&s.as_str()))
+        .unwrap_or_else(|| "png".to_string());
+    for i in 1..=9999 {
+        let candidate = if i == 1 {
+            format!("{stem}.{ext}")
+        } else {
+            format!("{stem}-{i}.{ext}")
+        };
+        if !dir.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    format!("icon-{}.{ext}", std::process::id())
+}
+
+/// 校验图标源文件并读取字节；返回（字节，规范扩展名）。
+fn validate_icon_file(source: &Path) -> Result<(Vec<u8>, String), String> {
+    let ext = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !CUSTOM_ICON_EXTS.contains(&ext.as_str()) {
+        return Err(
+            "仅支持 PNG/JPG/GIF/WebP/BMP 位图图标（不支持 SVG/ICO 等可能含脚本或未支持的格式）"
+                .to_string(),
+        );
+    }
+    let meta = std::fs::metadata(source)
+        .map_err(|e| format!("读取图标文件失败 {}：{e}", source.display()))?;
+    if !meta.is_file() {
+        return Err("所选路径不是普通文件".to_string());
+    }
+    if meta.len() == 0 || meta.len() > CUSTOM_ICON_MAX_BYTES {
+        return Err(format!(
+            "图标文件大小必须在 1 字节到 {} MB 之间",
+            CUSTOM_ICON_MAX_BYTES / (1024 * 1024)
+        ));
+    }
+    let bytes =
+        std::fs::read(source).map_err(|e| format!("读取图标文件失败 {}：{e}", source.display()))?;
+    let format = image::guess_format(&bytes)
+        .map_err(|_| "图标文件不是可识别的位图（已拒绝 SVG/文本/脚本）".to_string())?;
+    let canonical = match format {
+        image::ImageFormat::Png => "png",
+        image::ImageFormat::Jpeg => "jpg",
+        image::ImageFormat::Gif => "gif",
+        image::ImageFormat::WebP => "webp",
+        image::ImageFormat::Bmp => "bmp",
+        _ => return Err("仅支持 PNG/JPG/GIF/WebP/BMP 位图（不支持 SVG 等格式）".to_string()),
+    };
+    let decoded = image::load_from_memory(&bytes).map_err(|e| format!("图标解码失败：{e}"))?;
+    let (w, h) = (decoded.width(), decoded.height());
+    if w == 0 || h == 0 || w > CUSTOM_ICON_MAX_DIM || h > CUSTOM_ICON_MAX_DIM {
+        return Err(format!(
+            "图标尺寸必须在 1×1 到 {CUSTOM_ICON_MAX_DIM}×{CUSTOM_ICON_MAX_DIM} 像素之间（当前 {w}×{h}）"
+        ));
+    }
+    Ok((bytes, canonical.to_string()))
+}
+
+/// 导入一个用户图标（T37）。
+///
+/// - 已保存地图（`base_dir` 为 Some）：校验后复制到 `<地图目录>/icons/`，同名不同内容自动改名；
+/// - 未命名地图（base_dir 为 None）：暂存内存，保存时由 [`prepare_save_icons`] 写入 `icons/`；
+/// - 只读取源文件，不移动/删除/改写用户原件；拒绝路径穿越文件名、SVG/脚本与超大/损坏文件。
+pub fn import_custom_icon(base_dir: Option<&Path>, source: &Path) -> Result<ImportedIcon, String> {
+    let (bytes, ext) = validate_icon_file(source)?;
+    let stem = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(sanitize_icon_stem)
+        .unwrap_or_else(|| "icon".to_string());
+    let preferred = format!("{stem}.{ext}");
+    if let Some(base) = base_dir {
+        let dir = base.join("icons");
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("无法创建图标目录 {}：{e}", dir.display()))?;
+        let mut seq = 1usize;
+        loop {
+            let name = if seq == 1 {
+                preferred.clone()
+            } else {
+                format!("{stem}-{seq}.{ext}")
+            };
+            let dest = dir.join(&name);
+            if dest.exists() {
+                // 已存在相同内容的图标直接复用；不同内容则换名，避免覆盖。
+                if std::fs::read(&dest).map(|b| b == bytes).unwrap_or(false) {
+                    return Ok(ImportedIcon {
+                        code: format!("{CUSTOM_PREFIX}{name}"),
+                        name,
+                        state: CustomIconState::Local,
+                    });
+                }
+                seq += 1;
+                if seq > 9999 {
+                    return Err("图标目录中同名文件过多，无法生成新名称".to_string());
+                }
+                continue;
+            }
+            std::fs::write(&dest, &bytes)
+                .map_err(|e| format!("写入图标文件 {} 失败：{e}", dest.display()))?;
+            return Ok(ImportedIcon {
+                code: format!("{CUSTOM_PREFIX}{name}"),
+                name,
+                state: CustomIconState::Local,
+            });
+        }
+    }
+    let token = register_pending_icon(&preferred, bytes);
+    Ok(ImportedIcon {
+        code: token,
+        name: preferred,
+        state: CustomIconState::Pending,
+    })
+}
+
+/// 保存/打包时的自定义图标迁移报告。
+#[derive(Clone, Debug, Default)]
+pub struct IconMigrationReport {
+    /// 复制/写入到目标 `icons/` 的图标数
+    pub copied: usize,
+    /// 目标已有相同内容文件而直接复用/原地的图标数
+    pub reused: usize,
+    /// 缺失/非法而未复制的引用（保留原代码，不阻塞保存）
+    pub missing: Vec<String>,
+    /// 因改名或暂存物化而改写的节点图标引用处数
+    pub rewritten: usize,
+}
+
+/// 递归改写节点图标代码。
+fn rewrite_icon_codes(node: &mut Node, mapping: &HashMap<String, String>, rewritten: &mut usize) {
+    for icon in &mut node.icons {
+        if let Some(new_code) = mapping.get(icon) {
+            if new_code != icon {
+                *icon = new_code.clone();
+                *rewritten += 1;
+            }
+        }
+    }
+    for child in &mut node.children {
+        rewrite_icon_codes(child, mapping, rewritten);
+    }
+}
+
+fn copy_icon_file(from: &Path, dest: &Path) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("无法创建图标目录 {}：{e}", parent.display()))?;
+    }
+    std::fs::copy(from, dest).map_err(|e| {
+        format!(
+            "复制图标 {} 到 {} 失败：{e}",
+            from.display(),
+            dest.display()
+        )
+    })?;
+    Ok(())
+}
+
+/// 保存/另存/打包前迁移自定义图标（T37 + 随 T31 资源迁移）。
+///
+/// - 暂存图标写入 `new_base/icons/`，并把 `pending-icon://…` 改写为 `user:<文件名>`；
+/// - `user:<文件名>` 从旧地图目录复制到新目录；目标同名同内容复用，不同内容改名并改写引用；
+/// - 缺失/非法图标仅记录到 `missing` 并保留原代码，**不阻塞保存**；
+/// - 不删除也不修改旧目录与用户原件；`consume_pending` 为 true 时在成功后清理暂存。
+pub fn prepare_save_icons(
+    map: &mut MindMap,
+    old_base: Option<&Path>,
+    new_base: &Path,
+    consume_pending: bool,
+) -> Result<IconMigrationReport, String> {
+    let new_base = if new_base.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        new_base
+    };
+    let icons_dir = new_base.join("icons");
+    let mut codes: Vec<String> = Vec::new();
+    map.for_each(|n| {
+        for code in &n.icons {
+            if is_custom_icon(code) && !codes.contains(code) {
+                codes.push(code.clone());
+            }
+        }
+    });
+    let mut report = IconMigrationReport::default();
+    let mut mapping: HashMap<String, String> = HashMap::new();
+    let mut written_pending: Vec<String> = Vec::new();
+    for code in codes {
+        if is_pending_icon(&code) {
+            let Some((bytes, original_name)) = pending_icon_bytes(&code) else {
+                report.missing.push(code);
+                continue;
+            };
+            let p = Path::new(&original_name);
+            let stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(sanitize_icon_stem)
+                .unwrap_or_else(|| "icon".to_string());
+            let ext = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .filter(|s| CUSTOM_ICON_EXTS.contains(&s.as_str()))
+                .unwrap_or_else(|| "png".to_string());
+            std::fs::create_dir_all(&icons_dir)
+                .map_err(|e| format!("无法创建图标目录 {}：{e}", icons_dir.display()))?;
+            let mut seq = 1usize;
+            let mut chosen: Option<String> = None;
+            while seq <= 9999 {
+                let name = if seq == 1 {
+                    format!("{stem}.{ext}")
+                } else {
+                    format!("{stem}-{seq}.{ext}")
+                };
+                let dest = icons_dir.join(&name);
+                if dest.exists() {
+                    if std::fs::read(&dest).map(|b| b == bytes).unwrap_or(false) {
+                        report.reused += 1;
+                        chosen = Some(name);
+                        break;
+                    }
+                    seq += 1;
+                    continue;
+                }
+                std::fs::write(&dest, &bytes)
+                    .map_err(|e| format!("写入图标文件 {} 失败：{e}", dest.display()))?;
+                report.copied += 1;
+                chosen = Some(name);
+                break;
+            }
+            match chosen {
+                Some(name) => {
+                    mapping.insert(code.clone(), format!("{CUSTOM_PREFIX}{name}"));
+                    written_pending.push(code);
+                }
+                None => report.missing.push(code),
+            }
+            continue;
+        }
+        let Some(name) = custom_icon_name(&code) else {
+            // 非法自定义图标名：保留原代码，不访问任何路径。
+            report.missing.push(code);
+            continue;
+        };
+        let src_base = old_base.unwrap_or(new_base);
+        let src = src_base.join("icons").join(name);
+        if !src.is_file() {
+            report.missing.push(code);
+            continue;
+        }
+        let dest = icons_dir.join(name);
+        if crate::media::normalize_path(&src) == crate::media::normalize_path(&dest) {
+            // 原地保存：无需复制。
+            continue;
+        }
+        if dest.exists() {
+            if std::fs::read(&dest)
+                .map(|b| std::fs::read(&src).map(|s| s == b).unwrap_or(false))
+                .unwrap_or(false)
+            {
+                report.reused += 1;
+            } else {
+                let unique = unique_icon_name(&icons_dir, name);
+                copy_icon_file(&src, &icons_dir.join(&unique))?;
+                report.copied += 1;
+                mapping.insert(code.clone(), format!("{CUSTOM_PREFIX}{unique}"));
+            }
+        } else {
+            copy_icon_file(&src, &dest)?;
+            report.copied += 1;
+        }
+    }
+    let mut rewritten = 0usize;
+    if !mapping.is_empty() {
+        rewrite_icon_codes(&mut map.root, &mapping, &mut rewritten);
+    }
+    report.rewritten = rewritten;
+    if consume_pending {
+        if let Ok(mut guard) = pending_icons().lock() {
+            for token in written_pending {
+                guard.remove(&token);
+            }
+        }
+    }
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1396,5 +2197,205 @@ mod tests {
         assert!(mail.contains("<rect"));
         let flag = svg("flag-blue", 20.0, 20.0, 14.0);
         assert!(flag.contains("<polygon"));
+    }
+
+    fn t37_temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("icons-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn t37_png(color: [u8; 3], size: u32) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(
+            size,
+            size,
+            image::Rgba([color[0], color[1], color[2], 255]),
+        );
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn t37_图标名称校验导入与暂存物化() {
+        let dir = t37_temp_dir("import");
+        let src = dir.join("red.png");
+        std::fs::write(&src, t37_png([255, 0, 0], 8)).unwrap();
+        // 合法导入：写入 <地图目录>/icons/，代码为 user:<文件名>；不修改源文件。
+        let first = import_custom_icon(Some(&dir), &src).unwrap();
+        assert_eq!(first.code, "user:red.png");
+        assert_eq!(first.name, "red.png");
+        assert_eq!(first.state, CustomIconState::Local);
+        assert!(dir.join("icons/red.png").is_file());
+        assert_eq!(std::fs::read(&src).unwrap(), t37_png([255, 0, 0], 8));
+        // 重复导入相同内容：复用同一文件/代码，不生成冗余副本。
+        let again = import_custom_icon(Some(&dir), &src).unwrap();
+        assert_eq!(again.code, "user:red.png");
+        // 同名不同内容：自动改名，绝不覆盖已有图标。
+        let other_dir = t37_temp_dir("import-src");
+        let other_src = other_dir.join("red.png");
+        std::fs::write(&other_src, t37_png([0, 0, 255], 8)).unwrap();
+        let second = import_custom_icon(Some(&dir), &other_src).unwrap();
+        assert_eq!(second.code, "user:red-2.png");
+        assert_eq!(
+            std::fs::read(dir.join("icons/red.png")).unwrap(),
+            t37_png([255, 0, 0], 8)
+        );
+        assert_eq!(
+            std::fs::read(dir.join("icons/red-2.png")).unwrap(),
+            t37_png([0, 0, 255], 8)
+        );
+        // 非法源文件：SVG 与伪装成 PNG 的文本被拒绝。
+        let svg_src = dir.join("x.svg");
+        std::fs::write(
+            &svg_src,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>",
+        )
+        .unwrap();
+        assert!(import_custom_icon(Some(&dir), &svg_src).is_err());
+        let fake = dir.join("evil.png");
+        std::fs::write(&fake, "not an image").unwrap();
+        assert!(import_custom_icon(Some(&dir), &fake).is_err());
+        assert!(!dir.join("icons/x.svg").exists());
+        assert!(!dir.join("icons/evil.png").exists());
+        // 名称校验：路径穿越/非法路径/不支持扩展名均不可解析为自定义图标。
+        for bad in [
+            "user:../evil.png",
+            "user:a/b.png",
+            "user:a\\b.png",
+            "user:..",
+            "user:",
+            "user:noext",
+            "user:evil.svg",
+            "user:.hidden.png",
+        ] {
+            assert!(
+                !is_custom_icon(bad) || custom_icon_name(bad).is_none(),
+                "应拒绝 {bad}"
+            );
+            assert!(custom_icon_name(bad).is_none(), "应拒绝 {bad}");
+        }
+        assert_eq!(
+            custom_icon_state(Some(&dir), "user:red.png"),
+            CustomIconState::Local
+        );
+        assert_eq!(
+            custom_icon_state(Some(&dir), "user:missing.png"),
+            CustomIconState::Missing
+        );
+        assert_eq!(
+            custom_icon_state(Some(&dir), "user:../evil.png"),
+            CustomIconState::Missing
+        );
+        assert!(load_custom_icon(Some(&dir), "user:../evil.png").is_none());
+        assert!(
+            !svg_node_icon("user:missing.png", 10.0, 10.0, 14.0, Some(&dir)).contains("<image")
+        );
+        assert!(svg_node_icon("user:red.png", 10.0, 10.0, 14.0, Some(&dir))
+            .contains("data:image/png;base64,"));
+        // 可用图标列表同时包含本地图标与暂存图标。
+        let pending = import_custom_icon(None, &src).unwrap();
+        assert_eq!(pending.state, CustomIconState::Pending);
+        assert!(pending.code.starts_with(PENDING_ICON_PREFIX));
+        assert!(available_custom_icons(Some(&dir))
+            .iter()
+            .any(|e| e.code == pending.code && e.state == CustomIconState::Pending));
+        assert!(available_custom_icons(Some(&dir))
+            .iter()
+            .any(|e| e.code == "user:red.png"));
+        // 暂存图标物化到 icons/：改写引用并清理暂存。
+        let mut map = MindMap::new();
+        map.root.text = "根".into();
+        map.root.icons = vec![pending.code.clone()];
+        let report = prepare_save_icons(&mut map, None, &dir, true).unwrap();
+        assert_eq!(report.copied + report.reused, 1);
+        assert_eq!(report.missing.len(), 0);
+        assert_eq!(map.root.icons.len(), 1);
+        assert!(map.root.icons[0].starts_with("user:"));
+        assert!(map.root.icons[0].ends_with(".png"));
+        assert!(dir
+            .join("icons")
+            .join(map.root.icons[0].trim_start_matches("user:"))
+            .is_file());
+        assert!(
+            pending_icon_bytes(&pending.code).is_none(),
+            "物化成功后应清理暂存"
+        );
+        assert!(collect_custom_icons(&map, Some(&dir))
+            .iter()
+            .all(|u| u.state == CustomIconState::Local));
+    }
+
+    #[test]
+    fn t37_图标随保存迁移不改名覆盖且缺失保留() {
+        let old = t37_temp_dir("mig-old");
+        let new = t37_temp_dir("mig-new");
+        std::fs::create_dir_all(old.join("icons")).unwrap();
+        std::fs::create_dir_all(new.join("icons")).unwrap();
+        std::fs::write(old.join("icons/icon.png"), t37_png([10, 20, 30], 6)).unwrap();
+        // 目标目录已有同名但不同内容的图标：必须改名并改写引用，不覆盖。
+        std::fs::write(new.join("icons/icon.png"), t37_png([200, 100, 50], 6)).unwrap();
+        let mut map = MindMap::new();
+        map.root.text = "根".into();
+        map.root.icons = vec![
+            "user:icon.png".into(),
+            "idea".into(),
+            "user:missing.png".into(),
+            "custom-unknown".into(),
+        ];
+        let report = prepare_save_icons(&mut map, Some(&old), &new, false).unwrap();
+        assert_eq!(report.copied, 1);
+        assert_eq!(report.missing, vec!["user:missing.png".to_string()]);
+        assert!(map.root.icons[0].starts_with("user:icon-"));
+        assert!(map.root.icons[0].ends_with(".png"));
+        assert_eq!(map.root.icons[1], "idea");
+        assert_eq!(map.root.icons[2], "user:missing.png");
+        assert_eq!(map.root.icons[3], "custom-unknown");
+        assert_eq!(report.rewritten, 1);
+        // 目标原文件未被覆盖；新文件为旧目录图标内容。
+        assert_eq!(
+            std::fs::read(new.join("icons/icon.png")).unwrap(),
+            t37_png([200, 100, 50], 6)
+        );
+        let copied_name = map.root.icons[0].trim_start_matches("user:");
+        assert_eq!(
+            std::fs::read(new.join("icons").join(copied_name)).unwrap(),
+            t37_png([10, 20, 30], 6)
+        );
+        // 旧目录与原件保持不动。
+        assert!(old.join("icons/icon.png").is_file());
+        // 目标已有相同内容：复用，不改名。
+        let mut same_map = MindMap::new();
+        same_map.root.text = "根".into();
+        same_map.root.icons = vec!["user:icon.png".into()];
+        let new2 = t37_temp_dir("mig-same");
+        std::fs::create_dir_all(new2.join("icons")).unwrap();
+        std::fs::copy(old.join("icons/icon.png"), new2.join("icons/icon.png")).unwrap();
+        let report = prepare_save_icons(&mut same_map, Some(&old), &new2, false).unwrap();
+        assert_eq!(report.reused, 1);
+        assert_eq!(same_map.root.icons, vec!["user:icon.png".to_string()]);
+        // 缺失图标不阻塞序列化/重开，名称与顺序保留。
+        let xml = crate::mm::to_xml(&map).unwrap();
+        assert!(xml.contains("user:missing.png"));
+        let back = crate::mm::parse(xml.as_bytes()).unwrap();
+        assert_eq!(back.root.icons, map.root.icons);
+        // 同目录保存：不复制、不缺失（文件存在时）。
+        let report = prepare_save_icons(&mut same_map, Some(&new2), &new2, false).unwrap();
+        assert!(report.missing.is_empty());
+        assert_eq!(same_map.root.icons, vec!["user:icon.png".to_string()]);
+        // 导出 SVG 内嵌自定义图标；自定义图标缺失时回退通用图形。
+        let svg = svg_node_icon("user:icon.png", 10.0, 10.0, 14.0, Some(&new2));
+        assert!(svg.contains("<image") && svg.contains("data:image/png;base64,"));
+        let fallback = svg_node_icon("user:gone.png", 10.0, 10.0, 14.0, Some(&new2));
+        assert!(!fallback.contains("<image"));
+        assert!(
+            fallback.contains("<polygon"),
+            "缺失自定义图标应回退通用矢量图形"
+        );
     }
 }

@@ -799,6 +799,14 @@ pub struct SaveResourceReport {
     pub missing: Vec<String>,
     /// 被改写的图片引用处数
     pub rewritten: usize,
+    /// T37：复制/写入目标 `icons/` 的自定义图标数
+    pub icons_copied: usize,
+    /// T37：复用/原地保留的自定义图标数
+    pub icons_reused: usize,
+    /// T37：缺失/非法而未复制的自定义图标引用（不阻塞保存）
+    pub icons_missing: Vec<String>,
+    /// T37：因改名或暂存物化而改写的图标引用处数
+    pub icons_rewritten: usize,
 }
 
 fn read_same_file(a: &Path, b: &Path) -> bool {
@@ -966,6 +974,13 @@ pub fn prepare_save_resources(
     if !combined_mapping.is_empty() {
         report.rewritten += rewrite_map_image_srcs(map, &combined_mapping);
     }
+    // T37：自定义图标随 T31 资源迁移（另存为/首次保存/打包共用）。
+    // 暂存图标在此写入目标目录但不立即消费（保存失败时保留内存暂存，成功后由 app 清理）。
+    let icon_report = crate::icons::prepare_save_icons(map, old_base, new_base, false)?;
+    report.icons_copied = icon_report.copied;
+    report.icons_reused = icon_report.reused;
+    report.icons_missing = icon_report.missing;
+    report.icons_rewritten = icon_report.rewritten;
     if consume_pending {
         for token in &pending_written {
             remove_pending_image(token);
@@ -1306,7 +1321,7 @@ fn collect_files_recursive(root: &Path, dir: &Path, out: &mut Vec<(String, PathB
 pub struct PackResult {
     pub entry_count: usize,
     pub bytes: usize,
-    /// 打包前已缺失、未能纳入压缩包的图片引用
+    /// 打包前已缺失、未能纳入压缩包的图片/图标引用
     pub missing: Vec<String>,
 }
 
@@ -1366,10 +1381,13 @@ pub fn pack_map_zip(
             entries.push((name, data));
         }
         let bytes = zip_write_entries(&entries)?;
+        // T37：自定义图标缺失也列入未纳入项（不阻止打包）。
+        let mut missing = report.missing;
+        missing.extend(report.icons_missing);
         let summary = PackResult {
             entry_count: entries.len(),
             bytes: bytes.len(),
-            missing: report.missing,
+            missing,
         };
         Ok((bytes, summary))
     })();

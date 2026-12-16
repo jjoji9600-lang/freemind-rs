@@ -737,7 +737,8 @@ fn draw_svg_node(
     for (i, icon) in node.icons.iter().enumerate() {
         let cx = r.left() + ox + pad_x + i as f32 * style.icon_w + 7.0;
         let cy = r.center().y + oy;
-        out.push_str(&crate::icons::svg(icon, cx, cy, 14.0));
+        // T37：自定义图标内嵌 data URI；缺失时回退通用矢量图形。
+        out.push_str(&crate::icons::svg_node_icon(icon, cx, cy, 14.0, base_dir));
     }
     // 统一在图标右侧起始绘制文字，避免左侧分支出现图标与文字重叠
     let tx = r.left() + ox + pad_x + icons_w;
@@ -1548,7 +1549,14 @@ fn paint_export_node(
     // 图标（统一位于节点左侧，使用节点内边距）
     for (i, icon) in node.icons.iter().enumerate() {
         let cx = rect.left() + pad_x + i as f32 * style.icon_w + 7.0;
-        crate::icons::paint(painter, egui::pos2(cx, rect.center().y), 14.0, icon);
+        crate::icons::paint_node_icon(
+            ctx,
+            painter,
+            egui::pos2(cx, rect.center().y),
+            14.0,
+            icon,
+            base_dir,
+        );
     }
 
     // 文字：按节点折行宽度与字体族/粗体规则绘制；统一位于图标右侧
@@ -3602,6 +3610,44 @@ mod tests {
         .unwrap();
         let decoded = image::load_from_memory(&bytes).unwrap().to_rgba8();
         assert_eq!(decoded.get_pixel(0, 0).0[3], 0, "透明背景应保持 alpha 0");
+    }
+
+    #[test]
+    fn t37_自定义图标进入svg且缺失回退不影响导出() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("t37-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("icons")).unwrap();
+        let img = image::RgbaImage::from_pixel(6, 6, image::Rgba([1, 2, 3, 255]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(dir.join("icons/icon.png"), &png).unwrap();
+        let mut m = MindMap::with_root_text("根");
+        m.root.icons = vec![
+            "user:icon.png".into(),
+            "user:missing.png".into(),
+            "idea".into(),
+        ];
+        let style = LayoutStyle::default();
+        let svg =
+            export_svg_with_options(&m, &style, Some(&dir), &ExportOptions::legacy()).unwrap();
+        assert_eq!(
+            svg.matches("<image ").count(),
+            1,
+            "仅存在的自定义图标内嵌为图片"
+        );
+        assert!(svg.contains("data:image/png;base64,"));
+        // 缺失自定义图标回退通用矢量图形，不使导出失败，原图标数量仍保留。
+        assert!(svg.contains("<polygon"));
+        assert!(!svg.contains("user:missing.png"), "图标代码不写入 SVG 文本");
+        // 没有地图目录时，自定义图标也回退通用图形。
+        let svg_none = export_svg_with_options(&m, &style, None, &ExportOptions::legacy()).unwrap();
+        assert!(!svg_none.contains("<image "));
+        assert!(svg_none.contains("<polygon"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 判断位图中是否存在满足条件的像素（RGBA 非预乘）。

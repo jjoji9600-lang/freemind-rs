@@ -11,6 +11,7 @@ use crate::model::{
 use crate::templates::TemplateKind;
 use crate::theme::{self, MapTheme, ThemeMode};
 use eframe::egui::{self, Align2, Color32, Context, Key, Sense, Stroke, StrokeKind, Ui, Vec2};
+use std::path::Path;
 
 /// 导出设置窗口里的分支名称摘要：折叠空白并限长。
 fn export_short_title(text: &str, max_chars: usize) -> String {
@@ -328,6 +329,7 @@ impl FreemindApp {
                         self.set_notes_panel_visible(visible, ctx);
                     }
                     // 常用图标快捷菜单（FreeMind 风格的图标工具条）
+                    let icon_base_dir = self.map_base_dir();
                     ui.menu_button(tr(lang, "图标"), |ui| {
                         ui.set_max_width(300.0);
                         let Some(id) = self.selected else {
@@ -339,12 +341,25 @@ impl FreemindApp {
                             .find(id)
                             .map(|n| n.icons.clone())
                             .unwrap_or_default();
-                        if let Some(code) = icon_palette_ui(ui, &selected_icons, 26.0) {
-                            self.toggle_node_icon(id, code, ctx);
+                        if let Some(code) =
+                            icon_palette_ui(ui, &selected_icons, 26.0, icon_base_dir.as_deref())
+                        {
+                            self.toggle_node_icon(id, &code, ctx);
                             ui.close_menu();
                         }
                         if !selected_icons.is_empty() && ui.button(tr(lang, "清除全部图标")).clicked() {
                             self.clear_node_icons(id, ctx);
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui
+                            .button("导入自定义图标…")
+                            .on_hover_text(
+                                "导入 PNG/JPG/GIF/WebP/BMP 位图图标到地图 icons/（未保存时暂存），并添加到当前节点",
+                            )
+                            .clicked()
+                        {
+                            self.import_custom_icon_dialog(ctx);
                             ui.close_menu();
                         }
                     });
@@ -2838,8 +2853,12 @@ impl FreemindApp {
             self.attr_editor.edit_value.clear();
         }
         let selected_count = self.selected_ids().len();
+        // T37：自定义图标从当前地图目录的 icons/ 读取；未保存文档显示内存暂存。
+        let icon_base_dir = self.map_base_dir();
+        let custom_icon_usages = icons::collect_custom_icons(&self.map, icon_base_dir.as_deref());
+        let mut import_custom_icon = false;
         let mut side_action: Option<&'static str> = None;
-        let mut icon_click: Option<&'static str> = None;
+        let mut icon_click: Option<String> = None;
         let mut icon_clear = false;
         let mut icon_list_action: Option<(u8, usize)> = None;
         // 节点外观修改闭包：同一帧多次点击合并为一条撤销记录
@@ -2948,24 +2967,39 @@ impl FreemindApp {
 
                     // 图标：已选列表（排序/移除，未知图标原样保留）+ 可检索/排序的图标网格
                     ui.label(egui::RichText::new("FreeMind 图标").small().color(muted));
-                    if let Some(action) = selected_icons_ui(ui, &node.icons) {
+                    if let Some(action) =
+                        selected_icons_ui(ui, &node.icons, icon_base_dir.as_deref())
+                    {
                         icon_list_action = Some(action);
                     }
                     #[allow(unused_mut)]
-                    let mut picker_header = egui::CollapsingHeader::new("图标选择器（检索 / 排序）")
-                        .id_salt("fm_icon_palette_header")
-                        .default_open(false);
+                    let mut picker_header = egui::CollapsingHeader::new(
+                        "图标选择器（内置 + 自定义，检索 / 排序）",
+                    )
+                    .id_salt("fm_icon_palette_header")
+                    .default_open(false);
                     // 截图验证辅助：默认展开图标选择器（仅 screenshot 构建）
                     #[cfg(feature = "screenshot")]
                     if std::env::var_os("FREEMIND_SCREENSHOT_ICON_PALETTE").is_some() {
                         picker_header = picker_header.default_open(true);
                     }
                     picker_header.show(ui, |ui| {
-                        if let Some(code) = icon_palette_ui(ui, &node.icons, 26.0) {
+                        if let Some(code) =
+                            icon_palette_ui(ui, &node.icons, 26.0, icon_base_dir.as_deref())
+                        {
                             icon_click = Some(code);
                         }
                     });
                     ui.horizontal(|ui| {
+                        if ui
+                            .small_button("导入自定义图标…")
+                            .on_hover_text(
+                                "导入 PNG/JPG/GIF/WebP/BMP 位图到地图 icons/（未保存时暂存），并添加到当前节点；\n拒绝 SVG/脚本与超大/损坏文件；不移动或删除用户原件",
+                            )
+                            .clicked()
+                        {
+                            import_custom_icon = true;
+                        }
                         if !node.icons.is_empty() && ui.small_button("清除全部图标").clicked()
                         {
                             icon_clear = true;
@@ -2978,6 +3012,59 @@ impl FreemindApp {
                             );
                         }
                     });
+                    // T37：当前地图引用的自定义图标清单（本地 / 待保存 / 缺失回退）。
+                    if !custom_icon_usages.is_empty() {
+                        egui::CollapsingHeader::new(format!(
+                            "自定义图标（{}）",
+                            custom_icon_usages.len()
+                        ))
+                        .id_salt("fm_custom_icon_usage")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            for usage in &custom_icon_usages {
+                                ui.horizontal_wrapped(|ui| {
+                                    let (rect, _) =
+                                        ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                    icons::paint_node_icon(
+                                        ui.ctx(),
+                                        ui.painter(),
+                                        rect.center(),
+                                        14.0,
+                                        &usage.code,
+                                        icon_base_dir.as_deref(),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{}（{} {} 次）",
+                                            usage.name,
+                                            usage.state.label(),
+                                            usage.references
+                                        ))
+                                        .small(),
+                                    );
+                                });
+                            }
+                            if custom_icon_usages
+                                .iter()
+                                .any(|u| u.state == icons::CustomIconState::Missing)
+                            {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "缺失/非法自定义图标以通用图形回退显示；保存时保留原名与顺序，不阻塞打开/保存",
+                                    )
+                                    .small()
+                                    .color(theme::SEARCH_MATCH),
+                                );
+                            }
+                            ui.label(
+                                egui::RichText::new(
+                                    "用户图标随地图目录 icons/ 保存，另存/打包时随资源迁移；图标许可由用户自行确认",
+                                )
+                                .small()
+                                .color(muted),
+                            );
+                        });
+                    }
                     ui.add_space(6.0);
 
                     // ------------------- 节点外观（T32） -------------------
@@ -3990,10 +4077,13 @@ impl FreemindApp {
             }
         }
         if let Some(code) = icon_click {
-            self.toggle_node_icon(id, code, ctx);
+            self.toggle_node_icon(id, &code, ctx);
         }
         if icon_clear {
             self.clear_node_icons(id, ctx);
+        }
+        if import_custom_icon {
+            self.import_custom_icon_dialog(ctx);
         }
         if !look_changes.is_empty() {
             self.update_node_look(id, "已更新节点外观", ctx, |n| {
@@ -6636,7 +6726,14 @@ fn icon_cell_ui(ui: &mut Ui, def: &icons::IconDef, selected: &[String], cell: f3
 }
 
 /// 图标选择网格：支持关键词检索与按分组/标识/名称排序，返回被点击的图标代码（T36）。
-pub(crate) fn icon_palette_ui(ui: &mut Ui, selected: &[String], cell: f32) -> Option<&'static str> {
+///
+/// T37：同时列出自定义图标（地图 `icons/` 与内存暂存），检索词同时匹配代码与文件名。
+pub(crate) fn icon_palette_ui(
+    ui: &mut Ui,
+    selected: &[String],
+    cell: f32,
+    base_dir: Option<&Path>,
+) -> Option<String> {
     let search_id = egui::Id::new("fm_icon_search");
     let sort_id = egui::Id::new("fm_icon_sort");
     let mut query = ui.data_mut(|d| d.get_temp_mut_or_default::<String>(search_id).clone());
@@ -6677,7 +6774,14 @@ pub(crate) fn icon_palette_ui(ui: &mut Ui, selected: &[String], cell: f32) -> Op
         d.insert_temp(sort_id, sort_idx);
     });
     let defs = icons::filter_sorted(&query, sort);
-    if defs.is_empty() {
+    let q = query.trim().to_lowercase();
+    let custom: Vec<icons::CustomIconInfo> = icons::available_custom_icons(base_dir)
+        .into_iter()
+        .filter(|e| {
+            q.is_empty() || e.code.to_lowercase().contains(&q) || e.name.to_lowercase().contains(&q)
+        })
+        .collect();
+    if defs.is_empty() && custom.is_empty() {
         ui.label(
             egui::RichText::new("没有匹配的图标")
                 .small()
@@ -6685,7 +6789,7 @@ pub(crate) fn icon_palette_ui(ui: &mut Ui, selected: &[String], cell: f32) -> Op
         );
         return None;
     }
-    let mut clicked = None;
+    let mut clicked: Option<String> = None;
     // 目录覆盖 FreeMind 1.0.1 全部 75 个内置图标；在面板与菜单中统一限制高度并可滚动，
     // 避免选择器把样式面板/上下文菜单撑出屏幕（T36）。
     egui::ScrollArea::vertical()
@@ -6709,7 +6813,7 @@ pub(crate) fn icon_palette_ui(ui: &mut Ui, selected: &[String], cell: f32) -> Op
                         ui.spacing_mut().item_spacing = Vec2::splat(3.0);
                         for def in group_defs {
                             if icon_cell_ui(ui, def, selected, cell) {
-                                clicked = Some(def.code);
+                                clicked = Some(def.code.to_string());
                             }
                         }
                     });
@@ -6720,20 +6824,97 @@ pub(crate) fn icon_palette_ui(ui: &mut Ui, selected: &[String], cell: f32) -> Op
                     ui.spacing_mut().item_spacing = Vec2::splat(3.0);
                     for def in defs {
                         if icon_cell_ui(ui, def, selected, cell) {
-                            clicked = Some(def.code);
+                            clicked = Some(def.code.to_string());
                         }
                     }
                 });
             }
+            // T37：自定义图标（本地 icons/ 与待保存暂存）分区展示；缺失项仍可点击移除。
+            if !custom.is_empty() {
+                ui.add_space(3.0);
+                ui.label(
+                    egui::RichText::new("自定义图标（用户导入）")
+                        .small()
+                        .color(ui.visuals().weak_text_color()),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::splat(3.0);
+                    for info in &custom {
+                        if custom_icon_cell_ui(ui, info, selected, cell, base_dir) {
+                            clicked = Some(info.code.clone());
+                        }
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(
+                        "自定义图标仅来自用户导入/地图 icons/；许可由用户确认，不内置于项目",
+                    )
+                    .small()
+                    .color(ui.visuals().weak_text_color()),
+                );
+            }
         });
     clicked
+}
+
+/// 自定义图标单元格（T37）：显示状态，缺失时回退通用图形，点击返回是否选中。
+fn custom_icon_cell_ui(
+    ui: &mut Ui,
+    info: &icons::CustomIconInfo,
+    selected: &[String],
+    cell: f32,
+    base_dir: Option<&Path>,
+) -> bool {
+    let active = selected.iter().any(|s| s == &info.code);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(cell), Sense::click());
+    let bg = if active {
+        theme::with_alpha(theme::SELECTION, 45)
+    } else if resp.hovered() {
+        ui.visuals().widgets.hovered.bg_fill
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect.shrink(1.0), 4.0, bg);
+    if active {
+        ui.painter().rect_stroke(
+            rect.shrink(1.0),
+            4.0,
+            Stroke::new(1.2_f32, theme::SELECTION),
+            StrokeKind::Inside,
+        );
+    }
+    icons::paint_node_icon(
+        ui.ctx(),
+        ui.painter(),
+        rect.center(),
+        cell * 0.72,
+        &info.code,
+        base_dir,
+    );
+    let state_note = if info.state == icons::CustomIconState::Missing {
+        "，缺失回退通用图形"
+    } else {
+        ""
+    };
+    resp.on_hover_text(format!(
+        "{}（{} {}{}）",
+        info.name,
+        info.state.label(),
+        info.code,
+        state_note
+    ))
+    .clicked()
 }
 
 /// 已选图标列表：按节点上的原始顺序展示并支持左移/右移/单个移除。
 ///
 /// 返回 `(动作, 下标)`：动作 0=左移、1=右移、2=移除。未知图标保留原名，
 /// 仅显示“未知图标”并沿用通用紫色图形，不会被自动改写或丢弃。
-pub(crate) fn selected_icons_ui(ui: &mut Ui, codes: &[String]) -> Option<(u8, usize)> {
+pub(crate) fn selected_icons_ui(
+    ui: &mut Ui,
+    codes: &[String],
+    base_dir: Option<&Path>,
+) -> Option<(u8, usize)> {
     let mut action = None;
     if codes.is_empty() {
         ui.label(
@@ -6747,15 +6928,36 @@ pub(crate) fn selected_icons_ui(ui: &mut Ui, codes: &[String]) -> Option<(u8, us
         ui.spacing_mut().item_spacing = Vec2::splat(3.0);
         for (i, code) in codes.iter().enumerate() {
             let known = icons::is_known(code);
+            let custom = icons::is_custom_icon(code);
+            let custom_state = icons::custom_icon_state(base_dir, code);
             let label = icons::label_of(code);
             let frame = egui::Frame::group(ui.style())
                 .inner_margin(egui::Margin::symmetric(4, 2))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-                        icons::paint(ui.painter(), rect.center(), 15.0, code);
+                        icons::paint_node_icon(
+                            ui.ctx(),
+                            ui.painter(),
+                            rect.center(),
+                            15.0,
+                            code,
+                            base_dir,
+                        );
                         if known {
                             ui.label(egui::RichText::new(label).small());
+                        } else if custom {
+                            let text = match custom_state {
+                                icons::CustomIconState::Local => "自定义图标",
+                                icons::CustomIconState::Pending => "自定义图标（待保存）",
+                                icons::CustomIconState::Missing => "自定义图标（缺失）",
+                            };
+                            let color = if custom_state == icons::CustomIconState::Missing {
+                                theme::SEARCH_MATCH
+                            } else {
+                                Color32::from_rgb(0x0F, 0x76, 0x6E)
+                            };
+                            ui.label(egui::RichText::new(text).small().color(color));
                         } else {
                             ui.label(
                                 egui::RichText::new("未知图标")
@@ -6788,6 +6990,20 @@ pub(crate) fn selected_icons_ui(ui: &mut Ui, codes: &[String]) -> Option<(u8, us
                 });
             let tip = if known {
                 format!("{}（{}）", label, code)
+            } else if custom {
+                match custom_state {
+                    icons::CustomIconState::Local => {
+                        format!("自定义图标：{}（{}，保存时原名与顺序保留）", code, custom_state.label())
+                    }
+                    icons::CustomIconState::Pending => format!(
+                        "自定义图标（待保存）：{}（保存时写入 icons/ 并改写引用）",
+                        code
+                    ),
+                    icons::CustomIconState::Missing => format!(
+                        "自定义图标缺失或名称非法：{}（通用图形回退显示；保存时原名与顺序原样保留，不阻塞打开/保存）",
+                        code
+                    ),
+                }
             } else {
                 format!(
                     "未知图标：{}（通用图形显示，保存时原名与顺序原样保留）",

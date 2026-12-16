@@ -226,6 +226,12 @@ impl FreemindApp {
         // T08/T09：选区在帧开始时取一次，供节点右键菜单的批量入口使用
         let selection_ids = self.selected_ids();
         let selection_count = selection_ids.len();
+        // T37：自定义图标从当前地图目录的 icons/ 加载；未保存文档仅显示内存暂存图标。
+        let icon_base_dir = self
+            .file_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_path_buf());
         {
             let view = self.view;
             let root_id = self.display_map().root.id;
@@ -458,11 +464,16 @@ impl FreemindApp {
                         if let Some(code) =
                             crate::ui::icon_row_ui(ui, icons::COMMON, &node_icons, 24.0)
                         {
-                            context_action = Some(ContextAction::ToggleIcon(nid, code));
+                            context_action = Some(ContextAction::ToggleIcon(nid, code.to_string()));
                             ui.close_menu();
                         }
                         ui.separator();
-                        if let Some(code) = crate::ui::icon_palette_ui(ui, &node_icons, 24.0) {
+                        if let Some(code) = crate::ui::icon_palette_ui(
+                            ui,
+                            &node_icons,
+                            24.0,
+                            icon_base_dir.as_deref(),
+                        ) {
                             context_action = Some(ContextAction::ToggleIcon(nid, code));
                             ui.close_menu();
                         }
@@ -929,7 +940,7 @@ impl FreemindApp {
                 }
             }
             ContextAction::ToggleIcon(id, icon) => {
-                self.toggle_node_icon(id, icon, ctx);
+                self.toggle_node_icon(id, &icon, ctx);
             }
             ContextAction::ClearIcons(id) => {
                 self.clear_node_icons(id, ctx);
@@ -1301,9 +1312,17 @@ impl FreemindApp {
         // 图标
         let (pad_x, _pad_y) = self.style.node_pad(node);
         let icon_r = (7.0 * z).max(2.0);
+        let icon_base_dir = self.file_path.as_ref().and_then(|p| p.parent());
         for (i, icon) in node.icons.iter().enumerate() {
             let cx = rect.left() + (pad_x + i as f32 * self.style.icon_w + 7.0) * z;
-            icons::paint(painter, pos2(cx, rect.center().y), icon_r * 2.0, icon);
+            icons::paint_node_icon(
+                painter.ctx(),
+                painter,
+                pos2(cx, rect.center().y),
+                icon_r * 2.0,
+                icon,
+                icon_base_dir,
+            );
         }
 
         // 折叠标记
@@ -1698,7 +1717,7 @@ enum ContextAction {
     OpenLink(NodeId),
     StartArrowLink(NodeId),
     SetBg(NodeId, Option<&'static str>),
-    ToggleIcon(NodeId, &'static str),
+    ToggleIcon(NodeId, String),
     ClearIcons(NodeId),
     ToggleCloud(NodeId),
     OpenInspector(NodeId),

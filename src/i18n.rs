@@ -668,6 +668,30 @@ const EN_RESOURCES: &[(&str, &str)] = &[
     ("只读模式：目标节点尚未分配链接 ID，无法复制节点链接", "Read-only: the target node has no link ID yet; cannot copy its link"),
     ("当前文档尚未保存，无法生成跨图相对链接", "The document is not saved; cannot build a cross-map link"),
     ("当前节点没有可编辑的箭头", "Current node has no arrow to edit"),
+    // T26 分屏视图与跨窗格操作
+    ("左右分屏（双窗格对比）", "Split View (Side by Side)"),
+    (
+        "左右两个窗格各自显示一个标签页文档；焦点窗格决定菜单/快捷键/搜索/撤销/保存作用对象",
+        "Each pane shows one tab document; the focused pane receives menus, shortcuts, search, undo, and save",
+    ),
+    (
+        "在左右窗格之间切换焦点；也可直接点击另一窗格",
+        "Switch focus between the left and right panes; you can also click the other pane directly",
+    ),
+    ("左侧", "Left"),
+    ("右侧", "Right"),
+    ("当前焦点", "Focus"),
+    ("切换焦点窗格 (F6)", "Switch Focus Pane (F6)"),
+    ("关闭分屏", "Close Split View"),
+    ("在另一窗格显示", "Show in Other Pane"),
+    ("在另一窗格打开（分屏）", "Open in Other Pane (Split)"),
+    ("开启左右分屏", "Open Split View"),
+    ("显示在另一窗格", "shown in the other pane"),
+    ("分屏", "Split"),
+    ("焦点", "Focus"),
+    ("焦点窗格", "Focused Pane"),
+    ("焦点切到左窗格", "Focus Left Pane"),
+    ("焦点切到右窗格", "Focus Right Pane"),
 ];
 
 /// 按当前界面语言取文本。英文缺翻译时回退中文原文，保证可读。

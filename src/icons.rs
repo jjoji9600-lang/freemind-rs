@@ -2007,11 +2007,15 @@ pub fn prepare_save_icons(
 /// - 失败（创建目录/复制/写入失败）删除本次新建的全部目标图标文件后返回 `Err`；
 /// - 成功返回 `(代码改写映射, 报告, 本次新建的目标文件列表)`；调用方若后续资源/提交步骤失败，
 ///   可删除返回的文件列表回滚图标副作用（源文件永不修改/删除，目标已有文件不覆盖）。
+///
+/// 跨图复制图标迁移结果：`(代码改写映射, 报告, 本次新建的目标文件列表)`（供调用方失败时清理）。
+pub type IconMigrationOutcome = (HashMap<String, String>, IconMigrationReport, Vec<PathBuf>);
+
 pub fn migrate_copied_icons(
     nodes: &[&Node],
     source_base: Option<&Path>,
     target_base: Option<&Path>,
-) -> Result<(HashMap<String, String>, IconMigrationReport, Vec<PathBuf>), String> {
+) -> Result<IconMigrationOutcome, String> {
     fn collect(node: &Node, out: &mut Vec<String>) {
         for code in &node.icons {
             if is_custom_icon(code) && !out.contains(code) {

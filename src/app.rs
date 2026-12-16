@@ -11796,6 +11796,14 @@ impl FreemindApp {
                     self.enter_focus(ctx);
                 }
             }
+            // T26 + T61：分屏命令只作用于当前焦点窗格文档；F6 默认绑定“切换焦点窗格”。
+            CommandId::ToggleSplitView => {
+                let enabled = !self.split_enabled();
+                self.set_split_enabled(enabled, ctx);
+            }
+            CommandId::SwitchPaneFocus => self.toggle_focus_pane(ctx),
+            CommandId::FocusLeftPane => self.focus_pane(PaneSide::Left, ctx),
+            CommandId::FocusRightPane => self.focus_pane(PaneSide::Right, ctx),
             CommandId::ToggleNotesPanel => {
                 let visible = !self.prefs.show_notes_panel;
                 self.set_notes_panel_visible(visible, ctx);
@@ -34804,7 +34812,7 @@ mod tests {
         assert_eq!(mm::to_xml(&app.tabs.entries[1].doc.map).unwrap(), b_xml);
         assert!(app.file_path.is_none() && app.dirty && app.undo.is_empty());
         assert_eq!(app.tabs.entries[1].doc.undo.len(), 0);
-        assert_eq!(app.tabs.entries[0].doc.dirty, false);
+        assert!(!app.tabs.entries[0].doc.dirty);
         let tpl1 = mm::to_xml(&app.map).unwrap();
         assert_ne!(app.map.root.text, "A根");
         // 同一模板再次新建：追加另一副本，模板定义不被前一副本修改影响。
@@ -35426,6 +35434,501 @@ mod tests {
             );
             assert_eq!(tgt.undo.len(), b_undo_before + 1);
         }
+        app.reset_transient_state();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t26_分屏布局缩略图与大纲缓存字体版本按文档隔离及筛选主题大纲协同() {
+        use eframe::egui::{self, pos2, vec2};
+        let ctx = Context::default();
+        crate::text::install_fonts(&ctx);
+        let dir = cross_dir("t69-split-caches");
+        let a = write_tab_file(&dir, "a.mm", "占位A", &["x"]);
+        let b = write_tab_file(&dir, "b.mm", "占位B", &["y"]);
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.tabs.session_path_override = Some(dir.join("session.json"));
+        open_split_pair(&mut app, &ctx, &a, &b);
+
+        // T69 + T26：两文档使用相同的 map_rev=7 与根 id=1，但结构、折叠、视图和选区不同。
+        let mut map_a = MindMap::with_root_text("A 根");
+        let a_kept = map_a.add_child(1, "A 匹配", None).unwrap();
+        map_a.find_mut(a_kept).unwrap().icons.push("idea".into());
+        let a_hidden = map_a.add_child(1, "A 隐藏分支", None).unwrap();
+        for i in 0..12 {
+            map_a
+                .add_child(a_hidden, format!("A 隐藏 {i}"), None)
+                .unwrap();
+        }
+        let mut map_b = MindMap::with_root_text("B 根");
+        let b_branch = map_b.add_child(1, "B 分支", None).unwrap();
+        for i in 0..4 {
+            map_b
+                .add_child(b_branch, format!("B 子 {i}"), None)
+                .unwrap();
+        }
+        let visible_a = map_a.visible_nodes();
+        let visible_b = map_b.visible_nodes();
+        assert_ne!(visible_a, visible_b);
+        assert_eq!((map_a.root.id, map_b.root.id), (1, 1));
+
+        // A（焦点窗格/扁平字段）
+        app.map = map_a;
+        app.map_rev = 7;
+        app.layout_rev = 0;
+        app.fit_pending = false;
+        app.view = View {
+            pan: vec2(24.0, -18.0),
+            zoom: 1.4,
+        };
+        app.layout = Layout::default();
+        app.layout_cache = LayoutCache::default();
+        app.minimap_cache = None;
+        app.outline_cache = None;
+        app.layout_font_epoch = 0;
+        app.select_only(a_kept);
+        // B（另一窗格文档条目）
+        {
+            let d = &mut app.tabs.entries[1].doc;
+            d.map = map_b;
+            d.map_rev = 7;
+            d.layout_rev = 0;
+            d.fit_pending = false;
+            d.view = View {
+                pan: vec2(-10.0, 5.0),
+                zoom: 0.8,
+            };
+            d.layout = Layout::default();
+            d.layout_cache = LayoutCache::default();
+            d.minimap_cache = None;
+            d.outline_cache = None;
+            d.layout_font_epoch = 0;
+            d.selected = Some(b_branch);
+            d.multi_selected = vec![b_branch];
+            d.selection_anchor = Some(b_branch);
+        }
+        app.prefs.show_outline = true;
+        app.prefs.show_minimap = true;
+
+        let doc_rows = |d: &Document| -> Vec<(NodeId, u32, bool, bool, String)> {
+            d.outline_cache
+                .as_ref()
+                .expect("文档大纲缓存应已建立")
+                .rows
+                .iter()
+                .map(|r| (r.id, r.depth, r.has_children, r.folded, r.label.clone()))
+                .collect()
+        };
+        let frame = |app: &mut FreemindApp| -> usize {
+            let _ = crate::ui::take_outline_rendered_rows();
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 820.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.outline_panel(ctx);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if app.split_enabled() {
+                            app.split_canvas_ui(ui, ctx);
+                        } else {
+                            app.canvas_ui(ui, ctx);
+                        }
+                    });
+                    app.apply_pending_pane_focus(ctx);
+                },
+            );
+            out.shapes.len()
+        };
+
+        // 首帧（分屏）：两窗格分别建立自己的布局/缩略图/大纲缓存与测量统计。
+        assert!(frame(&mut app) > 0);
+        let rows_a = outline_cache_rows(&app);
+        assert_eq!(rows_a, outline_expected(&app.map));
+        assert_eq!(app.layout.boxes.len(), visible_a);
+        assert_eq!(
+            app.layout_cache.measure_stats(),
+            (0, visible_a as u64),
+            "焦点窗格应只测量自己的可见节点"
+        );
+        let a_outline_ptr =
+            std::sync::Arc::as_ptr(&app.outline_cache.as_ref().unwrap().rows) as usize;
+        let a_mini_ptr = app.minimap_cache.as_ref().unwrap().shape_ptr();
+        assert_eq!(
+            app.minimap_cache.as_ref().unwrap().cached_versions(),
+            (app.layout_rev, 7, 1, visible_a)
+        );
+        let a_epoch = app.layout_font_epoch;
+        let b_mini_ptr = {
+            let d = &app.tabs.entries[1].doc;
+            // 另一窗格只画画布（不画左侧大纲面板），因此其大纲缓存可以尚未建立，
+            // 但绝不能出现焦点文档 A 的大纲行缓存。
+            if let Some(c) = &d.outline_cache {
+                let rows: Vec<_> = c
+                    .rows
+                    .iter()
+                    .map(|r| (r.id, r.depth, r.has_children, r.folded, r.label.clone()))
+                    .collect();
+                assert_eq!(rows, outline_expected(&d.map), "B 大纲缓存应属于 B 文档");
+                assert_ne!(rows.len(), rows_a.len());
+            }
+            assert_eq!(d.layout.boxes.len(), visible_b);
+            assert_eq!(
+                d.layout_cache.measure_stats(),
+                (0, visible_b as u64),
+                "另一窗格应只测量自己的可见节点"
+            );
+            let mini = d.minimap_cache.as_ref().expect("B 缩略图缓存应随文档保存");
+            assert_eq!(mini.cached_versions(), (d.layout_rev, 7, 1, visible_b));
+            mini.shape_ptr()
+        };
+        assert_ne!(a_mini_ptr, b_mini_ptr, "两窗格不得共用缩略图形状缓存");
+
+        // 字体 epoch 随 Document 暂存/恢复：切入 B 得到 B 的 epoch（且不继承 A 的大纲缓存），
+        // 渲染 B 后建立 B 自己的大纲缓存；切回 A 恢复 A 的 epoch 与 A 的大纲行缓存。
+        app.tabs.entries[1].doc.layout_font_epoch = 77;
+        app.toggle_focus_pane(&ctx);
+        assert_eq!(app.focused_pane(), PaneSide::Right);
+        assert_eq!(app.layout_font_epoch, 77, "切焦应恢复 B 的字体版本");
+        assert!(app.outline_cache.is_none(), "B 不得继承 A 的大纲行缓存");
+        assert_eq!(app.minimap_cache.as_ref().unwrap().shape_ptr(), b_mini_ptr);
+        assert_eq!(app.layout.boxes.len(), visible_b);
+        {
+            let d = &app.tabs.entries[0].doc;
+            assert_eq!(doc_rows(d), outline_expected(&d.map));
+            assert_eq!(d.layout_font_epoch, a_epoch);
+            assert_eq!(
+                std::sync::Arc::as_ptr(&d.outline_cache.as_ref().unwrap().rows) as usize,
+                a_outline_ptr
+            );
+        }
+        assert!(frame(&mut app) > 0);
+        let rows_b = outline_cache_rows(&app);
+        assert_eq!(rows_b, outline_expected(&app.map));
+        let b_outline_ptr =
+            std::sync::Arc::as_ptr(&app.outline_cache.as_ref().unwrap().rows) as usize;
+        assert_ne!(rows_a, rows_b);
+        assert_ne!(a_outline_ptr, b_outline_ptr, "两窗格不得共用大纲行缓存");
+        {
+            let d = &app.tabs.entries[0].doc;
+            assert_eq!(doc_rows(d), rows_a, "B 聚焦渲染不得改写 A 的大纲缓存");
+            assert_eq!(
+                std::sync::Arc::as_ptr(&d.outline_cache.as_ref().unwrap().rows) as usize,
+                a_outline_ptr
+            );
+        }
+        app.toggle_focus_pane(&ctx);
+        assert_eq!(app.focused_pane(), PaneSide::Left);
+        assert_eq!(app.layout_font_epoch, a_epoch, "切回 A 恢复 A 的字体版本");
+        assert_eq!(outline_cache_rows(&app), rows_a);
+        assert_eq!(
+            std::sync::Arc::as_ptr(&app.outline_cache.as_ref().unwrap().rows) as usize,
+            a_outline_ptr
+        );
+        assert_eq!(app.minimap_cache.as_ref().unwrap().shape_ptr(), a_mini_ptr);
+        assert_eq!(app.layout.boxes.len(), visible_a);
+        {
+            let d = &app.tabs.entries[1].doc;
+            assert_eq!(doc_rows(d), rows_b);
+            assert_eq!(
+                std::sync::Arc::as_ptr(&d.outline_cache.as_ref().unwrap().rows) as usize,
+                b_outline_ptr
+            );
+        }
+
+        // 再次整帧渲染（临时换入 B）：A/B 缓存仍各归其文档；主题切换后缓存输入与版本仍一致。
+        assert!(frame(&mut app) > 0);
+        assert_eq!(outline_cache_rows(&app), rows_a);
+        assert_eq!(app.layout.boxes.len(), visible_a);
+        {
+            let d = &app.tabs.entries[1].doc;
+            assert_eq!(doc_rows(d), rows_b);
+            assert_eq!(d.layout.boxes.len(), visible_b);
+        }
+        app.set_map_theme(&ctx, MapTheme::Business);
+        assert!(frame(&mut app) > 0);
+        assert_eq!(app.style.map_theme, MapTheme::Business);
+        assert_eq!(outline_cache_rows(&app), rows_a);
+        assert_eq!(app.layout.boxes.len(), visible_a);
+        assert_eq!(
+            app.minimap_cache.as_ref().unwrap().cached_versions(),
+            (app.layout_rev, 7, 1, visible_a)
+        );
+        {
+            let d = &app.tabs.entries[1].doc;
+            assert_eq!(doc_rows(d), rows_b);
+            assert_eq!(d.layout.boxes.len(), visible_b);
+            assert_eq!(
+                d.minimap_cache.as_ref().unwrap().cached_versions(),
+                (d.layout_rev, 7, 1, visible_b)
+            );
+        }
+
+        // A 应用条件过滤：A 的布局/大纲/缩略图只隐藏 A 的节点；B 仍完整渲染、缓存不变。
+        app.filter.conditions = vec![FilterCondition::Icon {
+            icon: "idea".into(),
+        }];
+        app.apply_filter(&ctx);
+        let visible_filtered = app.map.visible_nodes();
+        assert!(visible_filtered < visible_a);
+        assert!(app.map.find(a_hidden).unwrap().filter_hidden);
+        assert!(frame(&mut app) > 0);
+        let rows_a_filtered = outline_cache_rows(&app);
+        assert_eq!(rows_a_filtered, outline_expected(&app.map));
+        assert!(!rows_a_filtered
+            .iter()
+            .any(|r| r.4 == "A 隐藏分支" || r.4.starts_with("A 隐藏 ")));
+        assert_eq!(app.layout.boxes.len(), visible_filtered);
+        assert_eq!(
+            app.minimap_cache.as_ref().unwrap().cached_versions(),
+            (app.layout_rev, app.map_rev, 1, visible_filtered)
+        );
+        {
+            let d = &app.tabs.entries[1].doc;
+            assert_eq!(doc_rows(d), rows_b, "A 的过滤不得影响 B 的大纲缓存");
+            assert_eq!(d.layout.boxes.len(), visible_b, "A 的过滤不得影响 B 的布局");
+            assert_eq!(
+                d.minimap_cache.as_ref().unwrap().cached_versions(),
+                (d.layout_rev, d.map_rev, 1, visible_b)
+            );
+        }
+
+        // 独占大纲编辑与分屏互斥：进入大纲编辑收起分屏并显示 A 过滤后的大纲缓存；
+        // 重新开启分屏退出大纲编辑，两窗格恢复各自缓存且不串用。
+        app.set_outline_mode(true, &ctx);
+        assert!(app.outline_mode && !app.split_enabled());
+        assert!(frame(&mut app) > 0);
+        assert_eq!(outline_cache_rows(&app), outline_expected(&app.map));
+        {
+            let d = &app.tabs.entries[1].doc;
+            assert_eq!(doc_rows(d), rows_b);
+        }
+        app.set_split_enabled(true, &ctx);
+        assert!(app.split_enabled() && !app.outline_mode);
+        assert!(frame(&mut app) > 0);
+        assert_eq!(outline_cache_rows(&app), outline_expected(&app.map));
+        assert_eq!(app.layout.boxes.len(), visible_filtered);
+        {
+            let d = &app.tabs.entries[1].doc;
+            assert_eq!(doc_rows(d), rows_b);
+            assert_eq!(d.layout.boxes.len(), visible_b);
+        }
+        // 只读切换后缓存仍按文档隔离且与当前显示图一致。
+        let before_ro_rows = outline_cache_rows(&app);
+        app.toggle_read_only(&ctx);
+        assert!(app.prefs.read_only);
+        assert!(frame(&mut app) > 0);
+        assert_eq!(outline_cache_rows(&app), before_ro_rows);
+        {
+            let d = &app.tabs.entries[1].doc;
+            assert_eq!(doc_rows(d), rows_b);
+        }
+        app.toggle_read_only(&ctx);
+        app.reset_transient_state();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t26_分屏命令表快捷键上下文命令面板与首选项兼容() {
+        use crate::commands::{self, CommandContext, CommandId};
+        let ctx = Context::default();
+        let dir = cross_dir("commands-split");
+        let a = write_tab_file(&dir, "a.mm", "A根", &["A一"]);
+        let b = write_tab_file(&dir, "b.mm", "B根", &["B一"]);
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.tabs.session_path_override = Some(dir.join("session.json"));
+        open_split_pair(&mut app, &ctx, &a, &b);
+        let a_xml = mm::to_xml(&app.map).unwrap();
+        let b_xml = mm::to_xml(&app.tabs.entries[1].doc.map).unwrap();
+
+        // 命令表：F6 默认绑定“切换焦点窗格”，与其它命令无默认冲突。
+        let f6 = commands::Shortcut::parse("F6").unwrap();
+        let bindings = app.prefs.bindings();
+        assert!(
+            commands::conflicts(&bindings).is_empty(),
+            "默认快捷键不应有冲突"
+        );
+        assert!(matches!(
+            commands::resolve(&bindings, f6, CommandContext::Canvas),
+            commands::Resolve::One(CommandId::SwitchPaneFocus)
+        ));
+        // 输入框聚焦时 F6 不触发（命令作用域为画布）；无输入聚焦时才切换焦点窗格。
+        run_shortcuts_with_input(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::F6)],
+            eframe::egui::Modifiers::default(),
+            true,
+        );
+        assert_eq!(
+            app.focused_pane(),
+            PaneSide::Left,
+            "输入框聚焦时 F6 不应切焦"
+        );
+        run_shortcuts_with_input(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::F6)],
+            eframe::egui::Modifiers::default(),
+            false,
+        );
+        assert_eq!(app.focused_pane(), PaneSide::Right);
+        assert_eq!(app.map.root.text, "B根");
+
+        // 命令面板：在分屏中执行窗格/分屏命令只作用于当前焦点窗格，文档不被改写。
+        let palette = |query: &str| PaletteState {
+            query: query.into(),
+            selected: 0,
+            focus_pending: false,
+            notice: String::new(),
+        };
+        app.palette = Some(palette("焦点切到左窗格"));
+        run_ui_frame(
+            &ctx,
+            vec![key_event(eframe::egui::Key::Enter)],
+            eframe::egui::Modifiers::default(),
+            &mut app,
+            |app, ctx| app.command_palette_window(ctx),
+        );
+        assert!(app.palette.is_none(), "执行命令后命令面板应关闭");
+        assert_eq!(app.focused_pane(), PaneSide::Left);
+        assert_eq!(app.map.root.text, "A根");
+        app.palette = Some(palette("切换焦点窗格"));
+        run_ui_frame(
+            &ctx,
+            vec![key_event(eframe::egui::Key::Enter)],
+            eframe::egui::Modifiers::default(),
+            &mut app,
+            |app, ctx| app.command_palette_window(ctx),
+        );
+        assert_eq!(app.focused_pane(), PaneSide::Right);
+        assert_eq!(app.map.root.text, "B根");
+        app.palette = Some(palette("左右分屏"));
+        run_ui_frame(
+            &ctx,
+            vec![key_event(eframe::egui::Key::Enter)],
+            eframe::egui::Modifiers::default(),
+            &mut app,
+            |app, ctx| app.command_palette_window(ctx),
+        );
+        assert!(app.palette.is_none());
+        assert!(!app.split_enabled(), "命令面板应执行关闭左右分屏");
+        // 焦点在右侧时关闭分屏按既有 T26 语义保留左侧窗格文档作为单窗格焦点。
+        assert_eq!(app.focused_pane(), PaneSide::Left);
+        assert_eq!(app.map.root.text, "A根", "关闭分屏保留左侧窗格文档");
+        assert_eq!(mm::to_xml(&app.map).unwrap(), a_xml);
+        assert_eq!(mm::to_xml(&app.tabs.entries[1].doc.map).unwrap(), b_xml);
+        assert_eq!(app.tabs.entries.len(), 2);
+        // 命令执行入口重新开启分屏：另一窗格选下一个标签页 B，焦点文档 A 不动。
+        app.execute_command(CommandId::ToggleSplitView, &ctx);
+        assert!(app.split_enabled());
+        assert_eq!(app.focused_pane(), PaneSide::Left);
+        assert_eq!(app.map.root.text, "A根");
+        assert_eq!(mm::to_xml(&app.tabs.entries[1].doc.map).unwrap(), b_xml);
+
+        // 冲突检测：把“左右分屏”也绑到 F6；F6 分发提示冲突且两命令均不执行。
+        app.prefs
+            .key_bindings
+            .insert(CommandId::ToggleSplitView, f6);
+        let conflicts = commands::conflicts(&app.prefs.bindings());
+        let conflict = conflicts
+            .iter()
+            .find(|c| c.shortcut == f6)
+            .expect("F6 应报告冲突");
+        assert!(conflict.commands.contains(&CommandId::SwitchPaneFocus));
+        assert!(conflict.commands.contains(&CommandId::ToggleSplitView));
+        let focus_before = app.focused_pane();
+        let split_before = app.split_enabled();
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::F6)],
+            eframe::egui::Modifiers::default(),
+        );
+        assert!(
+            app.status.contains("快捷键冲突")
+                && app.status.contains("切换焦点窗格")
+                && app.status.contains("左右分屏"),
+            "{}",
+            app.status
+        );
+        assert_eq!(app.focused_pane(), focus_before, "冲突时不得切换焦点");
+        assert_eq!(app.split_enabled(), split_before, "冲突时不得切换分屏");
+
+        // 自定义覆盖：把切换焦点窗格改为 F7，旧 F6 不再触发，新 F7 生效。
+        app.prefs.key_bindings.clear();
+        app.prefs.key_bindings.insert(
+            CommandId::SwitchPaneFocus,
+            commands::Shortcut::parse("F7").unwrap(),
+        );
+        let focus_before = app.focused_pane();
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::F6)],
+            eframe::egui::Modifiers::default(),
+        );
+        assert_eq!(app.focused_pane(), focus_before, "覆盖后旧 F6 不应触发");
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::F7)],
+            eframe::egui::Modifiers::default(),
+        );
+        assert_ne!(app.focused_pane(), focus_before, "F7 应切换焦点窗格");
+
+        // 首选项严格解析/序列化：新增命令的稳定键可持久化并完整回读。
+        app.prefs.key_bindings.clear();
+        app.prefs.key_bindings.insert(
+            CommandId::SwitchPaneFocus,
+            commands::Shortcut::parse("Ctrl+Shift+F7").unwrap(),
+        );
+        app.prefs.key_bindings.insert(
+            CommandId::ToggleSplitView,
+            commands::Shortcut::parse("F8").unwrap(),
+        );
+        let text = app.prefs.to_text();
+        assert!(
+            text.contains("keybind.view.switch_pane_focus=Ctrl+Shift+F7"),
+            "{text}"
+        );
+        assert!(text.contains("keybind.view.toggle_split=F8"), "{text}");
+        let parsed = AppPrefs::from_text(&text);
+        assert_eq!(
+            parsed.key_bindings.get(&CommandId::SwitchPaneFocus),
+            app.prefs.key_bindings.get(&CommandId::SwitchPaneFocus)
+        );
+        assert_eq!(
+            parsed.key_bindings.get(&CommandId::ToggleSplitView),
+            app.prefs.key_bindings.get(&CommandId::ToggleSplitView)
+        );
+        app.prefs.key_bindings.clear();
+
+        // 只读 + 命令执行：写命令在焦点文档被阻止且不串另一窗格；切焦命令是导航仍可用。
+        app.toggle_read_only(&ctx);
+        assert!(app.prefs.read_only);
+        let focus_before = app.focused_pane();
+        let before_xml = mm::to_xml(&app.map).unwrap();
+        app.execute_command(CommandId::CloneBranch, &ctx);
+        assert!(
+            app.status.contains("只读模式") && app.status.contains("创建克隆节点"),
+            "{}",
+            app.status
+        );
+        assert_eq!(app.focused_pane(), focus_before);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before_xml);
+        app.execute_command(CommandId::SwitchPaneFocus, &ctx);
+        assert_ne!(
+            app.focused_pane(),
+            focus_before,
+            "只读仍可用命令切换窗格焦点"
+        );
+        app.toggle_read_only(&ctx);
+        assert!(!app.prefs.read_only);
         app.reset_transient_state();
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);

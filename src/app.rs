@@ -3025,6 +3025,7 @@ impl FreemindApp {
         self.note_panel.drafts.clear();
         self.note_panel.status.clear();
         self.note_panel.last_selected = None;
+        self.note_panel.link_url.clear();
         self.pending_save = None;
         self.pending_conflict = None;
         self.pending_keep_delete = None;
@@ -7634,6 +7635,7 @@ impl FreemindApp {
         self.prefs.save();
         self.note_panel.drafts.clear();
         self.note_panel.status.clear();
+        self.note_panel.link_url.clear();
         self.set_status(ctx, "已收起备注面板；未保存的备注修改已丢弃");
     }
 
@@ -7649,6 +7651,7 @@ impl FreemindApp {
         } else {
             self.note_panel.drafts.clear();
             self.note_panel.status.clear();
+            self.note_panel.link_url.clear();
             self.set_status(ctx, "已收起备注面板；未保存的备注修改已丢弃");
         }
     }
@@ -21239,5 +21242,4 @@ mod tests {
         assert!(app.image_viewer.is_none());
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+    }}

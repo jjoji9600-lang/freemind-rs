@@ -3317,4 +3317,36 @@ mod tests {
         ));
         assert!(!has_unknown_markup("普通文字"));
     }
+
+    #[test]
+    fn t27_局部字体与字号进入字体id供后续缓存区分() {
+        let ctx = Context::default();
+        let _ = ctx.run(Default::default(), |_| {});
+        let mono = RichStyle {
+            family: Some("Consolas".into()),
+            ..Default::default()
+        };
+        let serif = RichStyle {
+            family: Some("SimSun".into()),
+            ..Default::default()
+        };
+        let bold = RichStyle {
+            bold: true,
+            ..Default::default()
+        };
+        let f_mono = run_font(&ctx, &mono, 14.0);
+        let f_serif = run_font(&ctx, &serif, 14.0);
+        let f_big = run_font(&ctx, &serif, 18.0);
+        let f_bold = run_font(&ctx, &bold, 14.0);
+        // 等宽族与比例族必须区分；未注册 SimSun 命名族的上下文回退比例字体。
+        assert_eq!(f_mono.family, egui::FontFamily::Monospace);
+        assert_eq!(f_serif.family, egui::FontFamily::Proportional);
+        assert_ne!(f_mono.family, f_serif.family);
+        // 字号与字体族都在 FontId 中，后续文字测量缓存可按两者一起区分。
+        assert_eq!(f_serif.size, 14.0);
+        assert_eq!(f_big.size, 18.0);
+        assert_ne!(f_serif.size, f_big.size);
+        assert_eq!(f_bold.size, 14.0);
+        assert_eq!(f_bold.family, egui::FontFamily::Proportional);
+    }
 }

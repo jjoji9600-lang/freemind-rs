@@ -1219,6 +1219,7 @@ impl FreemindApp {
             if !self.prefs.show_notes_panel {
                 self.note_panel.drafts.clear();
                 self.note_panel.status.clear();
+                self.note_panel.link_url.clear();
             }
             self.prefs.save();
             ui.close_menu();

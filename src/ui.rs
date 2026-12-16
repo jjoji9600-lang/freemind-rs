@@ -1,6 +1,6 @@
 //! 顶部菜单与工具栏、搜索条、左侧大纲面板、右侧样式属性面板、底部状态栏与弹窗。
 
-use crate::app::{ExportKind, FreemindApp, ImportKind};
+use crate::app::{ExportKind, FreemindApp, ImportKind, TextImportKind};
 use crate::icons;
 use crate::layout::LayoutMode;
 use crate::model::{node_title_plain, ChildSort, Node, NodeId, SearchRange, SearchScope};
@@ -475,6 +475,19 @@ impl FreemindApp {
             }
             if ui.button("CSV 表格数据 (.csv)…").clicked() {
                 self.action_import(ctx, ImportKind::Csv);
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button("TXT 缩进大纲 (.txt)…").clicked() {
+                self.action_import(ctx, ImportKind::Txt);
+                ui.close_menu();
+            }
+            if ui.button("结构化 HTML (.html)…").clicked() {
+                self.action_import(ctx, ImportKind::Html);
+                ui.close_menu();
+            }
+            if ui.button("目录树（预览后导入）…").clicked() {
+                self.action_import(ctx, ImportKind::Directory);
                 ui.close_menu();
             }
         });
@@ -1823,7 +1836,7 @@ impl FreemindApp {
                     ui.label("文件 → 恢复草稿…：列出备份草稿；按副本恢复，不覆盖原文件");
                     ui.label("文件 → 历史版本…：按 ID 对比历史快照，可恢复单分支；可配置间隔与保留上限");
                     ui.label("外部修改或另一实例编辑时：保存前提示冲突，可选重新加载/另存为/取消");
-                    ui.label("文件 → 导入：Markdown / OPML / JSON / CSV；导出：SVG / OPML / Markdown / 离线 HTML");
+                    ui.label("文件 → 导入：Markdown / OPML / JSON / CSV / TXT 缩进 / 结构化 HTML / 目录树（预览）；导出：SVG / OPML / Markdown / 离线 HTML");
                     ui.separator();
                     ui.label(
                         egui::RichText::new("导出的 .mm 文件可直接用 FreeMind / Freeplane 打开")
@@ -1843,7 +1856,7 @@ impl FreemindApp {
                     ui.heading("freemind-rs");
                     ui.label("用 Rust + egui 编写的 FreeMind 兼容思维导图编辑器。");
                     ui.label(
-                        "支持 .mm 读写、Markdown/OPML 双向导入导出、JSON/CSV 导入、离线 HTML 导出、大纲视图、缩略图、样式编辑、搜索与深浅色主题。",
+                        "支持 .mm 读写、Markdown/OPML 双向导入导出、JSON/CSV/TXT/HTML/目录树导入、离线 HTML 导出、大纲视图、缩略图、样式编辑、搜索与深浅色主题。",
                     );
                     ui.label("渲染字体来自系统字体，导图数据完全保存在本地。");
                     ui.label(
@@ -2845,6 +2858,172 @@ impl FreemindApp {
             }
             if !open {
                 self.history_view = None;
+            }
+        }
+
+        // T52：目录树导入预览（只读预览；确认前不修改当前导图）
+        if let Some(mut dialog) = self.dir_import_dialog(ctx) {
+            let mut open = true;
+            let mut confirm = false;
+            let mut cancel = false;
+            let mut refresh = false;
+            let original_options = dialog.options.clone();
+            let mut options = dialog.options.clone();
+            egui::Window::new("导入目录树（预览）")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_size([600.0, 460.0])
+                .show(ctx, |ui| {
+                    ui.label(format!("目录：{}", dialog.path.display()));
+                    ui.label(
+                        egui::RichText::new("只读扫描；源目录不会被修改，确认前当前导图保持不变。")
+                            .color(muted)
+                            .small(),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("最大深度：");
+                        let mut depth = options.max_depth as u32;
+                        ui.add(egui::Slider::new(&mut depth, 0..=16));
+                        ui.label("层（0 = 只保留根目录）");
+                        options.max_depth = depth as usize;
+                        ui.checkbox(&mut options.include_files, "包含文件");
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("刷新预览").clicked() {
+                            refresh = true;
+                        }
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "目录 {} 个（含根）· 文件 {} 个 · 节点 {} 个",
+                                dialog.plan.total_directories(),
+                                dialog.plan.total_files(),
+                                dialog.plan.total_nodes()
+                            ))
+                            .small(),
+                        );
+                    });
+                    if let Some(err) = &dialog.error {
+                        ui.colored_label(Color32::from_rgb(200, 70, 60), err);
+                    }
+                    for msg in dialog.plan.truncated() {
+                        ui.colored_label(Color32::from_rgb(190, 130, 30), format!("截断：{msg}"));
+                    }
+                    if !dialog.plan.skipped().is_empty() {
+                        let skipped = dialog.plan.skipped();
+                        ui.label(format!(
+                            "跳过 {} 项（符号链接/循环目录/不可读等）：",
+                            skipped.len()
+                        ));
+                        egui::ScrollArea::vertical()
+                            .id_salt("dir_import_skipped")
+                            .max_height(70.0)
+                            .show(ui, |ui| {
+                                for msg in skipped.iter().take(50) {
+                                    ui.label(egui::RichText::new(format!("· {msg}")).small());
+                                }
+                                if skipped.len() > 50 {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "…还有 {} 项",
+                                            skipped.len() - 50
+                                        ))
+                                        .small(),
+                                    );
+                                }
+                            });
+                    }
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new("预览（目录在前、文件在后，按名称排序）").strong(),
+                    );
+                    let preview_limit = 500usize;
+                    let lines = dialog.plan.preview_lines(preview_limit);
+                    egui::ScrollArea::vertical()
+                        .id_salt("dir_import_preview")
+                        .max_height(240.0)
+                        .show(ui, |ui| {
+                            for line in &lines {
+                                ui.monospace(line);
+                            }
+                        });
+                    if dialog.plan.total_nodes() > lines.len() {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "预览仅显示前 {} 行，共 {} 个节点；导入时会导入已扫描的全部节点。",
+                                lines.len(),
+                                dialog.plan.total_nodes()
+                            ))
+                            .small(),
+                        );
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("导入并替换当前导图").clicked() {
+                            confirm = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            dialog.options = options;
+            let options_changed = dialog.options != original_options;
+            if !open || cancel {
+                self.cancel_dir_import(ctx);
+            } else if refresh || options_changed {
+                self.set_dir_import_dialog(ctx, Some(dialog));
+                self.refresh_dir_import(ctx);
+            } else if confirm {
+                self.set_dir_import_dialog(ctx, Some(dialog));
+                self.confirm_dir_import(ctx);
+            } else {
+                self.set_dir_import_dialog(ctx, Some(dialog));
+            }
+        }
+
+        // T52：文本编码识别失败（可取消；取消或解析失败都不修改当前导图）
+        if let Some(pending) = self.pending_text_decode(ctx) {
+            let label = match pending.kind {
+                TextImportKind::Txt => "TXT",
+                TextImportKind::Html => "HTML",
+            };
+            let mut open = true;
+            let mut cancel = false;
+            let mut force: Option<crate::import::TextEncoding> = None;
+            egui::Window::new("无法识别文本编码")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(format!("{label} 文件：{}", pending.path.display()));
+                    ui.label(
+                        "既不是有效的 UTF-8，也不是有效的 GB18030/GBK。已停止导入，当前导图未修改。",
+                    );
+                    ui.label(
+                        egui::RichText::new(&pending.reason)
+                            .color(muted)
+                            .small(),
+                    );
+                    ui.separator();
+                    ui.label("强制导入会把无法识别的字节替换为 U+FFFD，可能损坏内容。");
+                    ui.horizontal(|ui| {
+                        if ui.button("取消（不改动当前导图）").clicked() {
+                            cancel = true;
+                        }
+                        if ui.button("按 GB18030 有损导入").clicked() {
+                            force = Some(crate::import::TextEncoding::Gb18030);
+                        }
+                        if ui.button("按 UTF-8 有损导入").clicked() {
+                            force = Some(crate::import::TextEncoding::Utf8);
+                        }
+                    });
+                });
+            if !open || cancel {
+                self.cancel_pending_text_decode(ctx);
+            } else if let Some(encoding) = force {
+                self.force_pending_text_decode(encoding, ctx);
             }
         }
     }

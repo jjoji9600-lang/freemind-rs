@@ -1389,16 +1389,6 @@ pub enum TextEncoding {
     Gb18030,
 }
 
-impl TextEncoding {
-    /// 对话框显示名。
-    pub fn label(self) -> &'static str {
-        match self {
-            TextEncoding::Utf8 => "UTF-8",
-            TextEncoding::Gb18030 => "GB18030 / GBK",
-        }
-    }
-}
-
 /// 去掉文本开头的 BOM。
 fn strip_text_bom(s: &str) -> &str {
     s.strip_prefix('\u{feff}').unwrap_or(s)
@@ -1495,6 +1485,9 @@ pub fn from_txt(raw: &str, fallback_title: &str) -> Result<MindMap> {
 }
 
 /// 从 TXT 文件字节导入（严格编码识别，失败返回 Err 供 UI 询问取消/强制）。
+/// 当前 UI 为了区分“编码失败可取消”而先调用 `decode_text_import`；此便捷入口供
+/// 命令行/后续集成与测试使用。
+#[allow(dead_code)]
 pub fn from_txt_bytes(bytes: &[u8], fallback_title: &str) -> Result<MindMap> {
     let text = decode_text_import(bytes)?;
     from_txt(&text, fallback_title)
@@ -1514,11 +1507,7 @@ fn txt_indent_columns(line: &str) -> usize {
 }
 
 /// 把结束的节点挂到当前栈顶父节点或顶层列表。
-fn push_finished_node(
-    node: Node,
-    stack: &mut Vec<(usize, Node)>,
-    roots: &mut Vec<Node>,
-) {
+fn push_finished_node(node: Node, stack: &mut [(usize, Node)], roots: &mut Vec<Node>) {
     if let Some((_, parent)) = stack.last_mut() {
         parent.children.push(node);
     } else {
@@ -1806,9 +1795,7 @@ impl HtmlState {
         };
         match token {
             HtmlToken::Start {
-                name,
-                self_closing,
-                ..
+                name, self_closing, ..
             } => {
                 if name == top && !self_closing {
                     self.skip_stack.push(name);
@@ -1944,11 +1931,7 @@ pub fn from_html(raw: &str, fallback_title: &str) -> Result<MindMap> {
                     "ul" | "ol" => state.end_list(),
                     "li" => state.end_li(),
                     "p" => state.end_paragraph(),
-                    "div" => {
-                        if state.inside_open_li() {
-                            state.append_break();
-                        }
-                    }
+                    "div" if state.inside_open_li() => state.append_break(),
                     _ => {}
                 }
             }
@@ -1984,6 +1967,8 @@ pub fn from_html(raw: &str, fallback_title: &str) -> Result<MindMap> {
 }
 
 /// 从 HTML 文件字节导入（严格编码识别，失败返回 Err 供 UI 询问取消/强制）。
+/// 当前 UI 先调用 `decode_text_import`；此便捷入口供后续集成与测试使用。
+#[allow(dead_code)]
 pub fn from_html_bytes(bytes: &[u8], fallback_title: &str) -> Result<MindMap> {
     let text = decode_text_import(bytes)?;
     from_html(&text, fallback_title)
@@ -2433,8 +2418,8 @@ impl DirLister for FsDirLister {
 /// 不跟随符号链接/重解析点目录，并用规范化路径祖先集合跳过循环目录；
 /// 无法读取的子目录保留节点并记入 `skipped`；深度/节点上限触发时记入 `truncated`。
 pub fn preview_directory(path: &Path, options: &DirImportOptions) -> Result<DirectoryPlan> {
-    let meta = std::fs::metadata(path)
-        .with_context(|| format!("无法读取目录信息：{}", path.display()))?;
+    let meta =
+        std::fs::metadata(path).with_context(|| format!("无法读取目录信息：{}", path.display()))?;
     if !meta.is_dir() {
         bail!("不是目录：{}", path.display());
     }
@@ -2531,7 +2516,12 @@ impl<L: DirLister> DirScan<'_, L> {
     }
 
     /// 递归扫描一个目录（depth 为它在树中的层级，根为 0），返回其子节点。
-    fn scan_dir(&mut self, path: &Path, depth: usize, ancestors: &mut Vec<PathBuf>) -> Vec<DirTreeNode> {
+    fn scan_dir(
+        &mut self,
+        path: &Path,
+        depth: usize,
+        ancestors: &mut Vec<PathBuf>,
+    ) -> Vec<DirTreeNode> {
         if depth >= self.options.max_depth {
             self.depth_truncated += 1;
             return Vec::new();
@@ -2539,10 +2529,8 @@ impl<L: DirLister> DirScan<'_, L> {
         let mut entries = match self.lister.list_dir(path) {
             Ok(entries) => entries,
             Err(e) => {
-                self.skipped.push(format!(
-                    "无法读取目录 {}：{e}",
-                    self.relative_display(path)
-                ));
+                self.skipped
+                    .push(format!("无法读取目录 {}：{e}", self.relative_display(path)));
                 return Vec::new();
             }
         };
@@ -2578,14 +2566,12 @@ impl<L: DirLister> DirScan<'_, L> {
                 let canon = match self.lister.canonicalize(&child_path) {
                     Ok(c) => c,
                     Err(e) => {
-                        self.skipped
-                            .push(format!("无法解析目录路径 {rel}：{e}"));
+                        self.skipped.push(format!("无法解析目录路径 {rel}：{e}"));
                         continue;
                     }
                 };
                 if ancestors.contains(&canon) {
-                    self.skipped
-                        .push(format!("检测到循环目录，已跳过：{rel}"));
+                    self.skipped.push(format!("检测到循环目录，已跳过：{rel}"));
                     continue;
                 }
                 self.total_directories += 1;
@@ -2615,6 +2601,7 @@ impl<L: DirLister> DirScan<'_, L> {
 
 impl DirectoryPlan {
     /// 根目录显示名。
+    #[allow(dead_code)] // 预览对话框由 app 直接显示路径；保留给后续集成与测试
     pub fn root_name(&self) -> &str {
         &self.root.name
     }
@@ -2669,15 +2656,16 @@ impl DirectoryPlan {
 
     /// 把已确认的目录树计划转为 MindMap（只读计划，不访问磁盘）。
     pub fn to_mind_map(&self, fallback_title: &str) -> Result<MindMap> {
-        let root_text = if self.root.name.trim().is_empty() || invalid_xml_char(&self.root.name).is_some() {
-            if fallback_title.trim().is_empty() || invalid_xml_char(fallback_title).is_some() {
-                "目录树"
+        let root_text =
+            if self.root.name.trim().is_empty() || invalid_xml_char(&self.root.name).is_some() {
+                if fallback_title.trim().is_empty() || invalid_xml_char(fallback_title).is_some() {
+                    "目录树"
+                } else {
+                    fallback_title
+                }
             } else {
-                fallback_title
-            }
-        } else {
-            &self.root.name
-        };
+                &self.root.name
+            };
         let root = build_dir_node(&self.root, root_text, true)?;
         let mut map = MindMap::from_root(root, crate::mm::DEFAULT_VERSION);
         reassign_sequential_ids(&mut map);
@@ -2687,7 +2675,11 @@ impl DirectoryPlan {
 
 /// 递归把目录树计划转为 Node；只应包含扫描器已验证过的名称。
 fn build_dir_node(item: &DirTreeNode, text: &str, is_root: bool) -> Result<Node> {
-    let label = if is_root { text.to_string() } else { item.name.clone() };
+    let label = if is_root {
+        text.to_string()
+    } else {
+        item.name.clone()
+    };
     if let Some(c) = invalid_xml_char(&label) {
         bail!(
             "目录/文件名含有 XML 1.0 不允许的控制字符 U+{:04X}，无法保存为 .mm",
@@ -3291,16 +3283,14 @@ root,root,2,重,\n";
         let raw = "项目计划\n\t需求\n\t\t调研\n\t\t原型\n\t开发\n  测试\n  部署\n    上线\n\n";
         let map = from_txt(raw, "兜底").unwrap();
         assert_eq!(map.root.text, "项目计划");
-        let top: Vec<&str> = map
-            .root
-            .children
-            .iter()
-            .map(|n| n.text.as_str())
-            .collect();
+        let top: Vec<&str> = map.root.children.iter().map(|n| n.text.as_str()).collect();
         assert_eq!(top, vec!["需求", "开发", "测试", "部署"]);
         let need = &map.root.children[0];
         assert_eq!(
-            need.children.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(),
+            need.children
+                .iter()
+                .map(|n| n.text.as_str())
+                .collect::<Vec<_>>(),
             vec!["调研", "原型"]
         );
         assert_eq!(map.root.children[3].children[0].text, "上线");
@@ -3315,7 +3305,10 @@ root,root,2,重,\n";
         assert_eq!(map.root.children[1].text, "第二项");
 
         // 空文本、控制字符（报行号）与层级上限。
-        assert!(from_txt(" \n\t\n", "x").unwrap_err().to_string().contains("文本为空"));
+        assert!(from_txt(" \n\t\n", "x")
+            .unwrap_err()
+            .to_string()
+            .contains("文本为空"));
         let e = from_txt("第一行\n第二\u{0001}行\n", "x")
             .unwrap_err()
             .to_string();
@@ -3429,9 +3422,12 @@ root,root,2,重,\n";
         assert_eq!(ch2.children[0].text, "说明三");
 
         // 没有任何列表/标题/段落：报错。
-        let e = from_html("<html><body><script>var x=1;</script>纯文本</body></html>", "x")
-            .unwrap_err()
-            .to_string();
+        let e = from_html(
+            "<html><body><script>var x=1;</script>纯文本</body></html>",
+            "x",
+        )
+        .unwrap_err()
+        .to_string();
         assert!(e.contains("没有可导入的结构化内容"), "{e}");
         let e = from_html("<p> </p>", "x").unwrap_err().to_string();
         assert!(e.contains("没有可导入的结构化内容"), "{e}");
@@ -3473,7 +3469,11 @@ root,root,2,重,\n";
         }
 
         fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
-            Ok(self.canon.get(path).cloned().unwrap_or_else(|| path.to_path_buf()))
+            Ok(self
+                .canon
+                .get(path)
+                .cloned()
+                .unwrap_or_else(|| path.to_path_buf()))
         }
     }
 
@@ -3536,7 +3536,10 @@ root,root,2,重,\n";
         );
         assert_eq!(plan.preview_lines(3).len(), 3);
         let truncated = plan.truncated().join("\n");
-        assert!(truncated.contains("1 个目录达到深度上限（2 层）"), "{truncated}");
+        assert!(
+            truncated.contains("1 个目录达到深度上限（2 层）"),
+            "{truncated}"
+        );
 
         // 不包含文件。
         let only_dirs = DirImportOptions {
@@ -3548,7 +3551,10 @@ root,root,2,重,\n";
         assert_eq!(plan.total_files(), 0);
         assert_eq!(plan.total_directories(), 4);
         assert_eq!(plan.total_nodes(), 4);
-        assert!(plan.preview_lines(100).iter().all(|l| !l.contains(".txt") && !l.contains(".md")));
+        assert!(plan
+            .preview_lines(100)
+            .iter()
+            .all(|l| !l.contains(".txt") && !l.contains(".md")));
 
         // max_depth = 0：只保留根节点。
         let root_only = DirImportOptions {
@@ -3612,19 +3618,37 @@ root,root,2,重,\n";
         assert_eq!(plan.total_directories(), 3); // root、a、secret（loop 被跳过）
         assert_eq!(plan.total_files(), 1); // ok.txt（filelink 被跳过）
         let skipped = plan.skipped().join("\n");
-        assert!(skipped.contains("循环目录") && skipped.contains("loop"), "{skipped}");
-        assert!(skipped.contains("符号链接") && skipped.contains("sym"), "{skipped}");
-        assert!(skipped.contains("符号链接") && skipped.contains("filelink"), "{skipped}");
-        assert!(skipped.contains("无法读取目录") && skipped.contains("secret"), "{skipped}");
+        assert!(
+            skipped.contains("循环目录") && skipped.contains("loop"),
+            "{skipped}"
+        );
+        assert!(
+            skipped.contains("符号链接") && skipped.contains("sym"),
+            "{skipped}"
+        );
+        assert!(
+            skipped.contains("符号链接") && skipped.contains("filelink"),
+            "{skipped}"
+        );
+        assert!(
+            skipped.contains("无法读取目录") && skipped.contains("secret"),
+            "{skipped}"
+        );
         let lines = plan.preview_lines(100);
         assert!(lines.contains(&"  secret/".to_string()), "{lines:?}");
-        assert!(!lines.iter().any(|l| l.contains("loop") || l.contains("sym")));
+        assert!(!lines
+            .iter()
+            .any(|l| l.contains("loop") || l.contains("sym")));
 
         // 确认后的计划转导图：只读计划本身即可构建。
         let map = plan.to_mind_map("兜底").unwrap();
         assert_eq!(map.root.text, "root");
         assert_eq!(
-            map.root.children.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(),
+            map.root
+                .children
+                .iter()
+                .map(|n| n.text.as_str())
+                .collect::<Vec<_>>(),
             vec!["a", "secret", "ok.txt"]
         );
     }
@@ -3649,7 +3673,11 @@ root,root,2,重,\n";
         let map = plan.to_mind_map("兜底").unwrap();
         assert_eq!(map.root.text, "root");
         assert_eq!(
-            map.root.children.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(),
+            map.root
+                .children
+                .iter()
+                .map(|n| n.text.as_str())
+                .collect::<Vec<_>>(),
             vec!["docs", "src", "README.md"]
         );
         assert_eq!(map.root.children[0].children[0].text, "a.txt");

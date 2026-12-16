@@ -405,6 +405,68 @@ pub(crate) enum ImportKind {
     Opml,
     Json,
     Csv,
+    Txt,
+    Html,
+    Directory,
+}
+
+/// T52：目录树导入预览对话框状态（存放在 egui 临时存储中，避免改动 FreemindApp
+/// 字段布局及画布测试的构造辅助函数）。
+#[derive(Clone, Debug)]
+pub(crate) struct DirImportDialog {
+    pub(crate) path: PathBuf,
+    pub(crate) options: import::DirImportOptions,
+    pub(crate) plan: import::DirectoryPlan,
+    pub(crate) error: Option<String>,
+}
+
+/// T52：文本/HTML 导入种类（编码失败重试时需要知道解析器）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextImportKind {
+    Txt,
+    Html,
+}
+
+/// T52：编码识别失败后等待用户“取消”或“强制有损导入”的状态。
+#[derive(Clone, Debug)]
+pub(crate) struct PendingTextDecode {
+    pub(crate) path: PathBuf,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) kind: TextImportKind,
+    pub(crate) reason: String,
+}
+
+const DIR_IMPORT_DIALOG_KEY: &str = "freemind-rs.import.dir-dialog";
+const TEXT_DECODE_DIALOG_KEY: &str = "freemind-rs.import.text-decode-dialog";
+
+/// 读取 egui 临时存储中的导入对话框状态（按 Context 隔离）。
+fn import_ctx_get<T: Clone + Send + Sync + 'static>(ctx: &Context, key: &str) -> Option<T> {
+    ctx.data_mut(|d| d.get_temp::<Option<T>>(egui::Id::new(key)))
+        .flatten()
+}
+
+/// 写入/清空 egui 临时存储中的导入对话框状态。
+fn import_ctx_set<T: Clone + Send + Sync + 'static>(ctx: &Context, key: &str, value: Option<T>) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(key), value));
+}
+
+/// 取出并清空导入对话框状态。
+fn import_ctx_take<T: Clone + Send + Sync + 'static>(ctx: &Context, key: &str) -> Option<T> {
+    let value = import_ctx_get::<T>(ctx, key);
+    import_ctx_set::<T>(ctx, key, None);
+    value
+}
+
+/// T52：选择目录树导入的根目录。Android 暂无目录选择器，返回 None（不弹错误框）。
+fn pick_directory_dialog() -> Option<PathBuf> {
+    #[cfg(not(target_os = "android"))]
+    {
+        rfd::FileDialog::new().pick_folder()
+    }
+    #[cfg(target_os = "android")]
+    {
+        None
+    }
 }
 
 /// 持久化偏好与最近打开的文件列表（零额外依赖的轻量纯文本存储）。
@@ -2206,6 +2268,7 @@ impl FreemindApp {
             self.set_status(ctx, "请先处理标签页关闭确认");
             return;
         }
+        self.clear_import_dialogs(ctx);
         // T25：当前就是空白未命名标签页时直接复用（保持“新建即清空”的单文档体验）；
         // 否则新开一个标签页，原文档保留在原标签页中，不会被覆盖。
         if self.current_tab_is_pristine_blank() {
@@ -2230,6 +2293,7 @@ impl FreemindApp {
     }
 
     pub(crate) fn action_open(&mut self, ctx: &Context) {
+        self.clear_import_dialogs(ctx);
         if let Some(path) = crate::platform::pick_file(
             "思维导图与大纲",
             &["mm", "mindmap", "opml", "md", "markdown"],
@@ -2240,6 +2304,7 @@ impl FreemindApp {
 
     /// 打开外部文件（自动识别 `.mm` / `.opml` / `.md`），覆盖前自动备份。
     pub(crate) fn open_path_with_backup(&mut self, path: &Path, ctx: &Context) {
+        self.clear_import_dialogs(ctx);
         if self.tabs.pending_close.is_some() {
             self.set_status(ctx, "请先处理标签页关闭确认");
             return;
@@ -2332,11 +2397,25 @@ impl FreemindApp {
     }
 
     pub(crate) fn action_import(&mut self, ctx: &Context, kind: ImportKind) {
+        // 同一时刻只保留一个导入对话框；选择新的导入时先丢弃旧的待确认状态。
+        self.clear_import_dialogs(ctx);
+        match kind {
+            ImportKind::Txt | ImportKind::Html => {
+                self.action_import_text(ctx, kind);
+                return;
+            }
+            ImportKind::Directory => {
+                self.action_import_directory(ctx);
+                return;
+            }
+            _ => {}
+        }
         let (title, exts): (&str, &[&str]) = match kind {
             ImportKind::Markdown => ("Markdown 大纲", &["md", "markdown", "txt"]),
             ImportKind::Opml => ("OPML 大纲", &["opml", "xml"]),
             ImportKind::Json => ("JSON 数据", &["json"]),
             ImportKind::Csv => ("CSV 表格数据", &["csv"]),
+            ImportKind::Txt | ImportKind::Html | ImportKind::Directory => unreachable!(),
         };
         let Some(path) = crate::platform::pick_file(title, exts) else {
             return;
@@ -2347,6 +2426,7 @@ impl FreemindApp {
             ImportKind::Opml => self.load_opml_file(&path, ctx),
             ImportKind::Json => self.load_structured_file(&path, ctx, true),
             ImportKind::Csv => self.load_structured_file(&path, ctx, false),
+            ImportKind::Txt | ImportKind::Html | ImportKind::Directory => unreachable!(),
         };
         if ok {
             if let Some(p) = backup {
@@ -2442,6 +2522,243 @@ impl FreemindApp {
                 self.set_status(ctx, format!("读取文件失败：{e}"));
                 false
             }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // T52 文本 / 结构化 HTML / 目录树导入
+    // -----------------------------------------------------------------------
+
+    /// 读取并准备导入当前打开的编码失败对话框（UI 用）。
+    pub(crate) fn pending_text_decode(&self, ctx: &Context) -> Option<PendingTextDecode> {
+        import_ctx_get(ctx, TEXT_DECODE_DIALOG_KEY)
+    }
+
+    /// 写入/清空编码失败待处理对话框（UI 用）。
+    pub(crate) fn set_pending_text_decode(
+        &self,
+        ctx: &Context,
+        pending: Option<PendingTextDecode>,
+    ) {
+        import_ctx_set(ctx, TEXT_DECODE_DIALOG_KEY, pending);
+    }
+
+    /// 当前目录树预览对话框（UI 用）。
+    pub(crate) fn dir_import_dialog(&self, ctx: &Context) -> Option<DirImportDialog> {
+        import_ctx_get(ctx, DIR_IMPORT_DIALOG_KEY)
+    }
+
+    /// 写入/清空目录树预览对话框（UI 用）。
+    pub(crate) fn set_dir_import_dialog(&self, ctx: &Context, dialog: Option<DirImportDialog>) {
+        import_ctx_set(ctx, DIR_IMPORT_DIALOG_KEY, dialog);
+    }
+
+    /// 关闭所有待确认的导入对话框（不修改当前导图）。
+    pub(crate) fn clear_import_dialogs(&self, ctx: &Context) {
+        import_ctx_set::<DirImportDialog>(ctx, DIR_IMPORT_DIALOG_KEY, None);
+        import_ctx_set::<PendingTextDecode>(ctx, TEXT_DECODE_DIALOG_KEY, None);
+    }
+
+    /// T52：选择 TXT/HTML 文件并尝试导入（编码失败时进入可取消的待处理状态）。
+    fn action_import_text(&mut self, ctx: &Context, kind: ImportKind) {
+        let (title, exts): (&str, &[&str]) = match kind {
+            ImportKind::Txt => ("TXT 缩进大纲", &["txt"]),
+            ImportKind::Html => ("结构化 HTML", &["html", "htm"]),
+            _ => return,
+        };
+        let Some(path) = crate::platform::pick_file(title, exts) else {
+            return;
+        };
+        match std::fs::read(&path) {
+            Ok(bytes) => self.start_text_import(path, bytes, kind, ctx),
+            Err(e) => self.set_status(ctx, format!("读取文件失败：{e}")),
+        }
+    }
+
+    /// T52：对已读取的字节执行严格编码识别；失败时只挂起待处理对话框，
+    /// 不调用 `apply_imported_map`，因此当前导图与撤销栈保持不变。
+    pub(crate) fn start_text_import(
+        &mut self,
+        path: PathBuf,
+        bytes: Vec<u8>,
+        kind: ImportKind,
+        ctx: &Context,
+    ) {
+        let text_kind = match kind {
+            ImportKind::Html => TextImportKind::Html,
+            _ => TextImportKind::Txt,
+        };
+        match import::decode_text_import(&bytes) {
+            Ok(text) => self.finish_text_import(&path, &text, text_kind, ctx),
+            Err(e) => {
+                let reason = e.to_string();
+                self.set_pending_text_decode(
+                    ctx,
+                    Some(PendingTextDecode {
+                        path,
+                        bytes,
+                        kind: text_kind,
+                        reason: reason.clone(),
+                    }),
+                );
+                self.set_status(
+                    ctx,
+                    format!("无法识别文本编码：{reason}（当前导图未改动，请选择取消或强制导入）"),
+                );
+            }
+        }
+    }
+
+    /// 解析并应用文本/HTML 导入；成功前不触碰当前导图，成功后替换并记录备份。
+    fn finish_text_import(&mut self, path: &Path, text: &str, kind: TextImportKind, ctx: &Context) {
+        self.set_pending_text_decode(ctx, None);
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("导入的大纲");
+        let label = match kind {
+            TextImportKind::Txt => "TXT",
+            TextImportKind::Html => "HTML",
+        };
+        let parsed = match kind {
+            TextImportKind::Txt => import::from_txt(text, stem),
+            TextImportKind::Html => import::from_html(text, stem),
+        };
+        match parsed {
+            Ok(map) => {
+                let backup = self.backup_current(ctx);
+                self.apply_imported_map(map);
+                let mut msg = format!("已导入 {label}：{}（请另存为 .mm）", path.display());
+                if let Some(p) = backup {
+                    msg.push_str(&format!("；旧内容备份到 {}", p.display()));
+                }
+                self.set_status(ctx, msg);
+            }
+            Err(e) => {
+                self.set_status(ctx, format!("导入 {label} 失败：{e}（当前导图未改动）"));
+            }
+        }
+    }
+
+    /// T52：取消编码失败后的待处理导入；当前导图不变。
+    pub(crate) fn cancel_pending_text_decode(&mut self, ctx: &Context) {
+        if import_ctx_take::<PendingTextDecode>(ctx, TEXT_DECODE_DIALOG_KEY).is_some() {
+            self.set_status(ctx, "已取消导入（当前导图未改动）");
+        }
+    }
+
+    /// T52：用户确认按指定编码有损强制导入。解析失败时仍不改动当前导图。
+    pub(crate) fn force_pending_text_decode(
+        &mut self,
+        encoding: import::TextEncoding,
+        ctx: &Context,
+    ) {
+        let Some(pending) = import_ctx_take::<PendingTextDecode>(ctx, TEXT_DECODE_DIALOG_KEY)
+        else {
+            return;
+        };
+        let text = import::decode_text_lossy(&pending.bytes, encoding);
+        self.finish_text_import(&pending.path, &text, pending.kind, ctx);
+    }
+
+    /// T52：目录树导入入口（先选目录，再显示只读预览）。
+    pub(crate) fn action_import_directory(&mut self, ctx: &Context) {
+        let Some(path) = pick_directory_dialog() else {
+            return;
+        };
+        self.open_dir_import(path, ctx);
+    }
+
+    /// T52：扫描目录并打开预览对话框（不修改当前导图）。
+    pub(crate) fn open_dir_import(&mut self, path: PathBuf, ctx: &Context) {
+        let options = import::DirImportOptions::default();
+        match import::preview_directory(&path, &options) {
+            Ok(plan) => {
+                let msg = format!(
+                    "目录树预览：{}（{} 个节点；确认导入前不会修改当前导图）",
+                    path.display(),
+                    plan.total_nodes()
+                );
+                self.set_dir_import_dialog(
+                    ctx,
+                    Some(DirImportDialog {
+                        path,
+                        options,
+                        plan,
+                        error: None,
+                    }),
+                );
+                self.set_status(ctx, msg);
+            }
+            Err(e) => self.set_status(ctx, format!("扫描目录失败：{e}")),
+        }
+    }
+
+    /// T52：按对话框中的当前选项重新扫描并刷新预览。
+    pub(crate) fn refresh_dir_import(&mut self, ctx: &Context) {
+        let Some(dialog) = self.dir_import_dialog(ctx) else {
+            return;
+        };
+        match import::preview_directory(&dialog.path, &dialog.options) {
+            Ok(plan) => {
+                let count = plan.total_nodes();
+                self.set_dir_import_dialog(
+                    ctx,
+                    Some(DirImportDialog {
+                        plan,
+                        error: None,
+                        ..dialog
+                    }),
+                );
+                self.set_status(ctx, format!("已刷新目录预览：{count} 个节点"));
+            }
+            Err(e) => {
+                self.set_dir_import_dialog(
+                    ctx,
+                    Some(DirImportDialog {
+                        error: Some(format!("扫描目录失败：{e}")),
+                        ..dialog
+                    }),
+                );
+            }
+        }
+    }
+
+    /// T52：确认目录树预览后导入；替换前备份旧内容，失败时当前导图不变。
+    pub(crate) fn confirm_dir_import(&mut self, ctx: &Context) {
+        let Some(dialog) = import_ctx_take::<DirImportDialog>(ctx, DIR_IMPORT_DIALOG_KEY) else {
+            return;
+        };
+        let fallback = dialog
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("目录树");
+        let node_count = dialog.plan.total_nodes();
+        match dialog.plan.to_mind_map(fallback) {
+            Ok(map) => {
+                let backup = self.backup_current(ctx);
+                self.apply_imported_map(map);
+                let mut msg = format!(
+                    "已导入目录树：{}（{} 个节点，请另存为 .mm）",
+                    dialog.path.display(),
+                    node_count
+                );
+                if let Some(p) = backup {
+                    msg.push_str(&format!("；旧内容备份到 {}", p.display()));
+                }
+                self.set_status(ctx, msg);
+            }
+            Err(e) => {
+                self.set_status(ctx, format!("导入目录树失败：{e}（当前导图未改动）"));
+            }
+        }
+    }
+
+    /// T52：取消目录树导入；当前导图不变。
+    pub(crate) fn cancel_dir_import(&mut self, ctx: &Context) {
+        if import_ctx_take::<DirImportDialog>(ctx, DIR_IMPORT_DIALOG_KEY).is_some() {
+            self.set_status(ctx, "已取消目录树导入（当前导图未改动）");
         }
     }
 
@@ -5965,6 +6282,8 @@ impl FreemindApp {
             self.set_status(ctx, "请先处理标签页关闭确认");
             return;
         }
+        // 导入对话框绑定当前文档：切换标签前关闭，避免确认后替换到另一份文档。
+        self.clear_import_dialogs(ctx);
         // 切换前提交正在进行的行内编辑，避免编辑缓冲丢失或写错文档。
         if self.editing.is_some() {
             self.commit_edit(ctx);
@@ -6020,6 +6339,8 @@ impl FreemindApp {
             self.set_status(ctx, "标签页已固定，请先取消固定再关闭");
             return;
         }
+        // 关闭标签前丢弃未确认的导入对话框，避免之后落到已切换的活动文档上。
+        self.clear_import_dialogs(ctx);
         if idx != self.tabs.active {
             if self.tab_dirty(idx) {
                 // 切到有未保存修改的标签页再确认，使保存/备份作用在该文档上。
@@ -6062,6 +6383,7 @@ impl FreemindApp {
             self.tabs.pending_close = None;
             return false;
         };
+        self.clear_import_dialogs(ctx);
         if idx != self.tabs.active {
             self.tabs.pending_close = None;
             return false;
@@ -6085,6 +6407,7 @@ impl FreemindApp {
             self.tabs.pending_close = None;
             return;
         }
+        self.clear_import_dialogs(ctx);
         let backup = self.backup_current(ctx);
         self.tabs.pending_close = None;
         self.close_tab_now(idx);
@@ -6145,6 +6468,8 @@ impl FreemindApp {
             self.set_status(ctx, "请先处理标签页关闭确认");
             return false;
         }
+        // 恢复标签页会改变活动文档：先丢弃未确认的导入对话框。
+        self.clear_import_dialogs(ctx);
         let Some(closed) = self.tabs.closed.pop() else {
             self.set_status(ctx, "没有可恢复的已关闭标签页");
             return false;
@@ -6444,6 +6769,7 @@ impl FreemindApp {
     /// 缺失或损坏的文件跳过并在状态栏提示，不会把坏文件静默还原成空白图；
     /// 未命名标签页按原位置还原为空白未命名标签页（未保存内容依赖草稿恢复）。
     pub(crate) fn restore_session(&mut self, ctx: &Context) -> bool {
+        self.clear_import_dialogs(ctx);
         let Some(path) = self.session_path() else {
             return false;
         };
@@ -12148,5 +12474,152 @@ mod tests {
         assert_eq!(parsed.favorite_files.len(), 20);
         assert_eq!(parsed.favorite_files[0], PathBuf::from("C:/maps/0.mm"));
         assert_eq!(parsed.favorite_files[1], PathBuf::from("C:/maps/1.mm"));
+    }
+
+    // -----------------------------------------------------------------------
+    // T52 文本编码失败取消 / 目录树预览确认 测试
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn t52_文本编码失败可取消且不破坏当前图() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let original_root = app.map.root.text.clone();
+        let original_nodes = app.map.total_nodes();
+        let original_undo = app.undo.len();
+        let original_dirty = app.dirty;
+
+        // 无效字节：严格编码识别失败，只挂起待处理对话框，不修改文档。
+        app.start_text_import(
+            PathBuf::from("坏.txt"),
+            vec![b'a', 0xFF, b'\n'],
+            ImportKind::Txt,
+            &ctx,
+        );
+        assert!(app.pending_text_decode(&ctx).is_some());
+        assert_eq!(app.map.root.text, original_root);
+        assert_eq!(app.map.total_nodes(), original_nodes);
+        assert_eq!(app.undo.len(), original_undo);
+        assert_eq!(app.dirty, original_dirty);
+        assert!(app.status.contains("当前导图未改动"), "{}", app.status);
+
+        // 取消：对话框关闭，当前图与脏标记保持不变。
+        app.cancel_pending_text_decode(&ctx);
+        assert!(app.pending_text_decode(&ctx).is_none());
+        assert_eq!(app.map.root.text, original_root);
+        assert_eq!(app.map.total_nodes(), original_nodes);
+        assert_eq!(app.dirty, original_dirty);
+        assert!(app.status.contains("已取消导入"), "{}", app.status);
+
+        // 再次失败后选择有损强制导入：有损文字替换到新导图，原图被替换（仅此时才改动）。
+        app.start_text_import(
+            PathBuf::from("坏.txt"),
+            vec![b'a', 0xFF, b'\n'],
+            ImportKind::Txt,
+            &ctx,
+        );
+        app.force_pending_text_decode(import::TextEncoding::Utf8, &ctx);
+        assert!(app.pending_text_decode(&ctx).is_none());
+        assert!(app.map.root.text.starts_with('a'));
+        assert!(app.map.root.text.contains('\u{FFFD}'));
+        assert!(app.dirty);
+        assert!(app.undo.is_empty());
+        assert!(app.status.contains("已导入 TXT"), "{}", app.status);
+
+        // 可解析文本但解析失败（控制字符）：不改动当前图。
+        let before_root = app.map.root.text.clone();
+        let before_dirty = app.dirty;
+        app.start_text_import(
+            PathBuf::from("坏字符.txt"),
+            "第一行\n第二\u{0001}行\n".as_bytes().to_vec(),
+            ImportKind::Txt,
+            &ctx,
+        );
+        assert!(app.pending_text_decode(&ctx).is_none());
+        assert_eq!(app.map.root.text, before_root);
+        assert_eq!(app.dirty, before_dirty);
+        assert!(app.status.contains("导入 TXT 失败"), "{}", app.status);
+
+        // HTML 编码失败：挂起的是 HTML 类型；取消仍不改图。
+        let before_root = app.map.root.text.clone();
+        app.start_text_import(
+            PathBuf::from("坏.html"),
+            vec![0xFF, 0xFE, 0x00],
+            ImportKind::Html,
+            &ctx,
+        );
+        let pending = app.pending_text_decode(&ctx).unwrap();
+        assert_eq!(pending.kind, TextImportKind::Html);
+        app.cancel_pending_text_decode(&ctx);
+        assert_eq!(app.map.root.text, before_root);
+    }
+
+    #[test]
+    fn t52_目录树预览确认才导入取消不改图() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("t52-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        std::fs::write(root.join("a").join("x.txt"), "x").unwrap();
+        std::fs::write(root.join("README.md"), "r").unwrap();
+
+        let original_root = app.map.root.text.clone();
+        let original_nodes = app.map.total_nodes();
+
+        // 打开预览：只读扫描，不替换当前图。
+        app.open_dir_import(root.clone(), &ctx);
+        assert!(app.dir_import_dialog(&ctx).is_some());
+        assert_eq!(app.map.root.text, original_root);
+        assert_eq!(app.map.total_nodes(), original_nodes);
+        assert!(!app.dirty);
+        assert!(
+            app.status.contains("确认导入前不会修改当前导图"),
+            "{}",
+            app.status
+        );
+
+        // 修改选项后刷新：最大深度 0 时只剩根节点。
+        let mut dialog = app.dir_import_dialog(&ctx).unwrap();
+        dialog.options.max_depth = 0;
+        app.set_dir_import_dialog(&ctx, Some(dialog));
+        app.refresh_dir_import(&ctx);
+        let dialog = app.dir_import_dialog(&ctx).unwrap();
+        assert!(dialog.error.is_none());
+        assert_eq!(dialog.plan.total_nodes(), 1);
+        assert_eq!(dialog.plan.preview_lines(10), vec!["root/"]);
+        assert_eq!(app.map.root.text, original_root);
+
+        // 取消：不改图，清空对话框。
+        app.cancel_dir_import(&ctx);
+        assert!(app.dir_import_dialog(&ctx).is_none());
+        assert_eq!(app.map.root.text, original_root);
+        assert_eq!(app.map.total_nodes(), original_nodes);
+        assert!(!app.dirty);
+        assert!(app.status.contains("已取消目录树导入"), "{}", app.status);
+
+        // 重新打开并确认：替换为新导图，目录树结构正确。
+        app.open_dir_import(root.clone(), &ctx);
+        app.confirm_dir_import(&ctx);
+        assert!(app.dir_import_dialog(&ctx).is_none());
+        assert_eq!(app.map.root.text, "root");
+        let children: Vec<&str> = app
+            .map
+            .root
+            .children
+            .iter()
+            .map(|n| n.text.as_str())
+            .collect();
+        assert_eq!(children, vec!["a", "b", "README.md"]);
+        assert_eq!(app.map.root.children[0].children[0].text, "x.txt");
+        assert!(app.dirty);
+        assert!(app.status.contains("已导入目录树"), "{}", app.status);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

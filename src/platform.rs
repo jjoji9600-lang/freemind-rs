@@ -173,12 +173,12 @@ pub fn pick_folder(_title: &str) -> Option<PathBuf> {
 /// 桌面平台通过系统启动器异步打开（不等待退出）；Android 暂不支持。
 pub fn open_local_path(path: &Path) -> Result<(), String> {
     if !path.exists() {
-        return Err(format!("资源不存在：{}", path.display()));
+        return Err(crate::ui_fmt!("资源不存在：{}", path.display()));
     }
     #[cfg(target_os = "android")]
     {
         let _ = path;
-        Err("当前平台暂不支持打开本地资源".to_string())
+        Err(crate::i18n::trc("当前平台暂不支持打开本地资源").to_string())
     }
     #[cfg(target_os = "windows")]
     {
@@ -189,7 +189,7 @@ pub fn open_local_path(path: &Path) -> Result<(), String> {
             .arg(path)
             .spawn()
             .map(|_| ())
-            .map_err(|e| format!("打开本地资源失败：{e}"))
+            .map_err(|e| crate::ui_fmt!("打开本地资源失败：{e}"))
     }
     #[cfg(target_os = "macos")]
     {
@@ -197,7 +197,7 @@ pub fn open_local_path(path: &Path) -> Result<(), String> {
             .arg(path)
             .spawn()
             .map(|_| ())
-            .map_err(|e| format!("打开本地资源失败：{e}"))
+            .map_err(|e| crate::ui_fmt!("打开本地资源失败：{e}"))
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
     {
@@ -205,7 +205,7 @@ pub fn open_local_path(path: &Path) -> Result<(), String> {
             .arg(path)
             .spawn()
             .map(|_| ())
-            .map_err(|e| format!("打开本地资源失败：{e}"))
+            .map_err(|e| crate::ui_fmt!("打开本地资源失败：{e}"))
     }
 }
 

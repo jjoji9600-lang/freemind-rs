@@ -15,6 +15,7 @@ mod canvas;
 mod commands;
 mod export;
 mod i18n;
+mod i18n_data;
 mod icons;
 mod import;
 mod layout;

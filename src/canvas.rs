@@ -384,7 +384,7 @@ impl FreemindApp {
                 self.commit_edit(ctx);
             }
             if self.linking_from.take().is_some() {
-                self.set_status(ctx, "已取消创建箭头链接");
+                self.set_status(ctx, crate::i18n::trc("已取消创建箭头链接"));
             }
             self.clear_selection();
         }
@@ -532,23 +532,33 @@ impl FreemindApp {
                 let batch_context = node_in_selection && selection_count > 1;
                 let node_is_clone_member = self.map.is_clone_member(nid);
                 resp.context_menu(|ui| {
-                    if ui.button("＋ 添加子节点 (Tab / Insert)").clicked() {
+                    if ui
+                        .button(crate::i18n::trc("＋ 添加子节点 (Tab / Insert)"))
+                        .clicked()
+                    {
                         context_action = Some(ContextAction::AddChild(nid));
                         ui.close_menu();
                     }
-                    if !is_root && ui.button("＋ 添加兄弟节点 (Enter)").clicked() {
+                    if !is_root
+                        && ui
+                            .button(crate::i18n::trc("＋ 添加兄弟节点 (Enter)"))
+                            .clicked()
+                    {
                         context_action = Some(ContextAction::AddSibling(nid));
                         ui.close_menu();
                     }
-                    if !is_root && ui.button("＋ 在上方插入兄弟节点 (Shift+Enter)").clicked()
+                    if !is_root
+                        && ui
+                            .button(crate::i18n::trc("＋ 在上方插入兄弟节点 (Shift+Enter)"))
+                            .clicked()
                     {
                         context_action = Some(ContextAction::AddSiblingBefore(nid));
                         ui.close_menu();
                     }
                     let insert_parent_label = if batch_context {
-                        format!("插入共同父节点（{selection_count} 个选中）")
+                        crate::ui_fmt!("插入共同父节点（{selection_count} 个选中）")
                     } else {
-                        "插入父节点".to_string()
+                        crate::i18n::trc("插入父节点").to_string()
                     };
                     if ui
                         .add_enabled(!is_root, egui::Button::new(insert_parent_label))
@@ -558,81 +568,100 @@ impl FreemindApp {
                         ui.close_menu();
                     }
                     if ui
-                        .add_enabled(node_can_promote, egui::Button::new("升一级 (Alt+←)"))
+                        .add_enabled(
+                            node_can_promote,
+                            egui::Button::new(crate::i18n::trc("升一级 (Alt+←)")),
+                        )
                         .clicked()
                     {
                         context_action = Some(ContextAction::Promote(nid));
                         ui.close_menu();
                     }
                     if ui
-                        .add_enabled(node_can_demote, egui::Button::new("降一级 (Alt+→)"))
+                        .add_enabled(
+                            node_can_demote,
+                            egui::Button::new(crate::i18n::trc("降一级 (Alt+→)")),
+                        )
                         .clicked()
                     {
                         context_action = Some(ContextAction::Demote(nid));
                         ui.close_menu();
                     }
-                    if ui.button("重命名 (F2)").clicked() {
+                    if ui.button(crate::i18n::trc("重命名 (F2)")).clicked() {
                         context_action = Some(ContextAction::Rename(nid));
                         ui.close_menu();
                     }
-                    if ui.button("编辑富文本…").clicked() {
+                    if ui.button(crate::i18n::trc("编辑富文本…")).clicked() {
                         context_action = Some(ContextAction::EditRich(nid));
                         ui.close_menu();
                     }
-                    if ui.button("插入当前时间 (UTC) (F5)").clicked() {
+                    if ui
+                        .button(crate::i18n::trc("插入当前时间 (UTC) (F5)"))
+                        .clicked()
+                    {
                         context_action = Some(ContextAction::InsertTime(nid));
                         ui.close_menu();
                     }
-                    if node_has_rich && ui.button("转为纯文本").clicked() {
+                    if node_has_rich && ui.button(crate::i18n::trc("转为纯文本")).clicked() {
                         context_action = Some(ContextAction::ConvertPlain(nid));
                         ui.close_menu();
                     }
                     ui.separator();
                     let copy_label = if batch_context {
-                        format!("复制选中节点（{selection_count} 个） (Ctrl+C)")
+                        crate::ui_fmt!("复制选中节点（{selection_count} 个） (Ctrl+C)")
                     } else {
-                        "复制子树 (Ctrl+C)".to_string()
+                        crate::i18n::trc("复制子树 (Ctrl+C)").to_string()
                     };
                     if ui.button(copy_label).clicked() {
                         context_action = Some(ContextAction::Copy(nid));
                         ui.close_menu();
                     }
-                    if ui.button("复制节点纯文字 (Ctrl+Shift+C)").clicked() {
+                    if ui
+                        .button(crate::i18n::trc("复制节点纯文字 (Ctrl+Shift+C)"))
+                        .clicked()
+                    {
                         context_action = Some(ContextAction::CopyPlainText(nid));
                         ui.close_menu();
                     }
-                    if !is_root && ui.button("快速复制分支 (Ctrl+D)").clicked() {
+                    if !is_root
+                        && ui
+                            .button(crate::i18n::trc("快速复制分支 (Ctrl+D)"))
+                            .clicked()
+                    {
                         context_action = Some(ContextAction::Duplicate(nid));
                         ui.close_menu();
                     }
                     let cut_label = if batch_context {
-                        format!("剪切选中节点（{selection_count} 个） (Ctrl+X)")
+                        crate::ui_fmt!("剪切选中节点（{selection_count} 个） (Ctrl+X)")
                     } else {
-                        "剪切子树 (Ctrl+X)".to_string()
+                        crate::i18n::trc("剪切子树 (Ctrl+X)").to_string()
                     };
                     if !is_root && ui.button(cut_label).clicked() {
                         context_action = Some(ContextAction::Cut(nid));
                         ui.close_menu();
                     }
-                    if ui.button("粘贴为子节点 (Ctrl+V)").clicked() {
+                    if ui
+                        .button(crate::i18n::trc("粘贴为子节点 (Ctrl+V)"))
+                        .clicked()
+                    {
                         context_action = Some(ContextAction::Paste(nid));
                         ui.close_menu();
                     }
                     if !is_root {
                         ui.separator();
-                        if ui.button("上移 (Alt+↑)").clicked() {
+                        if ui.button(crate::i18n::trc("上移 (Alt+↑)")).clicked() {
                             context_action = Some(ContextAction::MoveUp(nid));
                             ui.close_menu();
                         }
-                        if ui.button("下移 (Alt+↓)").clicked() {
+                        if ui.button(crate::i18n::trc("下移 (Alt+↓)")).clicked() {
                             context_action = Some(ContextAction::MoveDown(nid));
                             ui.close_menu();
                         }
-                        if ui.button("合并相邻同级节点").clicked() {
+                        if ui.button(crate::i18n::trc("合并相邻同级节点")).clicked() {
                             context_action = Some(ContextAction::MergeSiblings(nid));
                             ui.close_menu();
                         }
-                        ui.menu_button("排序同级节点", |ui| {
+                        ui.menu_button(crate::i18n::trc("排序同级节点"), |ui| {
                             for mode in [ChildSort::Text, ChildSort::Natural, ChildSort::Date] {
                                 if ui.button(mode.label()).clicked() {
                                     context_action = Some(ContextAction::SortSiblings(nid, mode));
@@ -641,7 +670,7 @@ impl FreemindApp {
                             }
                         });
                     }
-                    ui.menu_button("排序子节点", |ui| {
+                    ui.menu_button(crate::i18n::trc("排序子节点"), |ui| {
                         for mode in [ChildSort::Text, ChildSort::Natural, ChildSort::Date] {
                             if ui.button(mode.label()).clicked() {
                                 context_action = Some(ContextAction::SortChildren(nid, mode));
@@ -651,45 +680,61 @@ impl FreemindApp {
                     });
                     if is_l1 {
                         ui.separator();
-                        if ui.button("移到左侧分支").clicked() {
+                        if ui.button(crate::i18n::trc("移到左侧分支")).clicked() {
                             context_action = Some(ContextAction::SetSide(nid, "left"));
                             ui.close_menu();
                         }
-                        if ui.button("移到右侧分支").clicked() {
+                        if ui.button(crate::i18n::trc("移到右侧分支")).clicked() {
                             context_action = Some(ContextAction::SetSide(nid, "right"));
                             ui.close_menu();
                         }
                     }
                     ui.separator();
-                    if ui.button("编辑备注与链接 (Ctrl+E)").clicked() {
+                    if ui
+                        .button(crate::i18n::trc("编辑备注与链接 (Ctrl+E)"))
+                        .clicked()
+                    {
                         context_action = Some(ContextAction::EditNote(nid));
                         ui.close_menu();
                     }
-                    if node_has_link && ui.button("打开节点链接 (Ctrl+Enter)").clicked() {
+                    if node_has_link
+                        && ui
+                            .button(crate::i18n::trc("打开节点链接 (Ctrl+Enter)"))
+                            .clicked()
+                    {
                         context_action = Some(ContextAction::OpenLink(nid));
                         ui.close_menu();
                     }
-                    if ui.button("链接管理…").clicked() {
+                    if ui.button(crate::i18n::trc("链接管理…")).clicked() {
                         context_action = Some(ContextAction::ManageLinks(nid));
                         ui.close_menu();
                     }
-                    if ui.button("连接到另一节点（箭头）…").clicked() {
+                    if ui
+                        .button(crate::i18n::trc("连接到另一节点（箭头）…"))
+                        .clicked()
+                    {
                         context_action = Some(ContextAction::StartArrowLink(nid));
                         ui.close_menu();
                     }
-                    if ui.button("创建克隆节点（双向同步）").clicked() {
+                    if ui
+                        .button(crate::i18n::trc("创建克隆节点（双向同步）"))
+                        .clicked()
+                    {
                         context_action = Some(ContextAction::CloneNode(nid));
                         ui.close_menu();
                     }
-                    if node_is_clone_member && ui.button("解除克隆（转为独立）").clicked()
+                    if node_is_clone_member
+                        && ui
+                            .button(crate::i18n::trc("解除克隆（转为独立）"))
+                            .clicked()
                     {
                         context_action = Some(ContextAction::DetachClone(nid));
                         ui.close_menu();
                     }
                     let color_label = if node_in_selection && selection_count > 1 {
-                        format!("批量改色（{} 个选中）", selection_count)
+                        crate::ui_fmt!("批量改色（{} 个选中）", selection_count)
                     } else {
-                        "快速配色".to_string()
+                        crate::i18n::trc("快速配色").to_string()
                     };
                     ui.menu_button(color_label, |ui| {
                         for (label, hex) in theme::PRESET_COLORS {
@@ -699,14 +744,14 @@ impl FreemindApp {
                             }
                         }
                         ui.separator();
-                        if ui.button("恢复默认颜色").clicked() {
+                        if ui.button(crate::i18n::trc("恢复默认颜色")).clicked() {
                             context_action = Some(ContextAction::SetBg(nid, None));
                             ui.close_menu();
                         }
                     });
-                    ui.menu_button("图标", |ui| {
+                    ui.menu_button(crate::i18n::trc("图标"), |ui| {
                         ui.set_max_width(300.0);
-                        ui.label(egui::RichText::new("常用").small());
+                        ui.label(egui::RichText::new(crate::i18n::trc("常用")).small());
                         if let Some(code) =
                             crate::ui::icon_row_ui(ui, icons::COMMON, &node_icons, 24.0)
                         {
@@ -725,22 +770,24 @@ impl FreemindApp {
                             ui.close_menu();
                         }
                     });
-                    if !node_icons.is_empty() && ui.button("清除节点图标").clicked() {
+                    if !node_icons.is_empty()
+                        && ui.button(crate::i18n::trc("清除节点图标")).clicked()
+                    {
                         context_action = Some(ContextAction::ClearIcons(nid));
                         ui.close_menu();
                     }
                     if ui
                         .button(if node_has_cloud {
-                            "移除云框"
+                            crate::i18n::trc("移除云框")
                         } else {
-                            "添加云框"
+                            crate::i18n::trc("添加云框")
                         })
                         .clicked()
                     {
                         context_action = Some(ContextAction::ToggleCloud(nid));
                         ui.close_menu();
                     }
-                    if ui.button("打开样式属性面板").clicked() {
+                    if ui.button(crate::i18n::trc("打开样式属性面板")).clicked() {
                         context_action = Some(ContextAction::OpenInspector(nid));
                         ui.close_menu();
                     }
@@ -748,9 +795,9 @@ impl FreemindApp {
                     if !is_root || batch_delete {
                         ui.separator();
                         let delete_label = if batch_delete {
-                            format!("删除选中节点（{} 个） (Delete)", selection_count)
+                            crate::ui_fmt!("删除选中节点（{} 个） (Delete)", selection_count)
                         } else {
-                            "删除节点 (Delete)".to_string()
+                            crate::i18n::trc("删除节点 (Delete)").to_string()
                         };
                         if ui.button(delete_label).clicked() {
                             context_action = Some(ContextAction::Delete(nid));
@@ -759,8 +806,10 @@ impl FreemindApp {
                     }
                     if !is_root
                         && ui
-                            .button("删除节点但保留孩子 (Shift+Delete)")
-                            .on_hover_text("直接把孩子按原顺序提升到该节点位置；根节点不可用")
+                            .button(crate::i18n::trc("删除节点但保留孩子 (Shift+Delete)"))
+                            .on_hover_text(crate::i18n::trc(crate::i18n::trc(
+                                "直接把孩子按原顺序提升到该节点位置；根节点不可用",
+                            )))
                             .clicked()
                     {
                         context_action = Some(ContextAction::DeleteKeepChildren(nid));
@@ -924,7 +973,10 @@ impl FreemindApp {
                             |ui| {
                                 ui.set_max_width(360.0);
                                 if let Some(l) = link {
-                                    ui.colored_label(theme::LINK_BADGE, format!("链接：{l}"));
+                                    ui.colored_label(
+                                        theme::LINK_BADGE,
+                                        crate::ui_fmt!("链接：{l}"),
+                                    );
                                 }
                                 if let Some(nt) = note {
                                     if link.is_some() {
@@ -1218,7 +1270,10 @@ impl FreemindApp {
             ContextAction::StartArrowLink(id) => {
                 self.select_only(id);
                 self.linking_from = Some(id);
-                self.set_status(ctx, "请点击目标节点创建箭头链接（Esc 取消）");
+                self.set_status(
+                    ctx,
+                    crate::i18n::trc("请点击目标节点创建箭头链接（Esc 取消）"),
+                );
             }
             ContextAction::SetBg(id, hex) => {
                 if self.selected_ids().len() > 1 && self.is_multi_selected(id) {
@@ -1805,7 +1860,7 @@ impl FreemindApp {
             if let Some(index) = cursor {
                 self.split_editing_at(index, ctx);
             } else {
-                self.set_status(ctx, "无法读取光标位置，拆分已取消");
+                self.set_status(ctx, crate::i18n::trc("无法读取光标位置，拆分已取消"));
             }
             return;
         }
@@ -2611,7 +2666,9 @@ mod tests {
         let mut map = MindMap::with_root_text("根");
         let mut parent = map.root.id;
         for i in 0..6 {
-            parent = map.add_child(parent, format!("链{i}"), None).unwrap();
+            parent = map
+                .add_child(parent, crate::ui_fmt!("链{i}"), None)
+                .unwrap();
         }
         let lay = layout::layout(&map, &LayoutStyle::default(), fake_measure);
         let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 400.0));
@@ -2644,7 +2701,7 @@ mod tests {
     fn 宽树视口裁剪只访问画布附近节点() {
         let mut map = MindMap::with_root_text("根");
         for i in 0..2000 {
-            map.add_child(1, format!("节点{i}"), None).unwrap();
+            map.add_child(1, crate::ui_fmt!("节点{i}"), None).unwrap();
         }
         let lay = layout::layout(&map, &LayoutStyle::default(), fake_measure);
         let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 820.0));

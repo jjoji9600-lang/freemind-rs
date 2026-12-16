@@ -1615,10 +1615,10 @@ fn decode_data_uri(uri: &str) -> Result<(Vec<u8>, String), String> {
                 None
             }
         })
-        .ok_or_else(|| "data URI 格式错误".to_string())?;
+        .ok_or_else(|| crate::i18n::trc("data URI 格式错误").to_string())?;
     let comma = rest
         .find(',')
-        .ok_or_else(|| "data URI 缺少逗号".to_string())?;
+        .ok_or_else(|| crate::i18n::trc("data URI 缺少逗号").to_string())?;
     let meta = &rest[..comma];
     let data = &rest[comma + 1..];
     let mime = meta
@@ -1632,7 +1632,7 @@ fn decode_data_uri(uri: &str) -> Result<(Vec<u8>, String), String> {
         let cleaned: String = data.chars().filter(|c| !c.is_whitespace()).collect();
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(cleaned.as_bytes())
-            .map_err(|e| format!("图片 base64 解码失败：{e}"))?;
+            .map_err(|e| crate::ui_fmt!("图片 base64 解码失败：{e}"))?;
         Ok((bytes, mime))
     } else {
         Ok((percent_decode(data).into_bytes(), mime))
@@ -1646,12 +1646,12 @@ fn resolved_source(
 ) -> Result<(String, Vec<u8>, String), String> {
     let s = src.trim();
     if s.is_empty() {
-        return Err("图片地址为空".to_string());
+        return Err(crate::i18n::trc("图片地址为空").to_string());
     }
     // T29：未命名文档暂存的图片直接从内存注册表取字节，键包含内容哈希以便替换后刷新。
     if crate::media::is_pending_image(s) {
-        let (bytes, mime) =
-            crate::media::pending_image_bytes(s).ok_or_else(|| format!("待保存图片已失效：{s}"))?;
+        let (bytes, mime) = crate::media::pending_image_bytes(s)
+            .ok_or_else(|| crate::ui_fmt!("待保存图片已失效：{s}"))?;
         let key = format!("pending|{}|{:016x}", s, fnv1a(&bytes));
         return Ok((key, bytes, mime));
     }
@@ -1662,7 +1662,7 @@ fn resolved_source(
         return Ok((key, bytes, mime));
     }
     if lower.starts_with("http://") || lower.starts_with("https://") {
-        return Err(format!("远程图片未加载：{s}"));
+        return Err(crate::ui_fmt!("远程图片未加载：{s}"));
     }
     let path_str = if lower.starts_with("file://") {
         let mut p = percent_decode(&s[7..]);
@@ -1688,10 +1688,10 @@ fn resolved_source(
     } else if let Some(dir) = base_dir {
         dir.join(raw)
     } else {
-        return Err(format!("相对路径缺少基准目录：{s}"));
+        return Err(crate::ui_fmt!("相对路径缺少基准目录：{s}"));
     };
-    let meta =
-        std::fs::metadata(&path).map_err(|e| format!("图片读取失败 {}：{e}", path.display()))?;
+    let meta = std::fs::metadata(&path)
+        .map_err(|e| crate::ui_fmt!("图片读取失败 {}：{e}", path.display()))?;
     let mtime = meta
         .modified()
         .ok()
@@ -1700,7 +1700,7 @@ fn resolved_source(
         .unwrap_or(0);
     let key = format!("{}|{}|{}", path.display(), meta.len(), mtime);
     let bytes =
-        std::fs::read(&path).map_err(|e| format!("图片读取失败 {}：{e}", path.display()))?;
+        std::fs::read(&path).map_err(|e| crate::ui_fmt!("图片读取失败 {}：{e}", path.display()))?;
     let mime = mime_from_path(&path);
     Ok((key, bytes, mime))
 }
@@ -1713,7 +1713,8 @@ fn load_image(src: &str, base_dir: Option<&Path>) -> Result<(String, Arc<LoadedI
             return entry.clone().map(|img| (key, img));
         }
     }
-    let decoded = image::load_from_memory(&bytes).map_err(|e| format!("图片解码失败：{e}"))?;
+    let decoded =
+        image::load_from_memory(&bytes).map_err(|e| crate::ui_fmt!("图片解码失败：{e}"))?;
     let rgba = decoded.to_rgba8();
     let (width, height) = rgba.dimensions();
     let img = Arc::new(LoadedImage {
@@ -2812,7 +2813,7 @@ pub fn to_svg_doc(
                     out.push_str(&format!(
                         "<rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" rx=\"4\" fill=\"#e5e7eb\" stroke=\"#94a3b8\"/>\n"
                     ));
-                    out.push_str(&format!(
+                    out.push_str(&crate::ui_fmt!(
                         "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"12\" fill=\"#475569\" text-anchor=\"middle\">图片无法加载</text>\n",
                         x + w / 2.0,
                         y + h / 2.0 + 4.0

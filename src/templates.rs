@@ -28,10 +28,10 @@ impl TemplateKind {
 
     pub fn label(self) -> &'static str {
         match self {
-            TemplateKind::Meeting => "会议纪要",
-            TemplateKind::Project => "项目计划",
-            TemplateKind::Study => "学习计划",
-            TemplateKind::Swot => "SWOT 分析",
+            TemplateKind::Meeting => crate::i18n::trc("会议纪要"),
+            TemplateKind::Project => crate::i18n::trc("项目计划"),
+            TemplateKind::Study => crate::i18n::trc("学习计划"),
+            TemplateKind::Swot => crate::i18n::trc("SWOT 分析"),
         }
     }
 }

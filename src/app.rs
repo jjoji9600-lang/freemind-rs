@@ -384,18 +384,20 @@ impl DraftSource {
             DraftSource::Named(p) => p
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "已命名文件".to_string()),
-            DraftSource::Unnamed => "未命名文档".to_string(),
-            DraftSource::Unknown => "来源未知".to_string(),
+                .unwrap_or_else(|| crate::i18n::trc("已命名文件").to_string()),
+            DraftSource::Unnamed => crate::i18n::trc("未命名文档").to_string(),
+            DraftSource::Unknown => crate::i18n::trc("来源未知").to_string(),
         }
     }
 
     /// 详情中的完整来源说明。
     pub(crate) fn detail_label(&self) -> String {
         match self {
-            DraftSource::Named(p) => format!("来源：{}", p.display()),
-            DraftSource::Unnamed => "来源：未命名文档".to_string(),
-            DraftSource::Unknown => "来源：未知（旧备份，无来源信息）".to_string(),
+            DraftSource::Named(p) => crate::ui_fmt!("来源：{}", p.display()),
+            DraftSource::Unnamed => crate::i18n::trc("来源：未命名文档").to_string(),
+            DraftSource::Unknown => {
+                crate::i18n::trc("来源：未知（旧备份，无来源信息）").to_string()
+            }
         }
     }
 }
@@ -448,10 +450,10 @@ pub(crate) enum HistoryKind {
 impl HistoryKind {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            HistoryKind::Added => "新增",
-            HistoryKind::Deleted => "删除",
-            HistoryKind::Modified => "修改",
-            HistoryKind::Moved => "移动",
+            HistoryKind::Added => crate::i18n::trc("新增"),
+            HistoryKind::Deleted => crate::i18n::trc("删除"),
+            HistoryKind::Modified => crate::i18n::trc("修改"),
+            HistoryKind::Moved => crate::i18n::trc("移动"),
         }
     }
 }
@@ -613,12 +615,36 @@ pub(crate) enum ExportKind {
 /// 导出类型对应的保存对话框标题、扩展名与默认文件名（T55/T56）。
 fn export_kind_meta(kind: ExportKind) -> (&'static str, &'static str, &'static str) {
     match kind {
-        ExportKind::Svg => ("SVG 矢量图", "svg", "思维导图.svg"),
-        ExportKind::Opml => ("OPML 大纲", "opml", "思维导图.opml"),
-        ExportKind::Markdown => ("Markdown 文档", "md", "思维导图.md"),
-        ExportKind::Png => ("PNG 图片", "png", "思维导图.png"),
-        ExportKind::Jpeg => ("JPEG 图片", "jpg", "思维导图.jpg"),
-        ExportKind::Html => ("离线 HTML 网页", "html", "思维导图.html"),
+        ExportKind::Svg => (
+            crate::i18n::trc("SVG 矢量图"),
+            "svg",
+            crate::i18n::trc("思维导图.svg"),
+        ),
+        ExportKind::Opml => (
+            crate::i18n::trc("OPML 大纲"),
+            "opml",
+            crate::i18n::trc("思维导图.opml"),
+        ),
+        ExportKind::Markdown => (
+            crate::i18n::trc("Markdown 文档"),
+            "md",
+            crate::i18n::trc("思维导图.md"),
+        ),
+        ExportKind::Png => (
+            crate::i18n::trc("PNG 图片"),
+            "png",
+            crate::i18n::trc("思维导图.png"),
+        ),
+        ExportKind::Jpeg => (
+            crate::i18n::trc("JPEG 图片"),
+            "jpg",
+            crate::i18n::trc("思维导图.jpg"),
+        ),
+        ExportKind::Html => (
+            crate::i18n::trc("离线 HTML 网页"),
+            "html",
+            crate::i18n::trc("思维导图.html"),
+        ),
     }
 }
 
@@ -850,14 +876,30 @@ impl AppPrefs {
         }
     }
 
+    /// T73：预读偏好中的界面语言，使配置问题提示在首次解析时就使用目标语言。
+    fn peek_language(content: &str) -> Language {
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if let Some(value) = trimmed.strip_prefix("language=") {
+                return Language::parse(value.trim());
+            }
+        }
+        Language::System
+    }
+
     /// 从指定路径读取偏好（测试与 `load_with_issues` 共用）。
     fn load_from(path: &Path) -> (Self, Vec<String>) {
         match std::fs::read_to_string(path) {
-            Ok(content) => Self::from_text_report(&content),
+            Ok(content) => {
+                // T73：先按偏好语言初始化翻译上下文，再生成坏配置问题列表。
+                let lang = Self::peek_language(&content);
+                crate::i18n::set_current(lang.resolve(crate::i18n::system_locale()));
+                Self::from_text_report(&content)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Self::default(), Vec::new()),
             Err(e) => (
                 Self::default(),
-                vec![format!(
+                vec![crate::ui_fmt!(
                     "无法读取偏好文件 {}：{e}（已回退默认值）",
                     path.display()
                 )],
@@ -886,7 +928,7 @@ impl AppPrefs {
                 continue;
             }
             let Some((k, v)) = line.split_once('=') else {
-                issues.push(format!("无法解析的配置行：{line_trimmed}（已忽略）"));
+                issues.push(crate::ui_fmt!("无法解析的配置行：{line_trimmed}（已忽略）"));
                 continue;
             };
             let value = v.trim();
@@ -901,57 +943,61 @@ impl AppPrefs {
             match k.trim() {
                 "map_theme" => match MapTheme::from_id(value) {
                     Some(theme) => prefs.map_theme = theme,
-                    None => issues.push(format!("导图主题配置无效：{value}（已回退默认主题）")),
+                    None => issues.push(crate::ui_fmt!(
+                        "导图主题配置无效：{value}（已回退默认主题）"
+                    )),
                 },
                 "map_custom_bg" => match theme::normalize_color_input(value) {
                     Some(hex) => prefs.custom_map_theme.background = hex,
-                    None => issues.push(format!("自定义背景色无效：{value}（已回退默认）")),
+                    None => issues.push(crate::ui_fmt!("自定义背景色无效：{value}（已回退默认）")),
                 },
                 "map_custom_root" => match theme::normalize_color_input(value) {
                     Some(hex) => prefs.custom_map_theme.root_fill = hex,
-                    None => issues.push(format!("自定义根节点色无效：{value}（已回退默认）")),
+                    None => {
+                        issues.push(crate::ui_fmt!("自定义根节点色无效：{value}（已回退默认）"))
+                    }
                 },
                 "map_custom_accent" => match theme::normalize_color_input(value) {
                     Some(hex) => prefs.custom_map_theme.accent = hex,
-                    None => issues.push(format!("自定义强调色无效：{value}（已回退默认）")),
+                    None => issues.push(crate::ui_fmt!("自定义强调色无效：{value}（已回退默认）")),
                 },
                 "theme" => match value {
                     "dark" => prefs.theme = ThemeMode::Dark,
                     "light" => prefs.theme = ThemeMode::Light,
-                    other => issues.push(format!(
+                    other => issues.push(crate::ui_fmt!(
                         "主题配置无效：{other}（应为 light/dark，已回退浅色）"
                     )),
                 },
                 "layout" => match value {
                     "logic" => prefs.layout_mode = LayoutMode::LogicRight,
                     "mindmap" => prefs.layout_mode = LayoutMode::MindMap,
-                    other => issues.push(format!(
+                    other => issues.push(crate::ui_fmt!(
                         "布局配置无效：{other}（应为 mindmap/logic，已回退双向思维导图）"
                     )),
                 },
                 "auto_wrap" => match parse_bool(value) {
                     Some(b) => prefs.auto_wrap = b,
-                    None => issues.push(format!("自动折行配置无效：{value}（已回退默认）")),
+                    None => issues.push(crate::ui_fmt!("自动折行配置无效：{value}（已回退默认）")),
                 },
                 "show_outline" => match parse_bool(value) {
                     Some(b) => prefs.show_outline = b,
-                    None => issues.push(format!("大纲面板配置无效：{value}（已回退默认）")),
+                    None => issues.push(crate::ui_fmt!("大纲面板配置无效：{value}（已回退默认）")),
                 },
                 "show_inspector" => match parse_bool(value) {
                     Some(b) => prefs.show_inspector = b,
-                    None => issues.push(format!("属性面板配置无效：{value}（已回退默认）")),
+                    None => issues.push(crate::ui_fmt!("属性面板配置无效：{value}（已回退默认）")),
                 },
                 "show_minimap" => match parse_bool(value) {
                     Some(b) => prefs.show_minimap = b,
-                    None => issues.push(format!("缩略图配置无效：{value}（已回退默认）")),
+                    None => issues.push(crate::ui_fmt!("缩略图配置无效：{value}（已回退默认）")),
                 },
                 "read_only" => match parse_bool(value) {
                     Some(b) => prefs.read_only = b,
-                    None => issues.push(format!("只读模式配置无效：{value}（已回退默认）")),
+                    None => issues.push(crate::ui_fmt!("只读模式配置无效：{value}（已回退默认）")),
                 },
                 "show_notes_panel" => match parse_bool(value) {
                     Some(b) => prefs.show_notes_panel = b,
-                    None => issues.push(format!("备注面板配置无效：{value}（已回退默认）")),
+                    None => issues.push(crate::ui_fmt!("备注面板配置无效：{value}（已回退默认）")),
                 },
                 // T73：界面语言解析（未知值回退跟随系统，不阻断其它偏好）。
                 "language" => prefs.language = Language::parse(value),
@@ -959,14 +1005,14 @@ impl AppPrefs {
                     if let Ok(secs) = value.parse::<u64>() {
                         prefs.history_interval_secs = secs.clamp(1, 86_400);
                     } else {
-                        issues.push(format!("历史快照间隔无效：{value}（已回退默认）"));
+                        issues.push(crate::ui_fmt!("历史快照间隔无效：{value}（已回退默认）"));
                     }
                 }
                 "history_limit" => {
                     if let Ok(limit) = value.parse::<usize>() {
                         prefs.history_limit = limit.clamp(1, 200);
                     } else {
-                        issues.push(format!("历史版本上限无效：{value}（已回退默认）"));
+                        issues.push(crate::ui_fmt!("历史版本上限无效：{value}（已回退默认）"));
                     }
                 }
                 "recent" => {
@@ -994,7 +1040,7 @@ impl AppPrefs {
                             prefs.filter_presets.push(preset);
                         }
                     } else {
-                        issues.push("过滤预设损坏（已忽略该条）".to_string());
+                        issues.push(crate::i18n::trc("过滤预设损坏（已忽略该条）").to_string());
                     }
                 }
                 // T62：字体、折行、备份等可配置项。
@@ -1002,23 +1048,25 @@ impl AppPrefs {
                     Ok(size) if size.is_finite() => {
                         prefs.node_font_size = size.clamp(9.0, 28.0);
                     }
-                    _ => issues.push(format!("节点字号无效：{value}（已回退默认 13）")),
+                    _ => issues.push(crate::ui_fmt!("节点字号无效：{value}（已回退默认 13）")),
                 },
                 "ui_font_size" => match value.parse::<f32>() {
                     Ok(size) if size.is_finite() => {
                         prefs.ui_font_size = size.clamp(11.0, 22.0);
                     }
-                    _ => issues.push(format!("界面字号无效：{value}（已回退默认 14）")),
+                    _ => issues.push(crate::ui_fmt!("界面字号无效：{value}（已回退默认 14）")),
                 },
                 "wrap_width" => match value.parse::<f32>() {
                     Ok(width) if width.is_finite() => {
                         prefs.wrap_width = width.clamp(120.0, 1200.0);
                     }
-                    _ => issues.push(format!("折行宽度无效：{value}（已回退默认 280）")),
+                    _ => issues.push(crate::ui_fmt!("折行宽度无效：{value}（已回退默认 280）")),
                 },
                 "autosave_interval_secs" => match value.parse::<u64>() {
                     Ok(secs) => prefs.autosave_interval_secs = secs.clamp(5, 3600),
-                    Err(_) => issues.push(format!("自动备份间隔无效：{value}（已回退默认）")),
+                    Err(_) => {
+                        issues.push(crate::ui_fmt!("自动备份间隔无效：{value}（已回退默认）"))
+                    }
                 },
                 other => {
                     // T61：`keybind.<命令键>=<组合键>`；未知命令与非法组合回退默认。
@@ -1028,13 +1076,14 @@ impl AppPrefs {
                                 Ok(shortcut) => {
                                     prefs.key_bindings.insert(id, shortcut);
                                 }
-                                Err(e) => issues.push(format!(
+                                Err(e) => issues.push(crate::ui_fmt!(
                                     "快捷键配置无效（{}）：{e}（已回退默认）",
                                     command_key
                                 )),
                             },
-                            None => issues
-                                .push(format!("未知命令的快捷键配置：{command_key}（已忽略）")),
+                            None => issues.push(crate::ui_fmt!(
+                                "未知命令的快捷键配置：{command_key}（已忽略）"
+                            )),
                         }
                     }
                     // 其余未知键静默忽略（前向兼容）。
@@ -1051,7 +1100,7 @@ impl AppPrefs {
                 .map(|id| format!("“{}”", id.label()))
                 .collect::<Vec<_>>()
                 .join("、");
-            issues.push(format!(
+            issues.push(crate::ui_fmt!(
                 "快捷键冲突：{} 同时绑定到 {names}（冲突组合不执行；可在首选项重置或修改）",
                 conflict.shortcut.config_text()
             ));
@@ -1427,8 +1476,8 @@ impl PaneSide {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            PaneSide::Left => "左侧",
-            PaneSide::Right => "右侧",
+            PaneSide::Left => crate::i18n::trc("左侧"),
+            PaneSide::Right => crate::i18n::trc("右侧"),
         }
     }
 }
@@ -1883,6 +1932,8 @@ fn node_has_custom_appearance(n: &Node) -> bool {
 impl FreemindApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
         let (prefs, prefs_issues) = AppPrefs::load_with_issues();
+        // T73：首帧前即按偏好的界面语言初始化翻译上下文（初始状态提示也按该语言生成）。
+        i18n::set_current(prefs.language.resolve(i18n::system_locale()));
         apply_visuals(&cc.egui_ctx, prefs.theme);
         // T62：应用界面字号偏好（默认 14 与 egui 默认一致）。
         apply_ui_font(&cc.egui_ctx, prefs.ui_font_size);
@@ -1890,14 +1941,14 @@ impl FreemindApp {
         let now = cc.egui_ctx.input(|i| i.time);
         let (mut status, mut status_until) = if font_loaded.is_none() {
             (
-                "警告：未找到系统中文字体，中文可能显示为方块".to_string(),
+                crate::i18n::trc("警告：未找到系统中文字体，中文可能显示为方块").to_string(),
                 now + 12.0,
             )
         } else {
             (String::new(), 0.0)
         };
         if !prefs_issues.is_empty() {
-            let notice = format!(
+            let notice = crate::ui_fmt!(
                 "偏好配置有 {} 项无效，已回退默认值；可在 视图 → 首选项… 查看",
                 prefs_issues.len()
             );
@@ -2023,7 +2074,10 @@ impl FreemindApp {
 
     /// T73：当前界面实际渲染语言（用户偏好优先，否则跟随系统语言并回退）。
     pub(crate) fn ui_lang(&self) -> UiLocale {
-        self.prefs.language.resolve(i18n::system_locale())
+        let lang = self.prefs.language.resolve(i18n::system_locale());
+        // T73：界面静态/动态文本通过线程本地语言即时翻译，不额外传参。
+        i18n::set_current(lang);
+        lang
     }
 
     /// T73：切换界面语言：只更新偏好字段（由调用方决定何时落盘），
@@ -2233,7 +2287,7 @@ impl FreemindApp {
         }
         self.set_status(
             ctx,
-            format!("只读模式：已禁止{what}（可在「视图 → 只读模式」关闭）"),
+            crate::ui_fmt!("只读模式：已禁止{what}（可在「视图 → 只读模式」关闭）"),
         );
         false
     }
@@ -2292,9 +2346,12 @@ impl FreemindApp {
                 doc.arrow_editor = None;
                 doc.pending_link_open = None;
             }
-            self.set_status(ctx, "已开启只读模式：禁止修改、撤销重做与保存");
+            self.set_status(
+                ctx,
+                crate::i18n::trc("已开启只读模式：禁止修改、撤销重做与保存"),
+            );
         } else {
-            self.set_status(ctx, "已关闭只读模式：可以继续编辑");
+            self.set_status(ctx, crate::i18n::trc("已关闭只读模式：可以继续编辑"));
         }
     }
 
@@ -2305,9 +2362,9 @@ impl FreemindApp {
         self.set_status(
             ctx,
             if self.fullscreen {
-                "已进入全屏（F11 退出）"
+                crate::i18n::trc("已进入全屏（F11 退出）")
             } else {
-                "已退出全屏"
+                crate::i18n::trc("已退出全屏")
             },
         );
     }
@@ -2394,15 +2451,18 @@ impl FreemindApp {
             self.commit_edit(ctx);
         }
         let Some(id) = self.selected else {
-            self.set_status(ctx, "请先选择一个节点再专注");
+            self.set_status(ctx, crate::i18n::trc("请先选择一个节点再专注"));
             return;
         };
         if self.map.find(id).is_none() {
-            self.set_status(ctx, "节点已不存在");
+            self.set_status(ctx, crate::i18n::trc("节点已不存在"));
             return;
         }
         if id == self.map.root.id {
-            self.set_status(ctx, "根节点即全图视图；请选择非根节点专注");
+            self.set_status(
+                ctx,
+                crate::i18n::trc("根节点即全图视图；请选择非根节点专注"),
+            );
             return;
         }
         if self.focus_root == Some(id) {
@@ -2416,7 +2476,10 @@ impl FreemindApp {
         self.select_only(id);
         self.invalidate_view_projection();
         self.fit_pending = true;
-        self.set_status(ctx, "已专注当前节点（临时根）；Esc /「全图」退出");
+        self.set_status(
+            ctx,
+            crate::i18n::trc("已专注当前节点（临时根）；Esc /「全图」退出"),
+        );
     }
 
     /// 在专注模式中切换临时根到同一路径上的节点；`id` 为根时退出专注。
@@ -2439,9 +2502,9 @@ impl FreemindApp {
         self.set_status(
             ctx,
             if current == id {
-                "已刷新专注视图".to_string()
+                crate::i18n::trc("已刷新专注视图").to_string()
             } else {
-                format!("专注临时根：{}", self.node_display_label(id))
+                crate::ui_fmt!("专注临时根：{}", self.node_display_label(id))
             },
         );
     }
@@ -2449,7 +2512,7 @@ impl FreemindApp {
     /// 专注模式“上级”：临时根切换到父节点；父节点是真实根时退出专注回到全图。
     pub(crate) fn focus_to_parent(&mut self, ctx: &Context) {
         let Some(current) = self.focus_root else {
-            self.set_status(ctx, "当前未处于专注模式");
+            self.set_status(ctx, crate::i18n::trc("当前未处于专注模式"));
             return;
         };
         match self.map.parent_of(current) {
@@ -2461,7 +2524,7 @@ impl FreemindApp {
     /// 退出专注，恢复进入前的平移与缩放；原树从未被专注本身修改。
     pub(crate) fn exit_focus(&mut self, ctx: &Context) {
         if self.focus_root.take().is_none() {
-            self.set_status(ctx, "当前未处于专注模式");
+            self.set_status(ctx, crate::i18n::trc("当前未处于专注模式"));
             return;
         }
         if let Some(backup) = self.focus_view_backup.take() {
@@ -2470,7 +2533,7 @@ impl FreemindApp {
         self.path_only = None;
         self.invalidate_view_projection();
         self.fit_pending = false;
-        self.set_status(ctx, "已退出专注，恢复全图视图");
+        self.set_status(ctx, crate::i18n::trc("已退出专注，恢复全图视图"));
     }
 
     /// Home：回到真实根节点并退出专注/路径过滤，适应窗口显示全图（T47）。
@@ -2485,9 +2548,9 @@ impl FreemindApp {
         self.set_status(
             ctx,
             if had_focus {
-                "已回到根节点并退出专注（Home）"
+                crate::i18n::trc("已回到根节点并退出专注（Home）")
             } else {
-                "已回到根节点（Home）"
+                crate::i18n::trc("已回到根节点（Home）")
             },
         );
     }
@@ -2500,7 +2563,7 @@ impl FreemindApp {
             .map(|n| n.text.lines().next().unwrap_or("").trim().to_string())
             .unwrap_or_default();
         if text.is_empty() {
-            "（空节点）".to_string()
+            crate::i18n::trc("（空节点）").to_string()
         } else if text.chars().count() > 18 {
             let mut s: String = text.chars().take(18).collect();
             s.push('…');
@@ -2525,7 +2588,7 @@ impl FreemindApp {
 
     /// T46 “展开至 N 层”：深度 < N 展开，深度 >= N 且有子节点的折叠；根始终展开。
     pub(crate) fn fold_to_level_cmd(&mut self, levels: usize, ctx: &Context) {
-        if !self.ensure_writable(ctx, "修改折叠层级") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("修改折叠层级")) {
             return;
         }
         let levels = levels.clamp(1, 32);
@@ -2534,7 +2597,7 @@ impl FreemindApp {
         let mut candidate = self.map.clone();
         let changed = candidate.fold_to_level(levels);
         if changed == 0 {
-            self.set_status(ctx, format!("已处于展开至 {levels} 层的状态"));
+            self.set_status(ctx, crate::ui_fmt!("已处于展开至 {levels} 层的状态"));
             return;
         }
         self.remember_fold_state(folds_before, path_before);
@@ -2543,16 +2606,16 @@ impl FreemindApp {
         self.path_only = None;
         self.invalidate_view_projection();
         self.touch();
-        self.set_status(ctx, format!("已展开至 {levels} 层"));
+        self.set_status(ctx, crate::ui_fmt!("已展开至 {levels} 层"));
     }
 
     /// T46 “递归展开当前”：展开主选节点及其全部后代。
     pub(crate) fn expand_current_recursive(&mut self, ctx: &Context) {
-        if !self.ensure_writable(ctx, "展开当前分支") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("展开当前分支")) {
             return;
         }
         let Some(id) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
-            self.set_status(ctx, "请先选择一个节点");
+            self.set_status(ctx, crate::i18n::trc("请先选择一个节点"));
             return;
         };
         let folds_before = self.map.collect_fold_states();
@@ -2560,23 +2623,23 @@ impl FreemindApp {
         let mut candidate = self.map.clone();
         let changed = candidate.expand_subtree(id);
         if changed == 0 {
-            self.set_status(ctx, "当前分支已全部展开");
+            self.set_status(ctx, crate::i18n::trc("当前分支已全部展开"));
             return;
         }
         self.remember_fold_state(folds_before, path_before);
         self.push_undo();
         self.map = candidate;
         self.touch();
-        self.set_status(ctx, format!("已递归展开当前分支（{changed} 处）"));
+        self.set_status(ctx, crate::ui_fmt!("已递归展开当前分支（{changed} 处）"));
     }
 
     /// T46 “折叠其他”：保留根到当前节点的路径与当前子树展开，其余分支折叠。
     pub(crate) fn fold_others_cmd(&mut self, ctx: &Context) {
-        if !self.ensure_writable(ctx, "折叠其他分支") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("折叠其他分支")) {
             return;
         }
         let Some(id) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
-            self.set_status(ctx, "请先选择一个节点");
+            self.set_status(ctx, crate::i18n::trc("请先选择一个节点"));
             return;
         };
         let Some(path) = self.map.path_to(id) else {
@@ -2587,7 +2650,7 @@ impl FreemindApp {
         let mut candidate = self.map.clone();
         let changed = candidate.fold_others_except(&path, id);
         if changed == 0 {
-            self.set_status(ctx, "其他分支已折叠");
+            self.set_status(ctx, crate::i18n::trc("其他分支已折叠"));
             return;
         }
         self.remember_fold_state(folds_before, path_before);
@@ -2596,7 +2659,10 @@ impl FreemindApp {
         self.path_only = None;
         self.invalidate_view_projection();
         self.touch();
-        self.set_status(ctx, "已折叠其他分支（保留当前分支与路径）");
+        self.set_status(
+            ctx,
+            crate::i18n::trc("已折叠其他分支（保留当前分支与路径）"),
+        );
     }
 
     /// T46 “仅显示路径”：只显示根到主选节点的路径，隐藏节点仍在原树中。
@@ -2606,7 +2672,7 @@ impl FreemindApp {
             self.commit_edit(ctx);
         }
         let Some(id) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
-            self.set_status(ctx, "请先选择一个节点");
+            self.set_status(ctx, crate::i18n::trc("请先选择一个节点"));
             return;
         };
         let folds_before = self.map.collect_fold_states();
@@ -2621,7 +2687,7 @@ impl FreemindApp {
         self.fit_pending = true;
         self.set_status(
             ctx,
-            "仅显示当前路径（隐藏节点仍保留在文档中）；「恢复原状态」可还原",
+            crate::i18n::trc("仅显示当前路径（隐藏节点仍保留在文档中）；「恢复原状态」可还原"),
         );
     }
 
@@ -2631,15 +2697,15 @@ impl FreemindApp {
             if self.path_only.take().is_some() {
                 self.invalidate_view_projection();
                 self.fit_pending = false;
-                self.set_status(ctx, "已恢复原视图状态");
+                self.set_status(ctx, crate::i18n::trc("已恢复原视图状态"));
             } else {
-                self.set_status(ctx, "没有可恢复的折叠状态");
+                self.set_status(ctx, crate::i18n::trc("没有可恢复的折叠状态"));
             }
             return;
         };
         let mut candidate = self.map.clone();
         let changed = candidate.apply_fold_states(&backup.folds);
-        if changed > 0 && !self.ensure_writable(ctx, "恢复折叠状态") {
+        if changed > 0 && !self.ensure_writable(ctx, crate::i18n::trc("恢复折叠状态")) {
             self.fold_restore = Some(backup);
             return;
         }
@@ -2657,9 +2723,9 @@ impl FreemindApp {
         self.set_status(
             ctx,
             if changed > 0 {
-                "已恢复折叠前状态"
+                crate::i18n::trc("已恢复折叠前状态")
             } else {
-                "已恢复原视图状态"
+                crate::i18n::trc("已恢复原视图状态")
             },
         );
     }
@@ -2724,16 +2790,16 @@ impl FreemindApp {
         self.set_status(
             ctx,
             if enabled {
-                "独占大纲编辑：双击/F2 行内改名，Enter 新增，Tab 降级，Shift+Tab 升级，Ctrl+多选"
+                crate::i18n::trc("独占大纲编辑：双击/F2 行内改名，Enter 新增，Tab 降级，Shift+Tab 升级，Ctrl+多选")
             } else {
-                "已返回画布：Tab 仍可添加子节点"
+                crate::i18n::trc("已返回画布：Tab 仍可添加子节点")
             },
         );
     }
 
     /// 大纲行内改名入口（T48）：选中目标节点并进入编辑，下一帧聚焦输入框。
     pub(crate) fn outline_begin_edit(&mut self, id: NodeId, ctx: &Context) {
-        if !self.ensure_writable(ctx, "修改节点文字") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("修改节点文字")) {
             return;
         }
         if self.map.find(id).is_none() {
@@ -2757,7 +2823,7 @@ impl FreemindApp {
     ///
     /// 若当前是空的新建节点，提交会回滚该空节点，此时不再额外新增，避免误建节点。
     pub(crate) fn outline_enter_new(&mut self, ctx: &Context) {
-        if !self.ensure_writable(ctx, "新增节点") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("新增节点")) {
             return;
         }
         if let Some(editing_id) = self.editing.as_ref().map(|e| e.id) {
@@ -2779,9 +2845,9 @@ impl FreemindApp {
         if !self.ensure_writable(
             ctx,
             if demote {
-                "降级节点"
+                crate::i18n::trc("降级节点")
             } else {
-                "升级节点"
+                crate::i18n::trc("升级节点")
             },
         ) {
             return;
@@ -2793,7 +2859,7 @@ impl FreemindApp {
             .or(self.selected)
             .filter(|id| self.map.find(*id).is_some())
         else {
-            self.set_status(ctx, "请先选择一个节点");
+            self.set_status(ctx, crate::i18n::trc("请先选择一个节点"));
             return;
         };
         if self.editing.is_some() {
@@ -2818,11 +2884,11 @@ impl FreemindApp {
 
     /// 大纲多行粘贴（T49）：解析外部缩进大纲并插入到主选节点下，一次撤销。
     pub(crate) fn outline_paste_multiline(&mut self, text: &str, ctx: &Context) {
-        if !self.ensure_writable(ctx, "粘贴大纲") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("粘贴大纲")) {
             return;
         }
         if text.trim().is_empty() {
-            self.set_status(ctx, "剪贴板为空");
+            self.set_status(ctx, crate::i18n::trc("剪贴板为空"));
             return;
         }
         self.paste_into_selected(ctx, Some(text));
@@ -2840,11 +2906,11 @@ impl FreemindApp {
         after: bool,
         ctx: &Context,
     ) -> bool {
-        if !self.ensure_writable(ctx, "拖动排序") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("拖动排序")) {
             return false;
         }
         let Some(target_parent) = self.map.parent_of(target) else {
-            self.set_status(ctx, "不能拖动到根节点位置");
+            self.set_status(ctx, crate::i18n::trc("不能拖动到根节点位置"));
             return false;
         };
         let mut moving: Vec<NodeId> = Vec::new();
@@ -2870,18 +2936,18 @@ impl FreemindApp {
             true
         });
         if moving.is_empty() {
-            self.set_status(ctx, "没有可移动的节点");
+            self.set_status(ctx, crate::i18n::trc("没有可移动的节点"));
             return false;
         }
         if moving.contains(&target) {
-            self.set_status(ctx, "不能把节点拖动到自身位置");
+            self.set_status(ctx, crate::i18n::trc("不能把节点拖动到自身位置"));
             return false;
         }
         if moving
             .iter()
             .any(|id| target_parent == *id || self.map.is_descendant_of(target_parent, *id))
         {
-            self.set_status(ctx, "不能把节点移动到自己的子节点内");
+            self.set_status(ctx, crate::i18n::trc("不能把节点移动到自己的子节点内"));
             return false;
         }
         // 按文档顺序排列移动组，保持原有相对顺序。
@@ -2917,7 +2983,7 @@ impl FreemindApp {
                 self.map = prev;
                 self.dirty = before_dirty;
             }
-            self.set_status(ctx, "拖动排序失败；未修改文档");
+            self.set_status(ctx, crate::i18n::trc("拖动排序失败；未修改文档"));
             return false;
         };
         let inserted = match self.map.find_mut(target_parent) {
@@ -2937,7 +3003,7 @@ impl FreemindApp {
                 self.map = prev;
                 self.dirty = before_dirty;
             }
-            self.set_status(ctx, "拖动排序失败；未修改文档");
+            self.set_status(ctx, crate::i18n::trc("拖动排序失败；未修改文档"));
             return false;
         }
         if target_parent != self.map.root.id {
@@ -2961,7 +3027,7 @@ impl FreemindApp {
                 if let Some(node) = self.map.find_mut(target_parent) {
                     node.folded = parent_folded_before;
                 }
-                self.set_status(ctx, "顺序未变化");
+                self.set_status(ctx, crate::i18n::trc("顺序未变化"));
                 return false;
             }
         }
@@ -2973,9 +3039,9 @@ impl FreemindApp {
         self.select_group(&moving, primary);
         self.ensure_visible_pending = Some(primary);
         let status = if moving.len() == 1 {
-            "已拖动排序节点".to_string()
+            crate::i18n::trc("已拖动排序节点").to_string()
         } else {
-            format!("已拖动排序 {} 个节点", moving.len())
+            crate::ui_fmt!("已拖动排序 {} 个节点", moving.len())
         };
         self.set_status(ctx, status);
         true
@@ -2983,7 +3049,7 @@ impl FreemindApp {
 
     /// 批量设置备注（T49）：一次撤销覆盖全部目标节点；已有富文本备注保留外框并重建纯文本正文。
     pub(crate) fn apply_batch_note(&mut self, ids: &[NodeId], text: &str, ctx: &Context) -> bool {
-        if !self.ensure_writable(ctx, "批量编辑备注") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("批量编辑备注")) {
             return false;
         }
         let mut targets: Vec<NodeId> = Vec::new();
@@ -2993,7 +3059,7 @@ impl FreemindApp {
             }
         }
         if targets.is_empty() {
-            self.set_status(ctx, "请先选择要设置备注的节点");
+            self.set_status(ctx, crate::i18n::trc("请先选择要设置备注的节点"));
             return false;
         }
         let new_note = text.trim_end();
@@ -3022,7 +3088,7 @@ impl FreemindApp {
             }
         }
         if changes.is_empty() {
-            self.set_status(ctx, "所选节点的备注未变化");
+            self.set_status(ctx, crate::i18n::trc("所选节点的备注未变化"));
             return false;
         }
         let count = changes.len();
@@ -3036,7 +3102,7 @@ impl FreemindApp {
             self.note_panel.drafts.remove(&id);
         }
         self.touch();
-        self.set_status(ctx, format!("已为 {count} 个节点设置备注"));
+        self.set_status(ctx, crate::ui_fmt!("已为 {count} 个节点设置备注"));
         true
     }
 
@@ -3207,18 +3273,18 @@ impl FreemindApp {
         self.sync_search_selection();
         self.set_status(
             ctx,
-            format!("已选择全部 {} 个节点（含根）", self.multi_selected.len()),
+            crate::ui_fmt!("已选择全部 {} 个节点（含根）", self.multi_selected.len()),
         );
     }
 
     /// 选择主选节点的全部同级兄弟（同一父节点、按文档顺序；T20）。
     pub(crate) fn select_siblings(&mut self, ctx: &Context) {
         let Some(primary) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
-            self.set_status(ctx, "请先选择一个节点");
+            self.set_status(ctx, crate::i18n::trc("请先选择一个节点"));
             return;
         };
         let Some(parent) = self.map.parent_of(primary) else {
-            self.set_status(ctx, "根节点没有同级节点");
+            self.set_status(ctx, crate::i18n::trc("根节点没有同级节点"));
             return;
         };
         let Some(siblings) = self
@@ -3229,7 +3295,7 @@ impl FreemindApp {
             return;
         };
         if siblings.is_empty() {
-            self.set_status(ctx, "没有同级节点");
+            self.set_status(ctx, crate::i18n::trc("没有同级节点"));
             return;
         }
         self.selected = Some(primary);
@@ -3237,14 +3303,14 @@ impl FreemindApp {
         self.selection_anchor = Some(primary);
         self.set_status(
             ctx,
-            format!("已选择 {} 个同级节点", self.multi_selected.len()),
+            crate::ui_fmt!("已选择 {} 个同级节点", self.multi_selected.len()),
         );
     }
 
     /// 只选择主选节点的直接孩子（不含孙级；T20）。主选落到第一个孩子。
     pub(crate) fn select_direct_children(&mut self, ctx: &Context) {
         let Some(primary) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
-            self.set_status(ctx, "请先选择一个节点");
+            self.set_status(ctx, crate::i18n::trc("请先选择一个节点"));
             return;
         };
         let Some(children) = self
@@ -3255,7 +3321,7 @@ impl FreemindApp {
             return;
         };
         let Some(&first) = children.first() else {
-            self.set_status(ctx, "当前节点没有直接孩子");
+            self.set_status(ctx, crate::i18n::trc("当前节点没有直接孩子"));
             return;
         };
         self.selected = Some(first);
@@ -3264,7 +3330,7 @@ impl FreemindApp {
         self.sync_search_selection();
         self.set_status(
             ctx,
-            format!(
+            crate::ui_fmt!(
                 "已选择 {} 个直接孩子（仅下一层）",
                 self.multi_selected.len()
             ),
@@ -3274,7 +3340,7 @@ impl FreemindApp {
     /// 选择主选节点的整条分支（当前节点及全部后代；T20）。
     pub(crate) fn select_branch(&mut self, ctx: &Context) {
         let Some(primary) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
-            self.set_status(ctx, "请先选择一个节点");
+            self.set_status(ctx, crate::i18n::trc("请先选择一个节点"));
             return;
         };
         let ids = self.subtree_ids(primary);
@@ -3284,7 +3350,7 @@ impl FreemindApp {
         self.multi_selected = ids;
         self.set_status(
             ctx,
-            format!("已选择整分支 {count} 个节点（含自身及全部后代）"),
+            crate::ui_fmt!("已选择整分支 {count} 个节点（含自身及全部后代）"),
         );
     }
 
@@ -3305,10 +3371,10 @@ impl FreemindApp {
     pub(crate) fn select_marquee(&mut self, ids: &[NodeId], additive: bool, ctx: &Context) {
         if ids.is_empty() {
             if additive {
-                self.set_status(ctx, "框选未命中节点；已保留原选区");
+                self.set_status(ctx, crate::i18n::trc("框选未命中节点；已保留原选区"));
             } else {
                 self.clear_selection();
-                self.set_status(ctx, "框选未命中节点");
+                self.set_status(ctx, crate::i18n::trc("框选未命中节点"));
             }
             return;
         }
@@ -3329,7 +3395,7 @@ impl FreemindApp {
             self.sync_search_selection();
             self.set_status(
                 ctx,
-                format!(
+                crate::ui_fmt!(
                     "框选追加 {} 个，共 {} 个节点",
                     ids.len(),
                     self.selected_ids().len()
@@ -3349,7 +3415,10 @@ impl FreemindApp {
             self.multi_selected = valid;
             self.selection_anchor = Some(primary);
             self.sync_search_selection();
-            self.set_status(ctx, format!("框选了 {} 个节点", self.multi_selected.len()));
+            self.set_status(
+                ctx,
+                crate::ui_fmt!("框选了 {} 个节点", self.multi_selected.len()),
+            );
         }
     }
 
@@ -3746,9 +3815,9 @@ impl FreemindApp {
             self.set_status(
                 ctx,
                 if mode.is_dark() {
-                    "已切换到深色主题"
+                    crate::i18n::trc("已切换到深色主题")
                 } else {
-                    "已切换到浅色主题"
+                    crate::i18n::trc("已切换到浅色主题")
                 },
             );
         }
@@ -3765,7 +3834,7 @@ impl FreemindApp {
         self.prefs.map_theme = map_theme;
         self.style.custom_map_theme = self.prefs.custom_map_theme.clone();
         self.persist_theme_prefs();
-        self.set_status(ctx, format!("已切换导图主题：{}", map_theme.label()));
+        self.set_status(ctx, crate::ui_fmt!("已切换导图主题：{}", map_theme.label()));
         ctx.request_repaint();
     }
 
@@ -3797,7 +3866,7 @@ impl FreemindApp {
         self.style.custom_map_theme = next.clone();
         self.prefs.custom_map_theme = next;
         self.persist_theme_prefs();
-        self.set_status(ctx, "已更新自定义导图主题颜色");
+        self.set_status(ctx, crate::i18n::trc("已更新自定义导图主题颜色"));
         ctx.request_repaint();
     }
 
@@ -3818,8 +3887,8 @@ impl FreemindApp {
             self.set_status(
                 ctx,
                 match mode {
-                    LayoutMode::MindMap => "已切换到双向思维导图布局",
-                    LayoutMode::LogicRight => "已切换到向右逻辑图布局",
+                    LayoutMode::MindMap => crate::i18n::trc("已切换到双向思维导图布局"),
+                    LayoutMode::LogicRight => crate::i18n::trc("已切换到向右逻辑图布局"),
                 },
             );
         }
@@ -3838,9 +3907,9 @@ impl FreemindApp {
         self.set_status(
             ctx,
             if self.prefs.auto_wrap {
-                "已开启长文本自动折行"
+                crate::i18n::trc("已开启长文本自动折行")
             } else {
-                "已关闭长文本自动折行"
+                crate::i18n::trc("已关闭长文本自动折行")
             },
         );
     }
@@ -3955,9 +4024,9 @@ impl FreemindApp {
             let (preview, nodes, valid) = match std::fs::read(&path) {
                 Ok(bytes) => match mm::parse(&bytes) {
                     Ok(map) => (draft_preview(&map), map.total_nodes(), true),
-                    Err(e) => (format!("无法解析：{e}"), 0, false),
+                    Err(e) => (crate::ui_fmt!("无法解析：{e}"), 0, false),
                 },
-                Err(e) => (format!("无法读取：{e}"), 0, false),
+                Err(e) => (crate::ui_fmt!("无法读取：{e}"), 0, false),
             };
             entries.push(DraftEntry {
                 path,
@@ -4121,7 +4190,8 @@ impl FreemindApp {
     /// 打开历史版本窗口（T14）；未命名文档也允许进入以查看配置说明。
     pub(crate) fn open_history_view(&mut self, _ctx: &Context) {
         let message = if self.file_path.is_none() {
-            "当前文档尚未保存到文件：历史快照仅对已命名文件启用，可先保存。".to_string()
+            crate::i18n::trc("当前文档尚未保存到文件：历史快照仅对已命名文件启用，可先保存。")
+                .to_string()
         } else {
             String::new()
         };
@@ -4152,7 +4222,7 @@ impl FreemindApp {
             },
             Some(version) => {
                 if message.is_empty() {
-                    message = "该历史版本无法解析，未计算对比".to_string();
+                    message = crate::i18n::trc("该历史版本无法解析，未计算对比").to_string();
                 }
                 (Some(version.path), Vec::new())
             }
@@ -4183,7 +4253,7 @@ impl FreemindApp {
         let result = if version.valid {
             self.diff_history_version(&version.path)
         } else {
-            Err("该历史版本无法解析，未计算对比".to_string())
+            Err(crate::i18n::trc("该历史版本无法解析，未计算对比").to_string())
         };
         if let Some(view) = self.history_view.as_mut() {
             view.selected = index;
@@ -4239,8 +4309,9 @@ impl FreemindApp {
         &self,
         version_path: &Path,
     ) -> Result<Vec<HistoryChange>, String> {
-        let bytes = std::fs::read(version_path).map_err(|e| format!("读取历史版本失败：{e}"))?;
-        let old_map = mm::parse(&bytes).map_err(|e| format!("解析历史版本失败：{e}"))?;
+        let bytes =
+            std::fs::read(version_path).map_err(|e| crate::ui_fmt!("读取历史版本失败：{e}"))?;
+        let old_map = mm::parse(&bytes).map_err(|e| crate::ui_fmt!("解析历史版本失败：{e}"))?;
         let old_ids = mm::all_ids(&old_map);
         let new_ids = mm::all_ids(&self.map);
         let old_nodes = collect_history_nodes(&old_map, &old_ids);
@@ -4265,29 +4336,30 @@ impl FreemindApp {
         id: &str,
         ctx: &Context,
     ) -> Result<(), String> {
-        if !self.ensure_writable(ctx, "恢复历史分支") {
-            return Err("只读模式：已禁止恢复历史分支".to_string());
+        if !self.ensure_writable(ctx, crate::i18n::trc("恢复历史分支")) {
+            return Err(crate::i18n::trc("只读模式：已禁止恢复历史分支").to_string());
         }
-        let bytes = std::fs::read(version_path).map_err(|e| format!("读取历史版本失败：{e}"))?;
-        let old_map = mm::parse(&bytes).map_err(|e| format!("解析历史版本失败：{e}"))?;
+        let bytes =
+            std::fs::read(version_path).map_err(|e| crate::ui_fmt!("读取历史版本失败：{e}"))?;
+        let old_map = mm::parse(&bytes).map_err(|e| crate::ui_fmt!("解析历史版本失败：{e}"))?;
         let old_ids = mm::all_ids(&old_map);
         let old_runtime = old_ids
             .iter()
             .find_map(|(runtime, file_id)| (file_id == id).then_some(*runtime))
-            .ok_or_else(|| "历史版本中没有该节点".to_string())?;
+            .ok_or_else(|| crate::i18n::trc("历史版本中没有该节点").to_string())?;
         if old_runtime == old_map.root.id {
-            return Err("根节点（整图）不支持按分支恢复".to_string());
+            return Err(crate::i18n::trc("根节点（整图）不支持按分支恢复").to_string());
         }
         let old_node = old_map
             .find(old_runtime)
-            .ok_or_else(|| "历史版本节点不存在".to_string())?;
+            .ok_or_else(|| crate::i18n::trc("历史版本节点不存在").to_string())?;
         let old_parent_runtime = old_map
             .parent_of(old_runtime)
-            .ok_or_else(|| "根节点不支持按分支恢复".to_string())?;
+            .ok_or_else(|| crate::i18n::trc("根节点不支持按分支恢复").to_string())?;
         let old_parent_id = old_ids
             .get(&old_parent_runtime)
             .cloned()
-            .ok_or_else(|| "历史版本旧父节点没有稳定 ID".to_string())?;
+            .ok_or_else(|| crate::i18n::trc("历史版本旧父节点没有稳定 ID").to_string())?;
         let old_index = old_map
             .index_of(old_parent_runtime, old_runtime)
             .unwrap_or(0);
@@ -4301,7 +4373,7 @@ impl FreemindApp {
         let target_current = current_runtime_by_id.get(id).copied();
         if let Some(target) = target_current {
             if target == self.map.root.id {
-                return Err("根节点（整图）不支持按分支恢复".to_string());
+                return Err(crate::i18n::trc("根节点（整图）不支持按分支恢复").to_string());
             }
         }
         let mut removed_set: HashSet<NodeId> = HashSet::new();
@@ -4327,16 +4399,18 @@ impl FreemindApp {
                 .cloned()
                 .collect::<Vec<_>>()
                 .join("、");
-            return Err(format!(
+            return Err(crate::ui_fmt!(
                 "恢复冲突：ID {} 在当前文档的其他分支中仍被使用，已取消恢复",
                 shown
             ));
         }
         let Some(old_parent_current) = current_runtime_by_id.get(&old_parent_id).copied() else {
-            return Err("旧父节点在当前文档中不存在，无法只恢复该分支".to_string());
+            return Err(
+                crate::i18n::trc("旧父节点在当前文档中不存在，无法只恢复该分支").to_string(),
+            );
         };
         if removed_set.contains(&old_parent_current) {
-            return Err("旧父节点位于将被替换的子树内，无法安全恢复".to_string());
+            return Err(crate::i18n::trc("旧父节点位于将被替换的子树内，无法安全恢复").to_string());
         }
 
         // 预校验通过后再分配运行期 ID 并修改地图
@@ -4367,7 +4441,7 @@ impl FreemindApp {
             if let Some(previous) = self.undo.pop() {
                 self.map = previous;
             }
-            return Err("旧父节点在当前文档中不存在，已取消恢复".to_string());
+            return Err(crate::i18n::trc("旧父节点在当前文档中不存在，已取消恢复").to_string());
         }
 
         let post_ids = mm::all_ids(&self.map);
@@ -4389,7 +4463,10 @@ impl FreemindApp {
         self.touch();
         self.select_only(new_root);
         self.ensure_visible_pending = Some(new_root);
-        self.set_status(ctx, format!("已恢复历史分支：{}（可撤销）", old_node.text));
+        self.set_status(
+            ctx,
+            crate::ui_fmt!("已恢复历史分支：{}（可撤销）", old_node.text),
+        );
         Ok(())
     }
 
@@ -4439,7 +4516,7 @@ impl FreemindApp {
     /// - 当前文档有未保存修改时先另存一份备份，备份失败则取消恢复；
     /// - 备份损坏或消失时拒绝恢复并保留原文档。
     pub(crate) fn restore_draft(&mut self, index: usize, ctx: &Context) -> bool {
-        if !self.ensure_writable(ctx, "恢复草稿") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("恢复草稿")) {
             return false;
         }
         // T52：恢复草稿会替换当前文档，先丢弃待确认的导入对话框，避免确认后落到新文档。
@@ -4455,14 +4532,14 @@ impl FreemindApp {
         let bytes = match std::fs::read(&entry.path) {
             Ok(b) => b,
             Err(e) => {
-                self.draft_fail(ctx, format!("无法读取草稿：{e}；备份文件保留"));
+                self.draft_fail(ctx, crate::ui_fmt!("无法读取草稿：{e}；备份文件保留"));
                 return false;
             }
         };
         let map = match mm::parse(&bytes) {
             Ok(m) => m,
             Err(e) => {
-                self.draft_fail(ctx, format!("草稿无法解析：{e}；备份文件保留"));
+                self.draft_fail(ctx, crate::ui_fmt!("草稿无法解析：{e}；备份文件保留"));
                 return false;
             }
         };
@@ -4473,7 +4550,10 @@ impl FreemindApp {
                 None => {
                     self.draft_fail(
                         ctx,
-                        "当前文档有未保存修改且无法备份，已取消恢复；请先保存当前文档".to_string(),
+                        crate::i18n::trc(crate::i18n::trc(
+                            "当前文档有未保存修改且无法备份，已取消恢复；请先保存当前文档",
+                        ))
+                        .to_string(),
                     );
                     return false;
                 }
@@ -4493,12 +4573,15 @@ impl FreemindApp {
         self.fit_pending = true;
         self.draft_recovery = None;
         self.drafts_scanned = true;
-        let mut msg = format!(
+        let mut msg = crate::ui_fmt!(
             "已按副本恢复草稿（{}）；原文件与备份均未改动，请另存为新文件",
             entry.source_label()
         );
         if let Some(p) = safety_backup {
-            msg.push_str(&format!("；恢复前的未保存修改已备份到 {}", p.display()));
+            msg.push_str(&crate::ui_fmt!(
+                "；恢复前的未保存修改已备份到 {}",
+                p.display()
+            ));
         }
         self.set_status(ctx, msg);
         true
@@ -4506,7 +4589,7 @@ impl FreemindApp {
 
     pub(crate) fn action_new(&mut self, ctx: &Context) {
         if self.tabs.pending_close.is_some() {
-            self.set_status(ctx, "请先处理标签页关闭确认");
+            self.set_status(ctx, crate::i18n::trc("请先处理标签页关闭确认"));
             return;
         }
         self.clear_import_dialogs(ctx);
@@ -4523,13 +4606,13 @@ impl FreemindApp {
             self.dirty = false;
             self.map_rev += 1;
             self.fit_pending = true;
-            self.set_status(ctx, "已新建思维导图");
+            self.set_status(ctx, crate::i18n::trc("已新建思维导图"));
         } else {
             if self.editing.is_some() {
                 self.commit_edit(ctx);
             }
             self.append_fresh_tab(false);
-            self.set_status(ctx, "已新建思维导图（新标签页）");
+            self.set_status(ctx, crate::i18n::trc("已新建思维导图（新标签页）"));
         }
         self.tabs.session_dirty = true;
     }
@@ -4541,7 +4624,7 @@ impl FreemindApp {
     /// （无路径、脏标记为 true），不会写入任何模板文件。
     pub(crate) fn action_new_from_template(&mut self, kind: TemplateKind, ctx: &Context) {
         if self.tabs.pending_close.is_some() {
-            self.set_status(ctx, "请先处理标签页关闭确认");
+            self.set_status(ctx, crate::i18n::trc("请先处理标签页关闭确认"));
             return;
         }
         self.clear_import_dialogs(ctx);
@@ -4565,7 +4648,7 @@ impl FreemindApp {
         self.cached_title.clear();
         self.set_status(
             ctx,
-            format!("已从模板新建：{}（副本未保存，可另存为 .mm）", kind.label()),
+            crate::ui_fmt!("已从模板新建：{}（副本未保存，可另存为 .mm）", kind.label()),
         );
         self.tabs.session_dirty = true;
     }
@@ -4573,7 +4656,7 @@ impl FreemindApp {
     pub(crate) fn action_open(&mut self, ctx: &Context) {
         self.clear_import_dialogs(ctx);
         if let Some(path) = crate::platform::pick_file(
-            "思维导图与大纲",
+            crate::i18n::trc("思维导图与大纲"),
             &["mm", "mindmap", "opml", "md", "markdown"],
         ) {
             self.open_path_with_backup(&path, ctx);
@@ -4584,7 +4667,7 @@ impl FreemindApp {
     pub(crate) fn open_path_with_backup(&mut self, path: &Path, ctx: &Context) {
         self.clear_import_dialogs(ctx);
         if self.tabs.pending_close.is_some() {
-            self.set_status(ctx, "请先处理标签页关闭确认");
+            self.set_status(ctx, crate::i18n::trc("请先处理标签页关闭确认"));
             return;
         }
         // T12/T25：文件已在某个标签页中打开时切换到该标签页并沿用当前文档，
@@ -4593,7 +4676,10 @@ impl FreemindApp {
             if idx != self.tabs.active {
                 self.switch_tab(idx, ctx);
             }
-            self.set_status(ctx, format!("{} 已打开，沿用当前文档", path.display()));
+            self.set_status(
+                ctx,
+                crate::ui_fmt!("{} 已打开，沿用当前文档", path.display()),
+            );
             return;
         }
         if self.editing.is_some() {
@@ -4618,9 +4704,9 @@ impl FreemindApp {
             _ => self.load_file(path, ctx),
         };
         if ok {
-            let mut msg = format!("已打开 {}", path.display());
+            let mut msg = crate::ui_fmt!("已打开 {}", path.display());
             if let Some(p) = backup {
-                msg.push_str(&format!("（旧内容备份到 {}）", p.display()));
+                msg.push_str(&crate::ui_fmt!("（旧内容备份到 {}）", p.display()));
             }
             if self.other_instance {
                 msg.push_str("；另一实例正在编辑，保存时将提示冲突");
@@ -4653,30 +4739,30 @@ impl FreemindApp {
                     if self.other_instance {
                         self.set_status(
                             ctx,
-                            format!(
+                            crate::ui_fmt!(
                                 "已打开 {}（另一实例正在编辑；保存时将提示冲突）",
                                 path.display()
                             ),
                         );
                     } else {
-                        self.set_status(ctx, format!("已打开 {}", path.display()));
+                        self.set_status(ctx, crate::ui_fmt!("已打开 {}", path.display()));
                     }
                     true
                 }
                 Err(e) => {
-                    self.set_status(ctx, format!("不是有效的 FreeMind 文件：{e}"));
+                    self.set_status(ctx, crate::ui_fmt!("不是有效的 FreeMind 文件：{e}"));
                     false
                 }
             },
             Err(e) => {
-                self.set_status(ctx, format!("读取文件失败：{e}"));
+                self.set_status(ctx, crate::ui_fmt!("读取文件失败：{e}"));
                 false
             }
         }
     }
 
     pub(crate) fn action_import(&mut self, ctx: &Context, kind: ImportKind) {
-        if !self.ensure_writable(ctx, "导入文件") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("导入文件")) {
             return;
         }
         // 同一时刻只保留一个导入对话框；选择新的导入时先丢弃旧的待确认状态。
@@ -4697,10 +4783,13 @@ impl FreemindApp {
             _ => {}
         }
         let (title, exts): (&str, &[&str]) = match kind {
-            ImportKind::Markdown => ("Markdown 大纲", &["md", "markdown", "txt"]),
-            ImportKind::Opml => ("OPML 大纲", &["opml", "xml"]),
-            ImportKind::Json => ("JSON 数据", &["json"]),
-            ImportKind::Csv => ("CSV 表格数据", &["csv"]),
+            ImportKind::Markdown => (
+                crate::i18n::trc("Markdown 大纲"),
+                &["md", "markdown", "txt"],
+            ),
+            ImportKind::Opml => (crate::i18n::trc("OPML 大纲"), &["opml", "xml"]),
+            ImportKind::Json => (crate::i18n::trc("JSON 数据"), &["json"]),
+            ImportKind::Csv => (crate::i18n::trc("CSV 表格数据"), &["csv"]),
             ImportKind::Txt | ImportKind::Html | ImportKind::Directory | ImportKind::Xmind => {
                 unreachable!()
             }
@@ -4722,7 +4811,7 @@ impl FreemindApp {
             if let Some(p) = backup {
                 self.set_status(
                     ctx,
-                    format!("已导入 {}（旧内容备份到 {}）", path.display(), p.display()),
+                    crate::ui_fmt!("已导入 {}（旧内容备份到 {}）", path.display(), p.display()),
                 );
             }
         }
@@ -4735,17 +4824,17 @@ impl FreemindApp {
                     self.apply_imported_map(map);
                     self.set_status(
                         ctx,
-                        format!("已导入 OPML：{}（请另存为 .mm）", path.display()),
+                        crate::ui_fmt!("已导入 OPML：{}（请另存为 .mm）", path.display()),
                     );
                     true
                 }
                 Err(e) => {
-                    self.set_status(ctx, format!("导入 OPML 失败：{e}"));
+                    self.set_status(ctx, crate::ui_fmt!("导入 OPML 失败：{e}"));
                     false
                 }
             },
             Err(e) => {
-                self.set_status(ctx, format!("读取文件失败：{e}"));
+                self.set_status(ctx, crate::ui_fmt!("读取文件失败：{e}"));
                 false
             }
         }
@@ -4763,17 +4852,17 @@ impl FreemindApp {
                 let stem = path
                     .file_stem()
                     .and_then(|s| s.to_str())
-                    .unwrap_or("导入的大纲");
+                    .unwrap_or(crate::i18n::trc("导入的大纲"));
                 let map = import::from_markdown(&text, stem);
                 self.apply_imported_map(map);
                 self.set_status(
                     ctx,
-                    format!("已导入 Markdown：{}（请另存为 .mm）", path.display()),
+                    crate::ui_fmt!("已导入 Markdown：{}（请另存为 .mm）", path.display()),
                 );
                 true
             }
             Err(e) => {
-                self.set_status(ctx, format!("读取文件失败：{e}"));
+                self.set_status(ctx, crate::ui_fmt!("读取文件失败：{e}"));
                 false
             }
         }
@@ -4787,7 +4876,7 @@ impl FreemindApp {
                 let stem = path
                     .file_stem()
                     .and_then(|s| s.to_str())
-                    .unwrap_or("导入的大纲");
+                    .unwrap_or(crate::i18n::trc("导入的大纲"));
                 let parsed = if is_json {
                     import::from_json_bytes(&bytes, stem)
                 } else {
@@ -4798,18 +4887,18 @@ impl FreemindApp {
                         self.apply_imported_map(map);
                         self.set_status(
                             ctx,
-                            format!("已导入 {label}：{}（请另存为 .mm）", path.display()),
+                            crate::ui_fmt!("已导入 {label}：{}（请另存为 .mm）", path.display()),
                         );
                         true
                     }
                     Err(e) => {
-                        self.set_status(ctx, format!("导入 {label} 失败：{e}"));
+                        self.set_status(ctx, crate::ui_fmt!("导入 {label} 失败：{e}"));
                         false
                     }
                 }
             }
             Err(e) => {
-                self.set_status(ctx, format!("读取文件失败：{e}"));
+                self.set_status(ctx, crate::ui_fmt!("读取文件失败：{e}"));
                 false
             }
         }
@@ -4853,8 +4942,8 @@ impl FreemindApp {
     /// T52：选择 TXT/HTML 文件并尝试导入（编码失败时进入可取消的待处理状态）。
     fn action_import_text(&mut self, ctx: &Context, kind: ImportKind) {
         let (title, exts): (&str, &[&str]) = match kind {
-            ImportKind::Txt => ("TXT 缩进大纲", &["txt"]),
-            ImportKind::Html => ("结构化 HTML", &["html", "htm"]),
+            ImportKind::Txt => (crate::i18n::trc("TXT 缩进大纲"), &["txt"]),
+            ImportKind::Html => (crate::i18n::trc("结构化 HTML"), &["html", "htm"]),
             _ => return,
         };
         let Some(path) = crate::platform::pick_file(title, exts) else {
@@ -4862,7 +4951,7 @@ impl FreemindApp {
         };
         match std::fs::read(&path) {
             Ok(bytes) => self.start_text_import(path, bytes, kind, ctx),
-            Err(e) => self.set_status(ctx, format!("读取文件失败：{e}")),
+            Err(e) => self.set_status(ctx, crate::ui_fmt!("读取文件失败：{e}")),
         }
     }
 
@@ -4894,7 +4983,9 @@ impl FreemindApp {
                 );
                 self.set_status(
                     ctx,
-                    format!("无法识别文本编码：{reason}（当前导图未改动，请选择取消或强制导入）"),
+                    crate::ui_fmt!(
+                        "无法识别文本编码：{reason}（当前导图未改动，请选择取消或强制导入）"
+                    ),
                 );
             }
         }
@@ -4902,14 +4993,14 @@ impl FreemindApp {
 
     /// 解析并应用文本/HTML 导入；成功前不触碰当前导图，成功后替换并记录备份。
     fn finish_text_import(&mut self, path: &Path, text: &str, kind: TextImportKind, ctx: &Context) {
-        if !self.ensure_writable(ctx, "导入文本/HTML") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("导入文本/HTML")) {
             return;
         }
         self.set_pending_text_decode(ctx, None);
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or("导入的大纲");
+            .unwrap_or(crate::i18n::trc("导入的大纲"));
         let label = match kind {
             TextImportKind::Txt => "TXT",
             TextImportKind::Html => "HTML",
@@ -4922,14 +5013,17 @@ impl FreemindApp {
             Ok(map) => {
                 let backup = self.backup_current(ctx);
                 self.apply_imported_map(map);
-                let mut msg = format!("已导入 {label}：{}（请另存为 .mm）", path.display());
+                let mut msg = crate::ui_fmt!("已导入 {label}：{}（请另存为 .mm）", path.display());
                 if let Some(p) = backup {
-                    msg.push_str(&format!("；旧内容备份到 {}", p.display()));
+                    msg.push_str(&crate::ui_fmt!("；旧内容备份到 {}", p.display()));
                 }
                 self.set_status(ctx, msg);
             }
             Err(e) => {
-                self.set_status(ctx, format!("导入 {label} 失败：{e}（当前导图未改动）"));
+                self.set_status(
+                    ctx,
+                    crate::ui_fmt!("导入 {label} 失败：{e}（当前导图未改动）"),
+                );
             }
         }
     }
@@ -4937,7 +5031,7 @@ impl FreemindApp {
     /// T52：取消编码失败后的待处理导入；当前导图不变。
     pub(crate) fn cancel_pending_text_decode(&mut self, ctx: &Context) {
         if import_ctx_take::<PendingTextDecode>(ctx, TEXT_DECODE_DIALOG_KEY).is_some() {
-            self.set_status(ctx, "已取消导入（当前导图未改动）");
+            self.set_status(ctx, crate::i18n::trc("已取消导入（当前导图未改动）"));
         }
     }
 
@@ -4947,7 +5041,7 @@ impl FreemindApp {
         encoding: import::TextEncoding,
         ctx: &Context,
     ) {
-        if !self.ensure_writable(ctx, "强制导入文本/HTML") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("强制导入文本/HTML")) {
             return;
         }
         let Some(pending) = import_ctx_take::<PendingTextDecode>(ctx, TEXT_DECODE_DIALOG_KEY)
@@ -4971,7 +5065,7 @@ impl FreemindApp {
         let options = import::DirImportOptions::default();
         match import::preview_directory(&path, &options) {
             Ok(plan) => {
-                let msg = format!(
+                let msg = crate::ui_fmt!(
                     "目录树预览：{}（{} 个节点；确认导入前不会修改当前导图）",
                     path.display(),
                     plan.total_nodes()
@@ -4987,7 +5081,7 @@ impl FreemindApp {
                 );
                 self.set_status(ctx, msg);
             }
-            Err(e) => self.set_status(ctx, format!("扫描目录失败：{e}")),
+            Err(e) => self.set_status(ctx, crate::ui_fmt!("扫描目录失败：{e}")),
         }
     }
 
@@ -5007,13 +5101,13 @@ impl FreemindApp {
                         ..dialog
                     }),
                 );
-                self.set_status(ctx, format!("已刷新目录预览：{count} 个节点"));
+                self.set_status(ctx, crate::ui_fmt!("已刷新目录预览：{count} 个节点"));
             }
             Err(e) => {
                 self.set_dir_import_dialog(
                     ctx,
                     Some(DirImportDialog {
-                        error: Some(format!("扫描目录失败：{e}")),
+                        error: Some(crate::ui_fmt!("扫描目录失败：{e}")),
                         ..dialog
                     }),
                 );
@@ -5023,7 +5117,7 @@ impl FreemindApp {
 
     /// T52：确认目录树预览后导入；替换前备份旧内容，失败时当前导图不变。
     pub(crate) fn confirm_dir_import(&mut self, ctx: &Context) {
-        if !self.ensure_writable(ctx, "导入目录树") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("导入目录树")) {
             return;
         }
         let Some(dialog) = import_ctx_take::<DirImportDialog>(ctx, DIR_IMPORT_DIALOG_KEY) else {
@@ -5033,24 +5127,24 @@ impl FreemindApp {
             .path
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("目录树");
+            .unwrap_or(crate::i18n::trc("目录树"));
         let node_count = dialog.plan.total_nodes();
         match dialog.plan.to_mind_map(fallback) {
             Ok(map) => {
                 let backup = self.backup_current(ctx);
                 self.apply_imported_map(map);
-                let mut msg = format!(
+                let mut msg = crate::ui_fmt!(
                     "已导入目录树：{}（{} 个节点，请另存为 .mm）",
                     dialog.path.display(),
                     node_count
                 );
                 if let Some(p) = backup {
-                    msg.push_str(&format!("；旧内容备份到 {}", p.display()));
+                    msg.push_str(&crate::ui_fmt!("；旧内容备份到 {}", p.display()));
                 }
                 self.set_status(ctx, msg);
             }
             Err(e) => {
-                self.set_status(ctx, format!("导入目录树失败：{e}（当前导图未改动）"));
+                self.set_status(ctx, crate::ui_fmt!("导入目录树失败：{e}（当前导图未改动）"));
             }
         }
     }
@@ -5058,7 +5152,7 @@ impl FreemindApp {
     /// T52：取消目录树导入；当前导图不变。
     pub(crate) fn cancel_dir_import(&mut self, ctx: &Context) {
         if import_ctx_take::<DirImportDialog>(ctx, DIR_IMPORT_DIALOG_KEY).is_some() {
-            self.set_status(ctx, "已取消目录树导入（当前导图未改动）");
+            self.set_status(ctx, crate::i18n::trc("已取消目录树导入（当前导图未改动）"));
         }
     }
 
@@ -5078,12 +5172,13 @@ impl FreemindApp {
 
     /// T54：选择 XMind 文件并列出画布（只读；不修改当前导图）。
     fn action_import_xmind(&mut self, ctx: &Context) {
-        let Some(path) = crate::platform::pick_file("XMind 文件", &["xmind"]) else {
+        let Some(path) = crate::platform::pick_file(crate::i18n::trc("XMind 文件"), &["xmind"])
+        else {
             return;
         };
         match std::fs::read(&path) {
             Ok(bytes) => self.start_xmind_import(path, bytes, ctx),
-            Err(e) => self.set_status(ctx, format!("读取文件失败：{e}")),
+            Err(e) => self.set_status(ctx, crate::ui_fmt!("读取文件失败：{e}")),
         }
     }
 
@@ -5105,14 +5200,17 @@ impl FreemindApp {
                 );
                 self.set_status(
                     ctx,
-                    format!(
+                    crate::ui_fmt!(
                         "XMind 画布：{}（共 {count} 个画布；选择并预览，确认前不会修改当前导图）",
                         path.display()
                     ),
                 );
             }
             Err(e) => {
-                self.set_status(ctx, format!("读取 XMind 失败：{e}（当前导图未改动）"));
+                self.set_status(
+                    ctx,
+                    crate::ui_fmt!("读取 XMind 失败：{e}（当前导图未改动）"),
+                );
             }
         }
     }
@@ -5135,7 +5233,7 @@ impl FreemindApp {
             }
             Err(e) => {
                 dialog.preview = None;
-                dialog.error = Some(format!("导入 XMind 画布失败：{e}"));
+                dialog.error = Some(crate::ui_fmt!("导入 XMind 画布失败：{e}"));
             }
         }
         self.set_xmind_dialog(ctx, Some(dialog));
@@ -5143,7 +5241,7 @@ impl FreemindApp {
 
     /// T54：用户确认预览后替换当前导图；替换前备份旧内容，成功后清空对话框。
     pub(crate) fn confirm_xmind_import(&mut self, ctx: &Context) {
-        if !self.ensure_writable(ctx, "导入 XMind") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("导入 XMind")) {
             return;
         }
         let Some(mut dialog) = import_ctx_take::<XmindDialog>(ctx, XMIND_DIALOG_KEY) else {
@@ -5151,22 +5249,25 @@ impl FreemindApp {
         };
         let Some(preview) = dialog.preview.take() else {
             // 没有预览时不应确认；保持当前导图不变。
-            self.set_status(ctx, "XMind 导入尚未生成预览（当前导图未改动）");
+            self.set_status(
+                ctx,
+                crate::i18n::trc("XMind 导入尚未生成预览（当前导图未改动）"),
+            );
             return;
         };
         let backup = self.backup_current(ctx);
         let report = preview.report;
         self.apply_imported_map(preview.map);
-        let mut msg = format!(
+        let mut msg = crate::ui_fmt!(
             "已导入 XMind：{}（{} 个节点，请另存为 .mm）",
             dialog.path.display(),
             report.node_count
         );
         if let Some(p) = backup {
-            msg.push_str(&format!("；旧内容备份到 {}", p.display()));
+            msg.push_str(&crate::ui_fmt!("；旧内容备份到 {}", p.display()));
         }
         if !report.unsupported.is_empty() {
-            msg.push_str(&format!(
+            msg.push_str(&crate::ui_fmt!(
                 "；未映射内容 {} 项（详见导入预览报告）",
                 report.unsupported.len()
             ));
@@ -5177,7 +5278,7 @@ impl FreemindApp {
     /// T54：取消 XMind 导入；当前导图与撤销栈不变。
     pub(crate) fn cancel_xmind_import(&mut self, ctx: &Context) {
         if import_ctx_take::<XmindDialog>(ctx, XMIND_DIALOG_KEY).is_some() {
-            self.set_status(ctx, "已取消 XMind 导入（当前导图未改动）");
+            self.set_status(ctx, crate::i18n::trc("已取消 XMind 导入（当前导图未改动）"));
         }
     }
 
@@ -5196,15 +5297,15 @@ impl FreemindApp {
 
     /// 保存到当前路径（无路径则弹出另存为），返回是否成功。
     pub(crate) fn save_document(&mut self, ctx: &Context) -> bool {
-        if !self.ensure_writable(ctx, "保存文档") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("保存文档")) {
             return false;
         }
         if self.pending_save.is_some() {
-            self.set_status(ctx, "请先处理保存风险提示");
+            self.set_status(ctx, crate::i18n::trc("请先处理保存风险提示"));
             return false;
         }
         if self.pending_conflict.is_some() {
-            self.set_status(ctx, "请先处理保存冲突提示");
+            self.set_status(ctx, crate::i18n::trc("请先处理保存冲突提示"));
             return false;
         }
         match self.file_path.clone() {
@@ -5222,15 +5323,15 @@ impl FreemindApp {
     }
 
     pub(crate) fn save_as(&mut self, ctx: &Context) -> bool {
-        if !self.ensure_writable(ctx, "另存为") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("另存为")) {
             return false;
         }
         if self.pending_save.is_some() {
-            self.set_status(ctx, "请先处理保存风险提示");
+            self.set_status(ctx, crate::i18n::trc("请先处理保存风险提示"));
             return false;
         }
         if self.pending_conflict.is_some() {
-            self.set_status(ctx, "请先处理保存冲突提示");
+            self.set_status(ctx, crate::i18n::trc("请先处理保存冲突提示"));
             return false;
         }
         let default_name = self
@@ -5238,9 +5339,9 @@ impl FreemindApp {
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "未命名.mm".to_string());
+            .unwrap_or_else(|| crate::i18n::trc("未命名.mm").to_string());
         let Some(path) = crate::platform::save_file(
-            "FreeMind 思维导图",
+            crate::i18n::trc("FreeMind 思维导图"),
             &["mm"],
             &default_name,
             self.file_path.as_ref().and_then(|p| p.parent()),
@@ -5284,13 +5385,16 @@ impl FreemindApp {
             risks,
             from_save_as,
         });
-        self.set_status(ctx, "检测到可能丢失的内容，请先确认保存方式");
+        self.set_status(
+            ctx,
+            crate::i18n::trc("检测到可能丢失的内容，请先确认保存方式"),
+        );
         true
     }
 
     /// 用户在风险提示中明确选择“仍然保存”：写回目标路径，并清理解析阶段的保留风险。
     pub(crate) fn confirm_pending_save(&mut self, ctx: &Context) -> bool {
-        if !self.ensure_writable(ctx, "确认保存") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("确认保存")) {
             return false;
         }
         let Some(pending) = self.pending_save.take() else {
@@ -5305,7 +5409,7 @@ impl FreemindApp {
             self.prefs.record_recent(&pending.path);
             self.set_status(
                 ctx,
-                format!(
+                crate::ui_fmt!(
                     "已按确认写入 {}（未保留内容已丢弃）",
                     pending.path.display()
                 ),
@@ -5323,14 +5427,17 @@ impl FreemindApp {
         };
         if pending.path.as_path() == path {
             self.pending_save = Some(pending);
-            self.set_status(ctx, "请选择与原文件不同的路径，或使用“仍然保存”");
+            self.set_status(
+                ctx,
+                crate::i18n::trc("请选择与原文件不同的路径，或使用“仍然保存”"),
+            );
             return false;
         }
         if self.write_file(path, ctx) {
             self.prefs.record_recent(path);
             self.set_status(
                 ctx,
-                format!("已另存副本 {}；原文件保持不变", path.display()),
+                crate::ui_fmt!("已另存副本 {}；原文件保持不变", path.display()),
             );
             true
         } else {
@@ -5341,7 +5448,7 @@ impl FreemindApp {
     /// 取消待确认保存：不写文件，原文件与未保存状态保持不变。
     pub(crate) fn cancel_pending_save(&mut self, ctx: &Context) {
         if self.pending_save.take().is_some() {
-            self.set_status(ctx, "已取消保存，原文件未改动");
+            self.set_status(ctx, crate::i18n::trc("已取消保存，原文件未改动"));
         }
     }
 
@@ -5437,7 +5544,7 @@ impl FreemindApp {
         if conflict.changed || conflict.deleted || conflict.other_instance {
             self.set_status(
                 ctx,
-                "检测到文件外部变化或其它实例编辑，保存已暂停；原文件未覆盖",
+                crate::i18n::trc("检测到文件外部变化或其它实例编辑，保存已暂停；原文件未覆盖"),
             );
             self.pending_conflict = Some(conflict);
             true
@@ -5449,7 +5556,7 @@ impl FreemindApp {
     /// 冲突窗口“取消”：不写文件，保留当前未保存状态（T12）。
     pub(crate) fn cancel_conflict(&mut self, ctx: &Context) {
         if self.pending_conflict.take().is_some() {
-            self.set_status(ctx, "已取消保存，外部文件未被覆盖");
+            self.set_status(ctx, crate::i18n::trc("已取消保存，外部文件未被覆盖"));
         }
     }
 
@@ -5459,14 +5566,20 @@ impl FreemindApp {
             return false;
         };
         if conflict.deleted {
-            self.set_status(ctx, "文件已被外部删除或移走，无法重新加载；请另存为");
+            self.set_status(
+                ctx,
+                crate::i18n::trc("文件已被外部删除或移走，无法重新加载；请另存为"),
+            );
             return false;
         }
         let backup = if self.dirty {
             match self.backup_current(ctx) {
                 Some(p) => Some(p),
                 None => {
-                    self.set_status(ctx, "当前未保存修改无法备份，已取消重新加载");
+                    self.set_status(
+                        ctx,
+                        crate::i18n::trc("当前未保存修改无法备份，已取消重新加载"),
+                    );
                     return false;
                 }
             }
@@ -5477,9 +5590,12 @@ impl FreemindApp {
         if !self.load_file(&conflict.path, ctx) {
             return false;
         }
-        let mut msg = format!("已重新加载外部修改后的 {}", conflict.path.display());
+        let mut msg = crate::ui_fmt!("已重新加载外部修改后的 {}", conflict.path.display());
         if let Some(p) = backup {
-            msg.push_str(&format!("；重载前的未保存修改已备份到 {}", p.display()));
+            msg.push_str(&crate::ui_fmt!(
+                "；重载前的未保存修改已备份到 {}",
+                p.display()
+            ));
         }
         self.set_status(ctx, msg);
         true
@@ -5515,7 +5631,7 @@ impl FreemindApp {
         ) {
             Ok(v) => v,
             Err(e) => {
-                self.set_status(ctx, format!("准备图片资源失败，未写入：{e}"));
+                self.set_status(ctx, crate::ui_fmt!("准备图片资源失败，未写入：{e}"));
                 return false;
             }
         };
@@ -5575,27 +5691,29 @@ impl FreemindApp {
                     self.remember_disk_state(path, xml.as_bytes());
                     // 保存成功后记录一版历史快照（内容未变时自动跳过；T14）
                     self.capture_history_version();
-                    let mut msg = format!("已保存 {}", path.display());
+                    let mut msg = crate::ui_fmt!("已保存 {}", path.display());
                     if resource_report.copied > 0 || resource_report.reused > 0 {
-                        msg.push_str(&format!(
+                        msg.push_str(&crate::ui_fmt!(
                             "（图片资源：复制/写入 {} 个，复用 {} 个）",
-                            resource_report.copied, resource_report.reused
+                            resource_report.copied,
+                            resource_report.reused
                         ));
                     }
                     if !resource_report.missing.is_empty() {
-                        msg.push_str(&format!(
+                        msg.push_str(&crate::ui_fmt!(
                             "；{} 个图片引用缺失未复制",
                             resource_report.missing.len()
                         ));
                     }
                     if resource_report.icons_copied > 0 || resource_report.icons_reused > 0 {
-                        msg.push_str(&format!(
+                        msg.push_str(&crate::ui_fmt!(
                             "（自定义图标：复制/写入 {} 个，复用 {} 个）",
-                            resource_report.icons_copied, resource_report.icons_reused
+                            resource_report.icons_copied,
+                            resource_report.icons_reused
                         ));
                     }
                     if !resource_report.icons_missing.is_empty() {
-                        msg.push_str(&format!(
+                        msg.push_str(&crate::ui_fmt!(
                             "；{} 个自定义图标缺失未复制（名称与顺序保留）",
                             resource_report.icons_missing.len()
                         ));
@@ -5611,7 +5729,7 @@ impl FreemindApp {
                         editor_before,
                         viewer_before,
                     );
-                    self.set_status(ctx, format!("写入失败：{e}（原文件未改动，可重试）"));
+                    self.set_status(ctx, crate::ui_fmt!("写入失败：{e}（原文件未改动，可重试）"));
                     false
                 }
             },
@@ -5623,7 +5741,7 @@ impl FreemindApp {
                     editor_before,
                     viewer_before,
                 );
-                self.set_status(ctx, format!("序列化失败：{e}"));
+                self.set_status(ctx, crate::ui_fmt!("序列化失败：{e}"));
                 false
             }
         }
@@ -5686,7 +5804,7 @@ impl FreemindApp {
                 .filter(|id| self.map.find(*id).is_some())
                 .is_none()
         {
-            self.set_status(ctx, "请先选择要导出的分支节点");
+            self.set_status(ctx, crate::i18n::trc("请先选择要导出的分支节点"));
             return;
         }
         let (filter_name, ext, default_name) = export_kind_meta(state.kind);
@@ -5708,8 +5826,8 @@ impl FreemindApp {
         match content
             .and_then(|bytes| write_file_atomic(&path, &bytes).map_err(|e| anyhow::anyhow!("{e}")))
         {
-            Ok(()) => self.set_status(ctx, format!("已导出 {}", path.display())),
-            Err(e) => self.set_status(ctx, format!("导出失败：{e}")),
+            Ok(()) => self.set_status(ctx, crate::ui_fmt!("已导出 {}", path.display())),
+            Err(e) => self.set_status(ctx, crate::ui_fmt!("导出失败：{e}")),
         }
     }
 
@@ -5724,7 +5842,7 @@ impl FreemindApp {
         let scope = if state.branch_only {
             match self.selected.filter(|id| self.map.find(*id).is_some()) {
                 Some(id) => ExportScope::Branch(id),
-                None => anyhow::bail!("请先选择要导出的分支节点"),
+                None => anyhow::bail!(crate::i18n::trc("请先选择要导出的分支节点")),
             }
         } else {
             ExportScope::Whole
@@ -5789,7 +5907,7 @@ impl FreemindApp {
     /// 分支保留全部后代（含折叠隐藏的节点）、备注与分支内部箭头链接，指向分支外的箭头链接会被清理。
     pub(crate) fn export_selected_branch_mm(&mut self, ctx: &Context) {
         let Some(id) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
-            self.set_status(ctx, "请先选择要另存的分支节点");
+            self.set_status(ctx, crate::i18n::trc("请先选择要另存的分支节点"));
             return;
         };
         let title = self
@@ -5798,8 +5916,12 @@ impl FreemindApp {
             .map(|n| n.text.clone())
             .unwrap_or_default();
         let default_name = format!("{}.mm", safe_branch_file_stem(&title));
-        let Some(path) = crate::platform::save_file("FreeMind 分支", &["mm"], &default_name, None)
-        else {
+        let Some(path) = crate::platform::save_file(
+            crate::i18n::trc("FreeMind 分支"),
+            &["mm"],
+            &default_name,
+            None,
+        ) else {
             return;
         };
         let path = if path.extension().is_none() {
@@ -5811,9 +5933,9 @@ impl FreemindApp {
         match written {
             Ok(()) => self.set_status(
                 ctx,
-                format!("已另存分支：{}（当前文档未改动）", path.display()),
+                crate::ui_fmt!("已另存分支：{}（当前文档未改动）", path.display()),
             ),
-            Err(e) => self.set_status(ctx, format!("另存分支失败：{e}")),
+            Err(e) => self.set_status(ctx, crate::ui_fmt!("另存分支失败：{e}")),
         }
     }
 
@@ -5825,23 +5947,27 @@ impl FreemindApp {
 
     /// T55：把另一个 `.mm` 文件作为子树插入当前导图（仅修改当前目标图，可一步撤销）。
     pub(crate) fn insert_map_dialog(&mut self, ctx: &Context) {
-        if !self.ensure_writable(ctx, "插入导图") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("插入导图")) {
             return;
         }
-        let Some(path) = crate::platform::pick_file("插入导图（.mm）", &["mm"]) else {
+        let Some(path) = crate::platform::pick_file(crate::i18n::trc("插入导图（.mm）"), &["mm"])
+        else {
             return;
         };
         let bytes = match std::fs::read(&path) {
             Ok(b) => b,
             Err(e) => {
-                self.set_status(ctx, format!("读取 {} 失败：{e}", path.display()));
+                self.set_status(ctx, crate::ui_fmt!("读取 {} 失败：{e}", path.display()));
                 return;
             }
         };
         let external = match mm::parse(&bytes) {
             Ok(m) => m,
             Err(e) => {
-                self.set_status(ctx, format!("插入导图失败：不是有效的 .mm 文件：{e}"));
+                self.set_status(
+                    ctx,
+                    crate::ui_fmt!("插入导图失败：不是有效的 .mm 文件：{e}"),
+                );
                 return;
             }
         };
@@ -5849,13 +5975,13 @@ impl FreemindApp {
         if self.insert_external_map(external).is_some() {
             self.set_status(
                 ctx,
-                format!(
+                crate::ui_fmt!(
                     "已插入导图：{}（{count} 个节点，可一步撤销）",
                     path.display()
                 ),
             );
         } else {
-            self.set_status(ctx, "插入导图失败，未修改文档");
+            self.set_status(ctx, crate::i18n::trc("插入导图失败，未修改文档"));
         }
     }
 
@@ -5974,7 +6100,7 @@ impl FreemindApp {
                 n.text = new_text;
             }
             self.touch();
-            self.set_status(ctx, "已修改节点文字");
+            self.set_status(ctx, crate::i18n::trc("已修改节点文字"));
         }
         self.set_primary_selection(ed.id);
         self.ensure_visible_pending = Some(ed.id);
@@ -6003,17 +6129,17 @@ impl FreemindApp {
     /// 接收后半段并复制视觉样式，但不复制备注、链接、属性、ID 与箭头。光标落在
     /// 组合字符/常见 emoji 序列内部时自动对齐到安全边界；只允许在文字内部拆分。
     pub(crate) fn split_editing_at(&mut self, char_index: usize, ctx: &Context) -> bool {
-        if !self.ensure_writable(ctx, "拆分节点") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("拆分节点")) {
             return false;
         }
         let Some(ed) = self.editing.as_ref() else {
-            self.set_status(ctx, "请先进入节点编辑再按光标拆分");
+            self.set_status(ctx, crate::i18n::trc("请先进入节点编辑再按光标拆分"));
             return false;
         };
         let id = ed.id;
         let buf = ed.buf.clone();
         let Some(parent) = self.map.parent_of(id) else {
-            self.set_status(ctx, "根节点不支持拆分");
+            self.set_status(ctx, crate::i18n::trc("根节点不支持拆分"));
             return false;
         };
         if self
@@ -6022,11 +6148,11 @@ impl FreemindApp {
             .map(|n| n.rich_html.is_some())
             .unwrap_or(false)
         {
-            self.set_status(ctx, "富文本节点不支持按光标拆分");
+            self.set_status(ctx, crate::i18n::trc("富文本节点不支持按光标拆分"));
             return false;
         }
         let Some(boundary) = grapheme_safe_split_index(&buf, char_index) else {
-            self.set_status(ctx, "请把光标放在文字中间再拆分");
+            self.set_status(ctx, crate::i18n::trc("请把光标放在文字中间再拆分"));
             return false;
         };
         let mut chars = buf.chars();
@@ -6052,7 +6178,7 @@ impl FreemindApp {
             edge,
         ) = {
             let Some(node) = self.map.find(id) else {
-                self.set_status(ctx, "节点已不存在");
+                self.set_status(ctx, crate::i18n::trc("节点已不存在"));
                 return false;
             };
             (
@@ -6088,7 +6214,7 @@ impl FreemindApp {
                 self.map = prev;
                 self.dirty = prev_dirty;
             }
-            self.set_status(ctx, "无法插入拆分后的兄弟节点");
+            self.set_status(ctx, crate::i18n::trc("无法插入拆分后的兄弟节点"));
             return false;
         };
         if let Some(node) = self.map.find_mut(new_id) {
@@ -6114,7 +6240,7 @@ impl FreemindApp {
         self.touch();
         self.select_only(new_id);
         self.ensure_visible_pending = Some(new_id);
-        self.set_status(ctx, "已按光标拆分节点");
+        self.set_status(ctx, crate::i18n::trc("已按光标拆分节点"));
         true
     }
 
@@ -6144,7 +6270,7 @@ impl FreemindApp {
 
     /// 在当前主选节点上按已键入文本开始内联编辑（追加到原文字末尾；T16）。
     fn begin_direct_typing(&mut self, typed: &str, ctx: &Context) -> bool {
-        if !self.ensure_writable(ctx, "直接键入编辑") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("直接键入编辑")) {
             return false;
         }
         if typed.is_empty() {
@@ -6158,7 +6284,10 @@ impl FreemindApp {
             None => return false,
         };
         if is_rich {
-            self.set_status(ctx, "富文本节点请用 F2 或双击进行富文本编辑");
+            self.set_status(
+                ctx,
+                crate::i18n::trc("富文本节点请用 F2 或双击进行富文本编辑"),
+            );
             return false;
         }
         let buf = format!("{current}{typed}");
@@ -6167,12 +6296,12 @@ impl FreemindApp {
         if let Some(ed) = self.editing.as_mut() {
             ed.buf = buf;
         }
-        self.set_status(ctx, "直接键入编辑：Enter 确认，Esc 取消");
+        self.set_status(ctx, crate::i18n::trc("直接键入编辑：Enter 确认，Esc 取消"));
         true
     }
 
     pub(crate) fn add_child_node(&mut self, ctx: &Context) {
-        if !self.ensure_writable(ctx, "添加子节点") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("添加子节点")) {
             return;
         }
         let parent = self
@@ -6186,7 +6315,7 @@ impl FreemindApp {
             self.start_edit(id, true, prev_dirty);
             self.set_status(
                 ctx,
-                "输入子节点文字，Enter 确认，Shift+Enter 换行，Esc 取消",
+                crate::i18n::trc("输入子节点文字，Enter 确认，Shift+Enter 换行，Esc 取消"),
             );
         }
     }
@@ -6201,7 +6330,7 @@ impl FreemindApp {
     }
 
     fn add_sibling_node_at(&mut self, ctx: &Context, after: bool) {
-        if !self.ensure_writable(ctx, "添加兄弟节点") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("添加兄弟节点")) {
             return;
         }
         let Some(sel) = self.selected else {
@@ -6232,9 +6361,9 @@ impl FreemindApp {
             self.set_status(
                 ctx,
                 if after {
-                    "输入兄弟节点文字，Enter 确认，Shift+Enter 换行，Esc 取消"
+                    crate::i18n::trc("输入兄弟节点文字，Enter 确认，Shift+Enter 换行，Esc 取消")
                 } else {
-                    "输入上方兄弟节点文字，Enter 确认，Shift+Enter 换行，Esc 取消"
+                    crate::i18n::trc("输入上方兄弟节点文字，Enter 确认，Shift+Enter 换行，Esc 取消")
                 },
             );
         }
@@ -6245,7 +6374,7 @@ impl FreemindApp {
     /// 时间格式为 `YYYY-MM-DD HH:MM:SS UTC`；编辑中只改缓冲区，Esc 可丢弃；
     /// 非编辑状态记一次撤销。界面菜单明确标注 UTC，避免误认为本地时间。
     pub(crate) fn insert_current_time(&mut self, ctx: &Context) {
-        if !self.ensure_writable(ctx, "插入时间") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("插入时间")) {
             return;
         }
         let stamp = format_system_time_utc(SystemTime::now());
@@ -6261,11 +6390,11 @@ impl FreemindApp {
                 ed.buf.push(' ');
             }
             ed.buf.push_str(&stamp);
-            self.set_status(ctx, "已插入当前时间（UTC）");
+            self.set_status(ctx, crate::i18n::trc("已插入当前时间（UTC）"));
             return;
         }
         let Some(id) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
-            self.set_status(ctx, "请先选择一个节点");
+            self.set_status(ctx, crate::i18n::trc("请先选择一个节点"));
             return;
         };
         self.push_undo();
@@ -6283,7 +6412,7 @@ impl FreemindApp {
             node.text.push_str(&stamp);
         }
         self.touch();
-        self.set_status(ctx, "已插入当前时间（UTC）");
+        self.set_status(ctx, crate::i18n::trc("已插入当前时间（UTC）"));
     }
 
     /// 解析当前选择应合并的节点：按文档顺序返回，第一个节点为保留节点（T17）。
@@ -6292,49 +6421,49 @@ impl FreemindApp {
     fn resolve_merge_run(&self) -> Result<Vec<NodeId>, String> {
         let selected = self.selected_ids();
         if selected.is_empty() {
-            return Err("请先选择要合并的节点".into());
+            return Err(crate::i18n::trc("请先选择要合并的节点").into());
         }
         if selected.len() == 1 {
             let first = selected[0];
             let Some(parent) = self.map.parent_of(first) else {
-                return Err("根节点不能合并".into());
+                return Err(crate::i18n::trc("根节点不能合并").into());
             };
             let Some(children) = self.map.find(parent).map(|p| &p.children) else {
-                return Err("父节点已不存在".into());
+                return Err(crate::i18n::trc("父节点已不存在").into());
             };
             let Some(pos) = children.iter().position(|n| n.id == first) else {
-                return Err("节点已不存在".into());
+                return Err(crate::i18n::trc("节点已不存在").into());
             };
             let Some(next) = children.get(pos + 1).map(|n| n.id) else {
-                return Err("没有下一个相邻同级节点可合并".into());
+                return Err(crate::i18n::trc("没有下一个相邻同级节点可合并").into());
             };
             return Ok(vec![first, next]);
         }
         if selected.iter().any(|id| self.map.parent_of(*id).is_none()) {
-            return Err("根节点不能合并".into());
+            return Err(crate::i18n::trc("根节点不能合并").into());
         }
         let Some(parent) = self.map.parent_of(selected[0]) else {
-            return Err("根节点不能合并".into());
+            return Err(crate::i18n::trc("根节点不能合并").into());
         };
         if selected
             .iter()
             .any(|id| self.map.parent_of(*id) != Some(parent))
         {
-            return Err("只能合并同一父节点下的相邻同级节点".into());
+            return Err(crate::i18n::trc("只能合并同一父节点下的相邻同级节点").into());
         }
         let Some(children) = self.map.find(parent).map(|p| &p.children) else {
-            return Err("父节点已不存在".into());
+            return Err(crate::i18n::trc("父节点已不存在").into());
         };
         let mut pairs: Vec<(usize, NodeId)> = Vec::with_capacity(selected.len());
         for id in selected {
             let Some(pos) = children.iter().position(|n| n.id == id) else {
-                return Err("节点已不存在".into());
+                return Err(crate::i18n::trc("节点已不存在").into());
             };
             pairs.push((pos, id));
         }
         pairs.sort_by_key(|(pos, _)| *pos);
         if pairs.windows(2).any(|w| w[1].0 != w[0].0 + 1) {
-            return Err("只能合并同一父节点下相邻的同级节点".into());
+            return Err(crate::i18n::trc("只能合并同一父节点下相邻的同级节点").into());
         }
         Ok(pairs.into_iter().map(|(_, id)| id).collect())
     }
@@ -6342,23 +6471,23 @@ impl FreemindApp {
     /// 生成合并后的文本、备注、子节点计数等，并校验可无损保留的元数据（T17）。
     fn plan_merge(&self, run: &[NodeId]) -> Result<MergePlan, String> {
         if run.len() < 2 {
-            return Err("至少需要两个相邻同级节点才能合并".into());
+            return Err(crate::i18n::trc("至少需要两个相邻同级节点才能合并").into());
         }
         let survivor = run[0];
         let Some(parent) = self.map.parent_of(survivor) else {
-            return Err("根节点不能合并".into());
+            return Err(crate::i18n::trc("根节点不能合并").into());
         };
         let Some(children) = self.map.find(parent).map(|p| &p.children) else {
-            return Err("父节点已不存在".into());
+            return Err(crate::i18n::trc("父节点已不存在").into());
         };
         let mut last: Option<usize> = None;
         for id in run {
             let Some(pos) = children.iter().position(|n| n.id == *id) else {
-                return Err("合并节点已变化，请重新选择".into());
+                return Err(crate::i18n::trc("合并节点已变化，请重新选择").into());
             };
             if let Some(prev) = last {
                 if pos != prev + 1 {
-                    return Err("只能合并同一父节点下相邻的同级节点".into());
+                    return Err(crate::i18n::trc("只能合并同一父节点下相邻的同级节点").into());
                 }
             }
             last = Some(pos);
@@ -6366,12 +6495,12 @@ impl FreemindApp {
         let mut nodes: Vec<&Node> = Vec::with_capacity(run.len());
         for id in run {
             let Some(node) = self.map.find(*id) else {
-                return Err("合并节点已不存在".into());
+                return Err(crate::i18n::trc("合并节点已不存在").into());
             };
             nodes.push(node);
         }
         if nodes.iter().any(|n| n.rich_html.is_some()) {
-            return Err("合并包含富文本节点，暂不支持；请先转为纯文本".into());
+            return Err(crate::i18n::trc("合并包含富文本节点，暂不支持；请先转为纯文本").into());
         }
         // 一个节点只能保留一个 LINK：多个不同链接会丢失信息，直接拒绝。
         let mut links: Vec<String> = Vec::new();
@@ -6383,13 +6512,15 @@ impl FreemindApp {
             }
         }
         if links.len() > 1 {
-            return Err(format!(
+            return Err(crate::ui_fmt!(
                 "合并节点包含多个不同链接（{} 个），无法无损保留",
                 links.len()
             ));
         }
         if nodes.iter().any(|n| !n.extra_links.is_empty()) {
-            return Err("合并节点包含额外链接（多链接扩展），无法无损保留".into());
+            return Err(
+                crate::i18n::trc("合并节点包含额外链接（多链接扩展），无法无损保留").into(),
+            );
         }
         // 扩展属性同名不同值无法同时写回；同名同值可去重。
         let mut extra_attrs: Vec<(String, String)> = Vec::new();
@@ -6397,7 +6528,7 @@ impl FreemindApp {
             for (key, value) in &node.extra_attrs {
                 if let Some((_, prev)) = extra_attrs.iter().find(|(k, _)| k == key) {
                     if prev != value {
-                        return Err(format!("合并节点包含冲突的扩展属性：{key}"));
+                        return Err(crate::ui_fmt!("合并节点包含冲突的扩展属性：{key}"));
                     }
                 } else {
                     extra_attrs.push((key.clone(), value.clone()));
@@ -6466,7 +6597,7 @@ impl FreemindApp {
 
     /// 合并相邻同级节点；多个备注需要拼接时先展示预览确认（T17）。
     pub(crate) fn merge_selected_siblings(&mut self, ctx: &Context) {
-        if !self.ensure_writable(ctx, "合并节点") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("合并节点")) {
             return;
         }
         if self
@@ -6474,11 +6605,11 @@ impl FreemindApp {
             .map(|id| self.selected_ids().contains(&id))
             .unwrap_or(false)
         {
-            self.set_status(ctx, "专注临时根节点不能合并");
+            self.set_status(ctx, crate::i18n::trc("专注临时根节点不能合并"));
             return;
         }
         if self.editing.is_some() {
-            self.set_status(ctx, "请先结束当前编辑再合并节点");
+            self.set_status(ctx, crate::i18n::trc("请先结束当前编辑再合并节点"));
             return;
         }
         let run = match self.resolve_merge_run() {
@@ -6497,7 +6628,10 @@ impl FreemindApp {
         };
         if plan.note_sources > 1 {
             self.pending_merge = Some(plan);
-            self.set_status(ctx, "多个节点带备注：请检查合并预览后确认");
+            self.set_status(
+                ctx,
+                crate::i18n::trc("多个节点带备注：请检查合并预览后确认"),
+            );
             return;
         }
         self.apply_merge_plan(&plan, ctx);
@@ -6505,7 +6639,7 @@ impl FreemindApp {
 
     /// 确认备注冲突的合并预览（T17）。
     pub(crate) fn confirm_merge(&mut self, ctx: &Context) {
-        if !self.ensure_writable(ctx, "确认合并") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("确认合并")) {
             return;
         }
         let Some(pending) = self.pending_merge.take() else {
@@ -6520,7 +6654,7 @@ impl FreemindApp {
     /// 取消备注冲突的合并预览（T17）。
     pub(crate) fn cancel_merge(&mut self, ctx: &Context) {
         if self.pending_merge.take().is_some() {
-            self.set_status(ctx, "已取消合并");
+            self.set_status(ctx, crate::i18n::trc("已取消合并"));
         }
     }
 
@@ -6546,15 +6680,15 @@ impl FreemindApp {
         let run = plan.run.clone();
         let survivor = plan.survivor;
         let Some(_parent) = self.map.parent_of(survivor) else {
-            self.set_status(ctx, "根节点不能合并");
+            self.set_status(ctx, crate::i18n::trc("根节点不能合并"));
             return;
         };
         let Some(run_ok) = self.plan_merge(&run).ok() else {
-            self.set_status(ctx, "合并节点已变化，请重新选择");
+            self.set_status(ctx, crate::i18n::trc("合并节点已变化，请重新选择"));
             return;
         };
         if run_ok.survivor != survivor {
-            self.set_status(ctx, "合并节点已变化，请重新选择");
+            self.set_status(ctx, crate::i18n::trc("合并节点已变化，请重新选择"));
             return;
         }
         let removed_runtime: HashSet<NodeId> = run.iter().skip(1).copied().collect();
@@ -6685,23 +6819,23 @@ impl FreemindApp {
         self.touch();
         self.select_only(survivor);
         self.ensure_visible_pending = Some(survivor);
-        self.set_status(ctx, format!("已合并 {} 个同级节点", run.len()));
+        self.set_status(ctx, crate::ui_fmt!("已合并 {} 个同级节点", run.len()));
     }
 
     /// 在选中节点与父节点之间插入新父节点，并进入命名编辑。
     pub(crate) fn insert_parent_node(&mut self, ctx: &Context) {
-        if !self.ensure_writable(ctx, "插入父节点") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("插入父节点")) {
             return;
         }
         let targets = self.batch_top_level_selected();
         if targets.is_empty() {
-            self.set_status(ctx, "根节点不能插入父节点");
+            self.set_status(ctx, crate::i18n::trc("根节点不能插入父节点"));
             return;
         }
         if targets.len() == 1 {
             let id = targets[0];
             if !self.map.can_insert_parent(id) {
-                self.set_status(ctx, "根节点不能插入父节点");
+                self.set_status(ctx, crate::i18n::trc("根节点不能插入父节点"));
                 return;
             }
             let prev_dirty = self.dirty;
@@ -6711,11 +6845,11 @@ impl FreemindApp {
                 self.start_edit(new_id, true, prev_dirty);
                 self.set_status(
                     ctx,
-                    "输入新父节点文字，Enter 确认，Shift+Enter 换行，Esc 取消",
+                    crate::i18n::trc("输入新父节点文字，Enter 确认，Shift+Enter 换行，Esc 取消"),
                 );
             } else {
                 self.undo.pop();
-                self.set_status(ctx, "无法插入父节点");
+                self.set_status(ctx, crate::i18n::trc("无法插入父节点"));
             }
             return;
         }
@@ -6724,18 +6858,18 @@ impl FreemindApp {
         // 移入其下；节点 ID、子树、备注与引用保持不变（T21）。
         let first = targets[0];
         let Some(first_parent) = self.map.parent_of(first) else {
-            self.set_status(ctx, "无法插入共同父节点：节点已不存在");
+            self.set_status(ctx, crate::i18n::trc("无法插入共同父节点：节点已不存在"));
             return;
         };
         let Some(first_index) = self.map.index_of(first_parent, first) else {
-            self.set_status(ctx, "无法插入共同父节点：找不到节点位置");
+            self.set_status(ctx, crate::i18n::trc("无法插入共同父节点：找不到节点位置"));
             return;
         };
         if targets
             .iter()
             .any(|id| self.map.find(*id).is_none() || self.map.parent_of(*id).is_none())
         {
-            self.set_status(ctx, "无法插入共同父节点：节点已不存在");
+            self.set_status(ctx, crate::i18n::trc("无法插入共同父节点：节点已不存在"));
             return;
         }
         let root_id = self.map.root.id;
@@ -6762,7 +6896,7 @@ impl FreemindApp {
                 self.map = prev;
                 self.dirty = prev_dirty;
             }
-            self.set_status(ctx, "无法插入共同父节点");
+            self.set_status(ctx, crate::i18n::trc("无法插入共同父节点"));
             return;
         };
         let insert_at = first_index.saturating_sub(removed_before);
@@ -6771,7 +6905,7 @@ impl FreemindApp {
                 self.map = prev;
                 self.dirty = prev_dirty;
             }
-            self.set_status(ctx, "无法插入共同父节点");
+            self.set_status(ctx, crate::i18n::trc("无法插入共同父节点"));
             return;
         };
         if let Some(parent_node) = self.map.find_mut(new_id) {
@@ -6786,7 +6920,7 @@ impl FreemindApp {
                 self.map = prev;
                 self.dirty = prev_dirty;
             }
-            self.set_status(ctx, "无法插入共同父节点");
+            self.set_status(ctx, crate::i18n::trc("无法插入共同父节点"));
             return;
         }
         let moved = targets.len();
@@ -6794,7 +6928,7 @@ impl FreemindApp {
         self.start_edit(new_id, true, prev_dirty);
         self.set_status(
             ctx,
-            format!(
+            crate::ui_fmt!(
                 "已插入共同父节点（{moved} 个节点）；输入文字，Enter 确认，Shift+Enter 换行，Esc 取消"
             ),
         );
@@ -6802,19 +6936,19 @@ impl FreemindApp {
 
     /// 将选中节点升一级（保留子树、ID、顺序与引用）。
     pub(crate) fn promote_selected(&mut self, ctx: &Context) {
-        if !self.ensure_writable(ctx, "升级节点") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("升级节点")) {
             return;
         }
         let Some(id) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
-            self.set_status(ctx, "请先选择一个节点");
+            self.set_status(ctx, crate::i18n::trc("请先选择一个节点"));
             return;
         };
         if self.focus_root == Some(id) {
-            self.set_status(ctx, "专注临时根节点不能升一级");
+            self.set_status(ctx, crate::i18n::trc("专注临时根节点不能升一级"));
             return;
         }
         if !self.map.can_promote(id) {
-            self.set_status(ctx, "根节点或根的直接子节点不能升一级");
+            self.set_status(ctx, crate::i18n::trc("根节点或根的直接子节点不能升一级"));
             return;
         }
         self.push_undo();
@@ -6822,28 +6956,28 @@ impl FreemindApp {
             self.touch();
             self.set_primary_selection(id);
             self.ensure_visible_pending = Some(id);
-            self.set_status(ctx, "已升一级");
+            self.set_status(ctx, crate::i18n::trc("已升一级"));
         } else {
             self.undo.pop();
-            self.set_status(ctx, "无法升一级");
+            self.set_status(ctx, crate::i18n::trc("无法升一级"));
         }
     }
 
     /// 将选中节点降一级，挂到前一个同级节点下。
     pub(crate) fn demote_selected(&mut self, ctx: &Context) {
-        if !self.ensure_writable(ctx, "降级节点") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("降级节点")) {
             return;
         }
         let Some(id) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
-            self.set_status(ctx, "请先选择一个节点");
+            self.set_status(ctx, crate::i18n::trc("请先选择一个节点"));
             return;
         };
         if self.focus_root == Some(id) {
-            self.set_status(ctx, "专注临时根节点不能降一级");
+            self.set_status(ctx, crate::i18n::trc("专注临时根节点不能降一级"));
             return;
         }
         if !self.map.can_demote(id) {
-            self.set_status(ctx, "根节点或第一个同级节点不能降一级");
+            self.set_status(ctx, crate::i18n::trc("根节点或第一个同级节点不能降一级"));
             return;
         }
         self.push_undo();
@@ -6851,10 +6985,10 @@ impl FreemindApp {
             self.touch();
             self.set_primary_selection(id);
             self.ensure_visible_pending = Some(id);
-            self.set_status(ctx, "已降一级");
+            self.set_status(ctx, crate::i18n::trc("已降一级"));
         } else {
             self.undo.pop();
-            self.set_status(ctx, "无法降一级");
+            self.set_status(ctx, crate::i18n::trc("无法降一级"));
         }
     }
 
@@ -6862,7 +6996,7 @@ impl FreemindApp {
     ///
     /// 选区同时包含根节点时根节点被忽略，其余可删除节点照常处理。
     pub(crate) fn delete_selected(&mut self, ctx: &Context) {
-        if !self.ensure_writable(ctx, "删除节点") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("删除节点")) {
             return;
         }
         let selection = self.selected_ids();
@@ -6892,7 +7026,7 @@ impl FreemindApp {
             })
             .collect();
         if targets.is_empty() {
-            self.set_status(ctx, "根节点不能删除");
+            self.set_status(ctx, crate::i18n::trc("根节点不能删除"));
             return;
         }
         let single = selection.len() == 1;
@@ -6923,7 +7057,7 @@ impl FreemindApp {
         }
         if removed == 0 {
             self.undo.pop();
-            self.set_status(ctx, "未删除任何节点");
+            self.set_status(ctx, crate::i18n::trc("未删除任何节点"));
             return;
         }
         self.touch();
@@ -6934,9 +7068,9 @@ impl FreemindApp {
             self.clear_selection();
         }
         if single {
-            self.set_status(ctx, "已删除节点");
+            self.set_status(ctx, crate::i18n::trc("已删除节点"));
         } else {
-            self.set_status(ctx, format!("已删除 {removed} 个节点"));
+            self.set_status(ctx, crate::ui_fmt!("已删除 {removed} 个节点"));
         }
     }
 
@@ -6988,22 +7122,22 @@ impl FreemindApp {
     ///
     /// 若存在受影响的箭头或本地链接，先弹出确认窗口；无引用时直接删除。
     pub(crate) fn delete_selected_keep_children(&mut self, ctx: &Context) {
-        if !self.ensure_writable(ctx, "删除节点并保留孩子") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("删除节点并保留孩子")) {
             return;
         }
         let Some(id) = self.selected else {
-            self.set_status(ctx, "请先选择一个节点");
+            self.set_status(ctx, crate::i18n::trc("请先选择一个节点"));
             return;
         };
         if self.focus_root == Some(id) {
-            self.set_status(ctx, "专注临时根节点不能删除");
+            self.set_status(ctx, crate::i18n::trc("专注临时根节点不能删除"));
             return;
         }
         let Some(text) = self.map.find(id).map(|n| n.text.clone()) else {
             return;
         };
         if self.map.is_root(id) {
-            self.set_status(ctx, "根节点不能删除");
+            self.set_status(ctx, crate::i18n::trc("根节点不能删除"));
             return;
         }
         let (incoming_arrows, outgoing_arrows, link_refs) = self.keep_delete_ref_counts(id);
@@ -7022,18 +7156,18 @@ impl FreemindApp {
 
     /// 确认“删除但保留孩子”（T18），先重新确认节点仍存在且不是根。
     pub(crate) fn confirm_keep_delete(&mut self, ctx: &Context) {
-        if !self.ensure_writable(ctx, "确认删除") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("确认删除")) {
             return;
         }
         let Some(pending) = self.pending_keep_delete.take() else {
             return;
         };
         if self.map.find(pending.id).is_none() {
-            self.set_status(ctx, "节点已不存在，已取消删除");
+            self.set_status(ctx, crate::i18n::trc("节点已不存在，已取消删除"));
             return;
         }
         if self.map.is_root(pending.id) {
-            self.set_status(ctx, "根节点不能删除");
+            self.set_status(ctx, crate::i18n::trc("根节点不能删除"));
             return;
         }
         self.perform_keep_delete(pending.id, &pending.text, ctx);
@@ -7042,21 +7176,21 @@ impl FreemindApp {
     /// 取消“删除但保留孩子”的引用确认（T18）。
     pub(crate) fn cancel_keep_delete(&mut self, ctx: &Context) {
         if self.pending_keep_delete.take().is_some() {
-            self.set_status(ctx, "已取消删除，节点与引用保持不变");
+            self.set_status(ctx, crate::i18n::trc("已取消删除，节点与引用保持不变"));
         }
     }
 
     /// 真正执行“删除但保留孩子”：一次撤销、选中首个被提升的孩子或父节点（T18）。
     fn perform_keep_delete(&mut self, id: NodeId, text: &str, ctx: &Context) {
         if self.map.is_root(id) {
-            self.set_status(ctx, "根节点不能删除");
+            self.set_status(ctx, crate::i18n::trc("根节点不能删除"));
             return;
         }
         let parent = self.map.parent_of(id);
         self.push_undo();
         let Some(promoted) = self.map.remove_node_keep_children(id) else {
             self.undo.pop();
-            self.set_status(ctx, "无法删除节点");
+            self.set_status(ctx, crate::i18n::trc("无法删除节点"));
             return;
         };
         self.touch();
@@ -7068,26 +7202,29 @@ impl FreemindApp {
         self.select_only(next);
         self.ensure_visible_pending = Some(next);
         if promoted.is_empty() {
-            self.set_status(ctx, format!("已删除节点“{text}”"));
+            self.set_status(ctx, crate::ui_fmt!("已删除节点“{text}”"));
         } else {
             self.set_status(
                 ctx,
-                format!("已删除节点“{text}”并保留 {} 个孩子", promoted.len()),
+                crate::ui_fmt!("已删除节点“{text}”并保留 {} 个孩子", promoted.len()),
             );
         }
     }
 
     /// 排序当前主选节点的同级节点（父节点下的直接孩子；T19）。
     pub(crate) fn sort_siblings(&mut self, mode: ChildSort, ctx: &Context) {
-        if !self.ensure_writable(ctx, "排序同级节点") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("排序同级节点")) {
             return;
         }
         let Some(id) = self.selected else {
-            self.set_status(ctx, "请先选择一个节点");
+            self.set_status(ctx, crate::i18n::trc("请先选择一个节点"));
             return;
         };
         let Some(parent) = self.map.parent_of(id) else {
-            self.set_status(ctx, "根节点没有同级节点；请使用“排序子节点”");
+            self.set_status(
+                ctx,
+                crate::i18n::trc("根节点没有同级节点；请使用“排序子节点”"),
+            );
             return;
         };
         self.sort_children_of(parent, mode, ctx);
@@ -7095,11 +7232,11 @@ impl FreemindApp {
 
     /// 排序当前主选节点的直接孩子（T19）；根节点也可作为父节点。
     pub(crate) fn sort_selected_children(&mut self, mode: ChildSort, ctx: &Context) {
-        if !self.ensure_writable(ctx, "排序子节点") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("排序子节点")) {
             return;
         }
         let Some(id) = self.selected else {
-            self.set_status(ctx, "请先选择一个节点");
+            self.set_status(ctx, crate::i18n::trc("请先选择一个节点"));
             return;
         };
         if self.map.find(id).is_none() {
@@ -7114,13 +7251,13 @@ impl FreemindApp {
             return;
         };
         if child_count < 2 {
-            self.set_status(ctx, "子节点不足两个，无需排序");
+            self.set_status(ctx, crate::i18n::trc("子节点不足两个，无需排序"));
             return;
         }
         self.push_undo();
         if !self.map.sort_children(parent, mode) {
             self.undo.pop();
-            self.set_status(ctx, "同级顺序未变化");
+            self.set_status(ctx, crate::i18n::trc("同级顺序未变化"));
             return;
         }
         self.touch();
@@ -7132,19 +7269,19 @@ impl FreemindApp {
             self.select_only(parent);
         }
         self.ensure_visible_pending = self.selected.or(Some(parent));
-        self.set_status(ctx, format!("已按{}排序同级节点", mode.label()));
+        self.set_status(ctx, crate::ui_fmt!("已按{}排序同级节点", mode.label()));
     }
 
     /// 上移或下移同级兄弟顺序（`delta < 0` 上移，`delta > 0` 下移）。
     pub(crate) fn move_selected_sibling(&mut self, ctx: &Context, delta: isize) {
-        if !self.ensure_writable(ctx, "移动节点顺序") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("移动节点顺序")) {
             return;
         }
         let Some(id) = self.selected else {
             return;
         };
         if self.focus_root == Some(id) {
-            self.set_status(ctx, "专注临时根节点不能调整同级顺序");
+            self.set_status(ctx, crate::i18n::trc("专注临时根节点不能调整同级顺序"));
             return;
         }
         if self.map.is_root(id) {
@@ -7157,9 +7294,9 @@ impl FreemindApp {
             self.set_status(
                 ctx,
                 if delta < 0 {
-                    "已上移节点"
+                    crate::i18n::trc("已上移节点")
                 } else {
-                    "已下移节点"
+                    crate::i18n::trc("已下移节点")
                 },
             );
         } else {
@@ -7172,7 +7309,7 @@ impl FreemindApp {
     pub(crate) fn copy_selected(&mut self, ctx: &Context) {
         let ids = self.copy_source_ids();
         if ids.is_empty() {
-            self.set_status(ctx, "请先选择要复制的节点");
+            self.set_status(ctx, crate::i18n::trc("请先选择要复制的节点"));
             return;
         }
         let nodes: Vec<Node> = ids
@@ -7180,7 +7317,7 @@ impl FreemindApp {
             .filter_map(|id| self.map.find(*id).cloned())
             .collect();
         if nodes.len() != ids.len() {
-            self.set_status(ctx, "复制失败：节点已不存在");
+            self.set_status(ctx, crate::i18n::trc("复制失败：节点已不存在"));
             return;
         }
         let text = self.forest_to_text(&ids);
@@ -7188,16 +7325,16 @@ impl FreemindApp {
         self.clipboard_text = Some(text.clone());
         ctx.copy_text(text);
         let status = if ids.len() == 1 {
-            "已复制节点（含子树）".to_string()
+            crate::i18n::trc("已复制节点（含子树）").to_string()
         } else {
-            format!("已复制 {} 个顶层节点（含子树）", ids.len())
+            crate::ui_fmt!("已复制 {} 个顶层节点（含子树）", ids.len())
         };
         self.set_status(ctx, status);
     }
 
     /// 剪切选中节点及其子树；多选时按顶层目标批量剪切，一次撤销（T21）。
     pub(crate) fn cut_selected(&mut self, ctx: &Context) {
-        if !self.ensure_writable(ctx, "剪切节点") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("剪切节点")) {
             return;
         }
         let ids = self.batch_top_level_selected();
@@ -7207,9 +7344,9 @@ impl FreemindApp {
             self.set_status(
                 ctx,
                 if root_only {
-                    "根节点不能剪切"
+                    crate::i18n::trc("根节点不能剪切")
                 } else {
-                    "请先选择非根节点"
+                    crate::i18n::trc("请先选择非根节点")
                 },
             );
             return;
@@ -7219,7 +7356,7 @@ impl FreemindApp {
             .filter_map(|id| self.map.find(*id).cloned())
             .collect();
         if nodes.len() != ids.len() {
-            self.set_status(ctx, "剪切失败：节点已不存在；未修改文档");
+            self.set_status(ctx, crate::i18n::trc("剪切失败：节点已不存在；未修改文档"));
             return;
         }
         let text = self.forest_to_text(&ids);
@@ -7247,7 +7384,7 @@ impl FreemindApp {
                     self.map = prev;
                     self.dirty = prev_dirty;
                 }
-                self.set_status(ctx, "剪切失败；未修改文档");
+                self.set_status(ctx, crate::i18n::trc("剪切失败；未修改文档"));
                 return;
             }
         }
@@ -7257,9 +7394,9 @@ impl FreemindApp {
         self.touch();
         self.select_only(follow);
         let status = if ids.len() == 1 {
-            "已剪切节点（含子树）".to_string()
+            crate::i18n::trc("已剪切节点（含子树）").to_string()
         } else {
-            format!("已剪切 {} 个顶层节点（含子树）", ids.len())
+            crate::ui_fmt!("已剪切 {} 个顶层节点（含子树）", ids.len())
         };
         self.set_status(ctx, status);
     }
@@ -7267,7 +7404,7 @@ impl FreemindApp {
     /// 复制当前主选节点的纯文字到系统剪贴板；不改写内部子树剪贴板（T19）。
     pub(crate) fn copy_selected_text(&mut self, ctx: &Context) {
         let Some(id) = self.selected else {
-            self.set_status(ctx, "请先选择一个节点");
+            self.set_status(ctx, crate::i18n::trc("请先选择一个节点"));
             return;
         };
         let Some(text) = self.map.find(id).map(|n| n.text.clone()) else {
@@ -7278,7 +7415,7 @@ impl FreemindApp {
         // 同时记录文本，便于沿用“外部文本是否等于上次复制”的判定。
         self.clipboard.clear();
         self.clipboard_text = Some(text);
-        self.set_status(ctx, "已复制节点纯文字");
+        self.set_status(ctx, crate::i18n::trc("已复制节点纯文字"));
     }
 
     /// 快速复制当前主选分支为同级兄弟（T19，Ctrl+D）。
@@ -7286,19 +7423,19 @@ impl FreemindApp {
     /// 副本经 `insert_subtree` 重新分配运行期 ID 并清除文件内 ID/箭头链接，
     /// 不会产生重复 ID；一次撤销。
     pub(crate) fn duplicate_selected_branch(&mut self, ctx: &Context) {
-        if !self.ensure_writable(ctx, "复制分支") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("复制分支")) {
             return;
         }
         let Some(id) = self.selected else {
-            self.set_status(ctx, "请先选择一个节点");
+            self.set_status(ctx, crate::i18n::trc("请先选择一个节点"));
             return;
         };
         if self.focus_root == Some(id) {
-            self.set_status(ctx, "专注临时根节点不能复制为同级分支");
+            self.set_status(ctx, crate::i18n::trc("专注临时根节点不能复制为同级分支"));
             return;
         }
         if self.map.is_root(id) {
-            self.set_status(ctx, "根节点不能复制为同级分支");
+            self.set_status(ctx, crate::i18n::trc("根节点不能复制为同级分支"));
             return;
         }
         let Some(parent) = self.map.parent_of(id) else {
@@ -7321,16 +7458,16 @@ impl FreemindApp {
             self.touch();
             self.select_only(new_id);
             self.ensure_visible_pending = Some(new_id);
-            self.set_status(ctx, "已快速复制分支");
+            self.set_status(ctx, crate::i18n::trc("已快速复制分支"));
         } else {
             self.undo.pop();
-            self.set_status(ctx, "复制分支失败");
+            self.set_status(ctx, crate::i18n::trc("复制分支失败"));
         }
     }
 
     /// 粘贴到当前选中节点下：优先检测外部剪贴板文本，若与上次内部复制一致则无损粘贴完整子树。
     pub(crate) fn paste_into_selected(&mut self, ctx: &Context, external_text: Option<&str>) {
-        if !self.ensure_writable(ctx, "粘贴节点") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("粘贴节点")) {
             return;
         }
         let parent = self
@@ -7366,7 +7503,7 @@ impl FreemindApp {
                         self.map = prev;
                         self.dirty = prev_dirty;
                     }
-                    self.set_status(ctx, "粘贴失败；未修改文档");
+                    self.set_status(ctx, crate::i18n::trc("粘贴失败；未修改文档"));
                     return;
                 }
             }
@@ -7375,9 +7512,9 @@ impl FreemindApp {
                 self.select_group(&new_ids, first);
                 self.ensure_visible_pending = Some(first);
                 let status = if count == 1 {
-                    "已粘贴子树".to_string()
+                    crate::i18n::trc("已粘贴子树").to_string()
                 } else {
-                    format!("已粘贴 {count} 个顶层子树")
+                    crate::ui_fmt!("已粘贴 {count} 个顶层子树")
                 };
                 self.set_status(ctx, status);
                 return;
@@ -7403,7 +7540,7 @@ impl FreemindApp {
                     self.touch();
                     self.select_only(id);
                     self.ensure_visible_pending = Some(id);
-                    self.set_status(ctx, "已从剪贴板粘贴为子节点");
+                    self.set_status(ctx, crate::i18n::trc("已从剪贴板粘贴为子节点"));
                     return;
                 } else {
                     self.undo.pop();
@@ -7411,11 +7548,14 @@ impl FreemindApp {
             }
         }
 
-        self.set_status(ctx, "剪贴板为空（提示：可使用 Ctrl+V 粘贴外部多行文本）");
+        self.set_status(
+            ctx,
+            crate::i18n::trc("剪贴板为空（提示：可使用 Ctrl+V 粘贴外部多行文本）"),
+        );
     }
 
     pub(crate) fn toggle_fold(&mut self, ctx: &Context) {
-        if !self.ensure_writable(ctx, "折叠/展开节点") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("折叠/展开节点")) {
             return;
         }
         let Some(id) = self.selected else {
@@ -7427,7 +7567,7 @@ impl FreemindApp {
             .map(|n| !n.children.is_empty())
             .unwrap_or(false);
         if !has_children {
-            self.set_status(ctx, "该节点没有子节点");
+            self.set_status(ctx, crate::i18n::trc("该节点没有子节点"));
             return;
         }
         self.push_undo();
@@ -7440,7 +7580,7 @@ impl FreemindApp {
     }
 
     pub(crate) fn set_all_folded(&mut self, folded: bool, ctx: &Context) {
-        if !self.ensure_writable(ctx, "折叠/展开全部") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("折叠/展开全部")) {
             return;
         }
         self.push_undo();
@@ -7460,15 +7600,15 @@ impl FreemindApp {
         self.set_status(
             ctx,
             if folded {
-                "已折叠全部"
+                crate::i18n::trc("已折叠全部")
             } else {
-                "已展开全部"
+                crate::i18n::trc("已展开全部")
             },
         );
     }
 
     pub(crate) fn balance_sides(&mut self, ctx: &Context) {
-        if !self.ensure_writable(ctx, "均衡分配分支") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("均衡分配分支")) {
             return;
         }
         self.push_undo();
@@ -7476,12 +7616,12 @@ impl FreemindApp {
             c.position = Some(if i % 2 == 0 { "right" } else { "left" }.to_string());
         }
         self.touch();
-        self.set_status(ctx, "已按左右均衡分配主分支");
+        self.set_status(ctx, crate::i18n::trc("已按左右均衡分配主分支"));
     }
 
     /// 设置根节点一级子节点的方向（`left` / `right`）。
     pub(crate) fn set_branch_side(&mut self, id: NodeId, side: &str, ctx: &Context) {
-        if !self.ensure_writable(ctx, "调整分支方向") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("调整分支方向")) {
             return;
         }
         if self.map.parent_of(id) != Some(self.map.root.id) {
@@ -7496,16 +7636,16 @@ impl FreemindApp {
         self.set_status(
             ctx,
             if side == "left" {
-                "已移到左侧分支"
+                crate::i18n::trc("已移到左侧分支")
             } else {
-                "已移到右侧分支"
+                crate::i18n::trc("已移到右侧分支")
             },
         );
     }
 
     /// 切换节点的内置图标（T36：按规范标识/别名判断是否已选；未知图标只按原名匹配）。
     pub(crate) fn toggle_node_icon(&mut self, id: NodeId, icon: &str, ctx: &Context) {
-        if !self.ensure_writable(ctx, "修改节点图标") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("修改节点图标")) {
             return;
         }
         self.push_undo();
@@ -7521,13 +7661,13 @@ impl FreemindApp {
             }
         }
         self.touch();
-        self.set_status(ctx, "已更新节点图标");
+        self.set_status(ctx, crate::i18n::trc("已更新节点图标"));
     }
 
     /// 移除节点上指定下标的图标；其余图标（含未知图标）的名称与相对顺序不变。
     /// T36/T47：只读模式拒绝写入；下标越界不产生撤销或时间更新。
     pub(crate) fn remove_node_icon_at(&mut self, id: NodeId, index: usize, ctx: &Context) {
-        if !self.ensure_writable(ctx, "移除节点图标") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("移除节点图标")) {
             return;
         }
         let valid = self
@@ -7543,13 +7683,13 @@ impl FreemindApp {
             n.icons.remove(index);
         }
         self.touch();
-        self.set_status(ctx, "已移除节点图标");
+        self.set_status(ctx, crate::i18n::trc("已移除节点图标"));
     }
 
     /// 调整节点上图标顺序：`delta` 为 -1 左移、1 右移；未知图标同样参与排序并按原样保留。
     /// T36/T47：只读模式拒绝写入；越界移动不产生撤销或时间更新。
     pub(crate) fn move_node_icon(&mut self, id: NodeId, index: usize, delta: isize, ctx: &Context) {
-        if !self.ensure_writable(ctx, "调整图标顺序") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("调整图标顺序")) {
             return;
         }
         let valid = self.map.find(id).and_then(|n| {
@@ -7565,12 +7705,12 @@ impl FreemindApp {
             n.icons.swap(from, to);
         }
         self.touch();
-        self.set_status(ctx, "已调整图标顺序");
+        self.set_status(ctx, crate::i18n::trc("已调整图标顺序"));
     }
 
     /// 清除节点上的全部图标（T36/T47：只读拒绝；无图标时不产生撤销/时间更新）。
     pub(crate) fn clear_node_icons(&mut self, id: NodeId, ctx: &Context) {
-        if !self.ensure_writable(ctx, "清除节点图标") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("清除节点图标")) {
             return;
         }
         let has_icons = self
@@ -7586,19 +7726,20 @@ impl FreemindApp {
             n.icons.clear();
         }
         self.touch();
-        self.set_status(ctx, "已清除节点图标");
+        self.set_status(ctx, crate::i18n::trc("已清除节点图标"));
     }
 
     /// 选择并导入一个用户自定义图标（T37）；通过文件对话框选择位图文件。
     ///
     /// 只读模式拒绝；取消选择无副作用。
     pub(crate) fn import_custom_icon_dialog(&mut self, ctx: &Context) {
-        if !self.ensure_writable(ctx, "导入自定义图标") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("导入自定义图标")) {
             return;
         }
-        let Some(path) =
-            crate::platform::pick_file("导入自定义图标", crate::icons::CUSTOM_ICON_EXTS)
-        else {
+        let Some(path) = crate::platform::pick_file(
+            crate::i18n::trc("导入自定义图标"),
+            crate::icons::CUSTOM_ICON_EXTS,
+        ) else {
             return;
         };
         self.import_custom_icon_file(&path, ctx);
@@ -7611,11 +7752,11 @@ impl FreemindApp {
     /// - 同名不同内容自动改名、不覆盖；只接受位图，拒绝 SVG/脚本/超大文件；
     /// - 只在导入成功且节点尚未有该图标时产生一次撤销并更新 MODIFIED；只读模式拒绝。
     pub(crate) fn import_custom_icon_file(&mut self, path: &Path, ctx: &Context) -> Option<String> {
-        if !self.ensure_writable(ctx, "导入自定义图标") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("导入自定义图标")) {
             return None;
         }
         let Some(id) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
-            self.set_status(ctx, "请先选择要添加自定义图标的节点");
+            self.set_status(ctx, crate::i18n::trc("请先选择要添加自定义图标的节点"));
             return None;
         };
         let base = self.map_base_dir();
@@ -7630,7 +7771,7 @@ impl FreemindApp {
                 if already {
                     self.set_status(
                         ctx,
-                        format!(
+                        crate::ui_fmt!(
                             "已导入自定义图标：{}（{}；当前节点已有此图标）",
                             imported.name,
                             imported.state.label()
@@ -7645,7 +7786,7 @@ impl FreemindApp {
                 self.touch();
                 self.set_status(
                     ctx,
-                    format!(
+                    crate::ui_fmt!(
                         "已导入自定义图标：{}（{}）并添加到当前节点（可撤销）",
                         imported.name,
                         imported.state.label()
@@ -7654,7 +7795,7 @@ impl FreemindApp {
                 Some(code)
             }
             Err(e) => {
-                self.set_status(ctx, format!("导入自定义图标失败：{e}"));
+                self.set_status(ctx, crate::ui_fmt!("导入自定义图标失败：{e}"));
                 None
             }
         }
@@ -7662,7 +7803,7 @@ impl FreemindApp {
 
     /// 设置节点背景色（`None` 恢复主题默认）。T47 只读拒绝；颜色未变化不写撤销/时间。
     pub(crate) fn set_node_background(&mut self, id: NodeId, hex: Option<&str>, ctx: &Context) {
-        if !self.ensure_writable(ctx, "修改节点背景") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("修改节点背景")) {
             return;
         }
         let next = hex.map(str::to_string);
@@ -7672,7 +7813,7 @@ impl FreemindApp {
             .map(|n| n.background == next)
             .unwrap_or(true);
         if same {
-            self.set_status(ctx, "节点背景色未变化");
+            self.set_status(ctx, crate::i18n::trc("节点背景色未变化"));
             return;
         }
         self.push_undo();
@@ -7680,18 +7821,18 @@ impl FreemindApp {
             n.background = next;
         }
         self.touch();
-        self.set_status(ctx, "已更新节点背景色");
+        self.set_status(ctx, crate::i18n::trc("已更新节点背景色"));
     }
 
     /// 批量设置当前选区所有节点的背景色（`None` 恢复主题默认）；一次撤销记录（T09）。
     /// T47：只读模式拒绝；只有至少一个节点真实变化时才写入撤销与时间戳（T41）。
     pub(crate) fn set_selected_background(&mut self, hex: Option<&str>, ctx: &Context) {
-        if !self.ensure_writable(ctx, "批量修改节点背景") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("批量修改节点背景")) {
             return;
         }
         let ids = self.selected_ids();
         if ids.is_empty() {
-            self.set_status(ctx, "请先选择节点");
+            self.set_status(ctx, crate::i18n::trc("请先选择节点"));
             return;
         }
         let next = hex.map(str::to_string);
@@ -7702,7 +7843,7 @@ impl FreemindApp {
                 .unwrap_or(false)
         });
         if !changed {
-            self.set_status(ctx, "所选节点背景色未变化");
+            self.set_status(ctx, crate::i18n::trc("所选节点背景色未变化"));
             return;
         }
         self.push_undo();
@@ -7713,22 +7854,22 @@ impl FreemindApp {
         }
         self.touch();
         if ids.len() == 1 {
-            self.set_status(ctx, "已更新节点背景色");
+            self.set_status(ctx, crate::i18n::trc("已更新节点背景色"));
         } else {
-            self.set_status(ctx, format!("已更新 {} 个节点背景色", ids.len()));
+            self.set_status(ctx, crate::ui_fmt!("已更新 {} 个节点背景色", ids.len()));
         }
     }
 
     /// 设置节点文字色（`None` 自动反色）。T47 只读拒绝；颜色未变化不写撤销/时间。
     #[allow(dead_code)] // 保留给外部/测试直接调用的样式写入入口（实际面板走 update_node_look）
     pub(crate) fn set_node_color(&mut self, id: NodeId, hex: Option<&str>, ctx: &Context) {
-        if !self.ensure_writable(ctx, "修改节点文字颜色") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("修改节点文字颜色")) {
             return;
         }
         let next = hex.map(str::to_string);
         let same = self.map.find(id).map(|n| n.color == next).unwrap_or(true);
         if same {
-            self.set_status(ctx, "节点文字色未变化");
+            self.set_status(ctx, crate::i18n::trc("节点文字色未变化"));
             return;
         }
         self.push_undo();
@@ -7736,12 +7877,12 @@ impl FreemindApp {
             n.color = next;
         }
         self.touch();
-        self.set_status(ctx, "已更新节点文字色");
+        self.set_status(ctx, crate::i18n::trc("已更新节点文字色"));
     }
 
     /// 开关或修改节点云框。T47 只读拒绝；无变化不写撤销/时间。
     pub(crate) fn set_node_cloud(&mut self, id: NodeId, cloud: Option<String>, ctx: &Context) {
-        if !self.ensure_writable(ctx, "修改节点云框") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("修改节点云框")) {
             return;
         }
         let same = self
@@ -7750,7 +7891,7 @@ impl FreemindApp {
             .map(|n| n.cloud == cloud && (cloud.is_some() || n.cloud_shape.is_none()))
             .unwrap_or(true);
         if same {
-            self.set_status(ctx, "节点云框未变化");
+            self.set_status(ctx, crate::i18n::trc("节点云框未变化"));
             return;
         }
         self.push_undo();
@@ -7762,7 +7903,7 @@ impl FreemindApp {
             n.cloud = cloud;
         }
         self.touch();
-        self.set_status(ctx, "已更新节点云框");
+        self.set_status(ctx, crate::i18n::trc("已更新节点云框"));
     }
 
     /// 更新节点字体样式（T47 只读拒绝；样式实际未变化时不写撤销/时间）。
@@ -7773,7 +7914,7 @@ impl FreemindApp {
         f: impl FnOnce(&mut NodeFont),
         ctx: &Context,
     ) {
-        if !self.ensure_writable(ctx, "修改节点字体") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("修改节点字体")) {
             return;
         }
         let Some(current) = self.map.find(id).cloned() else {
@@ -7784,7 +7925,7 @@ impl FreemindApp {
         f(&mut next);
         if next == before {
             // 字体原本为空且闭包未写入（或写回相同值）：不创建空 <font/>、不写撤销
-            self.set_status(ctx, "节点字体未变化");
+            self.set_status(ctx, crate::i18n::trc("节点字体未变化"));
             return;
         }
         self.push_undo();
@@ -7796,17 +7937,17 @@ impl FreemindApp {
             }
         }
         self.touch();
-        self.set_status(ctx, "已更新节点字体");
+        self.set_status(ctx, crate::i18n::trc("已更新节点字体"));
     }
 
     /// 重置节点字体样式为默认（T47 只读拒绝；已无字体时不写撤销/时间）。
     #[allow(dead_code)] // 保留给外部/测试直接调用的样式写入入口
     pub(crate) fn clear_node_font(&mut self, id: NodeId, ctx: &Context) {
-        if !self.ensure_writable(ctx, "清除节点字体") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("清除节点字体")) {
             return;
         }
         if !self.map.find(id).map(|n| n.font.is_some()).unwrap_or(false) {
-            self.set_status(ctx, "节点字体已是默认");
+            self.set_status(ctx, crate::i18n::trc("节点字体已是默认"));
             return;
         }
         self.push_undo();
@@ -7814,7 +7955,7 @@ impl FreemindApp {
             n.font = None;
         }
         self.touch();
-        self.set_status(ctx, "已恢复默认字体");
+        self.set_status(ctx, crate::i18n::trc("已恢复默认字体"));
     }
 
     /// 更新节点连线样式（T47 只读拒绝；样式实际未变化时不写撤销/时间）。
@@ -7825,7 +7966,7 @@ impl FreemindApp {
         f: impl FnOnce(&mut EdgeStyle),
         ctx: &Context,
     ) {
-        if !self.ensure_writable(ctx, "修改分支连线样式") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("修改分支连线样式")) {
             return;
         }
         let Some(current) = self.map.find(id).cloned() else {
@@ -7835,7 +7976,7 @@ impl FreemindApp {
         let mut next = before.clone();
         f(&mut next);
         if next == before {
-            self.set_status(ctx, "节点连线样式未变化");
+            self.set_status(ctx, crate::i18n::trc("节点连线样式未变化"));
             return;
         }
         self.push_undo();
@@ -7851,17 +7992,17 @@ impl FreemindApp {
             }
         }
         self.touch();
-        self.set_status(ctx, "已更新连线样式");
+        self.set_status(ctx, crate::i18n::trc("已更新连线样式"));
     }
 
     /// 清除节点连线样式（T47 只读拒绝；已无连线样式时不写撤销/时间）。
     #[allow(dead_code)] // 保留给外部/测试直接调用的样式写入入口
     pub(crate) fn clear_node_edge(&mut self, id: NodeId, ctx: &Context) {
-        if !self.ensure_writable(ctx, "清除分支连线样式") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("清除分支连线样式")) {
             return;
         }
         if !self.map.find(id).map(|n| n.edge.is_some()).unwrap_or(false) {
-            self.set_status(ctx, "节点连线样式已是默认");
+            self.set_status(ctx, crate::i18n::trc("节点连线样式已是默认"));
             return;
         }
         self.push_undo();
@@ -7869,7 +8010,7 @@ impl FreemindApp {
             n.edge = None;
         }
         self.touch();
-        self.set_status(ctx, "已恢复默认连线样式");
+        self.set_status(ctx, crate::i18n::trc("已恢复默认连线样式"));
     }
 
     /// 通用节点外观修改（T32/T35/T47）：合并为一条撤销记录。
@@ -7883,7 +8024,7 @@ impl FreemindApp {
         ctx: &Context,
         f: impl FnOnce(&mut Node),
     ) {
-        if !self.ensure_writable(ctx, "修改节点外观") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("修改节点外观")) {
             return;
         }
         let Some(current) = self.map.find(id).cloned() else {
@@ -7893,7 +8034,7 @@ impl FreemindApp {
         let mut preview = current;
         f(&mut preview);
         if node_look_signature(&preview) == before {
-            self.set_status(ctx, "节点外观未变化");
+            self.set_status(ctx, crate::i18n::trc("节点外观未变化"));
             return;
         }
         self.push_undo();
@@ -7908,14 +8049,14 @@ impl FreemindApp {
     /// 最大宽度/折行、内边距与边框；保留文字、链接、备注、属性、图标与箭头。
     /// 只读模式拒绝；已是默认外观时不写撤销/时间。
     pub(crate) fn reset_node_appearance(&mut self, id: NodeId, ctx: &Context) {
-        if !self.ensure_writable(ctx, "重置节点外观") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("重置节点外观")) {
             return;
         }
         let Some(node) = self.map.find(id) else {
             return;
         };
         if !node_has_custom_appearance(node) {
-            self.set_status(ctx, "节点外观已是默认，无需重置");
+            self.set_status(ctx, crate::i18n::trc("节点外观已是默认，无需重置"));
             return;
         }
         self.push_undo();
@@ -7923,7 +8064,7 @@ impl FreemindApp {
             theme::clear_node_appearance(n);
         }
         self.touch();
-        self.set_status(ctx, "已重置节点外观");
+        self.set_status(ctx, crate::i18n::trc("已重置节点外观"));
     }
 
     // -----------------------------------------------------------------------
@@ -7936,7 +8077,7 @@ impl FreemindApp {
     /// 不包含文字、链接、备注、图标、属性与箭头，也不会清空撤销/重做栈。
     pub(crate) fn copy_node_style(&mut self, id: NodeId, ctx: &Context) -> bool {
         let Some(node) = self.map.find(id) else {
-            self.set_status(ctx, "节点已不存在，未复制样式");
+            self.set_status(ctx, crate::i18n::trc("节点已不存在，未复制样式"));
             return false;
         };
         let appearance = NodeAppearance::capture(node);
@@ -7951,7 +8092,7 @@ impl FreemindApp {
             .take(16)
             .collect::<String>();
         let source_label = if title.is_empty() {
-            "（空节点）".to_string()
+            crate::i18n::trc("（空节点）").to_string()
         } else {
             title
         };
@@ -7962,7 +8103,9 @@ impl FreemindApp {
         });
         self.set_status(
             ctx,
-            format!("已复制样式：{source_label}（选择目标节点后套用；不影响文字/链接/备注）"),
+            crate::ui_fmt!(
+                "已复制样式：{source_label}（选择目标节点后套用；不影响文字/链接/备注）"
+            ),
         );
         true
     }
@@ -7970,11 +8113,11 @@ impl FreemindApp {
     /// 清除已复制的格式刷（T33）；不影响文档。
     pub(crate) fn clear_style_brush(&mut self, ctx: &Context) {
         // T47：只读模式阻止清除格式刷瞬态（与套用一致；退出只读后可清除）。
-        if !self.ensure_writable(ctx, "取消格式刷") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("取消格式刷")) {
             return;
         }
         if self.style_brush.take().is_some() {
-            self.set_status(ctx, "已取消格式刷");
+            self.set_status(ctx, crate::i18n::trc("已取消格式刷"));
         }
     }
 
@@ -8004,15 +8147,18 @@ impl FreemindApp {
     /// 文字、链接、备注、富文本、属性、图标、箭头与 CREATED 均保持不变。
     pub(crate) fn apply_style_to_selected(&mut self, ctx: &Context, level_only: bool) -> usize {
         let what = if level_only {
-            "按层级套用格式刷"
+            crate::i18n::trc("按层级套用格式刷")
         } else {
-            "套用格式刷"
+            crate::i18n::trc("套用格式刷")
         };
         if !self.ensure_writable(ctx, what) {
             return 0;
         }
         let Some(brush) = self.style_brush.clone() else {
-            self.set_status(ctx, "尚未复制样式：请先在样式面板点击“复制样式”");
+            self.set_status(
+                ctx,
+                crate::i18n::trc("尚未复制样式：请先在样式面板点击“复制样式”"),
+            );
             return 0;
         };
         let targets = self.style_brush_targets(level_only);
@@ -8020,12 +8166,12 @@ impl FreemindApp {
             self.set_status(
                 ctx,
                 if level_only {
-                    format!(
+                    crate::ui_fmt!(
                         "当前选区中没有与来源同层级（第 {} 层）的节点，未修改",
                         brush.source_depth + 1
                     )
                 } else {
-                    "请先明确选中要套用样式的节点".to_string()
+                    crate::i18n::trc("请先明确选中要套用样式的节点").to_string()
                 },
             );
             return 0;
@@ -8040,7 +8186,10 @@ impl FreemindApp {
             }
         }
         if changed.is_empty() {
-            self.set_status(ctx, "样式未变化：目标节点与格式刷样式一致");
+            self.set_status(
+                ctx,
+                crate::i18n::trc("样式未变化：目标节点与格式刷样式一致"),
+            );
             return 0;
         }
         self.push_undo();
@@ -8053,9 +8202,13 @@ impl FreemindApp {
         let n = changed.len();
         self.set_status(
             ctx,
-            format!(
+            crate::ui_fmt!(
                 "已将样式套用到 {n} 个节点{}（可撤销）",
-                if level_only { "（按层级）" } else { "" }
+                if level_only {
+                    crate::i18n::trc("（按层级）")
+                } else {
+                    ""
+                }
             ),
         );
         n
@@ -8066,12 +8219,12 @@ impl FreemindApp {
     /// 只作用于当前选中的节点，不扩展到兄弟/后代或过滤隐藏节点；一次撤销；
     /// 保留文字、链接、备注、富文本、属性、图标与箭头；只读模式拒绝；没有变化时不写撤销。
     pub(crate) fn clear_selected_appearance(&mut self, ctx: &Context) -> usize {
-        if !self.ensure_writable(ctx, "批量清除节点外观") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("批量清除节点外观")) {
             return 0;
         }
         let targets = self.selected_ids();
         if targets.is_empty() {
-            self.set_status(ctx, "请先明确选中要清除外观的节点");
+            self.set_status(ctx, crate::i18n::trc("请先明确选中要清除外观的节点"));
             return 0;
         }
         let changed: Vec<NodeId> = targets
@@ -8084,7 +8237,7 @@ impl FreemindApp {
             })
             .collect();
         if changed.is_empty() {
-            self.set_status(ctx, "选中节点的外观已是默认，无需清除");
+            self.set_status(ctx, crate::i18n::trc("选中节点的外观已是默认，无需清除"));
             return 0;
         }
         self.push_undo();
@@ -8095,17 +8248,20 @@ impl FreemindApp {
         }
         self.touch();
         let n = changed.len();
-        self.set_status(ctx, format!("已清除 {n} 个选中节点的自定义外观（可撤销）"));
+        self.set_status(
+            ctx,
+            crate::ui_fmt!("已清除 {n} 个选中节点的自定义外观（可撤销）"),
+        );
         n
     }
 
     /// 添加一条从 `from` 指向 `to` 的跨分支箭头链接。
     pub(crate) fn add_arrowlink(&mut self, from: NodeId, to: NodeId, ctx: &Context) {
-        if !self.ensure_writable(ctx, "创建箭头链接") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("创建箭头链接")) {
             return;
         }
         if from == to {
-            self.set_status(ctx, "不能将节点链接到自身");
+            self.set_status(ctx, crate::i18n::trc("不能将节点链接到自身"));
             return;
         }
         let exists = self
@@ -8114,7 +8270,7 @@ impl FreemindApp {
             .map(|n| n.arrowlinks.iter().any(|a| a.target == Some(to)))
             .unwrap_or(false);
         if exists {
-            self.set_status(ctx, "这两个节点之间已有箭头链接");
+            self.set_status(ctx, crate::i18n::trc("这两个节点之间已有箭头链接"));
             return;
         }
         self.push_undo();
@@ -8134,11 +8290,11 @@ impl FreemindApp {
             });
         }
         self.touch();
-        self.set_status(ctx, "已添加跨分支箭头链接");
+        self.set_status(ctx, crate::i18n::trc("已添加跨分支箭头链接"));
     }
 
     pub(crate) fn remove_arrowlink(&mut self, from: NodeId, index: usize, ctx: &Context) {
-        if !self.ensure_writable(ctx, "删除箭头链接") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("删除箭头链接")) {
             return;
         }
         self.push_undo();
@@ -8148,7 +8304,7 @@ impl FreemindApp {
             }
         }
         self.touch();
-        self.set_status(ctx, "已删除箭头链接");
+        self.set_status(ctx, crate::i18n::trc("已删除箭头链接"));
     }
 
     // -----------------------------------------------------------------------
@@ -8167,21 +8323,21 @@ impl FreemindApp {
         policy: AttributeDuplicatePolicy,
         ctx: &Context,
     ) {
-        if !self.ensure_writable(ctx, "修改节点属性") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("修改节点属性")) {
             return;
         }
         let key = key.trim();
         if key.is_empty() {
-            self.set_status(ctx, "属性名不能为空，未修改");
+            self.set_status(ctx, crate::i18n::trc("属性名不能为空，未修改"));
             return;
         }
         let Some(node) = self.map.find(id) else {
-            self.set_status(ctx, "节点已不存在，未修改属性");
+            self.set_status(ctx, crate::i18n::trc("节点已不存在，未修改属性"));
             return;
         };
         let mut preview = node.attributes.clone();
         if !apply_attribute_set(&mut preview, key, value, policy) {
-            self.set_status(ctx, "属性未变化，未修改");
+            self.set_status(ctx, crate::i18n::trc("属性未变化，未修改"));
             return;
         }
         self.push_undo();
@@ -8189,7 +8345,7 @@ impl FreemindApp {
             node.attributes = preview;
         }
         self.touch();
-        self.set_status(ctx, format!("已设置属性「{key}」"));
+        self.set_status(ctx, crate::ui_fmt!("已设置属性「{key}」"));
     }
 
     /// 按行编辑属性（T40）：仅修改该行的键值，不合并其它同名项；失败不产生撤销。
@@ -8201,21 +8357,21 @@ impl FreemindApp {
         value: &str,
         ctx: &Context,
     ) {
-        if !self.ensure_writable(ctx, "编辑节点属性") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("编辑节点属性")) {
             return;
         }
         let key = key.trim();
         if key.is_empty() {
-            self.set_status(ctx, "属性名不能为空，未修改");
+            self.set_status(ctx, crate::i18n::trc("属性名不能为空，未修改"));
             return;
         }
         let Some(node) = self.map.find(id) else {
-            self.set_status(ctx, "节点已不存在，未修改属性");
+            self.set_status(ctx, crate::i18n::trc("节点已不存在，未修改属性"));
             return;
         };
         let mut preview = node.attributes.clone();
         if !apply_attribute_update_at(&mut preview, index, key, value) {
-            self.set_status(ctx, "属性未变化或行已不存在，未修改");
+            self.set_status(ctx, crate::i18n::trc("属性未变化或行已不存在，未修改"));
             return;
         }
         self.push_undo();
@@ -8224,7 +8380,7 @@ impl FreemindApp {
         }
         self.attr_editor.edit_index = None;
         self.touch();
-        self.set_status(ctx, format!("已更新属性「{key}」"));
+        self.set_status(ctx, crate::ui_fmt!("已更新属性「{key}」"));
     }
 
     /// 调整节点属性行的顺序（`delta < 0` 上移，`delta > 0` 下移；T40）。
@@ -8235,16 +8391,16 @@ impl FreemindApp {
         delta: isize,
         ctx: &Context,
     ) {
-        if !self.ensure_writable(ctx, "调整属性顺序") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("调整属性顺序")) {
             return;
         }
         let Some(node) = self.map.find(id) else {
-            self.set_status(ctx, "节点已不存在，未修改属性");
+            self.set_status(ctx, crate::i18n::trc("节点已不存在，未修改属性"));
             return;
         };
         let mut preview = node.attributes.clone();
         if !apply_attribute_move(&mut preview, index, delta) {
-            self.set_status(ctx, "无法移动该属性行");
+            self.set_status(ctx, crate::i18n::trc("无法移动该属性行"));
             return;
         }
         self.push_undo();
@@ -8252,21 +8408,21 @@ impl FreemindApp {
             node.attributes = preview;
         }
         self.touch();
-        self.set_status(ctx, "已调整属性顺序");
+        self.set_status(ctx, crate::i18n::trc("已调整属性顺序"));
     }
 
     /// 删除节点的一行属性（T40；“删”按钮与属性行下标对应）。
     pub(crate) fn remove_node_attribute(&mut self, id: NodeId, index: usize, ctx: &Context) {
-        if !self.ensure_writable(ctx, "删除节点属性") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("删除节点属性")) {
             return;
         }
         let Some(node) = self.map.find(id) else {
-            self.set_status(ctx, "节点已不存在，未修改属性");
+            self.set_status(ctx, crate::i18n::trc("节点已不存在，未修改属性"));
             return;
         };
         let mut preview = node.attributes.clone();
         if !apply_attribute_remove_at(&mut preview, index) {
-            self.set_status(ctx, "属性行已不存在，未修改");
+            self.set_status(ctx, crate::i18n::trc("属性行已不存在，未修改"));
             return;
         }
         self.push_undo();
@@ -8275,26 +8431,26 @@ impl FreemindApp {
         }
         self.attr_editor.edit_index = None;
         self.touch();
-        self.set_status(ctx, "已删除属性");
+        self.set_status(ctx, crate::i18n::trc("已删除属性"));
     }
 
     /// 删除节点的某个属性键的全部同名行（T40；返回删除数量，不改动其它键）。
     pub(crate) fn remove_node_attributes_by_key(&mut self, id: NodeId, key: &str, ctx: &Context) {
-        if !self.ensure_writable(ctx, "删除同名节点属性") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("删除同名节点属性")) {
             return;
         }
         let key = key.trim();
         if key.is_empty() {
-            self.set_status(ctx, "属性名不能为空，未修改");
+            self.set_status(ctx, crate::i18n::trc("属性名不能为空，未修改"));
             return;
         }
         let Some(node) = self.map.find(id) else {
-            self.set_status(ctx, "节点已不存在，未修改属性");
+            self.set_status(ctx, crate::i18n::trc("节点已不存在，未修改属性"));
             return;
         };
         let mut preview = node.attributes.clone();
         if apply_attribute_remove_key(&mut preview, key) == 0 {
-            self.set_status(ctx, "没有同名属性可删除，未修改");
+            self.set_status(ctx, crate::i18n::trc("没有同名属性可删除，未修改"));
             return;
         }
         self.push_undo();
@@ -8303,7 +8459,7 @@ impl FreemindApp {
         }
         self.attr_editor.edit_index = None;
         self.touch();
-        self.set_status(ctx, format!("已删除全部同名属性「{key}」"));
+        self.set_status(ctx, crate::ui_fmt!("已删除全部同名属性「{key}」"));
     }
 
     /// 批量赋值：把属性键值应用到当前选区的全部节点，一次撤销（T40/T09）。
@@ -8316,17 +8472,17 @@ impl FreemindApp {
         policy: AttributeDuplicatePolicy,
         ctx: &Context,
     ) {
-        if !self.ensure_writable(ctx, "批量赋值属性") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("批量赋值属性")) {
             return;
         }
         let key = key.trim();
         if key.is_empty() {
-            self.set_status(ctx, "属性名不能为空，未修改");
+            self.set_status(ctx, crate::i18n::trc("属性名不能为空，未修改"));
             return;
         }
         let ids = self.selected_ids();
         if ids.is_empty() {
-            self.set_status(ctx, "请先选择要赋值的节点");
+            self.set_status(ctx, crate::i18n::trc("请先选择要赋值的节点"));
             return;
         }
         // 先在副本上计算每个节点的新属性列表，避免部分写入或“无变化也产生撤销”。
@@ -8344,7 +8500,7 @@ impl FreemindApp {
             }
         }
         if plans.is_empty() {
-            self.set_status(ctx, "所选节点的属性均未变化，未修改");
+            self.set_status(ctx, crate::i18n::trc("所选节点的属性均未变化，未修改"));
             return;
         }
         let changed = plans.len();
@@ -8356,18 +8512,18 @@ impl FreemindApp {
         }
         self.touch();
         let extra = if unchanged > 0 {
-            format!("（{unchanged} 个节点未变化）")
+            crate::ui_fmt!("（{unchanged} 个节点未变化）")
         } else {
             String::new()
         };
         self.set_status(
             ctx,
-            format!("已为 {changed} 个节点赋值属性「{key}」{extra}"),
+            crate::ui_fmt!("已为 {changed} 个节点赋值属性「{key}」{extra}"),
         );
     }
 
     pub(crate) fn do_undo(&mut self, ctx: &Context) {
-        if !self.ensure_writable(ctx, "撤销") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("撤销")) {
             return;
         }
         if let Some(prev) = self.undo.pop() {
@@ -8382,12 +8538,12 @@ impl FreemindApp {
             self.touch_without_time_sync();
             self.editing = None;
             self.fix_selection();
-            self.set_status(ctx, "已撤销");
+            self.set_status(ctx, crate::i18n::trc("已撤销"));
         }
     }
 
     pub(crate) fn do_redo(&mut self, ctx: &Context) {
-        if !self.ensure_writable(ctx, "重做") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("重做")) {
             return;
         }
         if let Some(next) = self.redo.pop() {
@@ -8399,16 +8555,16 @@ impl FreemindApp {
             self.touch_without_time_sync();
             self.editing = None;
             self.fix_selection();
-            self.set_status(ctx, "已重做");
+            self.set_status(ctx, crate::i18n::trc("已重做"));
         }
     }
 
     pub(crate) fn open_note_editor(&mut self, ctx: &Context) {
-        if !self.ensure_writable(ctx, "编辑备注与链接") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("编辑备注与链接")) {
             return;
         }
         let Some(id) = self.selected else {
-            self.set_status(ctx, "请先选择一个节点");
+            self.set_status(ctx, crate::i18n::trc("请先选择一个节点"));
             return;
         };
         let node = self.map.find(id);
@@ -8449,7 +8605,7 @@ impl FreemindApp {
         allow_lossy: bool,
         ctx: &Context,
     ) -> bool {
-        if !self.ensure_writable(ctx, "保存备注与链接") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("保存备注与链接")) {
             return false;
         }
         let Some(node) = self.map.find(id) else {
@@ -8488,13 +8644,13 @@ impl FreemindApp {
         }
         self.touch();
         self.note_editor = None;
-        self.set_status(ctx, "备注/链接已更新");
+        self.set_status(ctx, crate::i18n::trc("备注/链接已更新"));
         true
     }
 
     /// 重命名 / F2：富文本节点打开富文本对话框，普通节点走内联编辑。
     pub(crate) fn edit_node(&mut self, id: NodeId, ctx: &Context) {
-        if !self.ensure_writable(ctx, "编辑节点") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("编辑节点")) {
             return;
         }
         let is_rich = self
@@ -8512,11 +8668,11 @@ impl FreemindApp {
 
     /// 打开富文本编辑对话框。
     pub(crate) fn open_rich_editor(&mut self, id: NodeId, ctx: &Context) {
-        if !self.ensure_writable(ctx, "编辑富文本") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("编辑富文本")) {
             return;
         }
         let Some(node) = self.map.find(id) else {
-            self.set_status(ctx, "节点不存在");
+            self.set_status(ctx, crate::i18n::trc("节点不存在"));
             return;
         };
         if self.rich_editor.as_ref().map(|e| e.id) == Some(id) {
@@ -8543,7 +8699,7 @@ impl FreemindApp {
 
     /// 应用富文本编辑器内容：有样式/列表/图片则写 `<richcontent TYPE="NODE">`，否则降级纯文本。
     pub(crate) fn apply_rich_edit(&mut self, id: NodeId, markup: &str, ctx: &Context) {
-        if !self.ensure_writable(ctx, "保存富文本") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("保存富文本")) {
             return;
         }
         if self.map.find(id).is_none() {
@@ -8568,7 +8724,7 @@ impl FreemindApp {
         }
         self.touch();
         self.rich_editor = None;
-        self.set_status(ctx, "已保存富文本");
+        self.set_status(ctx, crate::i18n::trc("已保存富文本"));
     }
 
     /// 常驻备注面板：节点已保存备注的 `<body>` 内部标记（T28）。
@@ -8644,8 +8800,8 @@ impl FreemindApp {
     /// 取消常驻备注面板中指定节点的未保存修改（恢复为节点已保存备注，T28）。
     pub(crate) fn cancel_note_panel_edit(&mut self, id: NodeId, ctx: &Context) {
         self.note_panel.drafts.remove(&id);
-        self.note_panel.status = "已取消未保存的备注修改".to_string();
-        self.set_status(ctx, "已取消未保存的备注修改");
+        self.note_panel.status = crate::i18n::trc("已取消未保存的备注修改").to_string();
+        self.set_status(ctx, crate::i18n::trc("已取消未保存的备注修改"));
     }
 
     /// 应用常驻备注面板的富文本编辑（T28）。
@@ -8661,7 +8817,7 @@ impl FreemindApp {
         ctx: &Context,
     ) -> bool {
         // T47：只读模式禁止保存备注写入。
-        if !self.ensure_writable(ctx, "保存富文本备注") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("保存富文本备注")) {
             return false;
         }
         let Some(node) = self.map.find(id) else {
@@ -8674,8 +8830,8 @@ impl FreemindApp {
             .map(crate::rich::html_has_complex_table)
             .unwrap_or(false);
         if saved_complex || crate::rich::html_has_complex_table(markup) {
-            self.note_panel.status = "备注含复杂表格，仅支持只读显示".to_string();
-            self.set_status(ctx, "备注含复杂表格，仅支持只读显示");
+            self.note_panel.status = crate::i18n::trc("备注含复杂表格，仅支持只读显示").to_string();
+            self.set_status(ctx, crate::i18n::trc("备注含复杂表格，仅支持只读显示"));
             return false;
         }
         let original = node.note_html.clone();
@@ -8684,7 +8840,7 @@ impl FreemindApp {
         // 与已保存备注内容相同：不重写（也不产生撤销），只清草稿。
         if inner.trim() == source.trim() {
             self.note_panel.drafts.remove(&id);
-            self.note_panel.status = "备注未修改".to_string();
+            self.note_panel.status = crate::i18n::trc("备注未修改").to_string();
             return true;
         }
         let (new_note, new_html) = if inner.trim().is_empty() {
@@ -8702,7 +8858,7 @@ impl FreemindApp {
         };
         if node.note == new_note && node.note_html == new_html {
             self.note_panel.drafts.remove(&id);
-            self.note_panel.status = "备注未修改".to_string();
+            self.note_panel.status = crate::i18n::trc("备注未修改").to_string();
             return true;
         }
         self.push_undo();
@@ -8711,9 +8867,9 @@ impl FreemindApp {
             n.note_html = new_html;
         }
         self.note_panel.drafts.remove(&id);
-        self.note_panel.status = "备注已更新（富文本）".to_string();
+        self.note_panel.status = crate::i18n::trc("备注已更新（富文本）").to_string();
         self.touch();
-        self.set_status(ctx, "备注已更新（富文本）");
+        self.set_status(ctx, crate::i18n::trc("备注已更新（富文本）"));
         true
     }
 
@@ -8730,7 +8886,10 @@ impl FreemindApp {
             panel.status.clear();
             panel.link_url.clear();
         }
-        self.set_status(ctx, "已收起备注面板；未保存的备注修改已丢弃");
+        self.set_status(
+            ctx,
+            crate::i18n::trc("已收起备注面板；未保存的备注修改已丢弃"),
+        );
     }
 
     /// 显示/隐藏常驻备注面板（T28）；隐藏时丢弃未保存草稿，重新打开恢复已保存内容。
@@ -8751,13 +8910,16 @@ impl FreemindApp {
                 panel.status.clear();
                 panel.link_url.clear();
             }
-            self.set_status(ctx, "已收起备注面板；未保存的备注修改已丢弃");
+            self.set_status(
+                ctx,
+                crate::i18n::trc("已收起备注面板；未保存的备注修改已丢弃"),
+            );
         }
     }
 
     /// 把富文本节点转为纯文本（保留文字回退）。
     pub(crate) fn convert_rich_to_plain(&mut self, id: NodeId, ctx: &Context) {
-        if !self.ensure_writable(ctx, "转换富文本节点") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("转换富文本节点")) {
             return;
         }
         let Some(node) = self.map.find(id) else {
@@ -8780,7 +8942,7 @@ impl FreemindApp {
             self.rich_editor = None;
         }
         self.touch();
-        self.set_status(ctx, "已转为纯文本");
+        self.set_status(ctx, crate::i18n::trc("已转为纯文本"));
     }
 
     /// 当前地图目录（未命名文档返回 `None`）。
@@ -8799,16 +8961,16 @@ impl FreemindApp {
     /// - 未命名地图：暂存在内存中（返回 `pending-image://…`），保存时生成相对路径。
     pub(crate) fn stage_image_bytes(&self, name: &str, bytes: Vec<u8>) -> Result<String, String> {
         if self.prefs.read_only {
-            return Err("只读模式：已禁止插入图片或写入图片资源".to_string());
+            return Err(crate::i18n::trc("只读模式：已禁止插入图片或写入图片资源").to_string());
         }
         if let Some(base) = self.map_base_dir() {
             let images_dir = base.join("images");
             std::fs::create_dir_all(&images_dir)
-                .map_err(|e| format!("无法创建图片目录 {}：{e}", images_dir.display()))?;
+                .map_err(|e| crate::ui_fmt!("无法创建图片目录 {}：{e}", images_dir.display()))?;
             let file_name = crate::media::unique_image_name(&images_dir, name);
             let dest = images_dir.join(&file_name);
             std::fs::write(&dest, &bytes)
-                .map_err(|e| format!("写入图片到 {} 失败：{e}", dest.display()))?;
+                .map_err(|e| crate::ui_fmt!("写入图片到 {} 失败：{e}", dest.display()))?;
             Ok(format!("images/{file_name}"))
         } else {
             Ok(crate::media::register_pending_image(name, bytes))
@@ -8820,7 +8982,7 @@ impl FreemindApp {
     /// - 地图未保存：暂存图片字节，返回 `pending-image://…`（保存时写入 images/ 并改写）。
     pub(crate) fn rich_image_src(&self, path: &Path) -> Result<String, String> {
         if self.prefs.read_only {
-            return Err("只读模式：已禁止插入图片或写入图片资源".to_string());
+            return Err(crate::i18n::trc("只读模式：已禁止插入图片或写入图片资源").to_string());
         }
         let original = path
             .file_name()
@@ -8829,15 +8991,15 @@ impl FreemindApp {
         if let Some(base) = self.map_base_dir() {
             let images_dir = base.join("images");
             std::fs::create_dir_all(&images_dir)
-                .map_err(|e| format!("无法创建图片目录 {}：{e}", images_dir.display()))?;
+                .map_err(|e| crate::ui_fmt!("无法创建图片目录 {}：{e}", images_dir.display()))?;
             let file_name = crate::media::unique_image_name(&images_dir, original);
             let dest = images_dir.join(&file_name);
             std::fs::copy(path, &dest)
-                .map_err(|e| format!("复制图片到 {} 失败：{e}", dest.display()))?;
+                .map_err(|e| crate::ui_fmt!("复制图片到 {} 失败：{e}", dest.display()))?;
             return Ok(format!("images/{file_name}"));
         }
-        let bytes =
-            std::fs::read(path).map_err(|e| format!("读取图片 {} 失败：{e}", path.display()))?;
+        let bytes = std::fs::read(path)
+            .map_err(|e| crate::ui_fmt!("读取图片 {} 失败：{e}", path.display()))?;
         Ok(crate::media::register_pending_image(original, bytes))
     }
 
@@ -8848,11 +9010,11 @@ impl FreemindApp {
         markup: &str,
         ctx: &Context,
     ) -> bool {
-        if !self.ensure_writable(ctx, "插入图片") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("插入图片")) {
             return false;
         }
         let Some(node) = self.map.find(id) else {
-            self.set_status(ctx, "目标节点不存在");
+            self.set_status(ctx, crate::i18n::trc("目标节点不存在"));
             return false;
         };
         let original = node.rich_html.clone();
@@ -8874,11 +9036,11 @@ impl FreemindApp {
 
     /// 把本地图片文件插入到当前选中节点的富文本中（T29 本地选择/拖入入口）。
     pub(crate) fn insert_image_file_into_selected(&mut self, path: &Path, ctx: &Context) -> bool {
-        if !self.ensure_writable(ctx, "插入图片") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("插入图片")) {
             return false;
         }
         let Some(id) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
-            self.set_status(ctx, "请先选择一个节点再插入图片");
+            self.set_status(ctx, crate::i18n::trc("请先选择一个节点再插入图片"));
             return false;
         };
         let src = match self.rich_image_src(path) {
@@ -8891,7 +9053,7 @@ impl FreemindApp {
         let dims = image::image_dimensions(path).ok();
         let markup = crate::rich::image_markup_sized(&src, dims.map(|d| d.0), dims.map(|d| d.1));
         if self.insert_image_markup_into_node(id, &markup, ctx) {
-            self.set_status(ctx, format!("已插入图片 {src}"));
+            self.set_status(ctx, crate::ui_fmt!("已插入图片 {src}"));
             true
         } else {
             false
@@ -8905,11 +9067,11 @@ impl FreemindApp {
         bytes: Vec<u8>,
         ctx: &Context,
     ) -> bool {
-        if !self.ensure_writable(ctx, "粘贴图片") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("粘贴图片")) {
             return false;
         }
         let Some(id) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
-            self.set_status(ctx, "请先选择一个节点再粘贴图片");
+            self.set_status(ctx, crate::i18n::trc("请先选择一个节点再粘贴图片"));
             return false;
         };
         let dims = crate::rich::image_dimensions(&bytes);
@@ -8922,7 +9084,7 @@ impl FreemindApp {
         };
         let markup = crate::rich::image_markup_sized(&src, dims.map(|d| d.0), dims.map(|d| d.1));
         if self.insert_image_markup_into_node(id, &markup, ctx) {
-            self.set_status(ctx, format!("已粘贴截图 {src}"));
+            self.set_status(ctx, crate::ui_fmt!("已粘贴截图 {src}"));
             true
         } else {
             false
@@ -8931,7 +9093,7 @@ impl FreemindApp {
 
     /// 尝试把系统剪贴板中的图片插入当前选中节点；没有图片时返回 false（保持文字粘贴路径）。
     pub(crate) fn try_paste_clipboard_image(&mut self, ctx: &Context) -> bool {
-        if !self.ensure_writable(ctx, "粘贴图片") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("粘贴图片")) {
             return true;
         }
         let Some(bytes) = crate::media::clipboard_image_png() else {
@@ -8953,7 +9115,7 @@ impl FreemindApp {
     /// 把图片地址 `old_src` 重新定位到用户选择的本地文件（T30）：
     /// 复制/暂存新文件后改写全图引用，不移动或删除用户选择的外部原件。
     pub(crate) fn relocate_image(&mut self, old_src: &str, new_path: &Path, ctx: &Context) -> bool {
-        if !self.ensure_writable(ctx, "重新定位图片引用") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("重新定位图片引用")) {
             return false;
         }
         let referenced = crate::media::collect_image_srcs(&self.map)
@@ -8969,7 +9131,7 @@ impl FreemindApp {
                 })
                 .unwrap_or(false);
         if !referenced {
-            self.set_status(ctx, format!("未找到要重新定位的图片引用：{old_src}"));
+            self.set_status(ctx, crate::ui_fmt!("未找到要重新定位的图片引用：{old_src}"));
             return false;
         }
         let new_src = match self.rich_image_src(new_path) {
@@ -9001,17 +9163,18 @@ impl FreemindApp {
         self.touch();
         self.set_status(
             ctx,
-            format!("已把 {old_src} 重新定位到 {new_src}（原文件未移动）"),
+            crate::ui_fmt!("已把 {old_src} 重新定位到 {new_src}（原文件未移动）"),
         );
         true
     }
 
     /// 弹出文件选择框并重新定位缺失/任意图片（T30）。
     pub(crate) fn relocate_image_dialog(&mut self, old_src: &str, ctx: &Context) {
-        if !self.ensure_writable(ctx, "重新定位图片引用") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("重新定位图片引用")) {
             return;
         }
-        let Some(path) = crate::platform::pick_file("重新定位图片", crate::media::IMAGE_EXTS)
+        let Some(path) =
+            crate::platform::pick_file(crate::i18n::trc("重新定位图片"), crate::media::IMAGE_EXTS)
         else {
             return;
         };
@@ -9021,12 +9184,15 @@ impl FreemindApp {
     /// 生成未引用资源清理预览（T31）；确认前不移动任何文件。
     pub(crate) fn preview_unused_resources(&mut self, ctx: &Context) {
         let Some(base) = self.map_base_dir() else {
-            self.set_status(ctx, "未命名文档没有地图目录；保存后才会生成 images/ 资源");
+            self.set_status(
+                ctx,
+                crate::i18n::trc("未命名文档没有地图目录；保存后才会生成 images/ 资源"),
+            );
             return;
         };
         match crate::media::scan_unused_images(&self.map, &base) {
             Ok(files) if files.is_empty() => {
-                self.set_status(ctx, "images/ 目录下没有未引用资源");
+                self.set_status(ctx, crate::i18n::trc("images/ 目录下没有未引用资源"));
                 self.pending_cleanup = None;
             }
             Ok(files) => {
@@ -9035,22 +9201,25 @@ impl FreemindApp {
                     base_dir: base,
                     files,
                 });
-                self.set_status(ctx, format!("发现 {n} 个未引用资源，请预览后确认清理"));
+                self.set_status(
+                    ctx,
+                    crate::ui_fmt!("发现 {n} 个未引用资源，请预览后确认清理"),
+                );
             }
-            Err(e) => self.set_status(ctx, format!("扫描未引用资源失败：{e}")),
+            Err(e) => self.set_status(ctx, crate::ui_fmt!("扫描未引用资源失败：{e}")),
         }
     }
 
     /// 确认清理预览中的未引用文件：移入备份目录，不永久删除、不触碰外部原件（T31）。
     pub(crate) fn confirm_cleanup_unused(&mut self, ctx: &Context) {
-        if !self.ensure_writable(ctx, "清理未引用资源") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("清理未引用资源")) {
             return;
         }
         let Some(preview) = self.pending_cleanup.take() else {
             return;
         };
         if preview.files.is_empty() {
-            self.set_status(ctx, "没有需要清理的未引用资源");
+            self.set_status(ctx, crate::i18n::trc("没有需要清理的未引用资源"));
             return;
         }
         let ts = SystemTime::now()
@@ -9064,13 +9233,13 @@ impl FreemindApp {
         match crate::media::cleanup_unused_images(&self.map, &preview.base_dir, &backup) {
             Ok(moved) => self.set_status(
                 ctx,
-                format!(
+                crate::ui_fmt!(
                     "已把 {} 个未引用资源移入备份目录 {}（未删除外部原件）",
                     moved.len(),
                     backup.display()
                 ),
             ),
-            Err(e) => self.set_status(ctx, format!("清理未引用资源失败：{e}")),
+            Err(e) => self.set_status(ctx, crate::ui_fmt!("清理未引用资源失败：{e}")),
         }
     }
 
@@ -9082,11 +9251,14 @@ impl FreemindApp {
             .and_then(|p| p.file_stem())
             .and_then(|s| s.to_str())
             .map(|s| format!("{s}.zip"))
-            .unwrap_or_else(|| "未命名.zip".to_string());
+            .unwrap_or_else(|| crate::i18n::trc("未命名.zip").to_string());
         let start_dir = self.map_base_dir();
-        let Some(mut path) =
-            crate::platform::save_file("ZIP 资源包", &["zip"], &default_name, start_dir.as_deref())
-        else {
+        let Some(mut path) = crate::platform::save_file(
+            crate::i18n::trc("ZIP 资源包"),
+            &["zip"],
+            &default_name,
+            start_dir.as_deref(),
+        ) else {
             return;
         };
         if path.extension().is_none() {
@@ -9098,19 +9270,19 @@ impl FreemindApp {
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
             .map(|s| s.to_string())
-            .unwrap_or_else(|| "未命名.mm".to_string());
+            .unwrap_or_else(|| crate::i18n::trc("未命名.mm").to_string());
         let base = self.map_base_dir();
         match crate::media::pack_map_zip(&self.map, base.as_deref(), &mm_name) {
             Ok((bytes, summary)) => match write_file_atomic(&path, &bytes) {
                 Ok(()) => {
-                    let mut msg = format!(
+                    let mut msg = crate::ui_fmt!(
                         "已打包 {} 个文件（{} 字节）到 {}",
                         summary.entry_count,
                         summary.bytes,
                         path.display()
                     );
                     if !summary.missing.is_empty() {
-                        msg.push_str(&format!(
+                        msg.push_str(&crate::ui_fmt!(
                             "；{} 个缺失资源未纳入：{}",
                             summary.missing.len(),
                             summary.missing.join("、")
@@ -9118,34 +9290,37 @@ impl FreemindApp {
                     }
                     self.set_status(ctx, msg);
                 }
-                Err(e) => self.set_status(ctx, format!("写入 ZIP 失败：{e}")),
+                Err(e) => self.set_status(ctx, crate::ui_fmt!("写入 ZIP 失败：{e}")),
             },
-            Err(e) => self.set_status(ctx, format!("打包失败：{e}")),
+            Err(e) => self.set_status(ctx, crate::ui_fmt!("打包失败：{e}")),
         }
     }
 
     /// 解包用户选择的 ZIP 到新目录，并打开其中第一个 `.mm`（T31）。
     pub(crate) fn unpack_zip_dialog(&mut self, ctx: &Context) {
-        if !self.ensure_writable(ctx, "解包 ZIP") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("解包 ZIP")) {
             return;
         }
-        let Some(zip_path) = crate::platform::pick_file("选择要解包的 ZIP", &["zip"]) else {
+        let Some(zip_path) =
+            crate::platform::pick_file(crate::i18n::trc("选择要解包的 ZIP"), &["zip"])
+        else {
             return;
         };
-        let Some(parent) = crate::platform::pick_folder("选择解包位置") else {
+        let Some(parent) = crate::platform::pick_folder(crate::i18n::trc("选择解包位置"))
+        else {
             return;
         };
         let bytes = match std::fs::read(&zip_path) {
             Ok(b) => b,
             Err(e) => {
-                self.set_status(ctx, format!("读取 ZIP 失败：{e}"));
+                self.set_status(ctx, crate::ui_fmt!("读取 ZIP 失败：{e}"));
                 return;
             }
         };
         let stem = zip_path
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or("解包");
+            .unwrap_or(crate::i18n::trc("解包"));
         let mut dest = parent.join(stem);
         let mut seq = 1usize;
         while dest.exists() {
@@ -9165,7 +9340,7 @@ impl FreemindApp {
                     self.open_path_with_backup(&mm_path, ctx);
                     self.set_status(
                         ctx,
-                        format!(
+                        crate::ui_fmt!(
                             "已解包 {} 个文件到 {} 并打开 {}",
                             result.files.len(),
                             dest.display(),
@@ -9175,7 +9350,7 @@ impl FreemindApp {
                 } else {
                     self.set_status(
                         ctx,
-                        format!(
+                        crate::ui_fmt!(
                             "已解包 {} 个文件到 {}（未发现 .mm 地图）",
                             result.files.len(),
                             dest.display()
@@ -9183,7 +9358,7 @@ impl FreemindApp {
                     );
                 }
             }
-            Err(e) => self.set_status(ctx, format!("解包失败：{e}")),
+            Err(e) => self.set_status(ctx, crate::ui_fmt!("解包失败：{e}")),
         }
     }
 
@@ -9197,7 +9372,7 @@ impl FreemindApp {
     /// 确认后才真正调用系统浏览器/启动器（T38）。
     pub(crate) fn open_link(&mut self, ctx: &Context) {
         let Some(id) = self.selected else {
-            self.set_status(ctx, "请先选择一个节点");
+            self.set_status(ctx, crate::i18n::trc("请先选择一个节点"));
             return;
         };
         let Some(link) = self
@@ -9206,7 +9381,7 @@ impl FreemindApp {
             .and_then(|n| n.primary_link())
             .map(str::to_string)
         else {
-            self.set_status(ctx, "当前节点没有链接（Ctrl+E 可添加）");
+            self.set_status(ctx, crate::i18n::trc("当前节点没有链接（Ctrl+E 可添加）"));
             return;
         };
         self.open_link_value(&link, ctx);
@@ -9224,7 +9399,7 @@ impl FreemindApp {
                 Some(node) => self.jump_to_link_node(node, ctx),
                 None => self.show_link_notice(
                     ctx,
-                    format!(
+                    crate::ui_fmt!(
                         "当前导图中找不到节点 ID「{file_id}」（链接保留；可编辑链接或补回目标节点）"
                     ),
                 ),
@@ -9234,7 +9409,10 @@ impl FreemindApp {
             }
             LinkTarget::MapFile { path } => {
                 if !path.exists() {
-                    self.show_link_notice(ctx, format!("导图文件不存在：{}", path.display()));
+                    self.show_link_notice(
+                        ctx,
+                        crate::ui_fmt!("导图文件不存在：{}", path.display()),
+                    );
                     return;
                 }
                 self.record_link_history();
@@ -9244,7 +9422,9 @@ impl FreemindApp {
                 if !is_safe_link(&url) {
                     self.show_link_notice(
                         ctx,
-                        format!("出于安全原因，仅支持打开 http/https/mailto 链接（当前：{url}）"),
+                        crate::ui_fmt!(
+                            "出于安全原因，仅支持打开 http/https/mailto 链接（当前：{url}）"
+                        ),
                     );
                     return;
                 }
@@ -9254,11 +9434,17 @@ impl FreemindApp {
                     target: url,
                     path: None,
                 });
-                self.set_status(ctx, "打开外部链接前请确认（在确认窗口中选择“打开”）");
+                self.set_status(
+                    ctx,
+                    crate::i18n::trc("打开外部链接前请确认（在确认窗口中选择“打开”）"),
+                );
             }
             LinkTarget::LocalPath { path } => {
                 if !path.exists() {
-                    self.show_link_notice(ctx, format!("链接指向的资源不存在：{}", path.display()));
+                    self.show_link_notice(
+                        ctx,
+                        crate::ui_fmt!("链接指向的资源不存在：{}", path.display()),
+                    );
                     return;
                 }
                 self.pending_link_open = Some(PendingLinkOpen {
@@ -9267,18 +9453,23 @@ impl FreemindApp {
                     target: path.display().to_string(),
                     path: Some(path),
                 });
-                self.set_status(ctx, "打开外部资源前请确认（在确认窗口中选择“打开”）");
+                self.set_status(
+                    ctx,
+                    crate::i18n::trc("打开外部资源前请确认（在确认窗口中选择“打开”）"),
+                );
             }
             LinkTarget::RelativeWithoutBase { raw } => self.show_link_notice(
                 ctx,
-                format!("当前文档尚未保存，无法解析相对路径链接「{raw}」；请先保存文档再打开"),
+                crate::ui_fmt!(
+                    "当前文档尚未保存，无法解析相对路径链接「{raw}」；请先保存文档再打开"
+                ),
             ),
             LinkTarget::Unsafe { raw } => self.show_link_notice(
                 ctx,
-                format!("不支持的链接类型或出于安全原因已阻止打开：{raw}"),
+                crate::ui_fmt!("不支持的链接类型或出于安全原因已阻止打开：{raw}"),
             ),
             LinkTarget::Invalid { detail } => {
-                self.show_link_notice(ctx, format!("链接无效：{detail}"))
+                self.show_link_notice(ctx, crate::ui_fmt!("链接无效：{detail}"))
             }
         }
     }
@@ -9297,16 +9488,18 @@ impl FreemindApp {
         };
         match pending.kind {
             LinkOpenKind::Url => match webbrowser::open(&pending.target) {
-                Ok(_) => self.set_status(ctx, format!("已在浏览器打开 {}", pending.target)),
-                Err(e) => self.show_link_notice(ctx, format!("打开链接失败：{e}")),
+                Ok(_) => self.set_status(ctx, crate::ui_fmt!("已在浏览器打开 {}", pending.target)),
+                Err(e) => self.show_link_notice(ctx, crate::ui_fmt!("打开链接失败：{e}")),
             },
             LinkOpenKind::LocalPath => {
                 let Some(path) = pending.path else {
-                    self.show_link_notice(ctx, "打开本地资源失败：路径缺失");
+                    self.show_link_notice(ctx, crate::i18n::trc("打开本地资源失败：路径缺失"));
                     return;
                 };
                 match crate::platform::open_local_path(&path) {
-                    Ok(()) => self.set_status(ctx, format!("已交给系统打开 {}", path.display())),
+                    Ok(()) => {
+                        self.set_status(ctx, crate::ui_fmt!("已交给系统打开 {}", path.display()))
+                    }
                     Err(e) => self.show_link_notice(ctx, e),
                 }
             }
@@ -9316,7 +9509,7 @@ impl FreemindApp {
     /// 取消打开外部资源（T38）。
     pub(crate) fn cancel_link_open(&mut self, ctx: &Context) {
         if self.pending_link_open.take().is_some() {
-            self.set_status(ctx, "已取消打开外部资源");
+            self.set_status(ctx, crate::i18n::trc("已取消打开外部资源"));
         }
     }
 
@@ -9328,7 +9521,7 @@ impl FreemindApp {
     /// 跳转到当前导图中的目标节点：记录导航历史、展开祖先、选中并居中（T38）。
     fn jump_to_link_node(&mut self, node: NodeId, ctx: &Context) {
         self.record_link_history();
-        self.focus_linked_node(node, ctx, "已通过链接跳转");
+        self.focus_linked_node(node, ctx, crate::i18n::trc("已通过链接跳转"));
     }
 
     /// 聚焦目标节点（展开祖先 + 选中 + 居中），用于链接跳转与前进/后退（T38）。
@@ -9337,7 +9530,7 @@ impl FreemindApp {
     /// 仅路径投影之外时由 `select_only` 自动退出对应视图（不改原树）。
     fn focus_linked_node(&mut self, node: NodeId, ctx: &Context, prefix: &str) {
         if self.map.find(node).is_none() {
-            self.show_link_notice(ctx, "链接目标节点已不存在");
+            self.show_link_notice(ctx, crate::i18n::trc("链接目标节点已不存在"));
             return;
         }
         let cleared_filter = self.reveal_link_target(node, ctx);
@@ -9350,7 +9543,7 @@ impl FreemindApp {
         self.set_status(
             ctx,
             if cleared_filter {
-                format!("{prefix}：{brief}（目标被条件过滤隐藏，已清除过滤）")
+                crate::ui_fmt!("{prefix}：{brief}（目标被条件过滤隐藏，已清除过滤）")
             } else {
                 format!("{prefix}：{brief}")
             },
@@ -9382,7 +9575,10 @@ impl FreemindApp {
     /// 因此整体移动地图目录后相对跨图链接仍然有效。
     fn jump_cross_map(&mut self, path: &Path, file_id: &str, ctx: &Context) {
         if !path.exists() {
-            self.show_link_notice(ctx, format!("跨图链接目标文件不存在：{}", path.display()));
+            self.show_link_notice(
+                ctx,
+                crate::ui_fmt!("跨图链接目标文件不存在：{}", path.display()),
+            );
             return;
         }
         if let Some(idx) = self.find_tab_by_path(path) {
@@ -9394,7 +9590,7 @@ impl FreemindApp {
             if found.is_none() {
                 self.show_link_notice(
                     ctx,
-                    format!(
+                    crate::ui_fmt!(
                         "目标文件 {} 中找不到节点 ID「{file_id}」（链接保留）",
                         path.display()
                     ),
@@ -9406,8 +9602,10 @@ impl FreemindApp {
                 self.switch_tab(idx, ctx);
             }
             match self.map.find_by_file_id(file_id) {
-                Some(runtime) => self.focus_linked_node(runtime, ctx, "已跨图跳转"),
-                None => self.show_link_notice(ctx, "跨图目标节点已不存在"),
+                Some(runtime) => {
+                    self.focus_linked_node(runtime, ctx, crate::i18n::trc("已跨图跳转"))
+                }
+                None => self.show_link_notice(ctx, crate::i18n::trc("跨图目标节点已不存在")),
             }
             return;
         }
@@ -9420,7 +9618,7 @@ impl FreemindApp {
                 if map.find_by_file_id(file_id).is_none() {
                     self.show_link_notice(
                         ctx,
-                        format!(
+                        crate::ui_fmt!(
                             "目标文件 {} 中找不到节点 ID「{file_id}」（链接保留）",
                             path.display()
                         ),
@@ -9429,17 +9627,17 @@ impl FreemindApp {
                 }
             }
             Err(e) => {
-                self.show_link_notice(ctx, format!("跨图链接目标文件无法解析：{e}"));
+                self.show_link_notice(ctx, crate::ui_fmt!("跨图链接目标文件无法解析：{e}"));
                 return;
             }
         }
         self.record_link_history();
         self.open_path_with_backup(path, ctx);
         match self.map.find_by_file_id(file_id) {
-            Some(runtime) => self.focus_linked_node(runtime, ctx, "已跨图跳转"),
+            Some(runtime) => self.focus_linked_node(runtime, ctx, crate::i18n::trc("已跨图跳转")),
             None => self.show_link_notice(
                 ctx,
-                format!("已打开 {} 但未找到节点 ID「{file_id}」", path.display()),
+                crate::ui_fmt!("已打开 {} 但未找到节点 ID「{file_id}」", path.display()),
             ),
         }
     }
@@ -9472,7 +9670,7 @@ impl FreemindApp {
     /// 链接导航后退（T38）：恢复上一个链接跳转前的位置（可跨标签页）。
     pub(crate) fn link_back(&mut self, ctx: &Context) {
         let Some(loc) = self.link_history.back.pop() else {
-            self.set_status(ctx, "没有可后退的链接导航");
+            self.set_status(ctx, crate::i18n::trc("没有可后退的链接导航"));
             return;
         };
         // 标准历史语义：把“当前所在位置”压入前进栈，再回到后退目标。
@@ -9482,12 +9680,12 @@ impl FreemindApp {
             if let Some(cur) = current {
                 self.link_history.forward.push(cur);
             }
-            self.set_status(ctx, format!("链接后退到：{brief}"));
+            self.set_status(ctx, crate::ui_fmt!("链接后退到：{brief}"));
         } else {
             self.link_history.back.push(loc);
             self.show_link_notice(
                 ctx,
-                "后退目标已不存在（标签页已关闭或节点已删除）；历史记录已保留",
+                crate::i18n::trc("后退目标已不存在（标签页已关闭或节点已删除）；历史记录已保留"),
             );
         }
     }
@@ -9495,7 +9693,7 @@ impl FreemindApp {
     /// 链接导航前进（T38）。
     pub(crate) fn link_forward(&mut self, ctx: &Context) {
         let Some(loc) = self.link_history.forward.pop() else {
-            self.set_status(ctx, "没有可前进的链接导航");
+            self.set_status(ctx, crate::i18n::trc("没有可前进的链接导航"));
             return;
         };
         let current = self.current_link_location();
@@ -9504,12 +9702,12 @@ impl FreemindApp {
             if let Some(cur) = current {
                 self.link_history.back.push(cur);
             }
-            self.set_status(ctx, format!("链接前进到：{brief}"));
+            self.set_status(ctx, crate::ui_fmt!("链接前进到：{brief}"));
         } else {
             self.link_history.forward.push(loc);
             self.show_link_notice(
                 ctx,
-                "前进目标已不存在（标签页已关闭或节点已删除）；历史记录已保留",
+                crate::i18n::trc("前进目标已不存在（标签页已关闭或节点已删除）；历史记录已保留"),
             );
         }
     }
@@ -9569,11 +9767,11 @@ impl FreemindApp {
     /// 打开节点链接管理窗口（T38）。
     pub(crate) fn open_link_editor(&mut self, ctx: &Context) {
         let Some(id) = self.selected else {
-            self.set_status(ctx, "请先选择一个节点");
+            self.set_status(ctx, crate::i18n::trc("请先选择一个节点"));
             return;
         };
         if self.map.find(id).is_none() {
-            self.set_status(ctx, "节点已不存在");
+            self.set_status(ctx, crate::i18n::trc("节点已不存在"));
             return;
         }
         self.link_editor = Some(LinkEditorState {
@@ -9616,11 +9814,11 @@ impl FreemindApp {
     /// 目标节点没有文件内 ID 时，先分配唯一 ID（可撤销、标记未保存），保证链接保存后仍可解析。
     pub(crate) fn copy_node_link_local(&mut self, ctx: &Context) {
         let Some(id) = self.selected else {
-            self.set_status(ctx, "请先选择一个节点");
+            self.set_status(ctx, crate::i18n::trc("请先选择一个节点"));
             return;
         };
         if self.map.find(id).is_none() {
-            self.set_status(ctx, "节点已不存在");
+            self.set_status(ctx, crate::i18n::trc("节点已不存在"));
             return;
         }
         // T47：只读模式允许复制已有 ID 的链接，但禁止为目标节点补写 ID。
@@ -9629,11 +9827,13 @@ impl FreemindApp {
             .find(id)
             .map(|n| n.file_id.as_deref().map(str::trim).unwrap_or("").is_empty())
             .unwrap_or(false);
-        if needs_id && !self.ensure_writable(ctx, "复制节点链接时为目标节点分配 ID") {
+        if needs_id
+            && !self.ensure_writable(ctx, crate::i18n::trc("复制节点链接时为目标节点分配 ID"))
+        {
             return;
         }
         let Some((fid, added)) = self.ensure_target_file_id_for_command(id) else {
-            self.set_status(ctx, "节点已不存在");
+            self.set_status(ctx, crate::i18n::trc("节点已不存在"));
             return;
         };
         let link = format!("#{fid}");
@@ -9643,9 +9843,9 @@ impl FreemindApp {
         self.set_status(
             ctx,
             if added {
-                format!("已复制节点链接 {link}（已为目标节点分配 ID）")
+                crate::ui_fmt!("已复制节点链接 {link}（已为目标节点分配 ID）")
             } else {
-                format!("已复制节点链接 {link}")
+                crate::ui_fmt!("已复制节点链接 {link}")
             },
         );
     }
@@ -9655,11 +9855,14 @@ impl FreemindApp {
     /// 链接以当前导图文件名为基准，适用于同目录下的其它导图；未保存文档无法生成。
     pub(crate) fn copy_node_link_cross_map(&mut self, ctx: &Context) {
         let Some(id) = self.selected else {
-            self.set_status(ctx, "请先选择一个节点");
+            self.set_status(ctx, crate::i18n::trc("请先选择一个节点"));
             return;
         };
         let Some(path) = self.file_path.clone() else {
-            self.set_status(ctx, "当前文档尚未保存，无法生成跨图相对链接；请先保存");
+            self.set_status(
+                ctx,
+                crate::i18n::trc("当前文档尚未保存，无法生成跨图相对链接；请先保存"),
+            );
             return;
         };
         let Some(fname) = path
@@ -9667,11 +9870,11 @@ impl FreemindApp {
             .and_then(|n| n.to_str())
             .map(str::to_string)
         else {
-            self.set_status(ctx, "当前文件路径无法生成跨图链接");
+            self.set_status(ctx, crate::i18n::trc("当前文件路径无法生成跨图链接"));
             return;
         };
         if self.map.find(id).is_none() {
-            self.set_status(ctx, "节点已不存在");
+            self.set_status(ctx, crate::i18n::trc("节点已不存在"));
             return;
         }
         let needs_id = self
@@ -9679,11 +9882,13 @@ impl FreemindApp {
             .find(id)
             .map(|n| n.file_id.as_deref().map(str::trim).unwrap_or("").is_empty())
             .unwrap_or(false);
-        if needs_id && !self.ensure_writable(ctx, "复制跨图链接时为目标节点分配 ID") {
+        if needs_id
+            && !self.ensure_writable(ctx, crate::i18n::trc("复制跨图链接时为目标节点分配 ID"))
+        {
             return;
         }
         let Some((fid, added)) = self.ensure_target_file_id_for_command(id) else {
-            self.set_status(ctx, "节点已不存在");
+            self.set_status(ctx, crate::i18n::trc("节点已不存在"));
             return;
         };
         let link = format!("{fname}#{fid}");
@@ -9693,29 +9898,29 @@ impl FreemindApp {
         self.set_status(
             ctx,
             if added {
-                format!("已复制跨图相对链接 {link}（已为目标节点分配 ID）")
+                crate::ui_fmt!("已复制跨图相对链接 {link}（已为目标节点分配 ID）")
             } else {
-                format!("已复制跨图相对链接 {link}（相对于同目录导图）")
+                crate::ui_fmt!("已复制跨图相对链接 {link}（相对于同目录导图）")
             },
         );
     }
 
     /// 向节点添加一条链接（自由文本；去重；主链接为空时写 `LINK`，否则存为额外链接，T38）。
     pub(crate) fn add_node_link(&mut self, id: NodeId, raw: &str, ctx: &Context) -> bool {
-        if !self.ensure_writable(ctx, "添加节点链接") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("添加节点链接")) {
             return false;
         }
         let raw = raw.trim();
         if raw.is_empty() {
-            self.set_status(ctx, "链接不能为空，未修改");
+            self.set_status(ctx, crate::i18n::trc("链接不能为空，未修改"));
             return false;
         }
         let Some(node) = self.map.find(id) else {
-            self.set_status(ctx, "节点已不存在");
+            self.set_status(ctx, crate::i18n::trc("节点已不存在"));
             return false;
         };
         if node.all_links().iter().any(|l| l.trim() == raw) {
-            self.set_status(ctx, "该链接已存在，未修改");
+            self.set_status(ctx, crate::i18n::trc("该链接已存在，未修改"));
             return false;
         }
         let primary = node.link.as_deref().map(str::trim).unwrap_or("").is_empty();
@@ -9727,9 +9932,11 @@ impl FreemindApp {
         self.set_status(
             ctx,
             if primary {
-                format!("已添加主链接 {raw}")
+                crate::ui_fmt!("已添加主链接 {raw}")
             } else {
-                format!("已添加额外链接 {raw}（FreeMind 只识别 LINK 主链接，本程序保存完整）")
+                crate::ui_fmt!(
+                    "已添加额外链接 {raw}（FreeMind 只识别 LINK 主链接，本程序保存完整）"
+                )
             },
         );
         true
@@ -9737,15 +9944,15 @@ impl FreemindApp {
 
     /// 删除节点的指定链接（`0` 为主链接；删除主链接时提升第一条额外链接，T38）。
     pub(crate) fn remove_node_link(&mut self, id: NodeId, index: usize, ctx: &Context) -> bool {
-        if !self.ensure_writable(ctx, "删除节点链接") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("删除节点链接")) {
             return false;
         }
         let Some(node) = self.map.find(id) else {
-            self.set_status(ctx, "节点已不存在");
+            self.set_status(ctx, crate::i18n::trc("节点已不存在"));
             return false;
         };
         if index >= node.all_links().len() {
-            self.set_status(ctx, "链接已不存在，未修改");
+            self.set_status(ctx, crate::i18n::trc("链接已不存在，未修改"));
             return false;
         }
         self.push_undo();
@@ -9756,25 +9963,28 @@ impl FreemindApp {
             .unwrap_or(false);
         if !removed {
             self.undo.pop();
-            self.set_status(ctx, "链接已不存在，未修改");
+            self.set_status(ctx, crate::i18n::trc("链接已不存在，未修改"));
             return false;
         }
         self.touch();
-        self.set_status(ctx, "已删除链接");
+        self.set_status(ctx, crate::i18n::trc("已删除链接"));
         true
     }
 
     /// 把节点的指定链接提升为主链接（`LINK`），T38。
     pub(crate) fn promote_node_link(&mut self, id: NodeId, index: usize, ctx: &Context) -> bool {
-        if !self.ensure_writable(ctx, "设为主链接") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("设为主链接")) {
             return false;
         }
         let Some(node) = self.map.find(id) else {
-            self.set_status(ctx, "节点已不存在");
+            self.set_status(ctx, crate::i18n::trc("节点已不存在"));
             return false;
         };
         if index == 0 || index >= node.all_links().len() {
-            self.set_status(ctx, "无法提升该链接（已是主链接或不存在）");
+            self.set_status(
+                ctx,
+                crate::i18n::trc("无法提升该链接（已是主链接或不存在）"),
+            );
             return false;
         }
         self.push_undo();
@@ -9788,7 +9998,7 @@ impl FreemindApp {
             return false;
         }
         self.touch();
-        self.set_status(ctx, "已设为主链接（写入 FreeMind LINK）");
+        self.set_status(ctx, crate::i18n::trc("已设为主链接（写入 FreeMind LINK）"));
         true
     }
 
@@ -9801,15 +10011,15 @@ impl FreemindApp {
         target: NodeId,
         ctx: &Context,
     ) -> bool {
-        if !self.ensure_writable(ctx, "添加内部链接") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("添加内部链接")) {
             return false;
         }
         if from == target {
-            self.set_status(ctx, "不能把节点链接到自身");
+            self.set_status(ctx, crate::i18n::trc("不能把节点链接到自身"));
             return false;
         }
         if self.map.find(from).is_none() || self.map.find(target).is_none() {
-            self.set_status(ctx, "节点已不存在");
+            self.set_status(ctx, crate::i18n::trc("节点已不存在"));
             return false;
         }
         let existing_fid = self
@@ -9825,14 +10035,14 @@ impl FreemindApp {
                 .map(|n| n.all_links().iter().any(|l| l.trim() == candidate))
                 .unwrap_or(false)
             {
-                self.set_status(ctx, "该节点已链接到目标节点");
+                self.set_status(ctx, crate::i18n::trc("该节点已链接到目标节点"));
                 return false;
             }
         }
         self.push_undo();
         let Some(fid) = self.map.ensure_file_id(target) else {
             self.undo.pop();
-            self.set_status(ctx, "目标节点已不存在");
+            self.set_status(ctx, crate::i18n::trc("目标节点已不存在"));
             return false;
         };
         let raw = format!("#{fid}");
@@ -9845,7 +10055,10 @@ impl FreemindApp {
             if let Some(prev) = self.undo.pop() {
                 self.map = prev;
             }
-            self.set_status(ctx, "未添加链接（节点已不存在或链接已存在）");
+            self.set_status(
+                ctx,
+                crate::i18n::trc("未添加链接（节点已不存在或链接已存在）"),
+            );
             return false;
         }
         self.touch();
@@ -9855,7 +10068,7 @@ impl FreemindApp {
             .map(node_title_plain)
             .unwrap_or_default();
         let brief: String = title.chars().take(24).collect();
-        self.set_status(ctx, format!("已链接到节点「{brief}」"));
+        self.set_status(ctx, crate::ui_fmt!("已链接到节点「{brief}」"));
         true
     }
 
@@ -9872,7 +10085,7 @@ impl FreemindApp {
             .cloned()
         else {
             self.arrow_editor = None;
-            self.set_status(ctx, "箭头链接已不存在");
+            self.set_status(ctx, crate::i18n::trc("箭头链接已不存在"));
             return;
         };
         self.arrow_editor = Some(ArrowEditorState {
@@ -9905,7 +10118,7 @@ impl FreemindApp {
         ctx: &Context,
         state: &ArrowEditorState,
     ) -> bool {
-        if !self.ensure_writable(ctx, "编辑箭头链接") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("编辑箭头链接")) {
             if let Some(editor) = self.arrow_editor.as_mut() {
                 editor.status = self.status.clone();
             }
@@ -9946,7 +10159,7 @@ impl FreemindApp {
                     return arrow_editor_invalid(
                         self,
                         ctx,
-                        format!("颜色格式不合法：{c}（需要 #RGB 或 #RRGGBB，留空恢复默认）"),
+                        crate::ui_fmt!("颜色格式不合法：{c}（需要 #RGB 或 #RRGGBB，留空恢复默认）"),
                     );
                 }
                 if existing_color.as_deref() == Some(c.as_str()) {
@@ -9965,7 +10178,9 @@ impl FreemindApp {
                 return arrow_editor_invalid(
                     self,
                     ctx,
-                    format!("形状名称不合法：{s}（可填 CUBIC_CURVE / LINE / FLOW，留空恢复默认）"),
+                    crate::ui_fmt!(
+                        "形状名称不合法：{s}（可填 CUBIC_CURVE / LINE / FLOW，留空恢复默认）"
+                    ),
                 );
             }
         }
@@ -9993,7 +10208,9 @@ impl FreemindApp {
                     return arrow_editor_invalid(
                         self,
                         ctx,
-                        format!("起点控制点格式不合法：{s}（需要 “x;y” 或 “x;y;”，留空恢复默认）"),
+                        crate::ui_fmt!(
+                            "起点控制点格式不合法：{s}（需要 “x;y” 或 “x;y;”，留空恢复默认）"
+                        ),
                     )
                 }
             },
@@ -10013,7 +10230,9 @@ impl FreemindApp {
                     return arrow_editor_invalid(
                         self,
                         ctx,
-                        format!("终点控制点格式不合法：{s}（需要 “x;y” 或 “x;y;”，留空恢复默认）"),
+                        crate::ui_fmt!(
+                            "终点控制点格式不合法：{s}（需要 “x;y” 或 “x;y;”，留空恢复默认）"
+                        ),
                     )
                 }
             },
@@ -10039,7 +10258,7 @@ impl FreemindApp {
         edit: &ArrowLinkEdit,
         ctx: &Context,
     ) -> bool {
-        if !self.ensure_writable(ctx, "编辑箭头链接") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("编辑箭头链接")) {
             return false;
         }
         let Some(old) = self
@@ -10048,15 +10267,15 @@ impl FreemindApp {
             .and_then(|n| n.arrowlinks.get(index))
             .cloned()
         else {
-            self.set_status(ctx, "箭头链接已不存在，未修改");
+            self.set_status(ctx, crate::i18n::trc("箭头链接已不存在，未修改"));
             return false;
         };
         let mut preview = old.clone();
         if !edit.apply(&mut preview) {
             if let Some(editor) = self.arrow_editor.as_mut() {
-                editor.status = "箭头属性未变化".to_string();
+                editor.status = crate::i18n::trc("箭头属性未变化").to_string();
             }
-            self.set_status(ctx, "箭头属性未变化，未修改");
+            self.set_status(ctx, crate::i18n::trc("箭头属性未变化，未修改"));
             return false;
         }
         self.push_undo();
@@ -10067,7 +10286,10 @@ impl FreemindApp {
         }
         self.touch();
         self.arrow_editor = None;
-        self.set_status(ctx, "已更新箭头链接（方向/颜色/形状/控制点）");
+        self.set_status(
+            ctx,
+            crate::i18n::trc("已更新箭头链接（方向/颜色/形状/控制点）"),
+        );
         true
     }
 
@@ -10080,16 +10302,16 @@ impl FreemindApp {
     /// 克隆拥有完整子树与独立 ID，并与源节点双向同步；根节点、已有克隆组内的节点
     /// 或包含克隆成员的子树会被拒绝且不修改文档。同步关系仅存在于当前会话（T42）。
     pub(crate) fn clone_selected_branch(&mut self, ctx: &Context) {
-        if !self.ensure_writable(ctx, "创建克隆节点") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("创建克隆节点")) {
             return;
         }
         let Some(id) = self.selected else {
-            self.set_status(ctx, "请先选择一个节点");
+            self.set_status(ctx, crate::i18n::trc("请先选择一个节点"));
             return;
         };
         // 先预检再入撤销栈：失败不修改文档、不清空重做栈、不留下空撤销记录。
         if let Err(msg) = self.map.can_clone_node(id) {
-            self.set_status(ctx, format!("无法创建克隆节点：{msg}"));
+            self.set_status(ctx, crate::ui_fmt!("无法创建克隆节点：{msg}"));
             return;
         }
         self.push_undo();
@@ -10100,38 +10322,44 @@ impl FreemindApp {
                 self.ensure_visible_pending = Some(new_id);
                 self.set_status(
                     ctx,
-                    "已创建克隆节点：与源节点双向同步子树；同步关系仅在当前会话有效（保存后各节点保留完整数据，重开为独立节点）",
+                    crate::i18n::trc("已创建克隆节点：与源节点双向同步子树；同步关系仅在当前会话有效（保存后各节点保留完整数据，重开为独立节点）"),
                 );
             }
             Err(msg) => {
                 // 失败不保留撤销记录、不修改文档。
                 self.undo.pop();
-                self.set_status(ctx, format!("无法创建克隆节点：{msg}"));
+                self.set_status(ctx, crate::ui_fmt!("无法创建克隆节点：{msg}"));
             }
         }
     }
 
     /// 解除主选节点的克隆关系（T42）：解除后该节点成为独立节点，其余成员继续同步。
     pub(crate) fn detach_clone_selected(&mut self, ctx: &Context) {
-        if !self.ensure_writable(ctx, "解除克隆关系") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("解除克隆关系")) {
             return;
         }
         let Some(id) = self.selected else {
-            self.set_status(ctx, "请先选择一个节点");
+            self.set_status(ctx, crate::i18n::trc("请先选择一个节点"));
             return;
         };
         if !self.map.is_clone_member(id) {
-            self.set_status(ctx, "当前节点不是克隆成员（克隆组内后代节点不可单独解除）");
+            self.set_status(
+                ctx,
+                crate::i18n::trc("当前节点不是克隆成员（克隆组内后代节点不可单独解除）"),
+            );
             return;
         }
         self.push_undo();
         if !self.map.detach_clone(id) {
             self.undo.pop();
-            self.set_status(ctx, "当前节点不是克隆成员");
+            self.set_status(ctx, crate::i18n::trc("当前节点不是克隆成员"));
             return;
         }
         self.touch();
-        self.set_status(ctx, "已解除克隆关系：该节点成为独立副本，其余成员继续同步");
+        self.set_status(
+            ctx,
+            crate::i18n::trc("已解除克隆关系：该节点成为独立副本，其余成员继续同步"),
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -10391,7 +10619,7 @@ impl FreemindApp {
     /// 返回匹配节点数。应用后选区只保留匹配节点中的显式选择，避免批处理误作用于祖先。
     pub(crate) fn apply_filter(&mut self, ctx: &Context) -> usize {
         if self.filter.conditions.is_empty() {
-            self.set_status(ctx, "请先添加至少一个过滤条件");
+            self.set_status(ctx, crate::i18n::trc("请先添加至少一个过滤条件"));
             return 0;
         }
         let now = Self::current_utc_millis();
@@ -10411,7 +10639,7 @@ impl FreemindApp {
         let total = self.map.total_nodes();
         self.set_status(
             ctx,
-            format!("已应用过滤：{count} 个匹配节点，显示匹配项及祖先共 {visible}/{total}"),
+            crate::ui_fmt!("已应用过滤：{count} 个匹配节点，显示匹配项及祖先共 {visible}/{total}"),
         );
         count
     }
@@ -10425,9 +10653,9 @@ impl FreemindApp {
         if had_active || had_hidden {
             self.map_rev += 1;
             self.fit_pending = true;
-            self.set_status(ctx, "已清除过滤，恢复完整视图");
+            self.set_status(ctx, crate::i18n::trc("已清除过滤，恢复完整视图"));
         } else {
-            self.set_status(ctx, "当前没有生效的过滤");
+            self.set_status(ctx, crate::i18n::trc("当前没有生效的过滤"));
         }
         self.sync_search_selection();
         self.reconcile_view_filters_with_filter();
@@ -10438,7 +10666,7 @@ impl FreemindApp {
     /// 批处理仍只作用于 `selected_ids()`；不会因为过滤而自动批量修改所有结果。
     pub(crate) fn select_all_filter_matches(&mut self, ctx: &Context) {
         if !self.filter.active {
-            self.set_status(ctx, "请先应用过滤");
+            self.set_status(ctx, crate::i18n::trc("请先应用过滤"));
             return;
         }
         let ids: Vec<NodeId> = self
@@ -10449,7 +10677,7 @@ impl FreemindApp {
             .filter(|id| self.map.find(*id).is_some())
             .collect();
         let Some(&first) = ids.first() else {
-            self.set_status(ctx, "当前过滤没有匹配节点");
+            self.set_status(ctx, crate::i18n::trc("当前过滤没有匹配节点"));
             return;
         };
         let count = ids.len();
@@ -10461,7 +10689,7 @@ impl FreemindApp {
         self.refresh_view_projection();
         self.set_status(
             ctx,
-            format!("已选中 {count} 个过滤匹配节点（不含仅作为祖先显示的节点）"),
+            crate::ui_fmt!("已选中 {count} 个过滤匹配节点（不含仅作为祖先显示的节点）"),
         );
     }
 
@@ -10469,11 +10697,11 @@ impl FreemindApp {
     pub(crate) fn save_filter_preset(&mut self, name: &str, ctx: &Context) -> bool {
         let name = name.trim();
         if name.is_empty() {
-            self.set_status(ctx, "预设名称不能为空");
+            self.set_status(ctx, crate::i18n::trc("预设名称不能为空"));
             return false;
         }
         if self.filter.conditions.is_empty() {
-            self.set_status(ctx, "没有可保存的过滤条件");
+            self.set_status(ctx, crate::i18n::trc("没有可保存的过滤条件"));
             return false;
         }
         let preset = FilterPreset::new(name, self.filter.logic, self.filter.conditions.clone());
@@ -10482,9 +10710,9 @@ impl FreemindApp {
         self.set_status(
             ctx,
             if replaced {
-                format!("已更新过滤预设「{name}」")
+                crate::ui_fmt!("已更新过滤预设「{name}」")
             } else {
-                format!("已保存过滤预设「{name}」")
+                crate::ui_fmt!("已保存过滤预设「{name}」")
             },
         );
         true
@@ -10499,18 +10727,21 @@ impl FreemindApp {
             .find(|p| p.name == name)
             .cloned()
         else {
-            self.set_status(ctx, format!("未找到过滤预设「{name}」"));
+            self.set_status(ctx, crate::ui_fmt!("未找到过滤预设「{name}」"));
             return false;
         };
         if preset.conditions.is_empty() {
-            self.set_status(ctx, "该预设没有过滤条件");
+            self.set_status(ctx, crate::i18n::trc("该预设没有过滤条件"));
             return false;
         }
         self.filter.logic = preset.logic;
         self.filter.conditions = preset.conditions;
         self.filter.preset_name = preset.name.clone();
         let count = self.apply_filter(ctx);
-        self.set_status(ctx, format!("已加载过滤预设「{name}」：{count} 个匹配节点"));
+        self.set_status(
+            ctx,
+            crate::ui_fmt!("已加载过滤预设「{name}」：{count} 个匹配节点"),
+        );
         true
     }
 
@@ -10519,11 +10750,11 @@ impl FreemindApp {
         let before = self.prefs.filter_presets.len();
         self.prefs.filter_presets.retain(|p| p.name != name);
         if self.prefs.filter_presets.len() == before {
-            self.set_status(ctx, format!("未找到过滤预设「{name}」"));
+            self.set_status(ctx, crate::ui_fmt!("未找到过滤预设「{name}」"));
             return false;
         }
         self.prefs.save();
-        self.set_status(ctx, format!("已删除过滤预设「{name}」"));
+        self.set_status(ctx, crate::ui_fmt!("已删除过滤预设「{name}」"));
         true
     }
 
@@ -10686,31 +10917,34 @@ impl FreemindApp {
     /// 若该字段含富文本格式且未确认，则不修改任何内容并请求确认（T02）。
     /// 存在活动节点编辑或有待确认对话框时拒绝替换，避免覆盖未提交的编辑。
     pub(crate) fn replace_current(&mut self, ctx: &Context, allow_lossy: bool) {
-        if !self.ensure_writable(ctx, "替换文本") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("替换文本")) {
             return;
         }
         if self.replace_advanced_disabled() {
             self.search.confirm_lossy = false;
             self.set_status(
                 ctx,
-                "高级查找（正则/区分大小写/当前分支）启用时不能替换；请切回“整图 + 不区分大小写 + 字面量”后重试",
+                crate::i18n::trc("高级查找（正则/区分大小写/当前分支）启用时不能替换；请切回“整图 + 不区分大小写 + 字面量”后重试"),
             );
             return;
         }
         if self.replace_blocked() {
             self.search.confirm_lossy = false;
-            self.set_status(ctx, "请先完成当前编辑或关闭对话框，再执行替换");
+            self.set_status(
+                ctx,
+                crate::i18n::trc("请先完成当前编辑或关闭对话框，再执行替换"),
+            );
             return;
         }
         let query = self.search.query.trim().to_string();
         if query.is_empty() {
             self.search.confirm_lossy = false;
-            self.set_status(ctx, "查找内容为空，未替换任何内容");
+            self.set_status(ctx, crate::i18n::trc("查找内容为空，未替换任何内容"));
             return;
         }
         if self.search.matches.is_empty() {
             self.search.confirm_lossy = false;
-            self.set_status(ctx, "没有可替换的匹配");
+            self.set_status(ctx, crate::i18n::trc("没有可替换的匹配"));
             return;
         }
         let current = self.search.current.min(self.search.matches.len() - 1);
@@ -10731,7 +10965,7 @@ impl FreemindApp {
         }) else {
             self.refresh_search(false);
             self.search.confirm_lossy = false;
-            self.set_status(ctx, "当前匹配已不存在，请重试");
+            self.set_status(ctx, crate::i18n::trc("当前匹配已不存在，请重试"));
             return;
         };
         let replacement = self.search.replace.clone();
@@ -10751,7 +10985,7 @@ impl FreemindApp {
             let (new, count) = replace_ci_literal(&title, &query, &replacement, Some(1));
             if new == title || count == 0 {
                 self.search.confirm_lossy = false;
-                self.set_status(ctx, "替换文本与原文相同，未修改");
+                self.set_status(ctx, crate::i18n::trc("替换文本与原文相同，未修改"));
                 return;
             }
             (TargetField::Title, new, title_lossy)
@@ -10760,20 +10994,25 @@ impl FreemindApp {
             let (new, count) = replace_ci_literal(&old, &query, &replacement, Some(1));
             if new == old || count == 0 {
                 self.search.confirm_lossy = false;
-                self.set_status(ctx, "替换文本与原文相同，未修改");
+                self.set_status(ctx, crate::i18n::trc("替换文本与原文相同，未修改"));
                 return;
             }
             (TargetField::Note, new, note_lossy)
         } else {
             self.search.confirm_lossy = false;
-            self.set_status(ctx, "当前匹配不在所选范围或已改变，请重试");
+            self.set_status(
+                ctx,
+                crate::i18n::trc("当前匹配不在所选范围或已改变，请重试"),
+            );
             return;
         };
         if lossy && !allow_lossy {
             self.search.confirm_lossy = true;
             self.set_status(
                 ctx,
-                "当前命中含富文本格式，继续替换将只保留纯文本；再次点击替换按钮确认",
+                crate::i18n::trc(crate::i18n::trc(
+                    "当前命中含富文本格式，继续替换将只保留纯文本；再次点击替换按钮确认",
+                )),
             );
             return;
         }
@@ -10791,9 +11030,9 @@ impl FreemindApp {
         self.set_status(
             ctx,
             if remaining > 0 {
-                format!("已替换 1 处，剩余 {remaining} 处")
+                crate::ui_fmt!("已替换 1 处，剩余 {remaining} 处")
             } else {
-                "已替换 1 处，已无匹配".to_string()
+                crate::i18n::trc("已替换 1 处，已无匹配").to_string()
             },
         );
     }
@@ -10801,40 +11040,43 @@ impl FreemindApp {
     /// 全部替换：替换当前范围内所有节点、所有字段的全部出现，一次撤销（T06）。
     /// 需要降级富文本标题/备注格式时先确认；未确认时不写入任何内容（T02）。
     pub(crate) fn replace_all(&mut self, ctx: &Context, allow_lossy: bool) {
-        if !self.ensure_writable(ctx, "全部替换") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("全部替换")) {
             return;
         }
         if self.replace_advanced_disabled() {
             self.search.confirm_lossy = false;
             self.set_status(
                 ctx,
-                "高级查找（正则/区分大小写/当前分支）启用时不能替换；请切回“整图 + 不区分大小写 + 字面量”后重试",
+                crate::i18n::trc("高级查找（正则/区分大小写/当前分支）启用时不能替换；请切回“整图 + 不区分大小写 + 字面量”后重试"),
             );
             return;
         }
         if self.replace_blocked() {
             self.search.confirm_lossy = false;
-            self.set_status(ctx, "请先完成当前编辑或关闭对话框，再执行替换");
+            self.set_status(
+                ctx,
+                crate::i18n::trc("请先完成当前编辑或关闭对话框，再执行替换"),
+            );
             return;
         }
         let query = self.search.query.trim().to_string();
         if query.is_empty() {
             self.search.confirm_lossy = false;
-            self.set_status(ctx, "查找内容为空，未替换任何内容");
+            self.set_status(ctx, crate::i18n::trc("查找内容为空，未替换任何内容"));
             return;
         }
         let replacement = self.search.replace.clone();
         let plan = self.plan_replace_all(&query, &replacement, self.search.scope);
         if plan.occurrences == 0 {
             self.search.confirm_lossy = false;
-            self.set_status(ctx, "没有需要替换的命中，未修改");
+            self.set_status(ctx, crate::i18n::trc("没有需要替换的命中，未修改"));
             return;
         }
         if !allow_lossy && (plan.lossy_titles > 0 || plan.lossy_notes > 0) {
             self.search.confirm_lossy = true;
             self.set_status(
                 ctx,
-                format!(
+                crate::ui_fmt!(
                     "有 {} 个富文本标题、{} 个带格式备注将在替换时只保留纯文本；再次点击「全部替换」确认",
                     plan.lossy_titles, plan.lossy_notes
                 ),
@@ -10857,7 +11099,10 @@ impl FreemindApp {
         self.touch();
         self.search.confirm_lossy = false;
         self.refresh_search(self.search.open);
-        self.set_status(ctx, format!("已替换 {occurrences} 处（{nodes} 个节点）"));
+        self.set_status(
+            ctx,
+            crate::ui_fmt!("已替换 {occurrences} 处（{nodes} 个节点）"),
+        );
     }
 
     /// 批量替换是否应被当前活动编辑/对话框暂时阻止（T06）。
@@ -11049,7 +11294,7 @@ impl FreemindApp {
             .map(|u| u == self.current_doc_uid())
             .unwrap_or(true);
         // T47 只读：禁止任何拖动提交（同图移动/复制与跨图复制/资源写入都受保护）。
-        if !self.ensure_writable(ctx, "拖动节点") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("拖动节点")) {
             return;
         }
         if !same_doc {
@@ -11075,9 +11320,9 @@ impl FreemindApp {
             self.set_status(
                 ctx,
                 if copy {
-                    "根节点/专注临时根不能复制为其他分支"
+                    crate::i18n::trc("根节点/专注临时根不能复制为其他分支")
                 } else {
-                    "根节点/专注临时根不能移动"
+                    crate::i18n::trc("根节点/专注临时根不能移动")
                 },
             );
             return;
@@ -11091,7 +11336,10 @@ impl FreemindApp {
                 .iter()
                 .any(|id| self.map.is_descendant_of(drop.node_id, *id))
         {
-            self.set_status(ctx, "不能把选中的节点移动到自己或自己的子节点下");
+            self.set_status(
+                ctx,
+                crate::i18n::trc("不能把选中的节点移动到自己或自己的子节点下"),
+            );
             return;
         }
 
@@ -11159,7 +11407,10 @@ impl FreemindApp {
                 .iter()
                 .any(|id| *id == new_parent || self.map.is_descendant_of(new_parent, *id))
         {
-            self.set_status(ctx, "不能把选中的节点移动到自己或自己的子节点下");
+            self.set_status(
+                ctx,
+                crate::i18n::trc("不能把选中的节点移动到自己或自己的子节点下"),
+            );
             return;
         }
 
@@ -11184,7 +11435,7 @@ impl FreemindApp {
                         self.map = prev;
                         self.dirty = before_dirty;
                     }
-                    self.set_status(ctx, "复制失败；未修改文档");
+                    self.set_status(ctx, crate::i18n::trc("复制失败；未修改文档"));
                     return;
                 };
                 if let Some(node) = self.map.find_mut(new_id) {
@@ -11213,9 +11464,9 @@ impl FreemindApp {
             self.select_group(&new_ids, primary);
             self.ensure_visible_pending = Some(primary);
             let status = if group.len() == 1 {
-                "已复制节点（Ctrl 拖动）".to_string()
+                crate::i18n::trc("已复制节点（Ctrl 拖动）").to_string()
             } else {
-                format!("已复制 {} 个节点（Ctrl 拖动）", group.len())
+                crate::ui_fmt!("已复制 {} 个节点（Ctrl 拖动）", group.len())
             };
             self.set_status(ctx, status);
             return;
@@ -11240,7 +11491,7 @@ impl FreemindApp {
                 self.map = prev;
                 self.dirty = before_dirty;
             }
-            self.set_status(ctx, "移动失败；未修改文档");
+            self.set_status(ctx, crate::i18n::trc("移动失败；未修改文档"));
             return;
         };
         if let Some(parent_node) = self.map.find_mut(new_parent) {
@@ -11252,7 +11503,7 @@ impl FreemindApp {
                 self.map = prev;
                 self.dirty = before_dirty;
             }
-            self.set_status(ctx, "移动失败；未修改文档");
+            self.set_status(ctx, crate::i18n::trc("移动失败；未修改文档"));
             return;
         }
         for id in &group {
@@ -11268,9 +11519,9 @@ impl FreemindApp {
         self.select_group(&group, drag.id);
         self.ensure_visible_pending = Some(drag.id);
         let status = if group.len() == 1 {
-            "已移动节点".to_string()
+            crate::i18n::trc("已移动节点").to_string()
         } else {
-            format!("已移动 {} 个节点", group.len())
+            crate::ui_fmt!("已移动 {} 个节点", group.len())
         };
         self.set_status(ctx, status);
     }
@@ -11298,7 +11549,7 @@ impl FreemindApp {
         ctx: &Context,
     ) {
         // T47 只读模式：直接调用也要阻止跨图复制与资源写入（finish_drag 已先给出提示）。
-        if !self.ensure_writable(ctx, "拖动节点") {
+        if !self.ensure_writable(ctx, crate::i18n::trc("拖动节点")) {
             return;
         }
         // 源文档：正常流程中它是另一窗格的文档（临时交换后位于 split_other_idx）；兜底查找同 uid 的非活动条目。
@@ -11312,7 +11563,10 @@ impl FreemindApp {
                     .position(|t| t.uid == source_uid && t.uid != self.current_doc_uid())
             })
         else {
-            self.set_status(ctx, "跨图拖放失败：源标签页已关闭；文档未修改");
+            self.set_status(
+                ctx,
+                crate::i18n::trc("跨图拖放失败：源标签页已关闭；文档未修改"),
+            );
             return;
         };
         let (group, subtrees, source_dir) = {
@@ -11321,7 +11575,7 @@ impl FreemindApp {
             if group.is_empty() {
                 self.set_status(
                     ctx,
-                    "跨图拖放失败：源节点已不存在或不在当前视图内（被过滤/专注/仅路径隐藏）；文档未修改",
+                    crate::i18n::trc("跨图拖放失败：源节点已不存在或不在当前视图内（被过滤/专注/仅路径隐藏）；文档未修改"),
                 );
                 return;
             }
@@ -11329,7 +11583,10 @@ impl FreemindApp {
                 .iter()
                 .any(|id| src_doc.map.is_root(*id) || source_focus_root == Some(*id))
             {
-                self.set_status(ctx, "根节点/专注临时根不能跨图拖放；文档未修改");
+                self.set_status(
+                    ctx,
+                    crate::i18n::trc("根节点/专注临时根不能跨图拖放；文档未修改"),
+                );
                 return;
             }
             let mut subtrees: Vec<Node> = group
@@ -11337,7 +11594,10 @@ impl FreemindApp {
                 .filter_map(|id| src_doc.map.find(*id).cloned())
                 .collect();
             if subtrees.len() != group.len() {
-                self.set_status(ctx, "跨图拖放失败：源节点已不存在；文档未修改");
+                self.set_status(
+                    ctx,
+                    crate::i18n::trc("跨图拖放失败：源节点已不存在；文档未修改"),
+                );
                 return;
             }
             // T23 过滤隐藏标记只属于源文档视图，不能随复制带到目标文档；由目标 touch 重新计算可见性。
@@ -11378,7 +11638,10 @@ impl FreemindApp {
             }
             DropZone::Into => {
                 let Some(node) = self.map.find(drop.node_id) else {
-                    self.set_status(ctx, "跨图拖放失败：目标节点不存在；文档未修改");
+                    self.set_status(
+                        ctx,
+                        crate::i18n::trc("跨图拖放失败：目标节点不存在；文档未修改"),
+                    );
                     return;
                 };
                 let idx = node.children.len();
@@ -11386,11 +11649,17 @@ impl FreemindApp {
             }
             DropZone::Before | DropZone::After => {
                 let Some(parent) = self.map.parent_of(drop.node_id) else {
-                    self.set_status(ctx, "跨图拖放失败：目标节点不存在；文档未修改");
+                    self.set_status(
+                        ctx,
+                        crate::i18n::trc("跨图拖放失败：目标节点不存在；文档未修改"),
+                    );
                     return;
                 };
                 let Some(target_idx) = self.map.index_of(parent, drop.node_id) else {
-                    self.set_status(ctx, "跨图拖放失败：目标节点不存在；文档未修改");
+                    self.set_status(
+                        ctx,
+                        crate::i18n::trc("跨图拖放失败：目标节点不存在；文档未修改"),
+                    );
                     return;
                 };
                 let idx = if drop.zone == DropZone::Before {
@@ -11407,7 +11676,10 @@ impl FreemindApp {
             }
         };
         if self.map.find(new_parent).is_none() {
-            self.set_status(ctx, "跨图拖放失败：目标父节点不存在；文档未修改");
+            self.set_status(
+                ctx,
+                crate::i18n::trc("跨图拖放失败：目标父节点不存在；文档未修改"),
+            );
             return;
         }
         let target_dir = self
@@ -11423,7 +11695,10 @@ impl FreemindApp {
             let Some(new_id) =
                 staged.insert_subtree(new_parent, subtree, Some(base_index + offset))
             else {
-                self.set_status(ctx, "跨图复制失败：目标地图未能插入子树；文档未修改");
+                self.set_status(
+                    ctx,
+                    crate::i18n::trc("跨图复制失败：目标地图未能插入子树；文档未修改"),
+                );
                 return;
             };
             if let Some(node) = staged.find_mut(new_id) {
@@ -11452,7 +11727,7 @@ impl FreemindApp {
             ) {
                 Ok(v) => v,
                 Err(e) => {
-                    self.set_status(ctx, format!("跨图复制失败：{e}；文档未修改"));
+                    self.set_status(ctx, crate::ui_fmt!("跨图复制失败：{e}；文档未修改"));
                     return;
                 }
             }
@@ -11472,7 +11747,7 @@ impl FreemindApp {
                     for path in &icon_created {
                         let _ = std::fs::remove_file(path);
                     }
-                    self.set_status(ctx, format!("跨图复制失败：{e}；文档未修改"));
+                    self.set_status(ctx, crate::ui_fmt!("跨图复制失败：{e}；文档未修改"));
                     return;
                 }
             }
@@ -11507,7 +11782,7 @@ impl FreemindApp {
         let image_note = if report.copied + report.reused == 0 && report.missing.is_empty() {
             String::new()
         } else {
-            format!(
+            crate::ui_fmt!(
                 "图片资源：复制 {}、复用/保留 {}、缺失 {}",
                 report.copied,
                 report.reused,
@@ -11518,7 +11793,7 @@ impl FreemindApp {
             if icon_report.copied + icon_report.reused == 0 && icon_report.missing.is_empty() {
                 String::new()
             } else {
-                format!(
+                crate::ui_fmt!(
                     "自定义图标：复制 {}、复用/保留 {}、缺失 {}",
                     icon_report.copied,
                     icon_report.reused,
@@ -11527,14 +11802,14 @@ impl FreemindApp {
             };
         let resource_note = match (image_note.is_empty(), icon_note.is_empty()) {
             (true, true) => String::new(),
-            (false, true) => format!("，{image_note}"),
-            (true, false) => format!("，{icon_note}"),
-            (false, false) => format!("，{image_note}；{icon_note}"),
+            (false, true) => crate::ui_fmt!("，{image_note}"),
+            (true, false) => crate::ui_fmt!("，{icon_note}"),
+            (false, false) => crate::ui_fmt!("，{image_note}；{icon_note}"),
         };
         let status = if new_ids.len() == 1 {
-            format!("已跨图复制 1 个节点（默认复制，源图未修改）{resource_note}")
+            crate::ui_fmt!("已跨图复制 1 个节点（默认复制，源图未修改）{resource_note}")
         } else {
-            format!(
+            crate::ui_fmt!(
                 "已跨图复制 {} 个顶层节点（默认复制，源图未修改）{resource_note}",
                 new_ids.len()
             )
@@ -12454,22 +12729,22 @@ impl FreemindApp {
         self.tab_path(idx)
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "未命名".to_string())
+            .unwrap_or_else(|| crate::i18n::trc("未命名").to_string())
     }
 
     /// 标签页悬浮提示：完整路径与未保存状态。
     pub(crate) fn tab_tooltip(&self, idx: usize) -> String {
         match self.tab_path(idx) {
-            Some(p) => format!(
+            Some(p) => crate::ui_fmt!(
                 "{}{}",
                 p.display(),
                 if self.tab_dirty(idx) {
-                    "（有未保存修改）"
+                    crate::i18n::trc("（有未保存修改）")
                 } else {
                     ""
                 }
             ),
-            None => "未命名文档（尚未保存到文件）".to_string(),
+            None => crate::i18n::trc("未命名文档（尚未保存到文件）").to_string(),
         }
     }
 
@@ -12611,7 +12886,7 @@ impl FreemindApp {
             return;
         }
         if self.tabs.pending_close.is_some() {
-            self.set_status(ctx, "请先处理标签页关闭确认");
+            self.set_status(ctx, crate::i18n::trc("请先处理标签页关闭确认"));
             return;
         }
         // 切换前提交焦点文档的行内编辑，避免编辑缓冲留在失焦文档里。
@@ -12626,7 +12901,7 @@ impl FreemindApp {
         let label = self.tab_display_name(self.tabs.active);
         self.set_status(
             ctx,
-            format!("焦点已切换到{}窗格：{label}", self.focused_pane().label()),
+            crate::ui_fmt!("焦点已切换到{}窗格：{label}", self.focused_pane().label()),
         );
         ctx.request_repaint();
     }
@@ -12663,7 +12938,7 @@ impl FreemindApp {
             let label = self.tab_display_name(self.tabs.active);
             self.set_status(
                 ctx,
-                format!("焦点已切换到{}窗格：{label}", self.focused_pane().label()),
+                crate::ui_fmt!("焦点已切换到{}窗格：{label}", self.focused_pane().label()),
             );
         }
         ctx.request_repaint();
@@ -12701,7 +12976,7 @@ impl FreemindApp {
     /// 开启/关闭左右分屏（T26，视图菜单与按钮入口）。
     pub(crate) fn set_split_enabled(&mut self, enabled: bool, ctx: &Context) {
         if self.tabs.pending_close.is_some() {
-            self.set_status(ctx, "请先处理标签页关闭确认");
+            self.set_status(ctx, crate::i18n::trc("请先处理标签页关闭确认"));
             return;
         }
         if enabled {
@@ -12738,7 +13013,9 @@ impl FreemindApp {
             let (left, right) = self.split_pane_titles().unwrap_or_default();
             self.set_status(
                 ctx,
-                format!("已开启左右分屏：左侧 {left}，右侧 {right}（点击窗格或按 F6 切换焦点）"),
+                crate::ui_fmt!(
+                    "已开启左右分屏：左侧 {left}，右侧 {right}（点击窗格或按 F6 切换焦点）"
+                ),
             );
         } else {
             let Some(split) = self.tabs.split.take() else {
@@ -12760,7 +13037,7 @@ impl FreemindApp {
             self.cached_title.clear();
             self.tabs.session_dirty = true;
             let label = self.tab_display_name(self.tabs.active);
-            self.set_status(ctx, format!("已关闭分屏，单窗格显示：{label}"));
+            self.set_status(ctx, crate::ui_fmt!("已关闭分屏，单窗格显示：{label}"));
         }
     }
 
@@ -12770,7 +13047,7 @@ impl FreemindApp {
             return;
         }
         if self.tabs.pending_close.is_some() {
-            self.set_status(ctx, "请先处理标签页关闭确认");
+            self.set_status(ctx, crate::i18n::trc("请先处理标签页关闭确认"));
             return;
         }
         if self.split_other_idx() == Some(idx) {
@@ -12794,7 +13071,7 @@ impl FreemindApp {
         self.tabs.session_dirty = true;
         self.set_status(
             ctx,
-            format!(
+            crate::ui_fmt!(
                 "已在{}窗格显示：{name}",
                 self.focused_pane().opposite().label()
             ),
@@ -12819,7 +13096,7 @@ impl FreemindApp {
             return;
         }
         if self.tabs.pending_close.is_some() {
-            self.set_status(ctx, "请先处理标签页关闭确认");
+            self.set_status(ctx, crate::i18n::trc("请先处理标签页关闭确认"));
             return;
         }
         // 导入对话框绑定当前文档：切换标签前关闭，避免确认后替换到另一份文档。
@@ -12835,14 +13112,14 @@ impl FreemindApp {
             let label = self.tab_display_name(idx);
             self.set_status(
                 ctx,
-                format!("焦点已切换到{}窗格：{label}", self.focused_pane().label()),
+                crate::ui_fmt!("焦点已切换到{}窗格：{label}", self.focused_pane().label()),
             );
             ctx.request_repaint();
             return;
         }
         self.activate_tab_index(idx);
         let label = self.tab_display_name(idx);
-        self.set_status(ctx, format!("已切换到标签页：{label}"));
+        self.set_status(ctx, crate::ui_fmt!("已切换到标签页：{label}"));
         self.tabs.session_dirty = true;
         ctx.request_repaint();
     }
@@ -12884,11 +13161,11 @@ impl FreemindApp {
             return;
         }
         if self.tabs.pending_close.is_some() {
-            self.set_status(ctx, "请先处理标签页关闭确认");
+            self.set_status(ctx, crate::i18n::trc("请先处理标签页关闭确认"));
             return;
         }
         if self.tabs.entries[idx].pinned {
-            self.set_status(ctx, "标签页已固定，请先取消固定再关闭");
+            self.set_status(ctx, crate::i18n::trc("标签页已固定，请先取消固定再关闭"));
             return;
         }
         // 关闭标签前丢弃未确认的导入对话框，避免之后落到已切换的活动文档上。
@@ -12903,7 +13180,7 @@ impl FreemindApp {
                 self.tabs.session_dirty = true;
             } else {
                 self.close_tab_now(idx);
-                self.set_status(ctx, "已关闭标签页");
+                self.set_status(ctx, crate::i18n::trc("已关闭标签页"));
                 return;
             }
         }
@@ -12913,7 +13190,7 @@ impl FreemindApp {
             ctx.request_repaint();
         } else {
             self.close_tab_now(self.tabs.active);
-            self.set_status(ctx, "已关闭标签页");
+            self.set_status(ctx, crate::i18n::trc("已关闭标签页"));
         }
     }
 
@@ -12945,7 +13222,7 @@ impl FreemindApp {
         }
         self.tabs.pending_close = None;
         self.close_tab_now(idx);
-        self.set_status(ctx, "已保存并关闭标签页");
+        self.set_status(ctx, crate::i18n::trc("已保存并关闭标签页"));
         true
     }
 
@@ -12964,8 +13241,8 @@ impl FreemindApp {
         self.tabs.pending_close = None;
         self.close_tab_now(idx);
         let msg = match backup {
-            Some(p) => format!("已关闭标签页，未保存内容已备份到 {}", p.display()),
-            None => "已关闭标签页（未保存修改已丢弃）".to_string(),
+            Some(p) => crate::ui_fmt!("已关闭标签页，未保存内容已备份到 {}", p.display()),
+            None => crate::i18n::trc("已关闭标签页（未保存修改已丢弃）").to_string(),
         };
         self.set_status(ctx, msg);
     }
@@ -12973,7 +13250,7 @@ impl FreemindApp {
     /// 关闭确认窗口“取消”：标签页、内容与脏状态保持不变。
     pub(crate) fn cancel_close_tab(&mut self, ctx: &Context) {
         if self.tabs.pending_close.take().is_some() {
-            self.set_status(ctx, "已取消关闭标签页，未保存修改仍在");
+            self.set_status(ctx, crate::i18n::trc("已取消关闭标签页，未保存修改仍在"));
         }
     }
 
@@ -13059,13 +13336,13 @@ impl FreemindApp {
     /// 恢复最近关闭的标签页（Ctrl+Shift+T / 菜单入口，T25）。
     pub(crate) fn reopen_closed_tab(&mut self, ctx: &Context) -> bool {
         if self.tabs.pending_close.is_some() {
-            self.set_status(ctx, "请先处理标签页关闭确认");
+            self.set_status(ctx, crate::i18n::trc("请先处理标签页关闭确认"));
             return false;
         }
         // 恢复标签页会改变活动文档：先丢弃未确认的导入对话框。
         self.clear_import_dialogs(ctx);
         let Some(closed) = self.tabs.closed.pop() else {
-            self.set_status(ctx, "没有可恢复的已关闭标签页");
+            self.set_status(ctx, crate::i18n::trc("没有可恢复的已关闭标签页"));
             return false;
         };
         let label = closed
@@ -13074,13 +13351,13 @@ impl FreemindApp {
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "未命名".to_string());
+            .unwrap_or_else(|| crate::i18n::trc("未命名").to_string());
         // 干净的已保存文档优先从磁盘重新读取最新内容；失败则回退为内存快照。
         if !closed.doc.dirty {
             if let Some(path) = closed.doc.file_path.clone() {
                 if let Some(existing) = self.find_tab_by_path(&path) {
                     self.switch_tab(existing, ctx);
-                    self.set_status(ctx, format!("{label} 已在标签页中打开"));
+                    self.set_status(ctx, crate::ui_fmt!("{label} 已在标签页中打开"));
                     return true;
                 }
                 if path.is_file() {
@@ -13094,7 +13371,7 @@ impl FreemindApp {
                         self.view = view;
                         self.fit_pending = false;
                         self.tabs.session_dirty = true;
-                        self.set_status(ctx, format!("已恢复关闭的标签页：{label}"));
+                        self.set_status(ctx, crate::ui_fmt!("已恢复关闭的标签页：{label}"));
                         return true;
                     }
                     self.drop_fresh_active_tab(prev);
@@ -13115,7 +13392,7 @@ impl FreemindApp {
         self.clear_interaction_transient();
         self.cached_title.clear();
         self.tabs.session_dirty = true;
-        self.set_status(ctx, format!("已恢复关闭的标签页：{label}"));
+        self.set_status(ctx, crate::ui_fmt!("已恢复关闭的标签页：{label}"));
         true
     }
 
@@ -13125,7 +13402,7 @@ impl FreemindApp {
             return;
         }
         if self.tabs.pending_close.is_some() {
-            self.set_status(ctx, "请先处理标签页关闭确认");
+            self.set_status(ctx, crate::i18n::trc("请先处理标签页关闭确认"));
             return;
         }
         if self.tabs.entries[idx].pinned == pinned {
@@ -13159,9 +13436,9 @@ impl FreemindApp {
         self.set_status(
             ctx,
             if pinned {
-                format!("已固定标签页：{name}")
+                crate::ui_fmt!("已固定标签页：{name}")
             } else {
-                format!("已取消固定标签页：{name}")
+                crate::ui_fmt!("已取消固定标签页：{name}")
             },
         );
     }
@@ -13187,7 +13464,7 @@ impl FreemindApp {
             return;
         }
         if self.tabs.pending_close.is_some() {
-            self.set_status(ctx, "请先处理标签页关闭确认");
+            self.set_status(ctx, crate::i18n::trc("请先处理标签页关闭确认"));
             return;
         }
         let pinned = self.tabs.entries[from].pinned;
@@ -13216,7 +13493,7 @@ impl FreemindApp {
             .position(|t| t.uid == active_uid)
             .unwrap_or(0);
         self.tabs.session_dirty = true;
-        self.set_status(ctx, "已调整标签页顺序");
+        self.set_status(ctx, crate::i18n::trc("已调整标签页顺序"));
     }
 
     /// Ctrl+Tab / Ctrl+Shift+Tab 循环切换标签页。
@@ -13244,7 +13521,10 @@ impl FreemindApp {
     /// 收藏/取消收藏当前已命名文件并给出状态提示（T25）。
     pub(crate) fn toggle_favorite_current(&mut self, ctx: &Context) {
         let Some(path) = self.file_path.clone() else {
-            self.set_status(ctx, "当前文档尚未保存到文件，保存后才能收藏");
+            self.set_status(
+                ctx,
+                crate::i18n::trc("当前文档尚未保存到文件，保存后才能收藏"),
+            );
             return;
         };
         let now_favorite = self.prefs.toggle_favorite(&path);
@@ -13256,9 +13536,9 @@ impl FreemindApp {
         self.set_status(
             ctx,
             if now_favorite {
-                format!("已收藏 {name}")
+                crate::ui_fmt!("已收藏 {name}")
             } else {
-                format!("已取消收藏 {name}")
+                crate::ui_fmt!("已取消收藏 {name}")
             },
         );
     }
@@ -13547,9 +13827,9 @@ impl FreemindApp {
         self.tabs.last_session_sig = self.session_signature();
         let count = self.tabs.entries.len();
         let msg = if skipped > 0 {
-            format!("已还原上次的 {count} 个标签页（{skipped} 个文件缺失或损坏已跳过）")
+            crate::ui_fmt!("已还原上次的 {count} 个标签页（{skipped} 个文件缺失或损坏已跳过）")
         } else {
-            format!("已还原上次的 {count} 个标签页")
+            crate::ui_fmt!("已还原上次的 {count} 个标签页")
         };
         self.set_status(ctx, msg);
         true
@@ -13576,8 +13856,8 @@ impl FreemindApp {
             };
             let crop = Some((self.canvas, ctx.pixels_per_point()));
             match export::save_color_image(img.as_ref(), crop, &path) {
-                Ok(_) => self.set_status(ctx, format!("已导出 PNG：{}", path.display())),
-                Err(e) => self.set_status(ctx, format!("导出 PNG 失败：{e}")),
+                Ok(_) => self.set_status(ctx, crate::ui_fmt!("已导出 PNG：{}", path.display())),
+                Err(e) => self.set_status(ctx, crate::ui_fmt!("导出 PNG 失败：{e}")),
             }
         }
     }
@@ -13586,7 +13866,7 @@ impl FreemindApp {
     pub(crate) fn cancel_close_dialog(&mut self, ctx: &Context) {
         if self.show_close_dialog {
             self.show_close_dialog = false;
-            self.set_status(ctx, "已取消退出，未保存修改仍在");
+            self.set_status(ctx, crate::i18n::trc("已取消退出，未保存修改仍在"));
         }
     }
 
@@ -13784,8 +14064,8 @@ impl FreemindApp {
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "未命名".to_string());
-        let title = format!("{}{} - 思维导图", name, if self.dirty { " *" } else { "" });
+            .unwrap_or_else(|| crate::i18n::trc("未命名").to_string());
+        let title = crate::ui_fmt!("{}{} - 思维导图", name, if self.dirty { " *" } else { "" });
         if title != self.cached_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.cached_title = title;
@@ -13795,6 +14075,8 @@ impl FreemindApp {
 
 impl eframe::App for FreemindApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        // T73：每帧开始时按当前偏好/系统语言刷新界面渲染语言；切换语言只影响后续绘制。
+        let _ = self.ui_lang();
         if std::env::var_os("EFRAME_SCREENSHOT_TO").is_some() {
             ctx.request_repaint();
         }
@@ -13853,7 +14135,7 @@ impl eframe::App for FreemindApp {
             let path = self
                 .file_path
                 .clone()
-                .unwrap_or_else(|| PathBuf::from("外部修改.mm"));
+                .unwrap_or_else(|| PathBuf::from(crate::i18n::trc("外部修改.mm")));
             self.pending_conflict = Some(PendingConflict {
                 path,
                 changed: true,
@@ -13880,7 +14162,9 @@ impl eframe::App for FreemindApp {
                     node.text.push_str("（截图改动）");
                 }
             }
-            let _ = self.map.add_child(root, "截图新增节点", None);
+            let _ = self
+                .map
+                .add_child(root, crate::i18n::trc("截图新增节点"), None);
             self.touch();
             self.open_history_view(ctx);
             if let Some(view) = self.history_view.as_mut() {
@@ -14046,7 +14330,7 @@ impl eframe::App for FreemindApp {
                             .map(|s| s.trim().is_empty())
                             .unwrap_or(true)
                         {
-                            node.note = Some(format!("合并备注 {}", index + 1));
+                            node.note = Some(crate::ui_fmt!("合并备注 {}", index + 1));
                         }
                     }
                 }
@@ -14596,19 +14880,19 @@ pub(crate) fn classify_link(raw: &str, base_dir: Option<&Path>) -> LinkTarget {
     let s = raw.trim();
     if s.is_empty() {
         return LinkTarget::Invalid {
-            detail: "链接为空".to_string(),
+            detail: crate::i18n::trc("链接为空").to_string(),
         };
     }
     if s.chars().any(|c| c.is_control()) {
         return LinkTarget::Invalid {
-            detail: "链接包含控制字符".to_string(),
+            detail: crate::i18n::trc("链接包含控制字符").to_string(),
         };
     }
     if let Some(rest) = s.strip_prefix('#') {
         let id = rest.trim();
         if id.is_empty() {
             return LinkTarget::Invalid {
-                detail: "内部链接缺少节点 ID".to_string(),
+                detail: crate::i18n::trc("内部链接缺少节点 ID").to_string(),
             };
         }
         return LinkTarget::LocalNode {
@@ -14622,7 +14906,7 @@ pub(crate) fn classify_link(raw: &str, base_dir: Option<&Path>) -> LinkTarget {
                 return LinkTarget::Url(s.to_string());
             }
             return LinkTarget::Invalid {
-                detail: "链接格式不合法".to_string(),
+                detail: crate::i18n::trc("链接格式不合法").to_string(),
             };
         }
         if lower == "file" {
@@ -14633,7 +14917,7 @@ pub(crate) fn classify_link(raw: &str, base_dir: Option<&Path>) -> LinkTarget {
             let rest = rest.trim();
             if rest.is_empty() {
                 return LinkTarget::Invalid {
-                    detail: "file 链接缺少路径".to_string(),
+                    detail: crate::i18n::trc("file 链接缺少路径").to_string(),
                 };
             }
             // Windows 下 file:///C:/dir/file 的路径部分会以 “/C:/...” 开头。
@@ -14736,7 +15020,7 @@ fn safe_branch_file_stem(title: &str) -> String {
         .collect();
     let trimmed = cleaned.trim().trim_matches('.').trim();
     if trimmed.is_empty() {
-        return "分支".to_string();
+        return crate::i18n::trc("分支").to_string();
     }
     trimmed.chars().take(40).collect()
 }
@@ -14998,10 +15282,10 @@ pub(crate) fn format_epoch_millis_utc(ms: i64) -> String {
 /// 但不会丢弃或改写原属性。
 pub(crate) fn node_time_label(raw: Option<&str>) -> String {
     match raw.map(str::trim) {
-        None | Some("") => "未记录".to_string(),
+        None | Some("") => crate::i18n::trc("未记录").to_string(),
         Some(text) => match parse_node_timestamp(text) {
             Some(ms) => format_epoch_millis_utc(ms),
-            None => format!("无法解析（{text}）"),
+            None => crate::ui_fmt!("无法解析（{text}）"),
         },
     }
 }
@@ -15124,7 +15408,7 @@ fn history_parent_label(
     infos: &HashMap<&str, &HistoryNodeInfo>,
 ) -> String {
     match parent {
-        None => "（根）".to_string(),
+        None => crate::i18n::trc("（根）").to_string(),
         Some(id) => infos
             .get(id.as_str())
             .map(|node| node.text.clone())
@@ -15151,7 +15435,8 @@ fn diff_history_changes(
                 kind: HistoryKind::Added,
                 id: n.id.clone(),
                 text: n.text.clone(),
-                detail: "当前文档新增；旧版本中不存在，无法从历史恢复".to_string(),
+                detail: crate::i18n::trc("当前文档新增；旧版本中不存在，无法从历史恢复")
+                    .to_string(),
                 restorable: false,
             });
             continue;
@@ -15162,7 +15447,7 @@ fn diff_history_changes(
                 kind: HistoryKind::Modified,
                 id: n.id.clone(),
                 text: n.text.clone(),
-                detail: "节点内容或属性发生变化".to_string(),
+                detail: crate::i18n::trc("节点内容或属性发生变化").to_string(),
                 restorable,
             });
         }
@@ -15199,9 +15484,9 @@ fn diff_history_changes(
         };
         if moved {
             let detail = if n.parent == o.parent {
-                "同父节点下相对顺序变化".to_string()
+                crate::i18n::trc("同父节点下相对顺序变化").to_string()
             } else {
-                format!(
+                crate::ui_fmt!(
                     "父节点：{} → {}",
                     history_parent_label(&o.parent, &old_by),
                     history_parent_label(&n.parent, &new_by)
@@ -15224,7 +15509,7 @@ fn diff_history_changes(
             kind: HistoryKind::Deleted,
             id: o.id.clone(),
             text: o.text.clone(),
-            detail: "旧版本中的节点，当前文档已删除".to_string(),
+            detail: crate::i18n::trc("旧版本中的节点，当前文档已删除").to_string(),
             restorable: o.id != old_root_id && o.id != new_root_id,
         });
     }
@@ -15366,7 +15651,7 @@ fn draft_preview(map: &MindMap) -> String {
         }
     });
     let mut s = if parts.is_empty() {
-        "（空）".to_string()
+        crate::i18n::trc("（空）").to_string()
     } else {
         parts.join(" / ")
     };
@@ -23311,7 +23596,7 @@ mod tests {
 
         let mut app = test_app();
         app.backup_root = Some(dir.join("backups"));
-        app.map.root.rich_html = Some(format!(
+        app.map.root.rich_html = Some(crate::ui_fmt!(
             r#"<html><head></head><body><p>图</p><img src="images/a.png"/><img src="{}"/></body></html>"#,
             external.display()
         ));
@@ -23600,7 +23885,7 @@ mod tests {
         let token =
             crate::media::register_pending_image("shot.png", test_png(4, 4, [7, 8, 9, 255]));
         unsaved.map.root.text = "图".into();
-        unsaved.map.root.rich_html = Some(format!(
+        unsaved.map.root.rich_html = Some(crate::ui_fmt!(
             r#"<html><head></head><body><p>图</p><img src="{token}" width="4" height="4"/></body></html>"#
         ));
         unsaved.time_baseline = unsaved.map.clone();
@@ -25583,11 +25868,11 @@ mod tests {
         let token = app.stage_image_bytes("note.png", png.clone()).unwrap();
         assert!(crate::media::is_pending_image(&token));
         app.map.root.note = Some("旧备注".into());
-        app.map.root.note_html = Some(format!(
+        app.map.root.note_html = Some(crate::ui_fmt!(
             "<html><head></head><body><p>旧备注</p><img src=\"{token}\"/></body></html>"
         ));
         app.select_only(root);
-        let draft = format!("<p>面板新备注</p><img src=\"{token}\"/>");
+        let draft = crate::ui_fmt!("<p>面板新备注</p><img src=\"{token}\"/>");
         assert!(app.set_note_panel_draft(root, &draft));
         assert!(app.note_panel.has_dirty_for(&app.map));
         // T30：图片查看属于当前文档，备注草稿操作不会清掉它
@@ -26329,6 +26614,15 @@ mod tests {
         let before = mm::to_xml(&app.map).unwrap();
         let undo_len = app.undo.len();
         let dirty_before = app.dirty;
+        // T69/T62：搜索状态与布局/大纲缓存版本在切换界面语言时保持不变。
+        app.open_search();
+        app.search.query = "项目管理".into();
+        app.refresh_search(false);
+        assert!(app.search.open);
+        let search_matches = app.search.matches.clone();
+        let map_rev_before = app.map_rev;
+        let layout_rev_before = app.layout_rev;
+        let outline_cache_before = app.outline_cache.is_some();
 
         app.set_ui_language(Language::En);
         assert_eq!(app.ui_lang(), UiLocale::En);
@@ -26349,6 +26643,15 @@ mod tests {
         assert_eq!(app.dirty, dirty_before);
         assert_eq!(app.clipboard.len(), 1);
         assert_eq!(app.clipboard[0].text, "项目管理 已编辑");
+        assert_eq!(app.search.query, "项目管理");
+        assert_eq!(app.search.matches, search_matches);
+        assert!(app.search.open, "切换语言不关闭搜索栏");
+        assert_eq!(app.map_rev, map_rev_before, "切换语言不改文档修订号");
+        assert_eq!(
+            app.layout_rev, layout_rev_before,
+            "切换语言不失效布局/大纲缓存"
+        );
+        assert_eq!(app.outline_cache.is_some(), outline_cache_before);
 
         app.set_ui_language(Language::ZhCn);
         assert_eq!(app.ui_lang(), UiLocale::ZhCn);
@@ -26372,6 +26675,126 @@ mod tests {
             Language::System
         );
         let _ = ctx;
+    }
+
+    /// T73：英文模式下新主功能（主题/模板/格式刷/自定义图标/链接克隆）标签与状态动态提示
+    /// 即时翻译；界面文本切换不改写文档与用户内容。
+    #[test]
+    fn t73_英文状态动态提示与主题模板标签不改用户内容() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        app.prefs.language = Language::En;
+        assert_eq!(app.ui_lang(), UiLocale::En);
+        let before_xml = mm::to_xml(&app.map).unwrap();
+
+        // T34/T33/T37/T38–T42 标签（模型/主题/模板/图标状态）
+        assert_eq!(crate::theme::MapTheme::Business.label(), "Business");
+        assert_eq!(
+            crate::theme::MapTheme::Business.description(),
+            "Low-saturation blue-gray/teal, great for reports"
+        );
+        assert_eq!(crate::model::FilterColorField::Text.label(), "Text color");
+        assert_eq!(
+            crate::model::ArrowDirection::Forward.label(),
+            "Forward (toward target)"
+        );
+        assert_eq!(
+            crate::templates::TemplateKind::Meeting.label(),
+            "Meeting Notes"
+        );
+        assert_eq!(crate::icons::IconSort::Code.label(), "By code");
+        assert_eq!(crate::icons::CustomIconState::Pending.label(), "Unsaved");
+        // 搜索正则错误按当前界面语言生成
+        app.open_search();
+        app.search.regex = true;
+        app.search.query = "(".into();
+        app.refresh_search(false);
+        let err = app.search.error.clone().expect("非法正则应有错误提示");
+        assert!(err.contains("Invalid regular expression"), "{err}");
+        // 动作状态提示为英文；取消编辑后不留下文档变化
+        app.select_only(app.map.root.id);
+        app.add_child_node(&ctx);
+        assert!(app.editing.is_some());
+        assert!(
+            app.status.contains("Enter child text"),
+            "英文状态提示：{}",
+            app.status
+        );
+        app.cancel_edit(&ctx);
+        let msg = crate::ui_fmt!("已复制节点链接 {}", "demo.mm#ID");
+        assert_eq!(msg, "Copied node link demo.mm#ID");
+        // T61/T62：命令快捷键错误、本地资源错误与偏好坏配置提示按当前界面语言生成。
+        let shortcut_err = crate::commands::Shortcut::parse("Ctrl+Bogus").unwrap_err();
+        assert!(
+            shortcut_err.contains("Unrecognized key: Bogus"),
+            "{shortcut_err}"
+        );
+        let missing = tabs_dir("t73-missing-local-resource").join("不存在-资源.bin");
+        let open_err = crate::platform::open_local_path(&missing).unwrap_err();
+        assert!(
+            open_err.starts_with("Resource does not exist:"),
+            "{open_err}"
+        );
+        let prefs_dir = tabs_dir("t73-prefs-en");
+        std::fs::create_dir_all(&prefs_dir).unwrap();
+        let prefs_path = prefs_dir.join("prefs.txt");
+        std::fs::write(&prefs_path, "language=en\ntheme=bogus\n").unwrap();
+        let (parsed, issues) = AppPrefs::load_from(&prefs_path);
+        assert_eq!(parsed.language, Language::En);
+        assert!(
+            issues
+                .iter()
+                .any(|s| s.contains("Invalid theme config: bogus")),
+            "英文偏好问题提示：{issues:?}"
+        );
+        // T26：分屏/窗格标签、焦点切换与关闭分屏状态按英文生成，且不改写文档内容。
+        assert_eq!(PaneSide::Left.label(), "Left");
+        assert_eq!(PaneSide::Right.label(), "Right");
+        assert_eq!(
+            i18n::translate(UiLocale::En, "跨图拖放失败：源标签页已关闭；文档未修改"),
+            "Cross-map drop failed: source tab closed; document unchanged"
+        );
+        let mut split_app = test_app();
+        split_app.prefs.language = Language::En;
+        assert_eq!(split_app.ui_lang(), UiLocale::En);
+        let before_split = mm::to_xml(&split_app.map).unwrap();
+        split_app.set_split_enabled(true, &ctx);
+        assert!(split_app.tabs.split.is_some());
+        assert!(
+            split_app.status.starts_with("Split view opened: left "),
+            "分屏开启状态：{}",
+            split_app.status
+        );
+        split_app.toggle_focus_pane(&ctx);
+        assert!(
+            split_app
+                .status
+                .starts_with("Focus moved to the Right pane: "),
+            "焦点切换状态：{}",
+            split_app.status
+        );
+        split_app.set_split_enabled(false, &ctx);
+        assert!(
+            split_app
+                .status
+                .starts_with("Split view closed; showing single pane: "),
+            "关闭分屏状态：{}",
+            split_app.status
+        );
+        assert_eq!(
+            mm::to_xml(&split_app.map).unwrap(),
+            before_split,
+            "分屏开关与焦点切换不改写文档内容"
+        );
+        split_app.prefs.language = Language::ZhCn;
+        assert_eq!(split_app.ui_lang(), UiLocale::ZhCn);
+        // 切换界面语言与生成提示不改用户文档内容；切回中文恢复中文标签
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before_xml);
+        app.prefs.language = Language::ZhCn;
+        assert_eq!(app.ui_lang(), UiLocale::ZhCn);
+        assert_eq!(crate::templates::TemplateKind::Meeting.label(), "会议纪要");
+        assert_eq!(i18n::trc("文件"), "文件");
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before_xml);
     }
 
     /// T71：中文目录/文件名下打开 GBK 旧文件、保存为 UTF-8 并可重新解析；

@@ -98,7 +98,7 @@ fn export_short_title(text: &str, max_chars: usize) -> String {
     }
     let trimmed = collapsed.trim();
     if trimmed.is_empty() {
-        return "（空节点）".to_string();
+        return crate::i18n::trc("（空节点）").to_string();
     }
     let mut out: String = trimmed.chars().take(max_chars).collect();
     if trimmed.chars().count() > max_chars {
@@ -196,8 +196,10 @@ fn color_input_row(
             submitted = true;
         }
         if ui
-            .small_button("应用")
-            .on_hover_text("支持 #RRGGBB、#RGB、rgb(r,g,b)、r,g,b；留空恢复默认")
+            .small_button(crate::i18n::trc("应用"))
+            .on_hover_text(crate::i18n::trc(crate::i18n::trc(
+                "支持 #RRGGBB、#RGB、rgb(r,g,b)、r,g,b；留空恢复默认",
+            )))
             .clicked()
         {
             submitted = true;
@@ -258,14 +260,14 @@ enum LinkWindowAction {
 /// 链接解析结果的简短类型标签（链接管理窗口显示用）。
 fn link_kind_label(target: LinkTarget) -> &'static str {
     match target {
-        LinkTarget::LocalNode { .. } => "图内节点",
-        LinkTarget::CrossMapNode { .. } => "跨图节点",
-        LinkTarget::MapFile { .. } => "导图文件",
-        LinkTarget::Url(_) => "外部网址",
-        LinkTarget::LocalPath { .. } => "本地资源（需确认）",
-        LinkTarget::RelativeWithoutBase { .. } => "相对路径（文档未保存）",
-        LinkTarget::Unsafe { .. } => "已阻止的链接",
-        LinkTarget::Invalid { .. } => "无效链接",
+        LinkTarget::LocalNode { .. } => crate::i18n::trc("图内节点"),
+        LinkTarget::CrossMapNode { .. } => crate::i18n::trc("跨图节点"),
+        LinkTarget::MapFile { .. } => crate::i18n::trc("导图文件"),
+        LinkTarget::Url(_) => crate::i18n::trc("外部网址"),
+        LinkTarget::LocalPath { .. } => crate::i18n::trc("本地资源（需确认）"),
+        LinkTarget::RelativeWithoutBase { .. } => crate::i18n::trc("相对路径（文档未保存）"),
+        LinkTarget::Unsafe { .. } => crate::i18n::trc("已阻止的链接"),
+        LinkTarget::Invalid { .. } => crate::i18n::trc("无效链接"),
     }
 }
 
@@ -410,7 +412,7 @@ impl FreemindApp {
                     }
                     // T23：条件过滤入口（窗口内可编辑条件、AND/OR、保存/加载预设与清除）
                     let filter_label = if self.filter.active {
-                        format!("{}·{}", tr(lang, "筛选"), self.filter.matches.len())
+                        crate::ui_fmt!("{}·{}", tr(lang, "筛选"), self.filter.matches.len())
                     } else {
                         tr(lang, "筛选").to_string()
                     };
@@ -463,8 +465,8 @@ impl FreemindApp {
                         self.prefs.save();
                     }
                     if ui
-                        .selectable_label(self.prefs.show_notes_panel, "备注")
-                        .on_hover_text("显示/隐藏底部常驻富文本备注面板（T28）")
+                        .selectable_label(self.prefs.show_notes_panel, crate::i18n::trc("备注"))
+                        .on_hover_text(crate::i18n::trc("显示/隐藏底部常驻富文本备注面板（T28）"))
                         .clicked()
                     {
                         let visible = !self.prefs.show_notes_panel;
@@ -501,9 +503,9 @@ impl FreemindApp {
                         }
                         ui.separator();
                         if ui
-                            .button("导入自定义图标…")
+                            .button(crate::i18n::trc("导入自定义图标…"))
                             .on_hover_text(
-                                "导入 PNG/JPG/GIF/WebP/BMP 位图图标到地图 icons/（未保存时暂存），并添加到当前节点",
+                                crate::i18n::trc("导入 PNG/JPG/GIF/WebP/BMP 位图图标到地图 icons/（未保存时暂存），并添加到当前节点"),
                             )
                             .clicked()
                         {
@@ -827,7 +829,7 @@ impl FreemindApp {
             ))
             .on_hover_text(tr(
                 lang,
-                "关闭当前标签页；有未保存修改时先确认，固定标签页需先取消固定",
+                crate::i18n::trc("关闭当前标签页；有未保存修改时先确认，固定标签页需先取消固定"),
             ))
             .clicked()
         {
@@ -1058,7 +1060,7 @@ impl FreemindApp {
                 .button(tr(lang, "插入导图（.mm）…"))
                 .on_hover_text(tr(
                     lang,
-                    "把另一个 .mm 文件作为子树插入当前选中节点下；可一步撤销",
+                    crate::i18n::trc("把另一个 .mm 文件作为子树插入当前选中节点下；可一步撤销"),
                 ))
                 .clicked()
             {
@@ -1072,7 +1074,7 @@ impl FreemindApp {
             .button(tr(lang, "图片与附件…"))
             .on_hover_text(tr(
                 lang,
-                "列出节点与备注引用的图片资源；可放大、重新定位、清理未引用文件、打包或解包 ZIP",
+                crate::i18n::trc("列出节点与备注引用的图片资源；可放大、重新定位、清理未引用文件、打包或解包 ZIP"),
             ))
             .clicked()
         {
@@ -1083,7 +1085,7 @@ impl FreemindApp {
             .button(tr(lang, "打包为 ZIP…"))
             .on_hover_text(tr(
                 lang,
-                "把当前地图与引用的图片资源（相对路径）打包为一个 ZIP",
+                crate::i18n::trc("把当前地图与引用的图片资源（相对路径）打包为一个 ZIP"),
             ))
             .clicked()
         {
@@ -1192,9 +1194,9 @@ impl FreemindApp {
             format!("粘贴为子节点{}", self.key_hint(CommandId::Paste))
         };
         let insert_parent_label = if insert_parent_count > 1 {
-            format!("插入共同父节点（{insert_parent_count} 个）")
+            crate::ui_fmt!("插入共同父节点（{insert_parent_count} 个）")
         } else {
-            "插入父节点".to_string()
+            crate::i18n::trc("插入父节点").to_string()
         };
         ui.menu_button(tr(lang, "选择"), |ui| {
             if ui
@@ -1393,7 +1395,9 @@ impl FreemindApp {
             .add_enabled(has_sel, egui::Button::new(tr(lang, "插入图片…")))
             .on_hover_text(tr(
                 lang,
-                "把本地图片插入当前选中节点的富文本（未保存时暂存，保存生成 images/ 相对路径）",
+                crate::i18n::trc(crate::i18n::trc(
+                    "把本地图片插入当前选中节点的富文本（未保存时暂存，保存生成 images/ 相对路径）",
+                )),
             ))
             .clicked()
         {
@@ -1470,7 +1474,9 @@ impl FreemindApp {
             .add_enabled(has_sel, egui::Button::new(tr(lang, "合并相邻同级节点")))
             .on_hover_text(tr(
                 lang,
-                "单选时与下一个同级合并；多选时合并连续的同级节点；备注冲突先预览",
+                crate::i18n::trc(crate::i18n::trc(
+                    "单选时与下一个同级合并；多选时合并连续的同级节点；备注冲突先预览",
+                )),
             ))
             .clicked()
         {
@@ -1508,7 +1514,9 @@ impl FreemindApp {
             )
             .on_hover_text(tr(
                 lang,
-                "把直接孩子按原顺序提升到该节点位置；仅作用于主选节点，根节点不可用",
+                crate::i18n::trc(crate::i18n::trc(
+                    "把直接孩子按原顺序提升到该节点位置；仅作用于主选节点，根节点不可用",
+                )),
             ))
             .clicked()
         {
@@ -1516,25 +1524,31 @@ impl FreemindApp {
             ui.close_menu();
         }
         if selected_count > 0 {
-            ui.menu_button(format!("批量改色（{} 个）", selected_count), |ui| {
-                if ui.button(tr(lang, "恢复默认背景")).clicked() {
-                    self.set_selected_background(None, ctx);
-                    ui.close_menu();
-                }
-                ui.separator();
-                for (label, hex) in theme::PRESET_COLORS {
-                    if ui.button(*label).clicked() {
-                        self.set_selected_background(Some(*hex), ctx);
+            ui.menu_button(
+                crate::ui_fmt!("批量改色（{} 个）", selected_count),
+                |ui| {
+                    if ui.button(tr(lang, "恢复默认背景")).clicked() {
+                        self.set_selected_background(None, ctx);
                         ui.close_menu();
                     }
-                }
-            });
+                    ui.separator();
+                    for (label, hex) in theme::PRESET_COLORS {
+                        if ui.button(crate::i18n::trc(label)).clicked() {
+                            self.set_selected_background(Some(*hex), ctx);
+                            ui.close_menu();
+                        }
+                    }
+                },
+            );
         }
         // T33：格式刷与按层级规则入口（与右侧样式面板共用同一领域方法）。
-        ui.menu_button("格式刷", |ui| {
+        ui.menu_button(crate::i18n::trc("格式刷"), |ui| {
             let source = self.selected;
             if ui
-                .add_enabled(source.is_some(), egui::Button::new("复制选中节点样式"))
+                .add_enabled(
+                    source.is_some(),
+                    egui::Button::new(crate::i18n::trc("复制选中节点样式")),
+                )
                 .clicked()
             {
                 if let Some(id) = source {
@@ -1545,13 +1559,15 @@ impl FreemindApp {
             if let Some(brush) = self.style_brush.as_ref() {
                 let label = brush.source_label.clone();
                 let depth = brush.source_depth + 1;
-                ui.label(egui::RichText::new(format!("来源：{label}（第 {depth} 层）")).small());
+                ui.label(
+                    egui::RichText::new(crate::ui_fmt!("来源：{label}（第 {depth} 层）")).small(),
+                );
                 let targets = self.style_brush_targets(false).len();
                 let level_targets = self.style_brush_targets(true).len();
                 if ui
                     .add_enabled(
                         targets > 0,
-                        egui::Button::new(format!("套用到选中（{targets}）")),
+                        egui::Button::new(crate::ui_fmt!("套用到选中（{targets}）")),
                     )
                     .clicked()
                 {
@@ -1561,15 +1577,15 @@ impl FreemindApp {
                 if ui
                     .add_enabled(
                         level_targets > 0,
-                        egui::Button::new(format!("按层级套用到选中（{level_targets}）")),
+                        egui::Button::new(crate::ui_fmt!("按层级套用到选中（{level_targets}）")),
                     )
-                    .on_hover_text("只作用于当前明确选区中与来源同层级的节点")
+                    .on_hover_text(crate::i18n::trc("只作用于当前明确选区中与来源同层级的节点"))
                     .clicked()
                 {
                     self.apply_style_to_selected(ctx, true);
                     ui.close_menu();
                 }
-                if ui.button("取消格式刷").clicked() {
+                if ui.button(crate::i18n::trc("取消格式刷")).clicked() {
                     self.clear_style_brush(ctx);
                     ui.close_menu();
                 }
@@ -1579,9 +1595,9 @@ impl FreemindApp {
             if ui
                 .add_enabled(
                     selected_count > 0,
-                    egui::Button::new(format!("批量清除选中外观（{selected_count} 个）")),
+                    egui::Button::new(crate::ui_fmt!("批量清除选中外观（{selected_count} 个）")),
                 )
-                .on_hover_text("只清除当前明确选区的自定义外观，一次撤销")
+                .on_hover_text(crate::i18n::trc("只清除当前明确选区的自定义外观，一次撤销"))
                 .clicked()
             {
                 self.clear_selected_appearance(ctx);
@@ -1718,7 +1734,7 @@ impl FreemindApp {
             )
             .on_hover_text(tr(
                 lang,
-                "与普通复制分开：克隆与源节点双向同步子树；关系仅当前会话有效",
+                crate::i18n::trc("与普通复制分开：克隆与源节点双向同步子树；关系仅当前会话有效"),
             ))
             .clicked()
         {
@@ -1755,7 +1771,7 @@ impl FreemindApp {
                         if lang == UiLocale::En {
                             format!("Follow system (current: {system_name})")
                         } else {
-                            format!("跟随系统（当前：{system_name}）")
+                            crate::ui_fmt!("跟随系统（当前：{system_name}）")
                         }
                     }
                     Language::ZhCn => tr(lang, "简体中文").to_string(),
@@ -1879,7 +1895,7 @@ impl FreemindApp {
             }
         });
         // T34：界面深浅与导图主题分离为两个独立菜单。
-        ui.menu_button("界面深浅", |ui| {
+        ui.menu_button(crate::i18n::trc("界面深浅"), |ui| {
             if ui
                 .selectable_label(self.prefs.theme == ThemeMode::Light, tr(lang, "浅色纸张"))
                 .clicked()
@@ -1895,7 +1911,7 @@ impl FreemindApp {
                 ui.close_menu();
             }
         });
-        ui.menu_button("导图主题", |ui| {
+        ui.menu_button(crate::i18n::trc("导图主题"), |ui| {
             for theme in MapTheme::ALL {
                 let selected = self.style.map_theme == theme;
                 if ui
@@ -1911,7 +1927,7 @@ impl FreemindApp {
             }
             ui.separator();
             ui.label(
-                egui::RichText::new("自定义颜色（修改后自动使用“自定义”主题）")
+                egui::RichText::new(crate::i18n::trc("自定义颜色（修改后自动使用“自定义”主题）"))
                     .small()
                     .color(self.prefs.theme.text_muted()),
             );
@@ -1921,11 +1937,11 @@ impl FreemindApp {
             let mut rgb_accent = [accent.r(), accent.g(), accent.b()];
             let mut changed = false;
             ui.horizontal(|ui| {
-                ui.label("背景");
+                ui.label(crate::i18n::trc("背景"));
                 changed |= egui::color_picker::color_edit_button_srgb(ui, &mut rgb_bg).changed();
-                ui.label("根节点");
+                ui.label(crate::i18n::trc("根节点"));
                 changed |= egui::color_picker::color_edit_button_srgb(ui, &mut rgb_root).changed();
-                ui.label("主色");
+                ui.label(crate::i18n::trc("主色"));
                 changed |=
                     egui::color_picker::color_edit_button_srgb(ui, &mut rgb_accent).changed();
             });
@@ -1938,9 +1954,11 @@ impl FreemindApp {
                 );
             }
             ui.label(
-                egui::RichText::new("导图主题只影响画布与导出配色；界面深浅独立设置")
-                    .small()
-                    .color(self.prefs.theme.text_muted()),
+                egui::RichText::new(crate::i18n::trc(
+                    "导图主题只影响画布与导出配色；界面深浅独立设置",
+                ))
+                .small()
+                .color(self.prefs.theme.text_muted()),
             );
         });
         let mut wrap = self.prefs.auto_wrap;
@@ -1974,7 +1992,10 @@ impl FreemindApp {
             ui.close_menu();
         }
         if ui
-            .checkbox(&mut self.prefs.show_notes_panel, "底部常驻备注面板")
+            .checkbox(
+                &mut self.prefs.show_notes_panel,
+                crate::i18n::trc("底部常驻备注面板"),
+            )
             .changed()
         {
             if !self.prefs.show_notes_panel {
@@ -2106,7 +2127,9 @@ impl FreemindApp {
             .selectable_label(self.outline_mode, tr(lang, "独占大纲编辑 (T48)"))
             .on_hover_text(tr(
                 lang,
-                "行内改名、Enter 新增、Tab/Shift+Tab 降/升级、多行粘贴、拖动排序与批量备注",
+                crate::i18n::trc(crate::i18n::trc(
+                    "行内改名、Enter 新增、Tab/Shift+Tab 降/升级、多行粘贴、拖动排序与批量备注",
+                )),
             ))
             .clicked()
         {
@@ -2240,7 +2263,7 @@ impl FreemindApp {
                                     self.search.occurrences
                                 )
                             } else {
-                                format!(
+                                crate::ui_fmt!(
                                     "{}/{} · {} 处",
                                     self.search.current + 1,
                                     self.search.matches.len(),
@@ -2275,7 +2298,7 @@ impl FreemindApp {
                         } else if lang == UiLocale::En {
                             format!("Results ({})", self.search.matches.len())
                         } else {
-                            format!("结果({})", self.search.matches.len())
+                            crate::ui_fmt!("结果({})", self.search.matches.len())
                         };
                         if ui
                             .selectable_label(results_open, results_label)
@@ -2296,9 +2319,9 @@ impl FreemindApp {
                             .on_hover_text(tr(lang, "字面量与正则均按大小写精确匹配"));
                         ui.checkbox(&mut self.search.regex, tr(lang, "正则"))
                             .on_hover_text(if lang == UiLocale::En {
-                                "Match with a regular expression, e.g. ^报告\\d+$; invalid patterns show an error"
+                                crate::i18n::trc("Match with a regular expression, e.g. ^报告\\d+$; invalid patterns show an error")
                             } else {
-                                "按正则表达式匹配，例如 ^报告\\d+$；非法表达式会提示"
+                                crate::i18n::trc("按正则表达式匹配，例如 ^报告\\d+$；非法表达式会提示")
                             });
                         // T72：拼音与简繁匹配、结果自然排序（均为可选增强，不修改原文）。
                         let pinyin_before = self.search.pinyin;
@@ -2339,14 +2362,14 @@ impl FreemindApp {
                                     if lang == UiLocale::En {
                                         format!("Branch: {title}")
                                     } else {
-                                        format!("分支：{title}")
+                                        crate::ui_fmt!("分支：{title}")
                                     }
                                 }
                                 None => {
                                     if lang == UiLocale::En {
                                         "Branch: whole map (no valid selection)".to_string()
                                     } else {
-                                        "分支：整图（无有效主选）".to_string()
+                                        crate::i18n::trc("分支：整图（无有效主选）").to_string()
                                     }
                                 }
                             };
@@ -2359,7 +2382,10 @@ impl FreemindApp {
                     });
                     // T22：非法正则等错误明确显示在搜索栏内，不显示旧匹配。
                     if let Some(error) = self.search.error.clone() {
-                        ui.colored_label(Color32::from_rgb(0xdc, 0x26, 0x26), error);
+                        ui.colored_label(
+                            Color32::from_rgb(0xdc, 0x26, 0x26),
+                            crate::i18n::tt(&error),
+                        );
                     }
                     if self.search.open && self.search.replace_open {
                         ui.horizontal(|ui| {
@@ -2407,19 +2433,19 @@ impl FreemindApp {
                         if self.replace_advanced_disabled() {
                             ui.colored_label(
                                 Color32::from_rgb(0xd9, 0x77, 0x06),
-                                "高级查找（正则/区分大小写/当前分支）启用时替换不可用；请切回“整图 + 不区分大小写 + 字面量”。",
+                                crate::i18n::trc("高级查找（正则/区分大小写/当前分支）启用时替换不可用；请切回“整图 + 不区分大小写 + 字面量”。"),
                             );
                         }
                         if self.prefs.read_only {
                             ui.colored_label(
                                 Color32::from_rgb(0xd9, 0x77, 0x06),
-                                "只读模式：查找仍可用，替换已禁用。",
+                                crate::i18n::trc("只读模式：查找仍可用，替换已禁用。"),
                             );
                         }
                         if self.search.confirm_lossy {
                             ui.colored_label(
                                 Color32::from_rgb(0xd9, 0x77, 0x06),
-                                "部分命中含富文本标题或带格式备注，继续替换将只保留纯文本；请再次点击「确认…」按钮。",
+                                crate::i18n::trc("部分命中含富文本标题或带格式备注，继续替换将只保留纯文本；请再次点击「确认…」按钮。"),
                             );
                         }
                     }
@@ -2427,7 +2453,7 @@ impl FreemindApp {
                     if self.search.show_results && !self.search.query.trim().is_empty() {
                         if self.search.error.is_none() && self.search.matches.is_empty() {
                             ui.label(
-                                egui::RichText::new("没有匹配的节点")
+                                egui::RichText::new(crate::i18n::trc("没有匹配的节点"))
                                     .color(muted)
                                     .small(),
                             );
@@ -2488,30 +2514,30 @@ impl FreemindApp {
         let muted = self.prefs.theme.text_muted();
         let mut open = self.filter.open;
         let mut action: Option<FilterPanelAction> = None;
-        egui::Window::new("条件过滤")
+        egui::Window::new(crate::i18n::trc("条件过滤"))
             .open(&mut open)
             .resizable(true)
             .default_width(420.0)
             .show(ctx, |ui| {
                 ui.label(
                     egui::RichText::new(
-                        "按图标、颜色、时间或属性筛选；应用后仅显示匹配项及其祖先，清除后恢复完整视图。",
+                        crate::i18n::trc("按图标、颜色、时间或属性筛选；应用后仅显示匹配项及其祖先，清除后恢复完整视图。"),
                     )
                     .small()
                     .color(muted),
                 );
                 ui.horizontal(|ui| {
-                    ui.label("组合逻辑：");
+                    ui.label(crate::i18n::trc("组合逻辑："));
                     ui.selectable_value(
                         &mut self.filter.logic,
                         FilterLogic::And,
-                        "AND（全部满足）",
+                        crate::i18n::trc("AND（全部满足）"),
                     );
-                    ui.selectable_value(&mut self.filter.logic, FilterLogic::Or, "OR（任一满足）");
+                    ui.selectable_value(&mut self.filter.logic, FilterLogic::Or, crate::i18n::trc("OR（任一满足）"));
                 });
                 ui.separator();
                 ui.label(
-                    egui::RichText::new(format!("条件（{} 项）", self.filter.conditions.len()))
+                    egui::RichText::new(crate::ui_fmt!("条件（{} 项）", self.filter.conditions.len()))
                         .strong(),
                 );
                 let cond_len = self.filter.conditions.len();
@@ -2524,7 +2550,7 @@ impl FreemindApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.small_button("删除").clicked() {
+                                    if ui.small_button(crate::i18n::trc("删除")).clicked() {
                                         remove_index = Some(i);
                                     }
                                 },
@@ -2533,16 +2559,16 @@ impl FreemindApp {
                         match condition {
                             FilterCondition::Icon { icon } => {
                                 let selected = if icon.trim() == "*" {
-                                    "任意图标".to_string()
+                                    crate::i18n::trc("任意图标").to_string()
                                 } else if icon.trim().is_empty() {
-                                    "选择图标…".to_string()
+                                    crate::i18n::trc("选择图标…").to_string()
                                 } else {
                                     icon.clone()
                                 };
                                 egui::ComboBox::from_id_salt(("filter_icon", i))
                                     .selected_text(selected)
                                     .show_ui(ui, |ui| {
-                                        ui.selectable_value(icon, "*".to_string(), "任意图标");
+                                        ui.selectable_value(icon, "*".to_string(), crate::i18n::trc("任意图标"));
                                         for def in icons::CATALOG {
                                             ui.selectable_value(
                                                 icon,
@@ -2560,23 +2586,23 @@ impl FreemindApp {
                                             ui.selectable_value(
                                                 field,
                                                 FilterColorField::Text,
-                                                "文字色",
+                                                crate::i18n::trc("文字色"),
                                             );
                                             ui.selectable_value(
                                                 field,
                                                 FilterColorField::Background,
-                                                "背景色",
+                                                crate::i18n::trc("背景色"),
                                             );
                                             ui.selectable_value(
                                                 field,
                                                 FilterColorField::Any,
-                                                "文字或背景色",
+                                                crate::i18n::trc("文字或背景色"),
                                             );
                                         });
                                     ui.add(
                                         egui::TextEdit::singleline(hex)
                                             .desired_width(120.0)
-                                            .hint_text("#ff0000 或颜色名"),
+                                            .hint_text(crate::i18n::trc("#ff0000 或颜色名")),
                                     );
                                 });
                             }
@@ -2588,12 +2614,12 @@ impl FreemindApp {
                                             ui.selectable_value(
                                                 field,
                                                 FilterTimeField::Modified,
-                                                "修改时间",
+                                                crate::i18n::trc("修改时间"),
                                             );
                                             ui.selectable_value(
                                                 field,
                                                 FilterTimeField::Created,
-                                                "创建时间",
+                                                crate::i18n::trc("创建时间"),
                                             );
                                         });
                                     egui::ComboBox::from_id_salt(("filter_time_op", i))
@@ -2602,35 +2628,35 @@ impl FreemindApp {
                                             ui.selectable_value(
                                                 op,
                                                 FilterTimeOp::WithinDays,
-                                                "最近 N 天内",
+                                                crate::i18n::trc("最近 N 天内"),
                                             );
                                             ui.selectable_value(
                                                 op,
                                                 FilterTimeOp::OlderThanDays,
-                                                "早于 N 天前",
+                                                crate::i18n::trc("早于 N 天前"),
                                             );
                                         });
                                     ui.add(
                                         egui::DragValue::new(days)
                                             .range(0..=36500)
-                                            .suffix(" 天"),
+                                            .suffix(crate::i18n::trc(" 天")),
                                     );
                                 });
                             }
                             FilterCondition::Attribute { key, value } => {
                                 ui.horizontal(|ui| {
-                                    ui.label("键");
+                                    ui.label(crate::i18n::trc("键"));
                                     ui.add(
                                         egui::TextEdit::singleline(key)
                                             .desired_width(90.0)
-                                            .hint_text("属性名"),
+                                            .hint_text(crate::i18n::trc("属性名")),
                                     );
-                                    ui.label("值");
+                                    ui.label(crate::i18n::trc("值"));
                                     let mut text = value.clone().unwrap_or_default();
                                     let resp = ui.add(
                                         egui::TextEdit::singleline(&mut text)
                                             .desired_width(100.0)
-                                            .hint_text("留空=仅要求存在"),
+                                            .hint_text(crate::i18n::trc("留空=仅要求存在")),
                                     );
                                     if resp.changed() {
                                         *value = if text.is_empty() { None } else { Some(text) };
@@ -2646,25 +2672,25 @@ impl FreemindApp {
                     }
                 }
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("＋ 图标条件").clicked() {
+                    if ui.button(crate::i18n::trc("＋ 图标条件")).clicked() {
                         self.filter.conditions.push(FilterCondition::Icon {
                             icon: "idea".to_string(),
                         });
                     }
-                    if ui.button("＋ 颜色条件").clicked() {
+                    if ui.button(crate::i18n::trc("＋ 颜色条件")).clicked() {
                         self.filter.conditions.push(FilterCondition::Color {
                             field: FilterColorField::Text,
                             hex: "#ff0000".to_string(),
                         });
                     }
-                    if ui.button("＋ 时间条件").clicked() {
+                    if ui.button(crate::i18n::trc("＋ 时间条件")).clicked() {
                         self.filter.conditions.push(FilterCondition::Time {
                             field: FilterTimeField::Modified,
                             op: FilterTimeOp::WithinDays,
                             days: 7,
                         });
                     }
-                    if ui.button("＋ 属性条件").clicked() {
+                    if ui.button(crate::i18n::trc("＋ 属性条件")).clicked() {
                         self.filter.conditions.push(FilterCondition::Attribute {
                             key: String::new(),
                             value: None,
@@ -2673,11 +2699,11 @@ impl FreemindApp {
                 });
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("应用过滤").clicked() {
+                    if ui.button(crate::i18n::trc("应用过滤")).clicked() {
                         action = Some(FilterPanelAction::Apply);
                     }
                     if ui
-                        .add_enabled(self.filter.active, egui::Button::new("清除过滤"))
+                        .add_enabled(self.filter.active, egui::Button::new(crate::i18n::trc("清除过滤")))
                         .clicked()
                     {
                         action = Some(FilterPanelAction::Clear);
@@ -2685,7 +2711,7 @@ impl FreemindApp {
                     if ui
                         .add_enabled(
                             self.filter.active && !self.filter.matches.is_empty(),
-                            egui::Button::new("选中全部匹配"),
+                            egui::Button::new(crate::i18n::trc("选中全部匹配")),
                         )
                         .clicked()
                     {
@@ -2694,37 +2720,37 @@ impl FreemindApp {
                 });
                 let status = if self.filter.active {
                     if self.filter.matches.is_empty() {
-                        "已生效：没有匹配节点（仅显示根节点）；可调整条件后重新应用或清除。"
+                        crate::i18n::trc("已生效：没有匹配节点（仅显示根节点）；可调整条件后重新应用或清除。")
                             .to_string()
                     } else {
-                        format!(
+                        crate::ui_fmt!(
                             "已生效：{} 个匹配节点（批处理只作用于当前明确选中的节点）。",
                             self.filter.matches.len()
                         )
                     }
                 } else {
-                    "未应用过滤（编辑条件后点击“应用过滤”）。".to_string()
+                    crate::i18n::trc("未应用过滤（编辑条件后点击“应用过滤”）。").to_string()
                 };
                 ui.label(egui::RichText::new(status).small().color(muted));
                 ui.separator();
-                ui.label(egui::RichText::new("保存预设").strong());
+                ui.label(egui::RichText::new(crate::i18n::trc("保存预设")).strong());
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.filter.preset_name)
                             .desired_width(150.0)
-                            .hint_text("预设名称"),
+                            .hint_text(crate::i18n::trc("预设名称")),
                     );
                     let name = self.filter.preset_name.trim().to_string();
                     let can_save = !name.is_empty() && !self.filter.conditions.is_empty();
                     if ui
-                        .add_enabled(can_save, egui::Button::new("保存预设"))
+                        .add_enabled(can_save, egui::Button::new(crate::i18n::trc("保存预设")))
                         .clicked()
                     {
                         action = Some(FilterPanelAction::SavePreset(name));
                     }
                 });
                 if self.prefs.filter_presets.is_empty() {
-                    ui.label(egui::RichText::new("暂无保存的预设").small().color(muted));
+                    ui.label(egui::RichText::new(crate::i18n::trc("暂无保存的预设")).small().color(muted));
                 } else {
                     let presets: Vec<(String, String)> = self
                         .prefs
@@ -2749,10 +2775,10 @@ impl FreemindApp {
                             ui.label(
                                 egui::RichText::new(format!("{name}：{summary}")).small(),
                             );
-                            if ui.small_button("加载").clicked() {
+                            if ui.small_button(crate::i18n::trc("加载")).clicked() {
                                 action = Some(FilterPanelAction::LoadPreset(name.clone()));
                             }
-                            if ui.small_button("删除").clicked() {
+                            if ui.small_button(crate::i18n::trc("删除")).clicked() {
                                 action = Some(FilterPanelAction::DeletePreset(name.clone()));
                             }
                         });
@@ -2881,9 +2907,13 @@ impl FreemindApp {
             .max_width(420.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.strong("大纲视图");
+                    ui.strong(crate::i18n::trc("大纲视图"));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("×").on_hover_text("关闭大纲面板").clicked() {
+                        if ui
+                            .small_button("×")
+                            .on_hover_text(crate::i18n::trc("关闭大纲面板"))
+                            .clicked()
+                        {
                             self.prefs.show_outline = false;
                             self.prefs.save();
                         }
@@ -2964,14 +2994,14 @@ impl FreemindApp {
         let mut action: Option<&'static str> = None;
         egui::TopBottomPanel::top("focus_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.strong("专注：");
+                ui.strong(crate::i18n::trc("专注："));
                 for (i, (id, text)) in crumbs.iter().enumerate() {
                     if i > 0 {
                         ui.label("›");
                     }
                     let first = text.lines().next().unwrap_or("").trim();
                     let label = if first.is_empty() {
-                        "（空节点）".to_string()
+                        crate::i18n::trc("（空节点）").to_string()
                     } else if first.chars().count() > 12 {
                         let mut s: String = first.chars().take(12).collect();
                         s.push('…');
@@ -2982,7 +3012,7 @@ impl FreemindApp {
                     if ui
                         .selectable_label(*id == current, label)
                         .on_hover_text(if text.trim().is_empty() {
-                            "（空节点）".to_string()
+                            crate::i18n::trc("（空节点）").to_string()
                         } else {
                             text.clone()
                         })
@@ -2993,16 +3023,16 @@ impl FreemindApp {
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("退出专注 (Esc)").clicked() {
+                    if ui.button(crate::i18n::trc("退出专注 (Esc)")).clicked() {
                         action = Some("exit");
                     }
-                    if ui.button("全图").clicked() {
+                    if ui.button(crate::i18n::trc("全图")).clicked() {
                         action = Some("all");
                     }
                     let can_parent = self.map.parent_of(current).is_some();
                     if ui
-                        .add_enabled(can_parent, egui::Button::new("上级"))
-                        .on_hover_text("临时根上移到父节点；父节点为根时退出专注")
+                        .add_enabled(can_parent, egui::Button::new(crate::i18n::trc("上级")))
+                        .on_hover_text(crate::i18n::trc("临时根上移到父节点；父节点为根时退出专注"))
                         .clicked()
                     {
                         action = Some("parent");
@@ -3151,24 +3181,24 @@ impl FreemindApp {
         let mut toggle_batch_note = false;
         let mut apply_note = false;
         ui.horizontal(|ui| {
-            ui.strong("独占大纲编辑");
+            ui.strong(crate::i18n::trc("独占大纲编辑"));
             if ui
-                .button("返回画布 (Esc)")
-                .on_hover_text("回到画布；画布 Tab 仍添加子节点")
+                .button(crate::i18n::trc("返回画布 (Esc)"))
+                .on_hover_text(crate::i18n::trc("回到画布；画布 Tab 仍添加子节点"))
                 .clicked()
             {
                 back_to_canvas = true;
             }
             ui.label(
-                egui::RichText::new(
+                egui::RichText::new(crate::i18n::trc(crate::i18n::trc(
                     "双击/F2 改名 · Enter 新增 · Tab 降级 / Shift+Tab 升级 · 多行粘贴 · 拖动行排序",
-                )
+                )))
                 .color(muted)
                 .small(),
             );
             if self.filter.active {
                 ui.label(
-                    egui::RichText::new(format!(
+                    egui::RichText::new(crate::ui_fmt!(
                         "已按条件过滤（{} 个匹配隐藏其余）",
                         self.filter.matches.len()
                     ))
@@ -3182,26 +3212,30 @@ impl FreemindApp {
         ui.horizontal(|ui| {
             if self.prefs.read_only {
                 ui.label(
-                    egui::RichText::new("只读模式：只能查看/选择，不能改名或改备注")
-                        .color(Color32::from_rgb(0xd9, 0x77, 0x06)),
+                    egui::RichText::new(crate::i18n::trc(crate::i18n::trc(
+                        "只读模式：只能查看/选择，不能改名或改备注",
+                    )))
+                    .color(Color32::from_rgb(0xd9, 0x77, 0x06)),
                 );
             }
-            ui.label(format!("已选 {selected_count} 个节点"));
+            ui.label(crate::ui_fmt!("已选 {selected_count} 个节点"));
             if ui
-                .selectable_label(self.outline_batch_note_open, "批量备注…")
-                .on_hover_text("为当前选中的全部节点设置同一备注（一次撤销）")
+                .selectable_label(self.outline_batch_note_open, crate::i18n::trc("批量备注…"))
+                .on_hover_text(crate::i18n::trc(crate::i18n::trc(
+                    "为当前选中的全部节点设置同一备注（一次撤销）",
+                )))
                 .clicked()
             {
                 toggle_batch_note = true;
             }
             if self.outline_batch_note_open {
                 if ui
-                    .button(format!("应用备注到 {selected_count} 个节点"))
+                    .button(crate::ui_fmt!("应用备注到 {selected_count} 个节点"))
                     .clicked()
                 {
                     apply_note = true;
                 }
-                if ui.small_button("清空").clicked() {
+                if ui.small_button(crate::i18n::trc("清空")).clicked() {
                     self.outline_batch_note.clear();
                 }
             }
@@ -3212,7 +3246,7 @@ impl FreemindApp {
                     .id(egui::Id::new("outline_batch_note"))
                     .desired_rows(2)
                     .desired_width(f32::INFINITY)
-                    .hint_text("备注文本；留空后应用会清除所选节点备注…"),
+                    .hint_text(crate::i18n::trc("备注文本；留空后应用会清除所选节点备注…")),
             );
         }
         ui.separator();
@@ -3290,7 +3324,7 @@ impl FreemindApp {
                             let arrow = if node.folded { "+" } else { "-" };
                             if ui
                                 .small_button(arrow)
-                                .on_hover_text("折叠/展开（与画布同步）")
+                                .on_hover_text(crate::i18n::trc("折叠/展开（与画布同步）"))
                                 .clicked()
                             {
                                 fold_clicked = Some(row.id);
@@ -3323,7 +3357,7 @@ impl FreemindApp {
                             }
                         } else {
                             let label = if node.text.trim().is_empty() {
-                                "（空节点）".to_string()
+                                crate::i18n::trc("（空节点）").to_string()
                             } else if node.text.contains('\n') {
                                 format!("{}…", node.text.lines().next().unwrap_or(""))
                             } else {
@@ -3344,8 +3378,12 @@ impl FreemindApp {
                             }
                         }
                         if let Some(preview) = &note_preview {
-                            ui.label(egui::RichText::new("备注").small().color(muted))
-                                .on_hover_text(format!("备注：{preview}"));
+                            ui.label(
+                                egui::RichText::new(crate::i18n::trc("备注"))
+                                    .small()
+                                    .color(muted),
+                            )
+                            .on_hover_text(crate::ui_fmt!("备注：{preview}"));
                         }
                     },
                 );
@@ -3526,7 +3564,7 @@ impl FreemindApp {
                             None => (a.destination.clone(), true),
                         };
                         let target_text = if missing {
-                            format!("{title}（目标缺失，保留 DESTINATION）")
+                            crate::ui_fmt!("{title}（目标缺失，保留 DESTINATION）")
                         } else {
                             title
                         };
@@ -3535,23 +3573,25 @@ impl FreemindApp {
                         if let Some(dir) = ArrowDirection::from_link(a) {
                             parts.push(dir.label().to_string());
                         } else {
-                            parts.push(format!(
+                            parts.push(crate::ui_fmt!(
                                 "方向自定义（起点={}，终点={}）",
-                                a.start_arrow.as_deref().unwrap_or("（空）"),
-                                a.end_arrow.as_deref().unwrap_or("（空）")
+                                a.start_arrow
+                                    .as_deref()
+                                    .unwrap_or(crate::i18n::trc("（空）")),
+                                a.end_arrow.as_deref().unwrap_or(crate::i18n::trc("（空）"))
                             ));
                         }
                         if let Some(c) = &a.color {
-                            parts.push(format!("颜色 {c}"));
+                            parts.push(crate::ui_fmt!("颜色 {c}"));
                         }
                         if let Some(sh) = a.shape() {
-                            parts.push(format!("形状 {sh}"));
+                            parts.push(crate::ui_fmt!("形状 {sh}"));
                         }
                         if let Some((x, y)) = a.start_inclination() {
-                            parts.push(format!("起点控制点 {x};{y}"));
+                            parts.push(crate::ui_fmt!("起点控制点 {x};{y}"));
                         }
                         if let Some((x, y)) = a.end_inclination() {
-                            parts.push(format!("终点控制点 {x};{y}"));
+                            parts.push(crate::ui_fmt!("终点控制点 {x};{y}"));
                         }
                         let unknown = a
                             .extra_attrs
@@ -3563,7 +3603,7 @@ impl FreemindApp {
                             })
                             .count();
                         if unknown > 0 {
-                            parts.push(format!("保留扩展属性 {unknown} 项"));
+                            parts.push(crate::ui_fmt!("保留扩展属性 {unknown} 项"));
                         }
                         (idx, target_text, parts.join(" · "))
                     })
@@ -3620,9 +3660,9 @@ impl FreemindApp {
             .max_width(360.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.strong("节点样式与属性");
+                    ui.strong(crate::i18n::trc("节点样式与属性"));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("×").on_hover_text("关闭样式面板").clicked() {
+                        if ui.small_button("×").on_hover_text(crate::i18n::trc("关闭样式面板")).clicked() {
                             self.prefs.show_inspector = false;
                             self.prefs.save();
                         }
@@ -3631,7 +3671,7 @@ impl FreemindApp {
                 ui.separator();
 
                 let Some(node) = snap.as_ref() else {
-                    ui.label(egui::RichText::new("请先在画布中选中一个节点").color(muted));
+                    ui.label(egui::RichText::new(crate::i18n::trc("请先在画布中选中一个节点")).color(muted));
                     return;
                 };
 
@@ -3648,7 +3688,7 @@ impl FreemindApp {
                 }
                 inspector_scroll.show(ui, |ui| {
                     let preview = if node.text.trim().is_empty() {
-                        "（空节点）".to_string()
+                        crate::i18n::trc("（空节点）").to_string()
                     } else {
                         node.text.lines().next().unwrap_or("").to_string()
                     };
@@ -3657,7 +3697,7 @@ impl FreemindApp {
                     if self.prefs.read_only {
                         ui.label(
                             egui::RichText::new(
-                                "只读模式：外观/图标/属性修改会被告知并拒绝；仍可查看与导出",
+                                crate::i18n::trc("只读模式：外观/图标/属性修改会被告知并拒绝；仍可查看与导出"),
                             )
                             .small()
                             .color(Color32::from_rgb(0xd9, 0x77, 0x06)),
@@ -3665,7 +3705,7 @@ impl FreemindApp {
                     }
                     // T41：显示创建/修改时间（未记录则显示“未记录”，兼容旧时间戳）。
                     ui.label(
-                        egui::RichText::new(format!(
+                        egui::RichText::new(crate::ui_fmt!(
                             "创建：{}",
                             node_time_label(node.created.as_deref())
                         ))
@@ -3673,7 +3713,7 @@ impl FreemindApp {
                         .color(muted),
                     );
                     ui.label(
-                        egui::RichText::new(format!(
+                        egui::RichText::new(crate::ui_fmt!(
                             "修改：{}",
                             node_time_label(node.modified.as_deref())
                         ))
@@ -3684,13 +3724,13 @@ impl FreemindApp {
 
                     // 分支方向（仅一级节点）
                     if is_l1 {
-                        ui.label(egui::RichText::new("分支方向").small().color(muted));
+                        ui.label(egui::RichText::new(crate::i18n::trc("分支方向")).small().color(muted));
                         ui.horizontal(|ui| {
                             let is_left = node.position.as_deref() == Some("left");
-                            if ui.selectable_label(is_left, "左侧").clicked() {
+                            if ui.selectable_label(is_left, crate::i18n::trc("左侧")).clicked() {
                                 side_action = Some("left");
                             }
-                            if ui.selectable_label(!is_left, "右侧").clicked() {
+                            if ui.selectable_label(!is_left, crate::i18n::trc("右侧")).clicked() {
                                 side_action = Some("right");
                             }
                         });
@@ -3698,7 +3738,7 @@ impl FreemindApp {
                     }
 
                     // 图标：已选列表（排序/移除，未知图标原样保留）+ 可检索/排序的图标网格
-                    ui.label(egui::RichText::new("FreeMind 图标").small().color(muted));
+                    ui.label(egui::RichText::new(crate::i18n::trc("FreeMind 图标")).small().color(muted));
                     if let Some(action) =
                         selected_icons_ui(ui, &node.icons, icon_base_dir.as_deref())
                     {
@@ -3706,7 +3746,7 @@ impl FreemindApp {
                     }
                     #[allow(unused_mut)]
                     let mut picker_header = egui::CollapsingHeader::new(
-                        "图标选择器（内置 + 自定义，检索 / 排序）",
+                        crate::i18n::trc("图标选择器（内置 + 自定义，检索 / 排序）"),
                     )
                     // T26：图标选择器展开/检索/排序/滚动状态按当前文档 uid 分域，
                     // 分屏切换焦点窗格或标签页不串检索条件。
@@ -3732,21 +3772,21 @@ impl FreemindApp {
                     });
                     ui.horizontal(|ui| {
                         if ui
-                            .small_button("导入自定义图标…")
+                            .small_button(crate::i18n::trc("导入自定义图标…"))
                             .on_hover_text(
-                                "导入 PNG/JPG/GIF/WebP/BMP 位图到地图 icons/（未保存时暂存），并添加到当前节点；\n拒绝 SVG/脚本与超大/损坏文件；不移动或删除用户原件",
+                                crate::i18n::trc("导入 PNG/JPG/GIF/WebP/BMP 位图到地图 icons/（未保存时暂存），并添加到当前节点；\n拒绝 SVG/脚本与超大/损坏文件；不移动或删除用户原件"),
                             )
                             .clicked()
                         {
                             import_custom_icon = true;
                         }
-                        if !node.icons.is_empty() && ui.small_button("清除全部图标").clicked()
+                        if !node.icons.is_empty() && ui.small_button(crate::i18n::trc("清除全部图标")).clicked()
                         {
                             icon_clear = true;
                         }
                         if !node.icons.is_empty() {
                             ui.label(
-                                egui::RichText::new(format!("已选 {} 个", node.icons.len()))
+                                egui::RichText::new(crate::ui_fmt!("已选 {} 个", node.icons.len()))
                                     .small()
                                     .color(muted),
                             );
@@ -3754,7 +3794,7 @@ impl FreemindApp {
                     });
                     // T37：当前地图引用的自定义图标清单（本地 / 待保存 / 缺失回退）。
                     if !custom_icon_usages.is_empty() {
-                        egui::CollapsingHeader::new(format!(
+                        egui::CollapsingHeader::new(crate::ui_fmt!(
                             "自定义图标（{}）",
                             custom_icon_usages.len()
                         ))
@@ -3774,7 +3814,7 @@ impl FreemindApp {
                                         icon_base_dir.as_deref(),
                                     );
                                     ui.label(
-                                        egui::RichText::new(format!(
+                                        egui::RichText::new(crate::ui_fmt!(
                                             "{}（{} {} 次）",
                                             usage.name,
                                             usage.state.label(),
@@ -3790,7 +3830,7 @@ impl FreemindApp {
                             {
                                 ui.label(
                                     egui::RichText::new(
-                                        "缺失/非法自定义图标以通用图形回退显示；保存时保留原名与顺序，不阻塞打开/保存",
+                                        crate::i18n::trc("缺失/非法自定义图标以通用图形回退显示；保存时保留原名与顺序，不阻塞打开/保存"),
                                     )
                                     .small()
                                     .color(theme::SEARCH_MATCH),
@@ -3798,7 +3838,7 @@ impl FreemindApp {
                             }
                             ui.label(
                                 egui::RichText::new(
-                                    "用户图标随地图目录 icons/ 保存，另存/打包时随资源迁移；图标许可由用户自行确认",
+                                    crate::i18n::trc("用户图标随地图目录 icons/ 保存，另存/打包时随资源迁移；图标许可由用户自行确认"),
                                 )
                                 .small()
                                 .color(muted),
@@ -3810,11 +3850,11 @@ impl FreemindApp {
                     // ------------------- 节点外观（T32） -------------------
                     ui.separator();
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("节点外观").small().color(muted));
+                        ui.label(egui::RichText::new(crate::i18n::trc("节点外观")).small().color(muted));
                         if ui
-                            .small_button("一键重置外观")
+                            .small_button(crate::i18n::trc("一键重置外观"))
                             .on_hover_text(
-                                "清除字体、文字色、背景、形状、边框、宽度/折行、内边距、云框与连线样式；\n保留文字、链接、备注、属性、图标与箭头",
+                                crate::i18n::trc("清除字体、文字色、背景、形状、边框、宽度/折行、内边距、云框与连线样式；\n保留文字、链接、备注、属性、图标与箭头"),
                             )
                             .clicked()
                         {
@@ -3822,12 +3862,12 @@ impl FreemindApp {
                         }
                     });
                     // T33：格式刷（复制样式 / 套用到明确选区 / 按层级规则 / 批量清除）
-                    ui.label(egui::RichText::new("格式刷（T33）").small().color(muted));
+                    ui.label(egui::RichText::new(crate::i18n::trc("格式刷（T33）")).small().color(muted));
                     ui.horizontal_wrapped(|ui| {
                         if ui
-                            .small_button("复制样式")
+                            .small_button(crate::i18n::trc("复制样式"))
                             .on_hover_text(
-                                "复制当前节点的外观（字体、颜色、背景、形状、边框、宽度/折行、内边距、云框、连线）；\n不复制文字、链接、备注、图标、属性与箭头",
+                                crate::i18n::trc("复制当前节点的外观（字体、颜色、背景、形状、边框、宽度/折行、内边距、云框、连线）；\n不复制文字、链接、备注、图标、属性与箭头"),
                             )
                             .clicked()
                         {
@@ -3835,11 +3875,11 @@ impl FreemindApp {
                         }
                         if let Some((label, depth)) = &brush_info {
                             ui.label(
-                                egui::RichText::new(format!("来源：{label}（第 {depth} 层）"))
+                                egui::RichText::new(crate::ui_fmt!("来源：{label}（第 {depth} 层）"))
                                     .small()
                                     .color(muted),
                             );
-                            if ui.small_button("取消").on_hover_text("取消已复制的样式").clicked()
+                            if ui.small_button(crate::i18n::trc("取消")).on_hover_text(crate::i18n::trc("取消已复制的样式")).clicked()
                             {
                                 cancel_style_brush = true;
                             }
@@ -3850,12 +3890,12 @@ impl FreemindApp {
                             if ui
                                 .add_enabled(
                                     brush_targets > 0,
-                                    egui::Button::new(format!(
+                                    egui::Button::new(crate::ui_fmt!(
                                         "套用到选中（{brush_targets}）"
                                     )),
                                 )
                                 .on_hover_text(
-                                    "只作用于当前明确选中的节点；一次撤销；不改文字/链接/备注",
+                                    crate::i18n::trc("只作用于当前明确选中的节点；一次撤销；不改文字/链接/备注"),
                                 )
                                 .clicked()
                             {
@@ -3864,12 +3904,12 @@ impl FreemindApp {
                             if ui
                                 .add_enabled(
                                     brush_level_targets > 0,
-                                    egui::Button::new(format!(
+                                    egui::Button::new(crate::ui_fmt!(
                                         "按层级套用（{brush_level_targets}）"
                                     )),
                                 )
                                 .on_hover_text(
-                                    "只把样式套用到当前明确选区中与来源同层级的节点；不会触及未选中的兄弟/后代或过滤隐藏节点",
+                                    crate::i18n::trc("只把样式套用到当前明确选区中与来源同层级的节点；不会触及未选中的兄弟/后代或过滤隐藏节点"),
                                 )
                                 .clicked()
                             {
@@ -3881,12 +3921,12 @@ impl FreemindApp {
                         if ui
                             .add_enabled(
                                 selected_count > 0,
-                                egui::Button::new(format!(
+                                egui::Button::new(crate::ui_fmt!(
                                     "批量清除选中外观（{selected_count}）"
                                 )),
                             )
                             .on_hover_text(
-                                "清除当前明确选区的字体、颜色、背景、形状、边框、宽度/折行、内边距、云框与连线样式；\n保留文字、链接、备注、属性、图标与箭头；一次撤销",
+                                crate::i18n::trc("清除当前明确选区的字体、颜色、背景、形状、边框、宽度/折行、内边距、云框与连线样式；\n保留文字、链接、备注、属性、图标与箭头；一次撤销"),
                             )
                             .clicked()
                         {
@@ -3895,13 +3935,13 @@ impl FreemindApp {
                     });
 
                     // 形状：默认 / 气泡 / 叉形；未知 STYLE 原样保留
-                    ui.label(egui::RichText::new("形状 (STYLE)").small().color(muted));
+                    ui.label(egui::RichText::new(crate::i18n::trc("形状 (STYLE)")).small().color(muted));
                     let shape = theme::node_shape(node);
                     ui.horizontal_wrapped(|ui| {
                         for (label, raw) in [
-                            ("默认", None),
-                            ("气泡", Some("bubble")),
-                            ("叉形", Some("fork")),
+                            (crate::i18n::trc("默认"), None),
+                            (crate::i18n::trc("气泡"), Some("bubble")),
+                            (crate::i18n::trc("叉形"), Some("fork")),
                         ] {
                             let active = match raw {
                                 None => shape == theme::NodeShape::Default,
@@ -3918,7 +3958,7 @@ impl FreemindApp {
                     if shape == theme::NodeShape::Unknown {
                         let raw = node.style.clone().unwrap_or_default();
                         ui.label(
-                            egui::RichText::new(format!(
+                            egui::RichText::new(crate::ui_fmt!(
                                 "未知样式“{raw}”已保留；界面与 SVG 按默认形状显示"
                             ))
                             .small()
@@ -3928,18 +3968,18 @@ impl FreemindApp {
 
                     // 边框：颜色（色板 + HEX/RGB）、宽度、线型
                     ui.label(
-                        egui::RichText::new("边框 (BORDER_COLOR / BORDER_WIDTH / BORDER_DASH)")
+                        egui::RichText::new(crate::i18n::trc("边框 (BORDER_COLOR / BORDER_WIDTH / BORDER_DASH)"))
                             .small()
                             .color(muted),
                     );
                     ui.horizontal_wrapped(|ui| {
                         for (label, hex) in [
-                            ("深灰", "#334155"),
-                            ("蓝", "#2563eb"),
-                            ("红", "#dc2626"),
-                            ("绿", "#16a34a"),
-                            ("橙", "#ea580c"),
-                            ("紫", "#7c3aed"),
+                            (crate::i18n::trc("深灰"), "#334155"),
+                            (crate::i18n::trc("蓝"), "#2563eb"),
+                            (crate::i18n::trc("红"), "#dc2626"),
+                            (crate::i18n::trc("绿"), "#16a34a"),
+                            (crate::i18n::trc("橙"), "#ea580c"),
+                            (crate::i18n::trc("紫"), "#7c3aed"),
                         ] {
                             let c = theme::parse_hex(hex).unwrap_or(Color32::GRAY);
                             if ui
@@ -3957,7 +3997,7 @@ impl FreemindApp {
                                 }));
                             }
                         }
-                        if ui.small_button("默认边框").clicked() {
+                        if ui.small_button(crate::i18n::trc("默认边框")).clicked() {
                             look_changes.push(Box::new(|n: &mut Node| {
                                 n.border_color = None;
                                 n.border_width = None;
@@ -3966,7 +4006,7 @@ impl FreemindApp {
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.label("颜色");
+                        ui.label(crate::i18n::trc("颜色"));
                         match color_input_row(
                             ui,
                             &mut self.color_inputs.border,
@@ -3988,14 +4028,14 @@ impl FreemindApp {
                     });
                     if self.color_inputs.border_err {
                         ui.label(
-                            egui::RichText::new("颜色格式无效：请输入 #RRGGBB 或 rgb(r,g,b)")
+                            egui::RichText::new(crate::i18n::trc("颜色格式无效：请输入 #RRGGBB 或 rgb(r,g,b)"))
                                 .small()
                                 .color(Color32::from_rgb(0xDC, 0x26, 0x26)),
                         );
                     }
                     ui.horizontal(|ui| {
                         let mut width = node.border_width.unwrap_or(1.0);
-                        ui.label("宽度");
+                        ui.label(crate::i18n::trc("宽度"));
                         if ui
                             .add(egui::Slider::new(&mut width, 0.5..=6.0).step_by(0.5))
                             .changed()
@@ -4004,7 +4044,7 @@ impl FreemindApp {
                                 n.border_width = Some(width);
                             }));
                         }
-                        if node.border_width.is_some() && ui.small_button("默认").clicked() {
+                        if node.border_width.is_some() && ui.small_button(crate::i18n::trc("默认")).clicked() {
                             look_changes.push(Box::new(|n: &mut Node| {
                                 n.border_width = None;
                             }));
@@ -4012,7 +4052,7 @@ impl FreemindApp {
                     });
                     let border_dash = theme::border_dash(node);
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(egui::RichText::new("线型").small().color(muted));
+                        ui.label(egui::RichText::new(crate::i18n::trc("线型")).small().color(muted));
                         for kind in theme::DASH_OPTIONS {
                             if ui.selectable_label(border_dash == kind, kind.label()).clicked()
                             {
@@ -4026,7 +4066,7 @@ impl FreemindApp {
                     if border_dash == theme::DashKind::Unknown {
                         let raw = node.border_dash.clone().unwrap_or_default();
                         ui.label(
-                            egui::RichText::new(format!(
+                            egui::RichText::new(crate::ui_fmt!(
                                 "未知边框线型“{raw}”已保留；按实线显示/导出"
                             ))
                             .small()
@@ -4036,30 +4076,30 @@ impl FreemindApp {
 
                     // 宽度、折行与内边距
                     ui.label(
-                        egui::RichText::new("宽度/折行/内边距 (MAX_WIDTH / FMR_WRAP / SHAPE_*_MARGIN)")
+                        egui::RichText::new(crate::i18n::trc("宽度/折行/内边距 (MAX_WIDTH / FMR_WRAP / SHAPE_*_MARGIN)"))
                             .small()
                             .color(muted),
                     );
                     let wrap_effective = node.wrap.unwrap_or(self.style.max_text_w.is_some());
                     ui.horizontal_wrapped(|ui| {
                         let mut wrap_on = wrap_effective;
-                        if ui.checkbox(&mut wrap_on, "自动折行").changed() {
+                        if ui.checkbox(&mut wrap_on, crate::i18n::trc("自动折行")).changed() {
                             look_changes.push(Box::new(move |n: &mut Node| {
                                 n.wrap = Some(wrap_on);
                             }));
                         }
-                        if node.wrap.is_some() && ui.small_button("跟随全局").clicked() {
+                        if node.wrap.is_some() && ui.small_button(crate::i18n::trc("跟随全局")).clicked() {
                             look_changes.push(Box::new(|n: &mut Node| {
                                 n.wrap = None;
                             }));
                         }
                         if node.wrap.is_some() {
-                            ui.label(egui::RichText::new("节点显式设置").small().color(muted));
+                            ui.label(egui::RichText::new(crate::i18n::trc("节点显式设置")).small().color(muted));
                         }
                     });
                     ui.horizontal(|ui| {
                         let mut max_w = node.max_width.or(self.style.max_text_w).unwrap_or(280.0);
-                        ui.label("最大宽度");
+                        ui.label(crate::i18n::trc("最大宽度"));
                         if ui
                             .add(
                                 egui::Slider::new(&mut max_w, 60.0..=800.0)
@@ -4072,7 +4112,7 @@ impl FreemindApp {
                                 n.max_width = Some(max_w);
                             }));
                         }
-                        if node.max_width.is_some() && ui.small_button("跟随全局").clicked() {
+                        if node.max_width.is_some() && ui.small_button(crate::i18n::trc("跟随全局")).clicked() {
                             look_changes.push(Box::new(|n: &mut Node| {
                                 n.max_width = None;
                             }));
@@ -4080,7 +4120,7 @@ impl FreemindApp {
                     });
                     ui.horizontal_wrapped(|ui| {
                         let (mut pad_x, mut pad_y) = self.style.node_pad(node);
-                        ui.label("内边距 水平");
+                        ui.label(crate::i18n::trc("内边距 水平"));
                         if ui
                             .add(egui::Slider::new(&mut pad_x, 0.0..=40.0).step_by(1.0))
                             .changed()
@@ -4089,7 +4129,7 @@ impl FreemindApp {
                                 n.padding_x = Some(pad_x);
                             }));
                         }
-                        ui.label("垂直");
+                        ui.label(crate::i18n::trc("垂直"));
                         if ui
                             .add(egui::Slider::new(&mut pad_y, 0.0..=24.0).step_by(1.0))
                             .changed()
@@ -4099,7 +4139,7 @@ impl FreemindApp {
                             }));
                         }
                         if (node.padding_x.is_some() || node.padding_y.is_some())
-                            && ui.small_button("默认").clicked()
+                            && ui.small_button(crate::i18n::trc("默认")).clicked()
                         {
                             look_changes.push(Box::new(|n: &mut Node| {
                                 n.padding_x = None;
@@ -4110,7 +4150,7 @@ impl FreemindApp {
                     ui.add_space(4.0);
 
                     // 背景色（色板 + HEX/RGB）
-                    ui.label(egui::RichText::new("背景色 (BACKGROUND_COLOR)").small().color(muted));
+                    ui.label(egui::RichText::new(crate::i18n::trc("背景色 (BACKGROUND_COLOR)")).small().color(muted));
                     ui.horizontal_wrapped(|ui| {
                         for (label, hex) in theme::PRESET_COLORS {
                             let c = theme::parse_hex(hex).unwrap_or(Color32::GRAY);
@@ -4120,7 +4160,7 @@ impl FreemindApp {
                                         .fill(c)
                                         .min_size(Vec2::new(22.0, 20.0)),
                                 )
-                                .on_hover_text(*label)
+                                .on_hover_text(crate::i18n::trc(label))
                                 .clicked()
                             {
                                 let hex = hex.to_string();
@@ -4129,7 +4169,7 @@ impl FreemindApp {
                                 }));
                             }
                         }
-                        if ui.small_button("默认").clicked() {
+                        if ui.small_button(crate::i18n::trc("默认")).clicked() {
                             look_changes.push(Box::new(|n: &mut Node| {
                                 n.background = None;
                             }));
@@ -4158,7 +4198,7 @@ impl FreemindApp {
                     });
                     if self.color_inputs.bg_err {
                         ui.label(
-                            egui::RichText::new("颜色格式无效：请输入 #RRGGBB 或 rgb(r,g,b)")
+                            egui::RichText::new(crate::i18n::trc("颜色格式无效：请输入 #RRGGBB 或 rgb(r,g,b)"))
                                 .small()
                                 .color(Color32::from_rgb(0xDC, 0x26, 0x26)),
                         );
@@ -4166,15 +4206,15 @@ impl FreemindApp {
                     ui.add_space(4.0);
 
                     // 文字色（色板 + HEX/RGB）
-                    ui.label(egui::RichText::new("文字色 (COLOR)").small().color(muted));
+                    ui.label(egui::RichText::new(crate::i18n::trc("文字色 (COLOR)")).small().color(muted));
                     ui.horizontal_wrapped(|ui| {
                         for (label, hex) in [
-                            ("深黑", "#1f2937"),
-                            ("纯白", "#ffffff"),
-                            ("海蓝", "#1d4ed8"),
-                            ("红", "#dc2626"),
-                            ("绿", "#15803d"),
-                            ("紫", "#7c3aed"),
+                            (crate::i18n::trc("深黑"), "#1f2937"),
+                            (crate::i18n::trc("纯白"), "#ffffff"),
+                            (crate::i18n::trc("海蓝"), "#1d4ed8"),
+                            (crate::i18n::trc("红"), "#dc2626"),
+                            (crate::i18n::trc("绿"), "#15803d"),
+                            (crate::i18n::trc("紫"), "#7c3aed"),
                         ] {
                             let c = theme::parse_hex(hex).unwrap_or(Color32::BLACK);
                             if ui
@@ -4192,7 +4232,7 @@ impl FreemindApp {
                                 }));
                             }
                         }
-                        if ui.small_button("自动").clicked() {
+                        if ui.small_button(crate::i18n::trc("自动")).clicked() {
                             look_changes.push(Box::new(|n: &mut Node| {
                                 n.color = None;
                             }));
@@ -4221,7 +4261,7 @@ impl FreemindApp {
                     });
                     if self.color_inputs.fg_err {
                         ui.label(
-                            egui::RichText::new("颜色格式无效：请输入 #RRGGBB 或 rgb(r,g,b)")
+                            egui::RichText::new(crate::i18n::trc("颜色格式无效：请输入 #RRGGBB 或 rgb(r,g,b)"))
                                 .small()
                                 .color(Color32::from_rgb(0xDC, 0x26, 0x26)),
                         );
@@ -4229,17 +4269,20 @@ impl FreemindApp {
                     ui.add_space(6.0);
 
                     // 字体：字体名选择、字号、粗体/斜体、重置
-                    ui.label(egui::RichText::new("字体 (<font>)").small().color(muted));
+                    ui.label(egui::RichText::new(crate::i18n::trc("字体 (<font>)")).small().color(muted));
                     let current_name = node.font.as_ref().and_then(|f| f.name.clone());
                     ui.horizontal(|ui| {
-                        ui.label("字体");
+                        ui.label(crate::i18n::trc("字体"));
                         egui::ComboBox::from_id_salt("node_font_name")
-                            .selected_text(current_name.as_deref().unwrap_or("默认（系统字体）"))
+                            .selected_text(current_name.as_deref().unwrap_or(crate::i18n::trc("默认（系统字体）")))
                             .width(150.0)
                             .show_ui(ui, |ui| {
                                 for (label, value) in FONT_PRESETS {
                                     let selected = current_name.as_deref() == *value;
-                                    if ui.selectable_label(selected, *label).clicked() {
+                                    if ui
+                                        .selectable_label(selected, crate::i18n::trc(label))
+                                        .clicked()
+                                    {
                                         let chosen = value.map(str::to_string);
                                         look_changes.push(Box::new(move |n: &mut Node| {
                                             let f = n.font.get_or_insert_with(NodeFont::default);
@@ -4256,7 +4299,7 @@ impl FreemindApp {
                         .and_then(|f| f.size)
                         .unwrap_or(default_font_size);
                     ui.horizontal(|ui| {
-                        ui.label("字号");
+                        ui.label(crate::i18n::trc("字号"));
                         if ui
                             .add(egui::Slider::new(&mut size, 9.0..=32.0).step_by(1.0))
                             .changed()
@@ -4271,21 +4314,21 @@ impl FreemindApp {
                     ui.horizontal(|ui| {
                         let bold = node.font.as_ref().map(|f| f.bold).unwrap_or(false);
                         let italic = node.font.as_ref().map(|f| f.italic).unwrap_or(false);
-                        if ui.selectable_label(bold, "粗体").clicked() {
+                        if ui.selectable_label(bold, crate::i18n::trc("粗体")).clicked() {
                             look_changes.push(Box::new(move |n: &mut Node| {
                                 let f = n.font.get_or_insert_with(NodeFont::default);
                                 f.bold = !bold;
                                 normalize_font(n);
                             }));
                         }
-                        if ui.selectable_label(italic, "斜体").clicked() {
+                        if ui.selectable_label(italic, crate::i18n::trc("斜体")).clicked() {
                             look_changes.push(Box::new(move |n: &mut Node| {
                                 let f = n.font.get_or_insert_with(NodeFont::default);
                                 f.italic = !italic;
                                 normalize_font(n);
                             }));
                         }
-                        if ui.small_button("重置").clicked() {
+                        if ui.small_button(crate::i18n::trc("重置")).clicked() {
                             look_changes.push(Box::new(|n: &mut Node| {
                                 n.font = None;
                             }));
@@ -4294,11 +4337,11 @@ impl FreemindApp {
                     ui.add_space(6.0);
 
                     // 云框：开关、填色（色板 + HEX/RGB）、形状
-                    ui.label(egui::RichText::new("云框 (<cloud>)").small().color(muted));
+                    ui.label(egui::RichText::new(crate::i18n::trc("云框 (<cloud>)")).small().color(muted));
                     let has_cloud = node.cloud.is_some();
                     ui.horizontal_wrapped(|ui| {
                         if ui
-                            .selectable_label(has_cloud, if has_cloud { "已开启" } else { "关闭" })
+                            .selectable_label(has_cloud, if has_cloud { crate::i18n::trc("已开启") } else { crate::i18n::trc("关闭") })
                             .clicked()
                         {
                             if has_cloud {
@@ -4313,11 +4356,11 @@ impl FreemindApp {
                             }
                         }
                         for (label, hex) in [
-                            ("灰蓝", "#94a3b8"),
-                            ("淡蓝", "#60a5fa"),
-                            ("淡绿", "#34d399"),
-                            ("暖黄", "#fbbf24"),
-                            ("淡红", "#f87171"),
+                            (crate::i18n::trc("灰蓝"), "#94a3b8"),
+                            (crate::i18n::trc("淡蓝"), "#60a5fa"),
+                            (crate::i18n::trc("淡绿"), "#34d399"),
+                            (crate::i18n::trc("暖黄"), "#fbbf24"),
+                            (crate::i18n::trc("淡红"), "#f87171"),
                         ] {
                             let c = theme::parse_hex(hex).unwrap_or(Color32::GRAY);
                             if ui
@@ -4326,7 +4369,7 @@ impl FreemindApp {
                                         .fill(c)
                                         .min_size(Vec2::new(20.0, 18.0)),
                                 )
-                                .on_hover_text(format!("云框填色：{label} {hex}"))
+                                .on_hover_text(crate::ui_fmt!("云框填色：{label} {hex}"))
                                 .clicked()
                             {
                                 let hex = hex.to_string();
@@ -4335,14 +4378,14 @@ impl FreemindApp {
                                 }));
                             }
                         }
-                        if ui.small_button("默认色").clicked() {
+                        if ui.small_button(crate::i18n::trc("默认色")).clicked() {
                             look_changes.push(Box::new(|n: &mut Node| {
                                 n.cloud = Some(String::new());
                             }));
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.label("填色");
+                        ui.label(crate::i18n::trc("填色"));
                         match color_input_row(
                             ui,
                             &mut self.color_inputs.cloud,
@@ -4367,19 +4410,19 @@ impl FreemindApp {
                     });
                     if self.color_inputs.cloud_err {
                         ui.label(
-                            egui::RichText::new("颜色格式无效：请输入 #RRGGBB 或 rgb(r,g,b)")
+                            egui::RichText::new(crate::i18n::trc("颜色格式无效：请输入 #RRGGBB 或 rgb(r,g,b)"))
                                 .small()
                                 .color(Color32::from_rgb(0xDC, 0x26, 0x26)),
                         );
                     }
                     let cshape = theme::cloud_shape(node);
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(egui::RichText::new("形状").small().color(muted));
+                        ui.label(egui::RichText::new(crate::i18n::trc("形状")).small().color(muted));
                         for (label, raw) in [
-                            ("云弧", "ARC"),
-                            ("星形", "STAR"),
-                            ("矩形", "RECT"),
-                            ("圆角矩形", "ROUND_RECT"),
+                            (crate::i18n::trc("云弧"), "ARC"),
+                            (crate::i18n::trc("星形"), "STAR"),
+                            (crate::i18n::trc("矩形"), "RECT"),
+                            (crate::i18n::trc("圆角矩形"), "ROUND_RECT"),
                         ] {
                             let active = cshape == theme::cloud_shape_from(Some(raw));
                             if ui.selectable_label(active, label).clicked() {
@@ -4396,7 +4439,7 @@ impl FreemindApp {
                     if cshape == theme::CloudShape::Unknown {
                         let raw = node.cloud_shape.clone().unwrap_or_default();
                         ui.label(
-                            egui::RichText::new(format!(
+                            egui::RichText::new(crate::ui_fmt!(
                                 "未知云框形状“{raw}”已保留；按云弧显示/导出"
                             ))
                             .small()
@@ -4408,15 +4451,15 @@ impl FreemindApp {
                     // 连线样式（T35：形状、线型、线宽、颜色；未知样式保留）
                     if sel != Some(self.map.root.id) {
                         ui.label(
-                            egui::RichText::new("连线 (<edge>)").small().color(muted),
+                            egui::RichText::new(crate::i18n::trc("连线 (<edge>)")).small().color(muted),
                         );
                         let edge_shape = theme::edge_shape(node);
                         ui.horizontal_wrapped(|ui| {
                             for (label, raw) in [
-                                ("曲线", "bezier"),
-                                ("直线", "linear"),
-                                ("折线", "horizontal"),
-                                ("隐藏", "hide_edge"),
+                                (crate::i18n::trc("曲线"), "bezier"),
+                                (crate::i18n::trc("直线"), "linear"),
+                                (crate::i18n::trc("折线"), "horizontal"),
+                                (crate::i18n::trc("隐藏"), "hide_edge"),
                             ] {
                                 let active = matches!(
                                     (edge_shape, raw),
@@ -4433,7 +4476,7 @@ impl FreemindApp {
                                     }));
                                 }
                             }
-                            if ui.small_button("默认").clicked() {
+                            if ui.small_button(crate::i18n::trc("默认")).clicked() {
                                 look_changes.push(Box::new(|n: &mut Node| {
                                     n.edge = None;
                                 }));
@@ -4446,7 +4489,7 @@ impl FreemindApp {
                                 .and_then(|e| e.style.clone())
                                 .unwrap_or_default();
                             ui.label(
-                                egui::RichText::new(format!(
+                                egui::RichText::new(crate::ui_fmt!(
                                     "未知连线样式“{raw}”已保留；按曲线显示/导出"
                                 ))
                                 .small()
@@ -4455,7 +4498,7 @@ impl FreemindApp {
                         }
                         let edge_dash = theme::edge_dash(node);
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(egui::RichText::new("线型").small().color(muted));
+                            ui.label(egui::RichText::new(crate::i18n::trc("线型")).small().color(muted));
                             for kind in theme::DASH_OPTIONS {
                                 if ui.selectable_label(edge_dash == kind, kind.label()).clicked()
                                 {
@@ -4475,7 +4518,7 @@ impl FreemindApp {
                                 .and_then(|e| e.dash.clone())
                                 .unwrap_or_default();
                             ui.label(
-                                egui::RichText::new(format!(
+                                egui::RichText::new(crate::ui_fmt!(
                                     "未知连线线型“{raw}”已保留；按实线显示/导出"
                                 ))
                                 .small()
@@ -4484,7 +4527,7 @@ impl FreemindApp {
                         }
                         let mut width = theme::edge_width_for(node);
                         ui.horizontal(|ui| {
-                            ui.label("线宽");
+                            ui.label(crate::i18n::trc("线宽"));
                             if ui
                                 .add(egui::Slider::new(&mut width, 1.0..=6.0).step_by(0.5))
                                 .changed()
@@ -4497,12 +4540,12 @@ impl FreemindApp {
                         });
                         ui.horizontal_wrapped(|ui| {
                             for (label, hex) in [
-                                ("蓝", "#2e86ab"),
-                                ("红", "#d64550"),
-                                ("绿", "#17a398"),
-                                ("橙", "#e4572e"),
-                                ("紫", "#8e5db8"),
-                                ("灰", "#64748b"),
+                                (crate::i18n::trc("蓝"), "#2e86ab"),
+                                (crate::i18n::trc("红"), "#d64550"),
+                                (crate::i18n::trc("绿"), "#17a398"),
+                                (crate::i18n::trc("橙"), "#e4572e"),
+                                (crate::i18n::trc("紫"), "#8e5db8"),
+                                (crate::i18n::trc("灰"), "#64748b"),
                             ] {
                                 let c = theme::parse_hex(hex).unwrap_or(Color32::GRAY);
                                 if ui
@@ -4511,7 +4554,7 @@ impl FreemindApp {
                                             .fill(c)
                                             .min_size(Vec2::new(20.0, 18.0)),
                                     )
-                                    .on_hover_text(format!("连线颜色：{label} {hex}"))
+                                    .on_hover_text(crate::ui_fmt!("连线颜色：{label} {hex}"))
                                     .clicked()
                                 {
                                     let hex = hex.to_string();
@@ -4524,7 +4567,7 @@ impl FreemindApp {
                             }
                         });
                         ui.horizontal(|ui| {
-                            ui.label("颜色");
+                            ui.label(crate::i18n::trc("颜色"));
                             match color_input_row(
                                 ui,
                                 &mut self.color_inputs.edge,
@@ -4551,7 +4594,7 @@ impl FreemindApp {
                         });
                         if self.color_inputs.edge_err {
                             ui.label(
-                                egui::RichText::new("颜色格式无效：请输入 #RRGGBB 或 rgb(r,g,b)")
+                                egui::RichText::new(crate::i18n::trc("颜色格式无效：请输入 #RRGGBB 或 rgb(r,g,b)"))
                                     .small()
                                     .color(Color32::from_rgb(0xDC, 0x26, 0x26)),
                             );
@@ -4561,27 +4604,27 @@ impl FreemindApp {
 
                     // 箭头链接
                     ui.label(
-                        egui::RichText::new("跨分支箭头 (<arrowlink>)")
+                        egui::RichText::new(crate::i18n::trc("跨分支箭头 (<arrowlink>)"))
                             .small()
                             .color(muted),
                     );
-                    if ui.button("＋ 连接到画布节点…").clicked() {
+                    if ui.button(crate::i18n::trc("＋ 连接到画布节点…")).clicked() {
                         start_link = true;
                     }
                     if arrow_labels.is_empty() {
-                        ui.label(egui::RichText::new("暂无箭头链接").small().color(muted));
+                        ui.label(egui::RichText::new(crate::i18n::trc("暂无箭头链接")).small().color(muted));
                     }
                     for (idx, target_text, summary) in &arrow_labels {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(format!("→ {target_text}"));
                             if ui
-                                .small_button("改")
-                                .on_hover_text("编辑方向 / 颜色 / 形状 / 控制点")
+                                .small_button(crate::i18n::trc("改"))
+                                .on_hover_text(crate::i18n::trc("编辑方向 / 颜色 / 形状 / 控制点"))
                                 .clicked()
                             {
                                 edit_arrow = Some(*idx);
                             }
-                            if ui.small_button("删").clicked() {
+                            if ui.small_button(crate::i18n::trc("删")).clicked() {
                                 del_arrow = Some(*idx);
                             }
                         });
@@ -4592,12 +4635,12 @@ impl FreemindApp {
                     // 节点属性（<attribute>；T40）：增删改、顺序、重名策略与批量赋值
                     ui.separator();
                     ui.label(
-                        egui::RichText::new("节点属性 (<attribute>)")
+                        egui::RichText::new(crate::i18n::trc("节点属性 (<attribute>)"))
                             .small()
                             .color(muted),
                     );
                     if node.attributes.is_empty() {
-                        ui.label(egui::RichText::new("暂无自定义属性").small().color(muted));
+                        ui.label(egui::RichText::new(crate::i18n::trc("暂无自定义属性")).small().color(muted));
                     } else {
                         egui::ScrollArea::vertical()
                             .id_salt("inspector_attributes")
@@ -4613,25 +4656,25 @@ impl FreemindApp {
                                                     &mut self.attr_editor.edit_key,
                                                 )
                                                 .desired_width(68.0)
-                                                .hint_text("键"),
+                                                .hint_text(crate::i18n::trc("键")),
                                             );
                                             ui.add(
                                                 egui::TextEdit::singleline(
                                                     &mut self.attr_editor.edit_value,
                                                 )
                                                 .desired_width(80.0)
-                                                .hint_text("值"),
+                                                .hint_text(crate::i18n::trc("值")),
                                             );
                                         });
                                         ui.horizontal(|ui| {
-                                            if ui.small_button("保存").clicked() {
+                                            if ui.small_button(crate::i18n::trc("保存")).clicked() {
                                                 attr_action = Some(AttrPanelAction::Update {
                                                     index: idx,
                                                     key: self.attr_editor.edit_key.clone(),
                                                     value: self.attr_editor.edit_value.clone(),
                                                 });
                                             }
-                                            if ui.small_button("取消").clicked() {
+                                            if ui.small_button(crate::i18n::trc("取消")).clicked() {
                                                 self.attr_editor.edit_index = None;
                                             }
                                         });
@@ -4639,8 +4682,8 @@ impl FreemindApp {
                                         ui.horizontal(|ui| {
                                             ui.label(format!("{}. {k} = {v}", idx + 1));
                                             if ui
-                                                .small_button("改")
-                                                .on_hover_text("编辑此行（不合并其它同名项）")
+                                                .small_button(crate::i18n::trc("改"))
+                                                .on_hover_text(crate::i18n::trc("编辑此行（不合并其它同名项）"))
                                                 .clicked()
                                             {
                                                 self.attr_editor.edit_index = Some(idx);
@@ -4649,7 +4692,7 @@ impl FreemindApp {
                                             }
                                             if ui
                                                 .small_button("↑")
-                                                .on_hover_text("上移属性行")
+                                                .on_hover_text(crate::i18n::trc("上移属性行"))
                                                 .clicked()
                                             {
                                                 attr_action = Some(AttrPanelAction::Move {
@@ -4659,7 +4702,7 @@ impl FreemindApp {
                                             }
                                             if ui
                                                 .small_button("↓")
-                                                .on_hover_text("下移属性行")
+                                                .on_hover_text(crate::i18n::trc("下移属性行"))
                                                 .clicked()
                                             {
                                                 attr_action = Some(AttrPanelAction::Move {
@@ -4668,8 +4711,8 @@ impl FreemindApp {
                                                 });
                                             }
                                             if ui
-                                                .small_button("删")
-                                                .on_hover_text("删除此行")
+                                                .small_button(crate::i18n::trc("删"))
+                                                .on_hover_text(crate::i18n::trc("删除此行"))
                                                 .clicked()
                                             {
                                                 attr_action =
@@ -4691,11 +4734,11 @@ impl FreemindApp {
                         for key in dup_keys {
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    egui::RichText::new(format!("重名键「{key}」"))
+                                    egui::RichText::new(crate::ui_fmt!("重名键「{key}」"))
                                         .small()
                                         .color(muted),
                                 );
-                                if ui.small_button("删除全部同名").clicked() {
+                                if ui.small_button(crate::i18n::trc("删除全部同名")).clicked() {
                                     attr_action =
                                         Some(AttrPanelAction::RemoveKey { key: key.clone() });
                                 }
@@ -4703,37 +4746,37 @@ impl FreemindApp {
                         }
                     }
                     ui.horizontal(|ui| {
-                        ui.label("新增/更新：");
+                        ui.label(crate::i18n::trc("新增/更新："));
                         ui.add(
                             egui::TextEdit::singleline(&mut self.attr_editor.new_key)
                                 .desired_width(68.0)
-                                .hint_text("键"),
+                                .hint_text(crate::i18n::trc("键")),
                         );
                         ui.add(
                             egui::TextEdit::singleline(&mut self.attr_editor.new_value)
                                 .desired_width(84.0)
-                                .hint_text("值"),
+                                .hint_text(crate::i18n::trc("值")),
                         );
                     });
                     ui.horizontal(|ui| {
                         egui::ComboBox::from_id_salt("attr_policy")
                             .selected_text(match self.attr_editor.policy {
-                                AttributeDuplicatePolicy::Overwrite => "同名覆盖",
-                                AttributeDuplicatePolicy::Append => "允许重名追加",
+                                AttributeDuplicatePolicy::Overwrite => crate::i18n::trc("同名覆盖"),
+                                AttributeDuplicatePolicy::Append => crate::i18n::trc("允许重名追加"),
                             })
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(
                                     &mut self.attr_editor.policy,
                                     AttributeDuplicatePolicy::Overwrite,
-                                    "同名覆盖",
+                                    crate::i18n::trc("同名覆盖"),
                                 );
                                 ui.selectable_value(
                                     &mut self.attr_editor.policy,
                                     AttributeDuplicatePolicy::Append,
-                                    "允许重名追加",
+                                    crate::i18n::trc("允许重名追加"),
                                 );
                             });
-                        if ui.button("设置属性").clicked() {
+                        if ui.button(crate::i18n::trc("设置属性")).clicked() {
                             attr_action = Some(AttrPanelAction::Set {
                                 key: self.attr_editor.new_key.clone(),
                                 value: self.attr_editor.new_value.clone(),
@@ -4742,15 +4785,15 @@ impl FreemindApp {
                         }
                     });
                     ui.collapsing(
-                        format!("批量赋值（已选 {selected_count} 个节点）"),
+                        crate::ui_fmt!("批量赋值（已选 {selected_count} 个节点）"),
                         |ui| {
                             ui.horizontal(|ui| {
-                                ui.label("键");
+                                ui.label(crate::i18n::trc("键"));
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.attr_editor.batch_key)
                                         .desired_width(70.0),
                                 );
-                                ui.label("值");
+                                ui.label(crate::i18n::trc("值"));
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.attr_editor.batch_value)
                                         .desired_width(84.0),
@@ -4759,25 +4802,25 @@ impl FreemindApp {
                             ui.horizontal(|ui| {
                                 egui::ComboBox::from_id_salt("attr_batch_policy")
                                     .selected_text(match self.attr_editor.batch_policy {
-                                        AttributeDuplicatePolicy::Overwrite => "同名覆盖",
-                                        AttributeDuplicatePolicy::Append => "允许重名追加",
+                                        AttributeDuplicatePolicy::Overwrite => crate::i18n::trc("同名覆盖"),
+                                        AttributeDuplicatePolicy::Append => crate::i18n::trc("允许重名追加"),
                                     })
                                     .show_ui(ui, |ui| {
                                         ui.selectable_value(
                                             &mut self.attr_editor.batch_policy,
                                             AttributeDuplicatePolicy::Overwrite,
-                                            "同名覆盖",
+                                            crate::i18n::trc("同名覆盖"),
                                         );
                                         ui.selectable_value(
                                             &mut self.attr_editor.batch_policy,
                                             AttributeDuplicatePolicy::Append,
-                                            "允许重名追加",
+                                            crate::i18n::trc("允许重名追加"),
                                         );
                                     });
                                 if ui
                                     .add_enabled(
                                         selected_count > 0,
-                                        egui::Button::new(format!(
+                                        egui::Button::new(crate::ui_fmt!(
                                             "批量赋值到 {selected_count} 个节点"
                                         )),
                                     )
@@ -4792,7 +4835,7 @@ impl FreemindApp {
                             });
                             ui.label(
                                 egui::RichText::new(
-                                    "只作用于当前选中的节点，一次撤销；重名策略同上。",
+                                    crate::i18n::trc("只作用于当前选中的节点，一次撤销；重名策略同上。"),
                                 )
                                 .small()
                                 .color(muted),
@@ -4804,24 +4847,24 @@ impl FreemindApp {
                     // 备注与链接入口
                     ui.separator();
                     ui.horizontal(|ui| {
-                        if ui.button("编辑备注 / 链接").clicked() {
+                        if ui.button(crate::i18n::trc("编辑备注 / 链接")).clicked() {
                             edit_note = true;
                         }
-                        if node.primary_link().is_some() && ui.button("打开链接").clicked() {
+                        if node.primary_link().is_some() && ui.button(crate::i18n::trc("打开链接")).clicked() {
                             open_link = true;
                         }
                     });
                     ui.horizontal(|ui| {
                         if ui
-                            .button("管理链接…")
-                            .on_hover_text("多链接、目标节点选择、复制节点链接、图内/跨图跳转")
+                            .button(crate::i18n::trc("管理链接…"))
+                            .on_hover_text(crate::i18n::trc("多链接、目标节点选择、复制节点链接、图内/跨图跳转"))
                             .clicked()
                         {
                             manage_links = true;
                         }
                         if !node.extra_links.is_empty() {
                             ui.label(
-                                egui::RichText::new(format!(
+                                egui::RichText::new(crate::ui_fmt!(
                                     "共 {} 条链接（额外 {} 条）",
                                     node.all_links().len(),
                                     node.extra_links.len()
@@ -4834,7 +4877,7 @@ impl FreemindApp {
                     if let Some(members) = &sel_clone_members {
                         ui.separator();
                         ui.label(
-                            egui::RichText::new(format!(
+                            egui::RichText::new(crate::ui_fmt!(
                                 "克隆节点：与另外 {} 个成员双向同步子树",
                                 members.len().saturating_sub(1)
                             ))
@@ -4842,15 +4885,15 @@ impl FreemindApp {
                             .color(theme::LINK_BADGE),
                         );
                         if ui
-                            .small_button("解除克隆（转为独立）")
-                            .on_hover_text("解除后该节点成为独立副本；其余成员继续同步")
+                            .small_button(crate::i18n::trc("解除克隆（转为独立）"))
+                            .on_hover_text(crate::i18n::trc("解除后该节点成为独立副本；其余成员继续同步"))
                             .clicked()
                         {
                             detach_clone = true;
                         }
                         ui.label(
                             egui::RichText::new(
-                                "同步关系仅当前会话有效；保存后各成员保留完整数据，重开为独立节点",
+                                crate::i18n::trc("同步关系仅当前会话有效；保存后各成员保留完整数据，重开为独立节点"),
                             )
                             .small()
                             .color(muted),
@@ -4864,7 +4907,7 @@ impl FreemindApp {
                             .unwrap_or_default();
                         let brief: String = member_title.chars().take(18).collect();
                         ui.label(
-                            egui::RichText::new(format!(
+                            egui::RichText::new(crate::ui_fmt!(
                                 "位于克隆子树内：随成员「{brief}」同步（不能单独解除）"
                             ))
                             .small()
@@ -4897,7 +4940,7 @@ impl FreemindApp {
             self.import_custom_icon_dialog(ctx);
         }
         if !look_changes.is_empty() {
-            self.update_node_look(id, "已更新节点外观", ctx, |n| {
+            self.update_node_look(id, crate::i18n::trc("已更新节点外观"), ctx, |n| {
                 for f in look_changes {
                     f(n);
                 }
@@ -4945,7 +4988,10 @@ impl FreemindApp {
         }
         if start_link {
             self.linking_from = Some(id);
-            self.set_status(ctx, "请点击目标节点创建箭头链接（Esc 取消）");
+            self.set_status(
+                ctx,
+                crate::i18n::trc("请点击目标节点创建箭头链接（Esc 取消）"),
+            );
         }
         if let Some(idx) = del_arrow {
             self.remove_arrowlink(id, idx, ctx);
@@ -5034,7 +5080,7 @@ impl FreemindApp {
             .min_height(110.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.strong("备注");
+                    ui.strong(crate::i18n::trc("备注"));
                     if !node_label.is_empty() {
                         ui.label(
                             egui::RichText::new(format!("· {node_label}"))
@@ -5044,27 +5090,27 @@ impl FreemindApp {
                     }
                     if dirty {
                         ui.label(
-                            egui::RichText::new("（有未保存修改）")
+                            egui::RichText::new(crate::i18n::trc("（有未保存修改）"))
                                 .color(Color32::from_rgb(0xd9, 0x77, 0x06))
                                 .small(),
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .button("收起")
-                            .on_hover_text("收起面板并丢弃未保存草稿")
+                            .button(crate::i18n::trc("收起"))
+                            .on_hover_text(crate::i18n::trc("收起面板并丢弃未保存草稿"))
                             .clicked()
                         {
                             do_close = true;
                         }
                         if node.is_some() {
                             if ui
-                                .add_enabled(dirty && !read_only, egui::Button::new("保存"))
+                                .add_enabled(dirty && !read_only, egui::Button::new(crate::i18n::trc("保存")))
                                 .clicked()
                             {
                                 do_save = true;
                             }
-                            if ui.add_enabled(dirty, egui::Button::new("取消")).clicked() {
+                            if ui.add_enabled(dirty, egui::Button::new(crate::i18n::trc("取消"))).clicked() {
                                 do_cancel = true;
                             }
                         }
@@ -5072,7 +5118,7 @@ impl FreemindApp {
                 });
                 if !self.note_panel.status.is_empty() {
                     ui.label(
-                        egui::RichText::new(self.note_panel.status.clone())
+                        egui::RichText::new(crate::i18n::tt(&self.note_panel.status))
                             .color(muted)
                             .small(),
                     );
@@ -5080,7 +5126,7 @@ impl FreemindApp {
                 if node.is_none() {
                     ui.label(
                         egui::RichText::new(
-                            "请先选择一个节点查看或编辑备注（原「编辑备注 / 链接」弹窗保留）",
+                            crate::i18n::trc("请先选择一个节点查看或编辑备注（原「编辑备注 / 链接」弹窗保留）"),
                         )
                         .color(muted),
                     );
@@ -5092,12 +5138,12 @@ impl FreemindApp {
                 if global_read_only {
                     ui.colored_label(
                         Color32::from_rgb(0xd9, 0x77, 0x06),
-                        "只读模式：备注仅可查看；编辑、保存与插入链接/列表/字体等格式均已禁用。",
+                        crate::i18n::trc("只读模式：备注仅可查看；编辑、保存与插入链接/列表/字体等格式均已禁用。"),
                     );
                 } else if complex_table {
                     ui.colored_label(
                         Color32::from_rgb(0xd9, 0x77, 0x06),
-                        "此备注含复杂表格（合并单元格/嵌套表格等），仅只读显示；不支持在此编辑。",
+                        crate::i18n::trc("此备注含复杂表格（合并单元格/嵌套表格等），仅只读显示；不支持在此编辑。"),
                     );
                 }
                 if let Some(action) = rich_toolbar(ui, &mut link_url, false, !read_only) {
@@ -5109,7 +5155,7 @@ impl FreemindApp {
                         .font(egui::TextStyle::Monospace)
                         .desired_rows(5)
                         .desired_width(f32::INFINITY)
-                        .hint_text("在此编辑备注标记，或使用「编辑备注 / 链接」弹窗…"),
+                        .hint_text(crate::i18n::trc("在此编辑备注标记，或使用「编辑备注 / 链接」弹窗…")),
                 );
                 if let Some(action) = pending_action.take() {
                     let status = apply_rich_toolbar_action(ctx, &mut markup, resp.id, action);
@@ -5118,7 +5164,7 @@ impl FreemindApp {
                 }
                 // 实时富文本预览（含表格与局部字体），与画布共用同一套解析和绘制。
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new("预览").small().color(muted));
+                ui.label(egui::RichText::new(crate::i18n::trc("预览")).small().color(muted));
                 let doc = crate::rich::parse_html(&markup);
                 let preview_w = (ui.available_width() - 16.0).max(120.0);
                 let content_h = crate::rich::measure_doc(
@@ -5260,7 +5306,7 @@ impl FreemindApp {
                     );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(format!("缩放 {:.0}%", self.view.zoom * 100.0));
+                    ui.label(crate::ui_fmt!("缩放 {:.0}%", self.view.zoom * 100.0));
                     // 触屏设备在缩放百分比旁提供可点按的缩放/适应按钮；桌面未收到触摸输入时不改变状态栏。
                     if ctx.input(|i| i.has_touch_screen()) {
                         let zoom = self.view.zoom;
@@ -5283,21 +5329,21 @@ impl FreemindApp {
                             self.zoom_by(self.canvas, 1.0 / 1.2);
                         }
                         if ui
-                            .add(egui::Button::new("适应").min_size(egui::vec2(48.0, 26.0)))
+                            .add(egui::Button::new(crate::i18n::trc("适应")).min_size(egui::vec2(48.0, 26.0)))
                             .clicked()
                         {
                             self.fit_pending = true;
                         }
                     }
                     ui.separator();
-                    ui.label(format!(
+                    ui.label(crate::ui_fmt!(
                         "节点 {} · 可见 {}",
                         self.cached_total_nodes, self.cached_visible_nodes
                     ));
                     ui.separator();
                     let mode_label = match self.style.mode {
-                        LayoutMode::MindMap => "导图",
-                        LayoutMode::LogicRight => "逻辑图",
+                        LayoutMode::MindMap => crate::i18n::trc("导图"),
+                        LayoutMode::LogicRight => crate::i18n::trc("逻辑图"),
                     };
                     ui.label(
                         egui::RichText::new(mode_label)
@@ -5340,7 +5386,7 @@ impl FreemindApp {
         let mut open = true;
         let mut cancel = false;
         let mut confirm = false;
-        egui::Window::new("导出设置")
+        egui::Window::new(crate::i18n::trc("导出设置"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -5350,46 +5396,54 @@ impl FreemindApp {
                     return;
                 };
                 let kind_label = match state.kind {
-                    ExportKind::Svg => "SVG 矢量图",
-                    ExportKind::Opml => "OPML 大纲",
-                    ExportKind::Markdown => "Markdown 文档",
-                    ExportKind::Html => "离线 HTML 网页",
-                    ExportKind::Png => "PNG 图片",
-                    ExportKind::Jpeg => "JPEG 图片",
+                    ExportKind::Svg => crate::i18n::trc("SVG 矢量图"),
+                    ExportKind::Opml => crate::i18n::trc("OPML 大纲"),
+                    ExportKind::Markdown => crate::i18n::trc("Markdown 文档"),
+                    ExportKind::Html => crate::i18n::trc("离线 HTML 网页"),
+                    ExportKind::Png => crate::i18n::trc("PNG 图片"),
+                    ExportKind::Jpeg => crate::i18n::trc("JPEG 图片"),
                 };
-                ui.label(format!("格式：{kind_label}"));
-                ui.label(format!("当前标签页：{active_tab_name}"));
+                ui.label(crate::ui_fmt!("格式：{kind_label}"));
+                ui.label(crate::ui_fmt!("当前标签页：{active_tab_name}"));
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.label("导出范围：");
-                    ui.radio_value(&mut state.branch_only, false, "全图");
+                    ui.label(crate::i18n::trc("导出范围："));
+                    ui.radio_value(&mut state.branch_only, false, crate::i18n::trc("全图"));
                     let label = match &selected_title {
-                        Some(t) => format!("选中分支（{}）", export_short_title(t, 16)),
-                        None => "选中分支（未选择节点）".to_string(),
+                        Some(t) => crate::ui_fmt!("选中分支（{}）", export_short_title(t, 16)),
+                        None => crate::i18n::trc("选中分支（未选择节点）").to_string(),
                     };
                     ui.add_enabled(
                         selected.is_some(),
                         egui::RadioButton::new(state.branch_only, label),
                     )
-                    .on_disabled_hover_text("请先在画布或大纲中选中一个节点");
+                    .on_disabled_hover_text(crate::i18n::trc("请先在画布或大纲中选中一个节点"));
                 });
                 if state.branch_only && selected.is_none() {
                     state.branch_only = false;
                 }
                 ui.horizontal(|ui| {
-                    ui.label("折叠处理：");
-                    ui.radio_value(&mut state.current_fold, false, "全部展开");
-                    ui.radio_value(&mut state.current_fold, true, "保持当前折叠");
+                    ui.label(crate::i18n::trc("折叠处理："));
+                    ui.radio_value(&mut state.current_fold, false, crate::i18n::trc("全部展开"));
+                    ui.radio_value(
+                        &mut state.current_fold,
+                        true,
+                        crate::i18n::trc("保持当前折叠"),
+                    );
                 });
-                ui.label("“保持当前折叠”保留折叠节点本身，但不导出其折叠隐藏的后代。");
+                ui.label(crate::i18n::trc(crate::i18n::trc(
+                    "“保持当前折叠”保留折叠节点本身，但不导出其折叠隐藏的后代。",
+                )));
                 ui.checkbox(
                     &mut state.include_notes,
-                    "包含备注（大纲备注、备注徽标与备注附录）",
+                    crate::i18n::trc("包含备注（大纲备注、备注徽标与备注附录）"),
                 );
 
                 if matches!(state.kind, ExportKind::Png | ExportKind::Jpeg) {
                     ui.separator();
-                    ui.label("位图尺寸（整图离屏渲染，与窗口大小无关）：");
+                    ui.label(crate::i18n::trc(crate::i18n::trc(
+                        "位图尺寸（整图离屏渲染，与窗口大小无关）：",
+                    )));
                     // 三选一：倍率 / 指定宽度 / 指定高度；用局部状态避免互斥的 Option 被写坏
                     let mut mode = if state.width_px.is_some() {
                         1
@@ -5402,14 +5456,14 @@ impl FreemindApp {
                     let mut height_val = state.height_px.unwrap_or(1200).clamp(1, 100_000);
                     let mut scale = state.scale;
                     ui.horizontal(|ui| {
-                        ui.radio_value(&mut mode, 0, "按倍率");
-                        ui.radio_value(&mut mode, 1, "按宽度");
-                        ui.radio_value(&mut mode, 2, "按高度");
+                        ui.radio_value(&mut mode, 0, crate::i18n::trc("按倍率"));
+                        ui.radio_value(&mut mode, 1, crate::i18n::trc("按宽度"));
+                        ui.radio_value(&mut mode, 2, crate::i18n::trc("按高度"));
                     });
                     match mode {
                         0 => {
                             ui.horizontal(|ui| {
-                                ui.label("倍率：");
+                                ui.label(crate::i18n::trc("倍率："));
                                 ui.add(
                                     egui::DragValue::new(&mut scale)
                                         .range(0.1..=16.0)
@@ -5420,26 +5474,26 @@ impl FreemindApp {
                         }
                         1 => {
                             ui.horizontal(|ui| {
-                                ui.label("输出宽度：");
+                                ui.label(crate::i18n::trc("输出宽度："));
                                 ui.add(
                                     egui::DragValue::new(&mut width_val)
                                         .range(1..=100_000)
                                         .speed(1)
                                         .suffix(" px"),
                                 );
-                                ui.label("高度按比例自动计算");
+                                ui.label(crate::i18n::trc("高度按比例自动计算"));
                             });
                         }
                         _ => {
                             ui.horizontal(|ui| {
-                                ui.label("输出高度：");
+                                ui.label(crate::i18n::trc("输出高度："));
                                 ui.add(
                                     egui::DragValue::new(&mut height_val)
                                         .range(1..=100_000)
                                         .speed(1)
                                         .suffix(" px"),
                                 );
-                                ui.label("宽度按比例自动计算");
+                                ui.label(crate::i18n::trc("宽度按比例自动计算"));
                             });
                         }
                     }
@@ -5463,12 +5517,15 @@ impl FreemindApp {
                         }
                     }
                     if state.kind == ExportKind::Png {
-                        ui.checkbox(&mut state.transparent, "透明背景（PNG 保留透明通道）");
+                        ui.checkbox(
+                            &mut state.transparent,
+                            crate::i18n::trc("透明背景（PNG 保留透明通道）"),
+                        );
                     } else {
                         state.transparent = false;
-                        ui.label("JPEG 不支持透明：透明区域会按白色合成。");
+                        ui.label(crate::i18n::trc("JPEG 不支持透明：透明区域会按白色合成。"));
                     }
-                    ui.label(format!(
+                    ui.label(crate::ui_fmt!(
                         "上限：单边 {} px、总计 {} 万像素、倍率 {}；超出时会提示可行尺寸。",
                         crate::export::BITMAP_MAX_SIDE,
                         crate::export::BITMAP_MAX_PIXELS / 10_000,
@@ -5477,13 +5534,13 @@ impl FreemindApp {
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("导出…").clicked() {
+                    if ui.button(crate::i18n::trc("导出…")).clicked() {
                         confirm = true;
                     }
-                    if ui.button("取消").clicked() {
+                    if ui.button(crate::i18n::trc("取消")).clicked() {
                         cancel = true;
                     }
-                    ui.label("导出只读取当前文档，不修改地图或撤销栈。");
+                    ui.label(crate::i18n::trc("导出只读取当前文档，不修改地图或撤销栈。"));
                 });
             });
         if !open || cancel {
@@ -5511,38 +5568,38 @@ impl FreemindApp {
             let mut open = true;
             let mut confirm = false;
             let mut cancel = false;
-            egui::Window::new("确认打开外部资源")
+            egui::Window::new(crate::i18n::trc("确认打开外部资源"))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     let heading = if pending.kind == LinkOpenKind::Url {
-                        "即将在系统浏览器中打开以下外部链接："
+                        crate::i18n::trc("即将在系统浏览器中打开以下外部链接：")
                     } else {
-                        "即将交给系统默认程序打开以下本地文件/目录："
+                        crate::i18n::trc("即将交给系统默认程序打开以下本地文件/目录：")
                     };
                     ui.label(heading);
                     ui.add(
                         egui::Label::new(egui::RichText::new(&pending.target).monospace()).wrap(),
                     );
                     ui.label(
-                        egui::RichText::new(format!("节点上的链接原文：{}", pending.raw))
+                        egui::RichText::new(crate::ui_fmt!("节点上的链接原文：{}", pending.raw))
                             .small()
                             .color(muted),
                     );
                     ui.label(
                         egui::RichText::new(
-                            "仅在你确认后才打开；取消不会修改或删除节点上的链接。外部程序的行为由系统及其关联应用决定。",
+                            crate::i18n::trc("仅在你确认后才打开；取消不会修改或删除节点上的链接。外部程序的行为由系统及其关联应用决定。"),
                         )
                         .small()
                         .color(muted),
                     );
                     ui.horizontal(|ui| {
-                        if ui.button("打开").clicked() {
+                        if ui.button(crate::i18n::trc("打开")).clicked() {
                             confirm = true;
                         }
-                        if ui.button("取消").clicked() {
+                        if ui.button(crate::i18n::trc("取消")).clicked() {
                             cancel = true;
                         }
                     });
@@ -5558,7 +5615,7 @@ impl FreemindApp {
         if let Some(msg) = self.link_notice.clone() {
             let mut open = true;
             let mut dismiss = false;
-            egui::Window::new("链接提示")
+            egui::Window::new(crate::i18n::trc("链接提示"))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
@@ -5566,13 +5623,13 @@ impl FreemindApp {
                 .show(ctx, |ui| {
                     ui.label(msg.as_str());
                     ui.label(
-                        egui::RichText::new(
+                        egui::RichText::new(crate::i18n::trc(
                             "链接本身未被修改或删除；可在「管理链接…」中修正目标。",
-                        )
+                        ))
                         .small()
                         .color(muted),
                     );
-                    if ui.button("知道了").clicked() {
+                    if ui.button(crate::i18n::trc("知道了")).clicked() {
                         dismiss = true;
                     }
                 });
@@ -5652,31 +5709,31 @@ impl FreemindApp {
                 );
             }
             let mut action: Option<LinkWindowAction> = None;
-            egui::Window::new("链接管理")
+            egui::Window::new(crate::i18n::trc("链接管理"))
                 .open(&mut open)
                 .default_size([580.0, 540.0])
                 .show(ctx, |ui| {
                     if !node_present {
-                        ui.label("节点已不存在，链接管理窗口已失效。");
+                        ui.label(crate::i18n::trc("节点已不存在，链接管理窗口已失效。"));
                         return;
                     }
                     let shown_title = if node_title.trim().is_empty() {
-                        "（空节点）"
+                        crate::i18n::trc("（空节点）")
                     } else {
                         node_title.as_str()
                     };
-                    ui.label(format!("节点：{shown_title}"));
+                    ui.label(crate::ui_fmt!("节点：{shown_title}"));
                     ui.label(
                         egui::RichText::new(
-                            "主链接写入 FreeMind 的 LINK；额外链接保存在 freemind-rs 扩展 <freemind-rs-links> 中（本程序完整往返，FreeMind 1.0 只读取主链接）。",
+                            crate::i18n::trc("主链接写入 FreeMind 的 LINK；额外链接保存在 freemind-rs 扩展 <freemind-rs-links> 中（本程序完整往返，FreeMind 1.0 只读取主链接）。"),
                         )
                         .small()
                         .color(muted),
                     );
                     ui.separator();
-                    ui.label(egui::RichText::new("已有链接").strong());
+                    ui.label(egui::RichText::new(crate::i18n::trc("已有链接")).strong());
                     if links.is_empty() {
-                        ui.label(egui::RichText::new("（无链接）").color(muted));
+                        ui.label(egui::RichText::new(crate::i18n::trc("（无链接）")).color(muted));
                     }
                     for (idx, link) in links.iter().enumerate() {
                         ui.horizontal_wrapped(|ui| {
@@ -5689,49 +5746,49 @@ impl FreemindApp {
                                 ))
                                 .monospace(),
                             );
-                            if ui.small_button("打开").clicked() {
+                            if ui.small_button(crate::i18n::trc("打开")).clicked() {
                                 action = Some(LinkWindowAction::Open(link.clone()));
                             }
-                            if idx > 0 && ui.small_button("设为主链接").clicked() {
+                            if idx > 0 && ui.small_button(crate::i18n::trc("设为主链接")).clicked() {
                                 action = Some(LinkWindowAction::Promote(idx));
                             }
-                            if ui.small_button("删除").clicked() {
+                            if ui.small_button(crate::i18n::trc("删除")).clicked() {
                                 action = Some(LinkWindowAction::Remove(idx));
                             }
                         });
                     }
                     ui.separator();
                     ui.horizontal(|ui| {
-                        ui.label("新链接：");
+                        ui.label(crate::i18n::trc("新链接："));
                         ui.add(
                             egui::TextEdit::singleline(&mut new_link)
-                                .hint_text("https://…、#ID、相对路径.mm#ID 或本地文件/目录")
+                                .hint_text(crate::i18n::trc("https://…、#ID、相对路径.mm#ID 或本地文件/目录"))
                                 .desired_width(320.0),
                         );
-                        if ui.button("添加").clicked() {
+                        if ui.button(crate::i18n::trc("添加")).clicked() {
                             action = Some(LinkWindowAction::Add(new_link.trim().to_string()));
                         }
                     });
                     ui.horizontal(|ui| {
-                        if ui.button("复制节点链接（图内 #ID）").clicked() {
+                        if ui.button(crate::i18n::trc("复制节点链接（图内 #ID）")).clicked() {
                             action = Some(LinkWindowAction::CopyLocal);
                         }
-                        if ui.button("复制跨图相对链接").clicked() {
+                        if ui.button(crate::i18n::trc("复制跨图相对链接")).clicked() {
                             action = Some(LinkWindowAction::CopyCross);
                         }
                     });
                     ui.separator();
                     ui.label(
                         egui::RichText::new(
-                            "选择目标节点（添加图内 #ID 链接；目标缺少 ID 时自动分配唯一 ID）",
+                            crate::i18n::trc("选择目标节点（添加图内 #ID 链接；目标缺少 ID 时自动分配唯一 ID）"),
                         )
                         .strong(),
                     );
                     ui.horizontal(|ui| {
-                        ui.label("筛选：");
+                        ui.label(crate::i18n::trc("筛选："));
                         ui.add(
                             egui::TextEdit::singleline(&mut target_filter)
-                                .hint_text("按标题包含筛选")
+                                .hint_text(crate::i18n::trc("按标题包含筛选"))
                                 .desired_width(200.0),
                         );
                     });
@@ -5749,7 +5806,7 @@ impl FreemindApp {
                         ui.colored_label(error, status.as_str());
                     }
                     ui.horizontal(|ui| {
-                        if ui.button("关闭").clicked() {
+                        if ui.button(crate::i18n::trc("关闭")).clicked() {
                             action = Some(LinkWindowAction::Close);
                         }
                     });
@@ -5817,29 +5874,29 @@ impl FreemindApp {
                 }
                 None => None,
             };
-            egui::Window::new("编辑箭头链接")
+            egui::Window::new(crate::i18n::trc("编辑箭头链接"))
                 .open(&mut open)
                 .collapsible(false)
                 .default_size([500.0, 470.0])
                 .show(ctx, |ui| {
                     let Some((destination, target_title, unresolved)) = target_info.as_ref()
                     else {
-                        ui.label("箭头链接已不存在。");
+                        ui.label(crate::i18n::trc("箭头链接已不存在。"));
                         return;
                     };
-                    ui.label(format!(
+                    ui.label(crate::ui_fmt!(
                         "目标：{}（DESTINATION={}）",
-                        target_title.as_deref().unwrap_or("（无法解析）"),
+                        target_title.as_deref().unwrap_or(crate::i18n::trc("（无法解析）")),
                         destination
                     ));
                     if *unresolved {
                         ui.colored_label(
                             warning,
-                            "目标无法解析：保留原 DESTINATION，不静默删除；保存前由保存风险提示（T04）列出。",
+                            crate::i18n::trc("目标无法解析：保留原 DESTINATION，不静默删除；保存前由保存风险提示（T04）列出。"),
                         );
                     }
                     ui.separator();
-                    ui.label(egui::RichText::new("方向（起点 / 终点箭头）").strong());
+                    ui.label(egui::RichText::new(crate::i18n::trc("方向（起点 / 终点箭头）")).strong());
                     let probe = ArrowLink {
                         start_arrow: if state.start_arrow.trim().is_empty() {
                             None
@@ -5863,13 +5920,13 @@ impl FreemindApp {
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.label("起点箭头：");
+                        ui.label(crate::i18n::trc("起点箭头："));
                         ui.add(
                             egui::TextEdit::singleline(&mut state.start_arrow)
                                 .desired_width(110.0)
                                 .hint_text("None / Default"),
                         );
-                        ui.label("终点箭头：");
+                        ui.label(crate::i18n::trc("终点箭头："));
                         ui.add(
                             egui::TextEdit::singleline(&mut state.end_arrow)
                                 .desired_width(110.0)
@@ -5877,7 +5934,7 @@ impl FreemindApp {
                         );
                     });
                     ui.separator();
-                    ui.label(egui::RichText::new("颜色（COLOR）").strong());
+                    ui.label(egui::RichText::new(crate::i18n::trc("颜色（COLOR）")).strong());
                     ui.horizontal_wrapped(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut state.color)
@@ -5885,16 +5942,20 @@ impl FreemindApp {
                                 .hint_text("#rrggbb"),
                         );
                         for (name, hex) in theme::PRESET_COLORS {
-                            if ui.small_button(*name).on_hover_text(*hex).clicked() {
+                            if ui
+                                .small_button(crate::i18n::trc(name))
+                                .on_hover_text(*hex)
+                                .clicked()
+                            {
                                 state.color = (*hex).to_string();
                             }
                         }
-                        if ui.small_button("恢复默认颜色").clicked() {
+                        if ui.small_button(crate::i18n::trc("恢复默认颜色")).clicked() {
                             state.color.clear();
                         }
                     });
                     ui.separator();
-                    ui.label(egui::RichText::new("形状（SHAPE）").strong());
+                    ui.label(egui::RichText::new(crate::i18n::trc("形状（SHAPE）")).strong());
                     ui.horizontal_wrapped(|ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut state.shape)
@@ -5902,38 +5963,38 @@ impl FreemindApp {
                                 .hint_text("CUBIC_CURVE / LINE / FLOW"),
                         );
                         for (label, value) in [
-                            ("默认曲线", "CUBIC_CURVE"),
-                            ("直线", "LINE"),
-                            ("流动", "FLOW"),
+                            (crate::i18n::trc("默认曲线"), "CUBIC_CURVE"),
+                            (crate::i18n::trc("直线"), "LINE"),
+                            (crate::i18n::trc("流动"), "FLOW"),
                         ] {
                             if ui.small_button(label).clicked() {
                                 state.shape = value.to_string();
                             }
                         }
-                        if ui.small_button("恢复默认形状").clicked() {
+                        if ui.small_button(crate::i18n::trc("恢复默认形状")).clicked() {
                             state.shape.clear();
                         }
                     });
                     ui.separator();
                     ui.label(
-                        egui::RichText::new("控制点 / 倾斜（STARTINCLINATION、ENDINCLINATION）")
+                        egui::RichText::new(crate::i18n::trc("控制点 / 倾斜（STARTINCLINATION、ENDINCLINATION）"))
                             .strong(),
                     );
                     ui.label(
                         egui::RichText::new(
-                            "格式 “x;y” 或 “x;y;”（地图坐标偏移；留空使用默认曲线控制点）",
+                            crate::i18n::trc("格式 “x;y” 或 “x;y;”（地图坐标偏移；留空使用默认曲线控制点）"),
                         )
                         .small()
                         .color(muted),
                     );
                     ui.horizontal(|ui| {
-                        ui.label("起点：");
+                        ui.label(crate::i18n::trc("起点："));
                         ui.add(
                             egui::TextEdit::singleline(&mut state.start_inclination)
                                 .desired_width(110.0)
                                 .hint_text("x;y"),
                         );
-                        ui.label("终点：");
+                        ui.label(crate::i18n::trc("终点："));
                         ui.add(
                             egui::TextEdit::singleline(&mut state.end_inclination)
                                 .desired_width(110.0)
@@ -5942,7 +6003,7 @@ impl FreemindApp {
                     });
                     ui.label(
                         egui::RichText::new(
-                            "DESTINATION、运行期目标与未知扩展属性（如箭头 ID）在编辑时原样保留。",
+                            crate::i18n::trc("DESTINATION、运行期目标与未知扩展属性（如箭头 ID）在编辑时原样保留。"),
                         )
                         .small()
                         .color(muted),
@@ -5952,10 +6013,10 @@ impl FreemindApp {
                     }
                     ui.separator();
                     ui.horizontal(|ui| {
-                        if ui.button("保存").clicked() {
+                        if ui.button(crate::i18n::trc("保存")).clicked() {
                             save = true;
                         }
-                        if ui.button("取消").clicked() {
+                        if ui.button(crate::i18n::trc("取消")).clicked() {
                             cancel = true;
                         }
                     });
@@ -6729,20 +6790,20 @@ impl FreemindApp {
 
         if self.show_about {
             let mut open = true;
-            egui::Window::new("关于")
+            egui::Window::new(crate::i18n::trc("关于"))
                 .open(&mut open)
                 .resizable(false)
                 .show(ctx, |ui| {
                     ui.heading("freemind-rs");
-                    ui.label("用 Rust + egui 编写的 FreeMind 兼容思维导图编辑器。");
+                    ui.label(crate::i18n::trc("用 Rust + egui 编写的 FreeMind 兼容思维导图编辑器。"));
                     ui.label(
-                        "支持 .mm 读写、Markdown/OPML 双向导入导出、JSON/CSV/TXT/HTML/目录树/XMind 导入、离线 HTML 导出、大纲视图、缩略图、样式编辑、搜索与深浅色主题。",
+                        crate::i18n::trc("支持 .mm 读写、Markdown/OPML 双向导入导出、JSON/CSV/TXT/HTML/目录树/XMind 导入、离线 HTML 导出、大纲视图、缩略图、样式编辑、搜索与深浅色主题。"),
                     );
-                    ui.label("渲染字体来自系统字体，导图数据完全保存在本地。");
+                    ui.label(crate::i18n::trc("渲染字体来自系统字体，导图数据完全保存在本地。"));
                     ui.label(
-                        egui::RichText::new(format!(
+                        egui::RichText::new(crate::ui_fmt!(
                             "界面字体：{}",
-                            self.font_loaded.as_deref().unwrap_or("egui 默认字体")
+                            self.font_loaded.as_deref().unwrap_or(crate::i18n::trc("egui 默认字体"))
                         ))
                         .color(muted)
                         .small(),
@@ -6760,7 +6821,7 @@ impl FreemindApp {
                 Some(r) => (r.entries.clone(), r.selected, r.message.clone()),
                 None => return,
             };
-            egui::Window::new("草稿恢复")
+            egui::Window::new(crate::i18n::trc("草稿恢复"))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(true)
@@ -6768,7 +6829,7 @@ impl FreemindApp {
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.label(
-                        "检测到以下草稿。可按副本恢复为新的未保存文档，不会覆盖原文件，也不会删除备份。",
+                        crate::i18n::trc("检测到以下草稿。可按副本恢复为新的未保存文档，不会覆盖原文件，也不会删除备份。"),
                     );
                     ui.add_space(4.0);
                     egui::ScrollArea::vertical()
@@ -6782,12 +6843,12 @@ impl FreemindApp {
                                     entry.source.short_label()
                                 );
                                 if entry.valid {
-                                    label.push_str(&format!(
+                                    label.push_str(&crate::ui_fmt!(
                                         "{} 个节点 · 预览：{}",
                                         entry.nodes, entry.preview
                                     ));
                                 } else {
-                                    label.push_str(&format!("无法恢复：{}", entry.preview));
+                                    label.push_str(&crate::ui_fmt!("无法恢复：{}", entry.preview));
                                 }
                                 if ui.selectable_label(selected == i, label).clicked()
                                     && selected != i
@@ -6799,18 +6860,18 @@ impl FreemindApp {
                         });
                     if let Some(entry) = entries.get(selected) {
                         ui.separator();
-                        ui.label(format!("备份文件：{}", entry.path.display()));
+                        ui.label(crate::ui_fmt!("备份文件：{}", entry.path.display()));
                         ui.label(entry.source_label());
                         if entry.valid {
-                            ui.label(format!(
+                            ui.label(crate::ui_fmt!(
                                 "修改时间：{} · 共 {} 个节点",
                                 entry.modified_label, entry.nodes
                             ));
-                            ui.label(format!("预览：{}", entry.preview));
+                            ui.label(crate::ui_fmt!("预览：{}", entry.preview));
                         } else {
                             ui.colored_label(
                                 Color32::from_rgb(0xb4, 0x1c, 0x1c),
-                                format!("无法恢复：{}", entry.preview),
+                                crate::ui_fmt!("无法恢复：{}", entry.preview),
                             );
                         }
                     }
@@ -6822,24 +6883,24 @@ impl FreemindApp {
                         let can_restore =
                             entries.get(selected).map(|e| e.valid).unwrap_or(false);
                         if ui
-                            .add_enabled(can_restore, egui::Button::new("按副本恢复"))
+                            .add_enabled(can_restore, egui::Button::new(crate::i18n::trc("按副本恢复")))
                             .clicked()
                         {
                             restore = true;
                         }
-                        if ui.button("稍后处理").clicked() {
+                        if ui.button(crate::i18n::trc("稍后处理")).clicked() {
                             dismiss = true;
                         }
                     });
                     ui.label(
-                        egui::RichText::new("“稍后处理”不会删除任何备份；恢复后请另存为新文件。")
+                        egui::RichText::new(crate::i18n::trc("“稍后处理”不会删除任何备份；恢复后请另存为新文件。"))
                             .color(muted)
                             .small(),
                     );
                 });
             if !open || dismiss {
                 self.dismiss_draft_recovery();
-                self.set_status(ctx, "已暂不处理草稿，备份文件保留");
+                self.set_status(ctx, crate::i18n::trc("已暂不处理草稿，备份文件保留"));
             } else if restore {
                 self.restore_draft(selected, ctx);
             } else if let Some(r) = self.draft_recovery.as_mut() {
@@ -6851,14 +6912,14 @@ impl FreemindApp {
         if self.show_close_dialog {
             let mut open = true;
             let dirty_names = self.dirty_tab_names();
-            egui::Window::new("退出确认")
+            egui::Window::new(crate::i18n::trc("退出确认"))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     if dirty_names.len() > 1 {
-                        ui.label(format!(
+                        ui.label(crate::ui_fmt!(
                             "有 {} 个标签页存在未保存的修改，退出前要全部保存吗？",
                             dirty_names.len()
                         ));
@@ -6868,13 +6929,15 @@ impl FreemindApp {
                                 .small(),
                         );
                     } else {
-                        ui.label("文档有未保存的修改，退出前要保存吗？");
+                        ui.label(crate::i18n::trc("文档有未保存的修改，退出前要保存吗？"));
                     }
                     ui.horizontal(|ui| {
-                        if ui.button("保存并退出").clicked() && self.close_after_save(ctx) {
+                        if ui.button(crate::i18n::trc("保存并退出")).clicked()
+                            && self.close_after_save(ctx)
+                        {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
-                        if ui.button("不保存退出").clicked() {
+                        if ui.button(crate::i18n::trc("不保存退出")).clicked() {
                             self.discard_and_close();
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
@@ -6893,18 +6956,20 @@ impl FreemindApp {
             if let Some(idx) = self.pending_close_tab_index() {
                 let name = self.tab_display_name(idx);
                 let mut open = true;
-                egui::Window::new("关闭标签页")
+                egui::Window::new(crate::i18n::trc("关闭标签页"))
                     .open(&mut open)
                     .collapsible(false)
                     .resizable(false)
                     .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                     .show(ctx, |ui| {
-                        ui.label(format!("标签页“{name}”有未保存的修改，关闭前要保存吗？"));
+                        ui.label(crate::ui_fmt!(
+                            "标签页“{name}”有未保存的修改，关闭前要保存吗？"
+                        ));
                         ui.horizontal(|ui| {
-                            if ui.button("保存并关闭").clicked() {
+                            if ui.button(crate::i18n::trc("保存并关闭")).clicked() {
                                 self.confirm_close_tab_save(ctx);
                             }
-                            if ui.button("不保存并关闭").clicked() {
+                            if ui.button(crate::i18n::trc("不保存并关闭")).clicked() {
                                 self.confirm_close_tab_discard(ctx);
                             }
                             if ui.button(tr(lang, "取消")).clicked() {
@@ -6944,12 +7009,12 @@ impl FreemindApp {
                 .as_ref()
                 .map(|e| e.confirm_lossy)
                 .unwrap_or(false);
-            egui::Window::new("节点备注与链接")
+            egui::Window::new(crate::i18n::trc("节点备注与链接"))
                 .open(&mut open)
                 .default_size([460.0, 320.0])
                 .show(ctx, |ui| {
                     ui.label(
-                        egui::RichText::new("备注会保存为 FreeMind 的 richcontent NOTE")
+                        egui::RichText::new(crate::i18n::trc("备注会保存为 FreeMind 的 richcontent NOTE"))
                             .color(muted)
                             .small(),
                     );
@@ -6960,7 +7025,7 @@ impl FreemindApp {
                     );
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.label("链接：");
+                        ui.label(crate::i18n::trc("链接："));
                         ui.add(
                             egui::TextEdit::singleline(&mut link)
                                 .hint_text("https://…")
@@ -6970,14 +7035,14 @@ impl FreemindApp {
                     if confirm_lossy {
                         ui.colored_label(
                             Color32::from_rgb(0xd9, 0x77, 0x06),
-                            "此备注含富文本 / 列表 / 链接 / 图片等格式，继续保存将只保留纯文本，格式会丢失。再次点击保存以确认。",
+                            crate::i18n::trc("此备注含富文本 / 列表 / 链接 / 图片等格式，继续保存将只保留纯文本，格式会丢失。再次点击保存以确认。"),
                         );
                     }
                     ui.horizontal(|ui| {
                         let save_label = if confirm_lossy {
-                            "确认丢失格式并保存"
+                            crate::i18n::trc("确认丢失格式并保存")
                         } else {
-                            "保存"
+                            crate::i18n::trc("保存")
                         };
                         if ui.button(save_label).clicked() {
                             save = true;
@@ -7052,7 +7117,7 @@ impl FreemindApp {
                 .map(|e| std::mem::take(&mut e.pending_images))
                 .unwrap_or_default();
 
-            egui::Window::new("编辑富文本")
+            egui::Window::new(crate::i18n::trc("编辑富文本"))
                 .open(&mut open)
                 .default_size([640.0, 620.0])
                 .resizable(true)
@@ -7060,14 +7125,14 @@ impl FreemindApp {
                 .show(ctx, |ui| {
                     ui.label(
                         egui::RichText::new(
-                            "支持 HTML 子集：<b> <i> <u> <s>、<font color face>、<a href>、<br/>、<ul>/<ol>/<li>、<table>、<img src=\"…\"/>。先选中文字再点下方按钮也可套用格式。",
+                            crate::i18n::trc("支持 HTML 子集：<b> <i> <u> <s>、<font color face>、<a href>、<br/>、<ul>/<ol>/<li>、<table>、<img src=\"…\"/>。先选中文字再点下方按钮也可套用格式。"),
                         )
                         .color(muted)
                         .small(),
                     );
                     ui.label(
                         egui::RichText::new(
-                            "图片：点“插入图片…”选择本地文件，或把图片拖入本窗口/主窗口；Ctrl+V 可粘贴截图（剪贴板有文字时仍粘贴文字）。未保存文档的图片先暂存，保存时写入 images/ 相对路径。",
+                            crate::i18n::trc("图片：点“插入图片…”选择本地文件，或把图片拖入本窗口/主窗口；Ctrl+V 可粘贴截图（剪贴板有文字时仍粘贴文字）。未保存文档的图片先暂存，保存时写入 images/ 相对路径。"),
                         )
                         .color(muted)
                         .small(),
@@ -7097,7 +7162,7 @@ impl FreemindApp {
 
                     // 实时预览：与画布共用同一套解析与绘制
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new("预览").small().color(muted));
+                    ui.label(egui::RichText::new(crate::i18n::trc("预览")).small().color(muted));
                     let doc = crate::rich::parse_html(&html);
                     let preview_w = (ui.available_width() - 16.0).max(120.0);
                     let content_h = crate::rich::measure_doc(
@@ -7166,14 +7231,18 @@ impl FreemindApp {
                         });
                     ui.separator();
                     ui.horizontal(|ui| {
-                        if ui.button("保存").clicked() {
+                        if ui.button(crate::i18n::trc("保存")).clicked() {
                             save = true;
                         }
                         if ui.button(tr(lang, "取消")).clicked() {
                             cancel = true;
                         }
                         if !status.is_empty() {
-                            ui.label(egui::RichText::new(&status).color(muted).small());
+                            ui.label(
+                                egui::RichText::new(crate::i18n::tt(&status))
+                                    .color(muted)
+                                    .small(),
+                            );
                         }
                     });
                 });
@@ -7192,7 +7261,9 @@ impl FreemindApp {
             });
             // 插入图片：放在窗口外处理文件对话框、暂存与地图目录复制
             if pending_image {
-                if let Some(path) = crate::platform::pick_file("图片", crate::media::IMAGE_EXTS) {
+                if let Some(path) =
+                    crate::platform::pick_file(crate::i18n::trc("图片"), crate::media::IMAGE_EXTS)
+                {
                     queued_images.push(path);
                 }
             }
@@ -7207,9 +7278,9 @@ impl FreemindApp {
                                 dims.map(|d| d.0),
                                 dims.map(|d| d.1),
                             );
-                            markups.push((markup, format!("已粘贴截图 {src}")));
+                            markups.push((markup, crate::ui_fmt!("已粘贴截图 {src}")));
                         }
-                        Err(e) => status = format!("粘贴截图失败：{e}"),
+                        Err(e) => status = crate::ui_fmt!("粘贴截图失败：{e}"),
                     }
                 }
             }
@@ -7222,9 +7293,9 @@ impl FreemindApp {
                             dims.map(|d| d.0),
                             dims.map(|d| d.1),
                         );
-                        markups.push((markup, format!("已插入图片 {src}")));
+                        markups.push((markup, crate::ui_fmt!("已插入图片 {src}")));
                     }
-                    Err(e) => status = format!("插入图片失败：{e}"),
+                    Err(e) => status = crate::ui_fmt!("插入图片失败：{e}"),
                 }
             }
             for (markup, msg) in markups {
@@ -7265,14 +7336,14 @@ impl FreemindApp {
                     None => return,
                 };
                 let total: usize = risks.iter().map(|r| r.count).sum();
-                egui::Window::new("保存风险提示")
+                egui::Window::new(crate::i18n::trc("保存风险提示"))
                     .open(&mut open)
                     .collapsible(false)
                     .resizable(false)
                     .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                     .show(ctx, |ui| {
                         ui.label(
-                            egui::RichText::new(format!(
+                            egui::RichText::new(crate::ui_fmt!(
                                 "写入 {} 时，有 {} 类内容无法完整保留（共 {} 处）：",
                                 path.display(),
                                 risks.len(),
@@ -7281,23 +7352,25 @@ impl FreemindApp {
                             .strong(),
                         );
                         for r in &risks {
-                            ui.label(format!("• {}：{} 处", r.what, r.count));
+                            ui.label(crate::ui_fmt!("• {}：{} 处", r.what, r.count));
                         }
                         ui.separator();
-                        ui.label("在确认前不会修改原文件；取消后文件字节和未保存状态保持不变。");
+                        ui.label(crate::i18n::trc(crate::i18n::trc(
+                            "在确认前不会修改原文件；取消后文件字节和未保存状态保持不变。",
+                        )));
                         if from_save_as {
                             ui.label(
-                                egui::RichText::new(
+                                egui::RichText::new(crate::i18n::trc(crate::i18n::trc(
                                     "这是另存为操作；“仍然保存”将写入刚选择的新路径。",
-                                )
+                                )))
                                 .color(muted)
                                 .small(),
                             );
                         } else {
                             ui.label(
-                                egui::RichText::new(
+                                egui::RichText::new(crate::i18n::trc(crate::i18n::trc(
                                     "推荐“另存为副本…”以保留原文件；原文件将保持不变。",
-                                )
+                                )))
                                 .color(muted)
                                 .small(),
                             );
@@ -7306,10 +7379,11 @@ impl FreemindApp {
                             if ui.button(tr(lang, "取消")).clicked() {
                                 do_cancel = true;
                             }
-                            if !from_save_as && ui.button("另存为副本…").clicked() {
+                            if !from_save_as && ui.button(crate::i18n::trc("另存为副本…")).clicked()
+                            {
                                 do_copy = true;
                             }
-                            if ui.button("仍然保存").clicked() {
+                            if ui.button(crate::i18n::trc("仍然保存")).clicked() {
                                 do_overwrite = true;
                             }
                         });
@@ -7323,10 +7397,10 @@ impl FreemindApp {
                     let suggested = path
                         .file_stem()
                         .and_then(|s| s.to_str())
-                        .map(|s| format!("{s}-副本.mm"))
-                        .unwrap_or_else(|| "副本.mm".to_string());
+                        .map(|s| crate::ui_fmt!("{s}-副本.mm"))
+                        .unwrap_or_else(|| crate::i18n::trc("副本.mm").to_string());
                     if let Some(new_path) = crate::platform::save_file(
-                        "FreeMind 思维导图",
+                        crate::i18n::trc("FreeMind 思维导图"),
                         &["mm"],
                         &suggested,
                         parent.as_deref(),
@@ -7352,38 +7426,38 @@ impl FreemindApp {
                 Some(c) => c.clone(),
                 None => return,
             };
-            egui::Window::new("保存冲突")
+            egui::Window::new(crate::i18n::trc("保存冲突"))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.label(
-                        egui::RichText::new(format!(
+                        egui::RichText::new(crate::ui_fmt!(
                             "保存 {} 前检测到磁盘文件已变化，尚未写入。",
                             conflict.path.display()
                         ))
                         .strong(),
                     );
                     if conflict.other_instance {
-                        ui.label("• 文件正在另一个 freemind-rs 实例中编辑。");
+                        ui.label(crate::i18n::trc("• 文件正在另一个 freemind-rs 实例中编辑。"));
                     }
                     if conflict.deleted {
-                        ui.label("• 文件已被外部删除或移走；不会自动重建原文件。");
+                        ui.label(crate::i18n::trc("• 文件已被外部删除或移走；不会自动重建原文件。"));
                     } else if conflict.changed {
-                        ui.label("• 文件内容已被外部修改。");
+                        ui.label(crate::i18n::trc("• 文件内容已被外部修改。"));
                     }
                     ui.separator();
-                    ui.label("请选择重新加载、另存为或取消；确认前不会覆盖原文件。");
+                    ui.label(crate::i18n::trc("请选择重新加载、另存为或取消；确认前不会覆盖原文件。"));
                     ui.horizontal(|ui| {
                         if ui.button(tr(lang, "取消")).clicked() {
                             do_cancel = true;
                         }
-                        if ui.button("另存为…").clicked() {
+                        if ui.button(crate::i18n::trc("另存为…")).clicked() {
                             do_save_as = true;
                         }
                         if ui
-                            .add_enabled(!conflict.deleted, egui::Button::new("重新加载"))
+                            .add_enabled(!conflict.deleted, egui::Button::new(crate::i18n::trc("重新加载")))
                             .clicked()
                         {
                             do_reload = true;
@@ -7391,7 +7465,7 @@ impl FreemindApp {
                     });
                     ui.label(
                         egui::RichText::new(
-                            "重新加载前会先备份当前未保存修改；另存为会写入新文件，原文件保持不变。",
+                            crate::i18n::trc("重新加载前会先备份当前未保存修改；另存为会写入新文件，原文件保持不变。"),
                         )
                         .color(muted)
                         .small(),
@@ -7415,41 +7489,41 @@ impl FreemindApp {
                 Some(pending) => pending.clone(),
                 None => return,
             };
-            egui::Window::new("删除但保留孩子")
+            egui::Window::new(crate::i18n::trc("删除但保留孩子"))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.label(
-                        egui::RichText::new(format!("节点“{}”存在受影响的引用：", pending.text))
+                        egui::RichText::new(crate::ui_fmt!("节点“{}”存在受影响的引用：", pending.text))
                             .strong(),
                     );
                     if pending.incoming_arrows > 0 {
-                        ui.label(format!(
+                        ui.label(crate::ui_fmt!(
                             "• 其它节点指向该节点的箭头链接 {} 条：继续删除会移除这些链接。",
                             pending.incoming_arrows
                         ));
                     }
                     if pending.outgoing_arrows > 0 {
-                        ui.label(format!(
+                        ui.label(crate::ui_fmt!(
                             "• 该节点自身的箭头链接 {} 条：将随节点一起移除。",
                             pending.outgoing_arrows
                         ));
                     }
                     if pending.link_refs > 0 {
-                        ui.label(format!(
+                        ui.label(crate::ui_fmt!(
                             "• 其它节点的本地链接（LINK=\"#ID\"）指向该节点 {} 处：删除后可能失效，不会自动改写。",
                             pending.link_refs
                         ));
                     }
                     ui.separator();
-                    ui.label("继续会把直接孩子按原顺序提升到该节点的位置；一次撤销可恢复原树与箭头链接。");
+                    ui.label(crate::i18n::trc("继续会把直接孩子按原顺序提升到该节点的位置；一次撤销可恢复原树与箭头链接。"));
                     ui.horizontal(|ui| {
                         if ui.button(tr(lang, "取消")).clicked() {
                             cancel = true;
                         }
-                        if ui.button("删除并保留孩子").clicked() {
+                        if ui.button(crate::i18n::trc("删除并保留孩子")).clicked() {
                             confirm = true;
                         }
                     });
@@ -7470,20 +7544,20 @@ impl FreemindApp {
                 Some(pending) => pending.clone(),
                 None => return,
             };
-            egui::Window::new("合并相邻同级节点")
+            egui::Window::new(crate::i18n::trc("合并相邻同级节点"))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.label(
-                        egui::RichText::new(format!(
+                        egui::RichText::new(crate::ui_fmt!(
                             "将把 {} 个相邻同级节点合并到第一个节点。",
                             pending.run.len()
                         ))
                         .strong(),
                     );
-                    ui.label("合并后的文字：");
+                    ui.label(crate::i18n::trc("合并后的文字："));
                     let mut text_preview = pending.text.clone();
                     ui.add(
                         egui::TextEdit::multiline(&mut text_preview)
@@ -7491,15 +7565,15 @@ impl FreemindApp {
                             .desired_width(520.0)
                             .interactive(false),
                     );
-                    ui.label(format!(
+                    ui.label(crate::ui_fmt!(
                         "备注冲突：{} 个节点都带备注，合并后备注将按顺序拼接为纯文本。",
                         pending.note_sources
                     ));
                     if pending.note_formatting_lost {
-                        ui.label("原备注中的富文本格式在合并后备注中将不保留（转为纯文本）。");
+                        ui.label(crate::i18n::trc("原备注中的富文本格式在合并后备注中将不保留（转为纯文本）。"));
                     }
                     if let Some(note) = pending.note.as_deref() {
-                        ui.label("合并后的备注：");
+                        ui.label(crate::i18n::trc("合并后的备注："));
                         let mut note_preview = note.to_string();
                         ui.add(
                             egui::TextEdit::multiline(&mut note_preview)
@@ -7515,7 +7589,7 @@ impl FreemindApp {
                         + pending.extra_xml_added
                         > 0
                     {
-                        ui.label(format!(
+                        ui.label(crate::ui_fmt!(
                             "将按原顺序追加子节点 {} 个、箭头 {} 条、属性 {} 项、扩展属性 {} 项、未知元素 {} 个。",
                             pending.children_added,
                             pending.arrows_added,
@@ -7524,14 +7598,14 @@ impl FreemindApp {
                             pending.extra_xml_added
                         ));
                     }
-                    ui.label("指向被合并节点的箭头与 LINK=\"#ID\" 会改指向保留节点，避免悬空；图标会合并去重。");
-                    ui.label("视觉样式以第一个节点为准，其它被合并节点的颜色/字体/云框/连线样式不会复制。");
+                    ui.label(crate::i18n::trc("指向被合并节点的箭头与 LINK=\"#ID\" 会改指向保留节点，避免悬空；图标会合并去重。"));
+                    ui.label(crate::i18n::trc("视觉样式以第一个节点为准，其它被合并节点的颜色/字体/云框/连线样式不会复制。"));
                     ui.separator();
                     ui.horizontal(|ui| {
                         if ui.button(tr(lang, "取消")).clicked() {
                             cancel = true;
                         }
-                        if ui.button("合并").clicked() {
+                        if ui.button(crate::i18n::trc("合并")).clicked() {
                             confirm = true;
                         }
                     });
@@ -7557,7 +7631,7 @@ impl FreemindApp {
             };
             let mut interval = self.prefs.history_interval_secs;
             let mut limit = self.prefs.history_limit;
-            egui::Window::new("历史版本")
+            egui::Window::new(crate::i18n::trc("历史版本"))
                 .open(&mut open)
                 .default_size([820.0, 600.0])
                 .resizable(true)
@@ -7567,9 +7641,9 @@ impl FreemindApp {
                         .source
                         .as_ref()
                         .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| "未命名文档".to_string());
+                        .unwrap_or_else(|| crate::i18n::trc("未命名文档").to_string());
                     ui.label(
-                        egui::RichText::new(format!(
+                        egui::RichText::new(crate::ui_fmt!(
                             "来源：{source_label}  ·  自动快照间隔 {} 秒  ·  每个来源保留最近 {} 版",
                             self.prefs.history_interval_secs, self.prefs.history_limit
                         ))
@@ -7578,20 +7652,20 @@ impl FreemindApp {
                     );
                     ui.label(
                         egui::RichText::new(
-                            "按稳定 ID 对比当前文档与该历史版本；无显式 ID 的节点跨会话身份不稳定。恢复仅处理所选分支（含子树与旧位置），可撤销且不会自动保存到磁盘。",
+                            crate::i18n::trc("按稳定 ID 对比当前文档与该历史版本；无显式 ID 的节点跨会话身份不稳定。恢复仅处理所选分支（含子树与旧位置），可撤销且不会自动保存到磁盘。"),
                         )
                         .color(muted)
                         .small(),
                     );
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("自动快照间隔（秒）");
+                        ui.label(crate::i18n::trc("自动快照间隔（秒）"));
                         if ui
                             .add(egui::DragValue::new(&mut interval).range(1..=86_400).speed(1.0))
                             .changed()
                         {
                             settings_changed = true;
                         }
-                        ui.label("保留版本数");
+                        ui.label(crate::i18n::trc("保留版本数"));
                         let mut limit_u64 = limit as u64;
                         if ui
                             .add(egui::DragValue::new(&mut limit_u64).range(1..=200).speed(1.0))
@@ -7603,9 +7677,9 @@ impl FreemindApp {
                         if ui
                             .add_enabled(
                                 view.source.is_some(),
-                                egui::Button::new("立即记录版本"),
+                                egui::Button::new(crate::i18n::trc("立即记录版本")),
                             )
-                            .on_hover_text("为当前已命名文件写一版全 ID 快照；内容未变时跳过")
+                            .on_hover_text(crate::i18n::trc("为当前已命名文件写一版全 ID 快照；内容未变时跳过"))
                             .clicked()
                         {
                             manual_capture = true;
@@ -7615,9 +7689,9 @@ impl FreemindApp {
                         ui.colored_label(theme::SELECTION, &view.message);
                     }
                     ui.separator();
-                    ui.label(egui::RichText::new("历史版本（新 → 旧）").strong());
+                    ui.label(egui::RichText::new(crate::i18n::trc("历史版本（新 → 旧）")).strong());
                     if view.versions.is_empty() {
-                        ui.label("暂无历史版本：保存文档或点击“立即记录版本”后生成。");
+                        ui.label(crate::i18n::trc("暂无历史版本：保存文档或点击“立即记录版本”后生成。"));
                     } else {
                         egui::ScrollArea::vertical()
                             .id_salt("history_versions")
@@ -7625,14 +7699,14 @@ impl FreemindApp {
                             .show(ui, |ui| {
                                 for (i, version) in view.versions.iter().enumerate() {
                                     let label = if version.valid {
-                                        format!(
+                                        crate::ui_fmt!(
                                             "#{} · {} · {} 个节点",
                                             i + 1,
                                             version.modified_label,
                                             version.nodes
                                         )
                                     } else {
-                                        format!("#{} · {} · 无法解析", i + 1, version.modified_label)
+                                        crate::ui_fmt!("#{} · {} · 无法解析", i + 1, version.modified_label)
                                     };
                                     if ui.selectable_label(view.selected == i, label).clicked()
                                         && view.selected != i
@@ -7645,7 +7719,7 @@ impl FreemindApp {
                     ui.separator();
                     if let Some(version) = view.versions.get(view.selected) {
                         ui.label(
-                            egui::RichText::new(format!(
+                            egui::RichText::new(crate::ui_fmt!(
                                 "当前文档相对该版本的变化（按 ID；{}）",
                                 version
                                     .path
@@ -7657,9 +7731,9 @@ impl FreemindApp {
                         );
                         if view.changes.is_empty() {
                             if version.valid {
-                                ui.label("当前文档与该历史版本内容相同。");
+                                ui.label(crate::i18n::trc("当前文档与该历史版本内容相同。"));
                             } else {
-                                ui.label("该历史版本无法解析，未计算对比。");
+                                ui.label(crate::i18n::trc("该历史版本无法解析，未计算对比。"));
                             }
                         } else {
                             egui::ScrollArea::vertical()
@@ -7678,7 +7752,7 @@ impl FreemindApp {
                                                 view.selected_change == Some(i),
                                                 label,
                                             )
-                                            .on_hover_text(format!("稳定 ID：{}", change.id))
+                                            .on_hover_text(crate::ui_fmt!("稳定 ID：{}", change.id))
                                             .clicked()
                                         {
                                             select_change = Some(i);
@@ -7693,22 +7767,22 @@ impl FreemindApp {
                             .unwrap_or(false);
                         ui.horizontal_wrapped(|ui| {
                             if ui
-                                .add_enabled(can_restore, egui::Button::new("恢复所选分支（可撤销）"))
+                                .add_enabled(can_restore, egui::Button::new(crate::i18n::trc("恢复所选分支（可撤销）")))
                                 .on_hover_text(
-                                    "仅恢复该节点及其子树到旧版本的内容与位置；根节点、新增节点及 ID 冲突时会拒绝",
+                                    crate::i18n::trc("仅恢复该节点及其子树到旧版本的内容与位置；根节点、新增节点及 ID 冲突时会拒绝"),
                                 )
                                 .clicked()
                             {
                                 restore_requested = true;
                             }
                             ui.label(
-                                egui::RichText::new("恢复不会写入磁盘，可用 Ctrl+Z 撤销")
+                                egui::RichText::new(crate::i18n::trc("恢复不会写入磁盘，可用 Ctrl+Z 撤销"))
                                     .color(muted)
                                     .small(),
                             );
                         });
                     } else if view.source.is_none() {
-                        ui.label("保存为已命名文件后才会生成历史版本。");
+                        ui.label(crate::i18n::trc("保存为已命名文件后才会生成历史版本。"));
                     }
                 });
 
@@ -7736,9 +7810,10 @@ impl FreemindApp {
             if manual_capture {
                 let keep = self.history_view.as_ref().and_then(|v| v.diff_for.clone());
                 let message = if self.capture_history_version().is_some() {
-                    "已记录新的历史版本".to_string()
+                    crate::i18n::trc("已记录新的历史版本").to_string()
                 } else {
-                    "未新增版本：内容与最新版本相同，或无法写入历史目录".to_string()
+                    crate::i18n::trc("未新增版本：内容与最新版本相同，或无法写入历史目录")
+                        .to_string()
                 };
                 self.reload_history_view(keep.as_deref(), message);
             }
@@ -7751,7 +7826,8 @@ impl FreemindApp {
                 if let Some((path, id, text)) = target {
                     match self.restore_history_branch(&path, &id, ctx) {
                         Ok(()) => {
-                            let message = format!("已恢复分支“{text}”（可撤销；尚未保存到磁盘）");
+                            let message =
+                                crate::ui_fmt!("已恢复分支“{text}”（可撤销；尚未保存到磁盘）");
                             self.reload_history_view(Some(&path), message);
                         }
                         Err(e) => {
@@ -7775,32 +7851,34 @@ impl FreemindApp {
             let mut refresh = false;
             let original_options = dialog.options.clone();
             let mut options = dialog.options.clone();
-            egui::Window::new("导入目录树（预览）")
+            egui::Window::new(crate::i18n::trc("导入目录树（预览）"))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(true)
                 .default_size([600.0, 460.0])
                 .show(ctx, |ui| {
-                    ui.label(format!("目录：{}", dialog.path.display()));
+                    ui.label(crate::ui_fmt!("目录：{}", dialog.path.display()));
                     ui.label(
-                        egui::RichText::new("只读扫描；源目录不会被修改，确认前当前导图保持不变。")
-                            .color(muted)
-                            .small(),
+                        egui::RichText::new(crate::i18n::trc(crate::i18n::trc(
+                            "只读扫描；源目录不会被修改，确认前当前导图保持不变。",
+                        )))
+                        .color(muted)
+                        .small(),
                     );
                     ui.horizontal(|ui| {
-                        ui.label("最大深度：");
+                        ui.label(crate::i18n::trc("最大深度："));
                         let mut depth = options.max_depth as u32;
                         ui.add(egui::Slider::new(&mut depth, 0..=16));
-                        ui.label("层（0 = 只保留根目录）");
+                        ui.label(crate::i18n::trc("层（0 = 只保留根目录）"));
                         options.max_depth = depth as usize;
-                        ui.checkbox(&mut options.include_files, "包含文件");
+                        ui.checkbox(&mut options.include_files, crate::i18n::trc("包含文件"));
                     });
                     ui.horizontal(|ui| {
-                        if ui.button("刷新预览").clicked() {
+                        if ui.button(crate::i18n::trc("刷新预览")).clicked() {
                             refresh = true;
                         }
                         ui.label(
-                            egui::RichText::new(format!(
+                            egui::RichText::new(crate::ui_fmt!(
                                 "目录 {} 个（含根）· 文件 {} 个 · 节点 {} 个",
                                 dialog.plan.total_directories(),
                                 dialog.plan.total_files(),
@@ -7813,11 +7891,14 @@ impl FreemindApp {
                         ui.colored_label(Color32::from_rgb(200, 70, 60), err);
                     }
                     for msg in dialog.plan.truncated() {
-                        ui.colored_label(Color32::from_rgb(190, 130, 30), format!("截断：{msg}"));
+                        ui.colored_label(
+                            Color32::from_rgb(190, 130, 30),
+                            crate::ui_fmt!("截断：{msg}"),
+                        );
                     }
                     if !dialog.plan.skipped().is_empty() {
                         let skipped = dialog.plan.skipped();
-                        ui.label(format!(
+                        ui.label(crate::ui_fmt!(
                             "跳过 {} 项（符号链接/循环目录/不可读等）：",
                             skipped.len()
                         ));
@@ -7830,7 +7911,7 @@ impl FreemindApp {
                                 }
                                 if skipped.len() > 50 {
                                     ui.label(
-                                        egui::RichText::new(format!(
+                                        egui::RichText::new(crate::ui_fmt!(
                                             "…还有 {} 项",
                                             skipped.len() - 50
                                         ))
@@ -7841,7 +7922,10 @@ impl FreemindApp {
                     }
                     ui.separator();
                     ui.label(
-                        egui::RichText::new("预览（目录在前、文件在后，按名称排序）").strong(),
+                        egui::RichText::new(crate::i18n::trc(crate::i18n::trc(
+                            "预览（目录在前、文件在后，按名称排序）",
+                        )))
+                        .strong(),
                     );
                     let preview_limit = 500usize;
                     let lines = dialog.plan.preview_lines(preview_limit);
@@ -7855,7 +7939,7 @@ impl FreemindApp {
                         });
                     if dialog.plan.total_nodes() > lines.len() {
                         ui.label(
-                            egui::RichText::new(format!(
+                            egui::RichText::new(crate::ui_fmt!(
                                 "预览仅显示前 {} 行，共 {} 个节点；导入时会导入已扫描的全部节点。",
                                 lines.len(),
                                 dialog.plan.total_nodes()
@@ -7865,7 +7949,7 @@ impl FreemindApp {
                     }
                     ui.separator();
                     ui.horizontal(|ui| {
-                        if ui.button("导入并替换当前导图").clicked() {
+                        if ui.button(crate::i18n::trc("导入并替换当前导图")).clicked() {
                             confirm = true;
                         }
                         if ui.button(tr(lang, "取消")).clicked() {
@@ -7897,15 +7981,15 @@ impl FreemindApp {
             let mut open = true;
             let mut cancel = false;
             let mut force: Option<crate::import::TextEncoding> = None;
-            egui::Window::new("无法识别文本编码")
+            egui::Window::new(crate::i18n::trc("无法识别文本编码"))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
-                    ui.label(format!("{label} 文件：{}", pending.path.display()));
+                    ui.label(crate::ui_fmt!("{label} 文件：{}", pending.path.display()));
                     ui.label(
-                        "既不是有效的 UTF-8，也不是有效的 GB18030/GBK。已停止导入，当前导图未修改。",
+                        crate::i18n::trc("既不是有效的 UTF-8，也不是有效的 GB18030/GBK。已停止导入，当前导图未修改。"),
                     );
                     ui.label(
                         egui::RichText::new(&pending.reason)
@@ -7913,15 +7997,15 @@ impl FreemindApp {
                             .small(),
                     );
                     ui.separator();
-                    ui.label("强制导入会把无法识别的字节替换为 U+FFFD，可能损坏内容。");
+                    ui.label(crate::i18n::trc("强制导入会把无法识别的字节替换为 U+FFFD，可能损坏内容。"));
                     ui.horizontal(|ui| {
-                        if ui.button("取消（不改动当前导图）").clicked() {
+                        if ui.button(crate::i18n::trc("取消（不改动当前导图）")).clicked() {
                             cancel = true;
                         }
-                        if ui.button("按 GB18030 有损导入").clicked() {
+                        if ui.button(crate::i18n::trc("按 GB18030 有损导入")).clicked() {
                             force = Some(crate::import::TextEncoding::Gb18030);
                         }
-                        if ui.button("按 UTF-8 有损导入").clicked() {
+                        if ui.button(crate::i18n::trc("按 UTF-8 有损导入")).clicked() {
                             force = Some(crate::import::TextEncoding::Utf8);
                         }
                     });
@@ -7940,27 +8024,27 @@ impl FreemindApp {
                 let mut selected = dialog.selected;
                 let mut start_preview = false;
                 let mut cancel = false;
-                egui::Window::new("导入 XMind（选择画布）")
+                egui::Window::new(crate::i18n::trc("导入 XMind（选择画布）"))
                     .open(&mut open)
                     .collapsible(false)
                     .resizable(false)
                     .default_width(440.0)
                     .show(ctx, |ui| {
-                        ui.label(format!("文件：{}", dialog.path.display()));
+                        ui.label(crate::ui_fmt!("文件：{}", dialog.path.display()));
                         if let Some(first) = dialog.sheets.first() {
                             ui.label(
-                                egui::RichText::new(format!("格式：{}", first.format.label()))
+                                egui::RichText::new(crate::ui_fmt!("格式：{}", first.format.label()))
                                     .color(muted)
                                     .small(),
                             );
                         }
-                        ui.label("选择要导入的画布（主题数只统计可导入的 attached 主题）：");
+                        ui.label(crate::i18n::trc("选择要导入的画布（主题数只统计可导入的 attached 主题）："));
                         egui::ScrollArea::vertical()
                             .id_salt("xmind_sheet_list")
                             .max_height(220.0)
                             .show(ui, |ui| {
                                 for sheet in &dialog.sheets {
-                                    let label = format!(
+                                    let label = crate::ui_fmt!(
                                         "画布 {}：{}（{} 个主题）",
                                         sheet.index + 1,
                                         sheet.title,
@@ -7980,13 +8064,13 @@ impl FreemindApp {
                         ui.separator();
                         ui.label(
                             egui::RichText::new(
-                                "原文件只读；下一步会先显示只读预览与未支持内容报告，确认后才替换当前导图。",
+                                crate::i18n::trc("原文件只读；下一步会先显示只读预览与未支持内容报告，确认后才替换当前导图。"),
                             )
                             .color(muted)
                             .small(),
                         );
                         ui.horizontal(|ui| {
-                            if ui.button("预览并确认导入").clicked() {
+                            if ui.button(crate::i18n::trc("预览并确认导入")).clicked() {
                                 start_preview = true;
                             }
                             if ui.button(tr(lang, "取消")).clicked() {
@@ -8010,21 +8094,21 @@ impl FreemindApp {
                 let mut cancel = false;
                 if let Some(preview) = &dialog.preview {
                     let report = &preview.report;
-                    egui::Window::new("XMind 导入预览与报告")
+                    egui::Window::new(crate::i18n::trc("XMind 导入预览与报告"))
                         .open(&mut open)
                         .collapsible(false)
                         .resizable(true)
                         .default_size([580.0, 440.0])
                         .show(ctx, |ui| {
-                            ui.label(format!("文件：{}", dialog.path.display()));
-                            ui.label(format!(
+                            ui.label(crate::ui_fmt!("文件：{}", dialog.path.display()));
+                            ui.label(crate::ui_fmt!(
                                 "画布 {}：{}（共 {} 个画布）",
                                 dialog.selected + 1,
                                 report.sheet_title,
                                 report.sheet_count
                             ));
                             ui.label(
-                                egui::RichText::new(format!(
+                                egui::RichText::new(crate::ui_fmt!(
                                     "格式：{}；可导入主题 {} 个（含根主题）",
                                     report.format.label(),
                                     report.node_count
@@ -8034,7 +8118,7 @@ impl FreemindApp {
                             );
                             ui.separator();
                             ui.label(
-                                egui::RichText::new("未支持内容报告（以下内容不会映射到导图）").strong(),
+                                egui::RichText::new(crate::i18n::trc("未支持内容报告（以下内容不会映射到导图）")).strong(),
                             );
                             if report.unsupported.is_empty() {
                                 ui.label(report.unsupported_summary());
@@ -8050,7 +8134,7 @@ impl FreemindApp {
                             }
                             for warning in &report.warnings {
                                 ui.label(
-                                    egui::RichText::new(format!("提示：{warning}"))
+                                    egui::RichText::new(crate::ui_fmt!("提示：{warning}"))
                                         .color(muted)
                                         .small(),
                                 );
@@ -8058,7 +8142,7 @@ impl FreemindApp {
                             ui.separator();
                             ui.label(
                                 egui::RichText::new(
-                                    "原文件只读；确认前当前导图保持不变。主题样式、浮动主题、概要、标注、标签、标记、图片等不会导入。",
+                                    crate::i18n::trc("原文件只读；确认前当前导图保持不变。主题样式、浮动主题、概要、标注、标签、标记、图片等不会导入。"),
                                 )
                                 .color(muted)
                                 .small(),
@@ -8067,10 +8151,10 @@ impl FreemindApp {
                                 ui.colored_label(Color32::from_rgb(200, 70, 60), err);
                             }
                             ui.horizontal(|ui| {
-                                if ui.button("确认导入并替换当前导图").clicked() {
+                                if ui.button(crate::i18n::trc("确认导入并替换当前导图")).clicked() {
                                     confirm = true;
                                 }
-                                if ui.button("返回选择画布").clicked() {
+                                if ui.button(crate::i18n::trc("返回选择画布")).clicked() {
                                     back = true;
                                 }
                                 if ui.button(tr(lang, "取消")).clicked() {
@@ -8105,24 +8189,24 @@ impl FreemindApp {
             let preview = crate::rich::preview_texture(ctx, &viewer.src, base_dir.as_deref(), 2048);
             let mut zoom = viewer.zoom;
             let mut fit = viewer.fit;
-            egui::Window::new("图片查看")
+            egui::Window::new(crate::i18n::trc("图片查看"))
                 .open(&mut open)
                 .default_size([720.0, 560.0])
                 .resizable(true)
                 .collapsible(false)
                 .show(ctx, |ui| {
                     ui.label(
-                        egui::RichText::new(format!("图片：{}", viewer.src))
+                        egui::RichText::new(crate::ui_fmt!("图片：{}", viewer.src))
                             .small()
                             .color(muted),
                     );
                     if let Some(nid) = viewer.node {
                         if let Some(node) = self.map.find(nid) {
                             ui.label(
-                                egui::RichText::new(format!(
+                                egui::RichText::new(crate::ui_fmt!(
                                     "来源节点：{}",
                                     if node.text.trim().is_empty() {
-                                        "（空节点）"
+                                        crate::i18n::trc("（空节点）")
                                     } else {
                                         node.text.as_str()
                                     }
@@ -8134,15 +8218,15 @@ impl FreemindApp {
                     }
                     if let Some(prev) = &preview {
                         ui.horizontal_wrapped(|ui| {
-                            if ui.button("缩小").clicked() {
+                            if ui.button(crate::i18n::trc("缩小")).clicked() {
                                 zoom = (zoom / 1.25).clamp(0.05, 16.0);
                                 fit = false;
                             }
-                            if ui.button("放大").clicked() {
+                            if ui.button(crate::i18n::trc("放大")).clicked() {
                                 zoom = (zoom * 1.25).clamp(0.05, 16.0);
                                 fit = false;
                             }
-                            if ui.button("适应窗口").clicked() {
+                            if ui.button(crate::i18n::trc("适应窗口")).clicked() {
                                 fit = true;
                             }
                             if ui.button("1:1").clicked() {
@@ -8150,13 +8234,15 @@ impl FreemindApp {
                                 zoom = 1.0;
                             }
                             let state = if fit {
-                                "适应窗口".to_string()
+                                crate::i18n::trc("适应窗口").to_string()
                             } else {
                                 format!("{:.0}%", zoom * 100.0)
                             };
-                            ui.label(format!(
+                            ui.label(crate::ui_fmt!(
                                 "原始 {}×{} 像素 · {}",
-                                prev.width, prev.height, state
+                                prev.width,
+                                prev.height,
+                                state
                             ));
                         });
                         let avail = ui.available_size().max(Vec2::new(120.0, 120.0));
@@ -8185,29 +8271,32 @@ impl FreemindApp {
                     } else {
                         ui.add_space(12.0);
                         ui.label(
-                            egui::RichText::new("图片缺失或无法加载（已显示缺图占位）").strong(),
+                            egui::RichText::new(crate::i18n::trc(crate::i18n::trc(
+                                "图片缺失或无法加载（已显示缺图占位）",
+                            )))
+                            .strong(),
                         );
                         if let Some(base) = &base_dir {
                             if let Some(path) =
                                 crate::media::resolve_local_src(&viewer.src, Some(base))
                             {
-                                ui.label(format!("解析路径：{}", path.display()));
+                                ui.label(crate::ui_fmt!("解析路径：{}", path.display()));
                             }
                         }
-                        ui.label(format!("引用：{}", viewer.src));
+                        ui.label(crate::ui_fmt!("引用：{}", viewer.src));
                     }
                     ui.separator();
                     ui.horizontal(|ui| {
                         if ui
-                            .button("重新定位…")
-                            .on_hover_text(
+                            .button(crate::i18n::trc("重新定位…"))
+                            .on_hover_text(crate::i18n::trc(crate::i18n::trc(
                                 "选择新文件替换该引用；新文件复制进 images/，不移动外部原件",
-                            )
+                            )))
                             .clicked()
                         {
                             relocate = Some(viewer.src.clone());
                         }
-                        if ui.button("关闭").clicked() {
+                        if ui.button(crate::i18n::trc("关闭")).clicked() {
                             close_viewer = true;
                         }
                     });
@@ -8235,14 +8324,14 @@ impl FreemindApp {
             let mut request_cleanup = false;
             let mut request_pack = false;
             let mut request_unpack = false;
-            egui::Window::new("图片与附件")
+            egui::Window::new(crate::i18n::trc("图片与附件"))
                 .open(&mut open)
                 .default_size([760.0, 520.0])
                 .resizable(true)
                 .collapsible(false)
                 .show(ctx, |ui| {
                     ui.label(
-                        egui::RichText::new(format!(
+                        egui::RichText::new(crate::ui_fmt!(
                             "共 {} 项图片引用（按地址去重）。相对路径基于地图目录解析；远程图片不联网加载。",
                             entries.len()
                         ))
@@ -8250,7 +8339,7 @@ impl FreemindApp {
                         .small(),
                     );
                     if entries.is_empty() {
-                        ui.label("当前地图没有图片引用。");
+                        ui.label(crate::i18n::trc("当前地图没有图片引用。"));
                     }
                     egui::ScrollArea::vertical()
                         .id_salt("resource_list")
@@ -8265,9 +8354,9 @@ impl FreemindApp {
                                         );
                                         ui.label(&entry.src);
                                         if let Some(size) = entry.size {
-                                            ui.label(format!("· {size} 字节"));
+                                            ui.label(crate::ui_fmt!("· {size} 字节"));
                                         }
-                                        ui.label(format!(
+                                        ui.label(crate::ui_fmt!(
                                             "· {} 处引用 / {} 个节点",
                                             entry.references,
                                             entry.node_ids.len()
@@ -8275,7 +8364,7 @@ impl FreemindApp {
                                     });
                                     if let Some(path) = &entry.resolved {
                                         ui.label(
-                                            egui::RichText::new(format!(
+                                            egui::RichText::new(crate::ui_fmt!(
                                                 "解析路径：{}",
                                                 path.display()
                                             ))
@@ -8287,9 +8376,9 @@ impl FreemindApp {
                                         if ui
                                             .add_enabled(
                                                 entry.kind.previewable(),
-                                                egui::Button::new("放大查看"),
+                                                egui::Button::new(crate::i18n::trc("放大查看")),
                                             )
-                                            .on_hover_text("打开图片查看窗口，等比缩放并可重新定位")
+                                            .on_hover_text(crate::i18n::trc("打开图片查看窗口，等比缩放并可重新定位"))
                                             .clicked()
                                         {
                                             view_src = Some((
@@ -8301,17 +8390,17 @@ impl FreemindApp {
                                             .add_enabled(
                                                 entry.kind
                                                     != crate::media::ResourceKind::DataUri,
-                                                egui::Button::new("重新定位…"),
+                                                egui::Button::new(crate::i18n::trc("重新定位…")),
                                             )
                                             .on_hover_text(
-                                                "把该引用改到另一个本地图片（复制进 images/，不改外部原件）",
+                                                crate::i18n::trc("把该引用改到另一个本地图片（复制进 images/，不改外部原件）"),
                                             )
                                             .clicked()
                                         {
                                             relocate_src = Some(entry.src.clone());
                                         }
                                         if let Some(nid) = entry.node_ids.first().copied() {
-                                            if ui.button("定位节点").clicked() {
+                                            if ui.button(crate::i18n::trc("定位节点")).clicked() {
                                                 goto_node = Some(nid);
                                             }
                                         }
@@ -8322,22 +8411,22 @@ impl FreemindApp {
                     ui.separator();
                     ui.horizontal_wrapped(|ui| {
                         if ui
-                            .button("清理未引用资源…")
-                            .on_hover_text("先预览 images/ 下未被引用的文件，确认后移入备份目录")
+                            .button(crate::i18n::trc("清理未引用资源…"))
+                            .on_hover_text(crate::i18n::trc("先预览 images/ 下未被引用的文件，确认后移入备份目录"))
                             .clicked()
                         {
                             request_cleanup = true;
                         }
                         if ui
-                            .button("打包为 ZIP…")
-                            .on_hover_text("把当前地图与引用图片（相对路径）打包成 ZIP")
+                            .button(crate::i18n::trc("打包为 ZIP…"))
+                            .on_hover_text(crate::i18n::trc("把当前地图与引用图片（相对路径）打包成 ZIP"))
                             .clicked()
                         {
                             request_pack = true;
                         }
                         if ui
-                            .button("解包 ZIP…")
-                            .on_hover_text("解压到新目录并打开其中的 .mm 地图")
+                            .button(crate::i18n::trc("解包 ZIP…"))
+                            .on_hover_text(crate::i18n::trc("解压到新目录并打开其中的 .mm 地图"))
                             .clicked()
                         {
                             request_unpack = true;
@@ -8377,13 +8466,13 @@ impl FreemindApp {
             let mut confirm = false;
             let mut cancel = false;
             let total: u64 = preview.files.iter().map(|f| f.size).sum();
-            egui::Window::new("清理未引用资源预览")
+            egui::Window::new(crate::i18n::trc("清理未引用资源预览"))
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
-                    ui.label(format!("地图目录：{}", preview.base_dir.display()));
-                    ui.label(format!(
+                    ui.label(crate::ui_fmt!("地图目录：{}", preview.base_dir.display()));
+                    ui.label(crate::ui_fmt!(
                         "以下 {} 个文件位于 images/ 且未被任何节点/备注引用（共 {} 字节）：",
                         preview.files.len(),
                         total
@@ -8393,19 +8482,19 @@ impl FreemindApp {
                         .max_height(200.0)
                         .show(ui, |ui| {
                             for f in &preview.files {
-                                ui.label(format!("• {}（{} 字节）", f.name, f.size));
+                                ui.label(crate::ui_fmt!("• {}（{} 字节）", f.name, f.size));
                             }
                         });
                     ui.separator();
                     ui.label(
                         egui::RichText::new(
-                            "确认后仅把这些文件移入应用备份目录（cleaned-images/），不会永久删除，也不会触碰地图目录之外的外部原件或仍被引用的图片。",
+                            crate::i18n::trc("确认后仅把这些文件移入应用备份目录（cleaned-images/），不会永久删除，也不会触碰地图目录之外的外部原件或仍被引用的图片。"),
                         )
                         .small()
                         .color(muted),
                     );
                     ui.horizontal(|ui| {
-                        if ui.button("移到备份并清理").clicked() {
+                        if ui.button(crate::i18n::trc("移到备份并清理")).clicked() {
                             confirm = true;
                         }
                         if ui.button(tr(lang, "取消")).clicked() {
@@ -8473,29 +8562,49 @@ fn rich_toolbar(
     let mut action = None;
     ui.add_enabled_ui(enabled, |ui| {
         ui.horizontal_wrapped(|ui| {
-            if ui.button("粗体").on_hover_text("包裹 <b>").clicked() {
+            if ui
+                .button(crate::i18n::trc("粗体"))
+                .on_hover_text(crate::i18n::trc("包裹 <b>"))
+                .clicked()
+            {
                 action = Some(RichToolbarAction::Wrap("<b>".into(), "</b>".into()));
             }
-            if ui.button("斜体").on_hover_text("包裹 <i>").clicked() {
+            if ui
+                .button(crate::i18n::trc("斜体"))
+                .on_hover_text(crate::i18n::trc("包裹 <i>"))
+                .clicked()
+            {
                 action = Some(RichToolbarAction::Wrap("<i>".into(), "</i>".into()));
             }
-            if ui.button("下划线").on_hover_text("包裹 <u>").clicked() {
+            if ui
+                .button(crate::i18n::trc("下划线"))
+                .on_hover_text(crate::i18n::trc("包裹 <u>"))
+                .clicked()
+            {
                 action = Some(RichToolbarAction::Wrap("<u>".into(), "</u>".into()));
             }
-            if ui.button("删除线").on_hover_text("包裹 <s>").clicked() {
+            if ui
+                .button(crate::i18n::trc("删除线"))
+                .on_hover_text(crate::i18n::trc("包裹 <s>"))
+                .clicked()
+            {
                 action = Some(RichToolbarAction::Wrap("<s>".into(), "</s>".into()));
             }
             for (name, hex, rgb) in [
-                ("红", "#e53935", (0xe5u8, 0x39u8, 0x35u8)),
-                ("蓝", "#2563eb", (0x25, 0x63, 0xeb)),
-                ("绿", "#16a34a", (0x16, 0xa3, 0x4a)),
-                ("橙", "#ea580c", (0xea, 0x58, 0x0c)),
-                ("紫", "#7c3aed", (0x7c, 0x3a, 0xed)),
+                (crate::i18n::trc("红"), "#e53935", (0xe5u8, 0x39u8, 0x35u8)),
+                (crate::i18n::trc("蓝"), "#2563eb", (0x25, 0x63, 0xeb)),
+                (crate::i18n::trc("绿"), "#16a34a", (0x16, 0xa3, 0x4a)),
+                (crate::i18n::trc("橙"), "#ea580c", (0xea, 0x58, 0x0c)),
+                (crate::i18n::trc("紫"), "#7c3aed", (0x7c, 0x3a, 0xed)),
             ] {
                 let btn = egui::Button::new(
                     egui::RichText::new(name).color(Color32::from_rgb(rgb.0, rgb.1, rgb.2)),
                 );
-                if ui.add(btn).on_hover_text("局部文字颜色").clicked() {
+                if ui
+                    .add(btn)
+                    .on_hover_text(crate::i18n::trc("局部文字颜色"))
+                    .clicked()
+                {
                     action = Some(RichToolbarAction::Wrap(
                         format!("<font color=\"{hex}\">"),
                         "</font>".to_string(),
@@ -8505,14 +8614,14 @@ fn rich_toolbar(
             ui.separator();
             // T27：局部字体（写入 FreeMind 兼容的 <font face>）
             for (name, face) in [
-                ("等宽", "Consolas"),
-                ("宋体", "SimSun"),
-                ("楷体", "KaiTi"),
-                ("雅黑", "Microsoft YaHei"),
+                (crate::i18n::trc("等宽"), "Consolas"),
+                (crate::i18n::trc("宋体"), "SimSun"),
+                (crate::i18n::trc("楷体"), "KaiTi"),
+                (crate::i18n::trc("雅黑"), "Microsoft YaHei"),
             ] {
                 if ui
                     .button(name)
-                    .on_hover_text(format!("局部字体：{face}"))
+                    .on_hover_text(crate::ui_fmt!("局部字体：{face}"))
                     .clicked()
                 {
                     action = Some(RichToolbarAction::Wrap(
@@ -8522,15 +8631,17 @@ fn rich_toolbar(
                 }
             }
             ui.separator();
-            ui.label("链接：");
+            ui.label(crate::i18n::trc("链接："));
             ui.add(
                 egui::TextEdit::singleline(link_url)
                     .desired_width(130.0)
                     .hint_text("https://…"),
             );
             if ui
-                .button("插入链接")
-                .on_hover_text("用 <a href> 包裹选中的文字；未选中时插入“链接文字”")
+                .button(crate::i18n::trc("插入链接"))
+                .on_hover_text(crate::i18n::trc(crate::i18n::trc(
+                    "用 <a href> 包裹选中的文字；未选中时插入“链接文字”",
+                )))
                 .clicked()
             {
                 let url = link_url.trim();
@@ -8541,25 +8652,25 @@ fn rich_toolbar(
                 }
             }
             if ui
-                .button("• 列表")
-                .on_hover_text("按行转为 <ul><li>")
+                .button(crate::i18n::trc("• 列表"))
+                .on_hover_text(crate::i18n::trc("按行转为 <ul><li>"))
                 .clicked()
             {
                 action = Some(RichToolbarAction::List(false));
             }
             if ui
-                .button("1. 有序列表")
-                .on_hover_text("按行转为 <ol><li>")
+                .button(crate::i18n::trc("1. 有序列表"))
+                .on_hover_text(crate::i18n::trc("按行转为 <ol><li>"))
                 .clicked()
             {
                 action = Some(RichToolbarAction::List(true));
             }
             if title_editor {
                 ui.separator();
-                if ui.button("插入图片…").clicked() {
+                if ui.button(crate::i18n::trc("插入图片…")).clicked() {
                     action = Some(RichToolbarAction::Image);
                 }
-                if ui.button("转为纯文本").clicked() {
+                if ui.button(crate::i18n::trc("转为纯文本")).clicked() {
                     action = Some(RichToolbarAction::Plain);
                 }
             }
@@ -8581,35 +8692,35 @@ fn apply_rich_toolbar_action(
     match action {
         RichToolbarAction::Wrap(open, close) => {
             if open.is_empty() {
-                return "请先填写链接地址".to_string();
+                return crate::i18n::trc("请先填写链接地址").to_string();
             }
             let (new_html, ns, ne) = crate::rich::insert_markup(html, start, end, &open, &close);
             *html = new_html;
             set_text_cursor(ctx, text_edit_id, ns, ne);
-            "已套用格式".to_string()
+            crate::i18n::trc("已套用格式").to_string()
         }
         RichToolbarAction::List(ordered) => {
             let (new_html, _, pos) = crate::rich::insert_list(html, start, end, ordered);
             *html = new_html;
             set_text_cursor(ctx, text_edit_id, pos, pos);
             if ordered {
-                "已套用有序列表".to_string()
+                crate::i18n::trc("已套用有序列表").to_string()
             } else {
-                "已套用列表".to_string()
+                crate::i18n::trc("已套用列表").to_string()
             }
         }
         RichToolbarAction::Link(url) => {
             let (new_html, ns, ne) = crate::rich::insert_link(html, start, end, &url);
             *html = new_html;
             set_text_cursor(ctx, text_edit_id, ns, ne);
-            "已插入链接".to_string()
+            crate::i18n::trc("已插入链接").to_string()
         }
         RichToolbarAction::Plain => {
             let plain = crate::rich::html_to_plain(html);
             *html = crate::rich::markup_from_plain(&plain);
             let end = html.chars().count();
             set_text_cursor(ctx, text_edit_id, end, end);
-            "已转为纯文本（保存后生效）".to_string()
+            crate::i18n::trc("已转为纯文本（保存后生效）").to_string()
         }
         RichToolbarAction::Image => String::new(),
     }
@@ -8618,7 +8729,7 @@ fn apply_rich_toolbar_action(
 /// 前序展开大纲可见行：折叠节点自身保留、后代不展开；T23 过滤隐藏节点不显示（与旧递归一致）。
 fn collect_outline_rows(node: &Node, depth: u32, rows: &mut Vec<OutlineRow>) {
     let label = if node.text.trim().is_empty() {
-        "（空节点）".to_string()
+        crate::i18n::trc("（空节点）").to_string()
     } else {
         node.text.lines().next().unwrap_or("").to_string()
     };
@@ -8707,10 +8818,15 @@ pub(crate) fn icon_palette_ui(
     ui.horizontal_wrapped(|ui| {
         ui.add(
             egui::TextEdit::singleline(&mut query)
-                .hint_text("检索图标（标识/名称）")
+                .hint_text(crate::i18n::trc("检索图标（标识/名称）"))
                 .desired_width(100.0),
         );
-        if !query.is_empty() && ui.small_button("×").on_hover_text("清空检索").clicked() {
+        if !query.is_empty()
+            && ui
+                .small_button("×")
+                .on_hover_text(crate::i18n::trc("清空检索"))
+                .clicked()
+        {
             query.clear();
         }
         ui.label(
@@ -8745,7 +8861,7 @@ pub(crate) fn icon_palette_ui(
         .collect();
     if defs.is_empty() && custom.is_empty() {
         ui.label(
-            egui::RichText::new("没有匹配的图标")
+            egui::RichText::new(crate::i18n::trc("没有匹配的图标"))
                 .small()
                 .color(ui.visuals().weak_text_color()),
         );
@@ -8795,7 +8911,7 @@ pub(crate) fn icon_palette_ui(
             if !custom.is_empty() {
                 ui.add_space(3.0);
                 ui.label(
-                    egui::RichText::new("自定义图标（用户导入）")
+                    egui::RichText::new(crate::i18n::trc("自定义图标（用户导入）"))
                         .small()
                         .color(ui.visuals().weak_text_color()),
                 );
@@ -8808,9 +8924,9 @@ pub(crate) fn icon_palette_ui(
                     }
                 });
                 ui.label(
-                    egui::RichText::new(
+                    egui::RichText::new(crate::i18n::trc(
                         "自定义图标仅来自用户导入/地图 icons/；许可由用户确认，不内置于项目",
-                    )
+                    ))
                     .small()
                     .color(ui.visuals().weak_text_color()),
                 );
@@ -8854,7 +8970,7 @@ fn custom_icon_cell_ui(
         base_dir,
     );
     let state_note = if info.state == icons::CustomIconState::Missing {
-        "，缺失回退通用图形"
+        crate::i18n::trc("，缺失回退通用图形")
     } else {
         ""
     };
@@ -8880,7 +8996,7 @@ pub(crate) fn selected_icons_ui(
     let mut action = None;
     if codes.is_empty() {
         ui.label(
-            egui::RichText::new("未添加图标")
+            egui::RichText::new(crate::i18n::trc("未添加图标"))
                 .small()
                 .color(ui.visuals().weak_text_color()),
         );
@@ -8910,9 +9026,9 @@ pub(crate) fn selected_icons_ui(
                             ui.label(egui::RichText::new(label).small());
                         } else if custom {
                             let text = match custom_state {
-                                icons::CustomIconState::Local => "自定义图标",
-                                icons::CustomIconState::Pending => "自定义图标（待保存）",
-                                icons::CustomIconState::Missing => "自定义图标（缺失）",
+                                icons::CustomIconState::Local => crate::i18n::trc("自定义图标"),
+                                icons::CustomIconState::Pending => crate::i18n::trc("自定义图标（待保存）"),
+                                icons::CustomIconState::Missing => crate::i18n::trc("自定义图标（缺失）"),
                             };
                             let color = if custom_state == icons::CustomIconState::Missing {
                                 theme::SEARCH_MATCH
@@ -8922,28 +9038,28 @@ pub(crate) fn selected_icons_ui(
                             ui.label(egui::RichText::new(text).small().color(color));
                         } else {
                             ui.label(
-                                egui::RichText::new("未知图标")
+                                egui::RichText::new(crate::i18n::trc("未知图标"))
                                     .small()
                                     .color(egui::Color32::from_rgb(0x7C, 0x3A, 0xED)),
                             );
                         }
                         if ui
                             .add_enabled(i > 0, egui::Button::new("◀").small())
-                            .on_hover_text("左移（调整节点上的图标顺序）")
+                            .on_hover_text(crate::i18n::trc("左移（调整节点上的图标顺序）"))
                             .clicked()
                         {
                             action = Some((0, i));
                         }
                         if ui
                             .add_enabled(i + 1 < codes.len(), egui::Button::new("▶").small())
-                            .on_hover_text("右移（调整节点上的图标顺序）")
+                            .on_hover_text(crate::i18n::trc("右移（调整节点上的图标顺序）"))
                             .clicked()
                         {
                             action = Some((1, i));
                         }
                         if ui
                             .small_button("×")
-                            .on_hover_text(format!("移除图标（{}）", code))
+                            .on_hover_text(crate::ui_fmt!("移除图标（{}）", code))
                             .clicked()
                         {
                             action = Some((2, i));
@@ -8955,19 +9071,19 @@ pub(crate) fn selected_icons_ui(
             } else if custom {
                 match custom_state {
                     icons::CustomIconState::Local => {
-                        format!("自定义图标：{}（{}，保存时原名与顺序保留）", code, custom_state.label())
+                        crate::ui_fmt!("自定义图标：{}（{}，保存时原名与顺序保留）", code, custom_state.label())
                     }
-                    icons::CustomIconState::Pending => format!(
+                    icons::CustomIconState::Pending => crate::ui_fmt!(
                         "自定义图标（待保存）：{}（保存时写入 icons/ 并改写引用）",
                         code
                     ),
-                    icons::CustomIconState::Missing => format!(
+                    icons::CustomIconState::Missing => crate::ui_fmt!(
                         "自定义图标缺失或名称非法：{}（通用图形回退显示；保存时原名与顺序原样保留，不阻塞打开/保存）",
                         code
                     ),
                 }
             } else {
-                format!(
+                crate::ui_fmt!(
                     "未知图标：{}（通用图形显示，保存时原名与顺序原样保留）",
                     code
                 )

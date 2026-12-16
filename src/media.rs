@@ -689,11 +689,11 @@ pub enum ResourceKind {
 impl ResourceKind {
     pub fn label(self) -> &'static str {
         match self {
-            ResourceKind::Local => "本地",
-            ResourceKind::Pending => "待保存",
-            ResourceKind::Remote => "远程",
-            ResourceKind::DataUri => "内嵌",
-            ResourceKind::Missing => "缺失",
+            ResourceKind::Local => crate::i18n::trc("本地"),
+            ResourceKind::Pending => crate::i18n::trc("待保存"),
+            ResourceKind::Remote => crate::i18n::trc("远程"),
+            ResourceKind::DataUri => crate::i18n::trc("内嵌"),
+            ResourceKind::Missing => crate::i18n::trc("缺失"),
         }
     }
 

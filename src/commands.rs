@@ -1205,7 +1205,7 @@ fn parse_key(name: &str) -> Result<Key, String> {
         "F11" => Key::F11,
         "F12" => Key::F12,
         "HOME" => Key::Home,
-        _ => return Err(format!("无法识别的按键：{name}")),
+        _ => return Err(crate::ui_fmt!("无法识别的按键：{name}")),
     };
     Ok(key)
 }
@@ -1227,7 +1227,7 @@ impl Shortcut {
     pub(crate) fn parse(text: &str) -> Result<Self, String> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
-            return Err("快捷键不能为空".to_string());
+            return Err(crate::i18n::trc("快捷键不能为空").to_string());
         }
         // `+` 本身作为按键写作末尾的 `+`（如 `Ctrl++`），需与分隔符区分。
         let (modifiers_text, key_token) = if trimmed == "+" {
@@ -1240,7 +1240,9 @@ impl Shortcut {
             ("", trimmed)
         };
         if key_token.is_empty() {
-            return Err(format!("快捷键格式无效：{text}（示例：Ctrl+Shift+P）"));
+            return Err(crate::ui_fmt!(
+                "快捷键格式无效：{text}（示例：Ctrl+Shift+P）"
+            ));
         }
         let modifier_tokens: Vec<&str> = if modifiers_text.is_empty() {
             Vec::new()
@@ -1248,7 +1250,9 @@ impl Shortcut {
             modifiers_text.split('+').map(str::trim).collect()
         };
         if modifier_tokens.iter().any(|t| t.is_empty()) {
-            return Err(format!("快捷键格式无效：{text}（示例：Ctrl+Shift+P）"));
+            return Err(crate::ui_fmt!(
+                "快捷键格式无效：{text}（示例：Ctrl+Shift+P）"
+            ));
         }
         let mut command = false;
         let mut shift = false;
@@ -1259,7 +1263,7 @@ impl Shortcut {
                 "shift" | "⇧" => shift = true,
                 "alt" | "option" | "opt" | "⌥" => alt = true,
                 other => {
-                    return Err(format!(
+                    return Err(crate::ui_fmt!(
                         "无法识别的修饰键：{other}（可用 Ctrl / Shift / Alt）"
                     ))
                 }

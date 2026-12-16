@@ -43,14 +43,14 @@ impl IconGroup {
 
     pub fn label(self) -> &'static str {
         match self {
-            IconGroup::Status => "状态与提示",
-            IconGroup::Mark => "标记",
-            IconGroup::File => "文件与设备",
-            IconGroup::Media => "媒体",
-            IconGroup::Direction => "方向",
-            IconGroup::Number => "优先级",
-            IconGroup::People => "人员",
-            IconGroup::Smiley => "表情",
+            IconGroup::Status => crate::i18n::trc("状态与提示"),
+            IconGroup::Mark => crate::i18n::trc("标记"),
+            IconGroup::File => crate::i18n::trc("文件与设备"),
+            IconGroup::Media => crate::i18n::trc("媒体"),
+            IconGroup::Direction => crate::i18n::trc("方向"),
+            IconGroup::Number => crate::i18n::trc("优先级"),
+            IconGroup::People => crate::i18n::trc("人员"),
+            IconGroup::Smiley => crate::i18n::trc("表情"),
         }
     }
 }
@@ -421,9 +421,9 @@ impl IconSort {
 
     pub fn label(self) -> &'static str {
         match self {
-            IconSort::Group => "按分组",
-            IconSort::Code => "按标识",
-            IconSort::Label => "按名称",
+            IconSort::Group => crate::i18n::trc("按分组"),
+            IconSort::Code => crate::i18n::trc("按标识"),
+            IconSort::Label => crate::i18n::trc("按名称"),
         }
     }
 }
@@ -1235,9 +1235,9 @@ pub enum CustomIconState {
 impl CustomIconState {
     pub fn label(self) -> &'static str {
         match self {
-            CustomIconState::Local => "本地",
-            CustomIconState::Pending => "待保存",
-            CustomIconState::Missing => "缺失",
+            CustomIconState::Local => crate::i18n::trc("本地"),
+            CustomIconState::Pending => crate::i18n::trc("待保存"),
+            CustomIconState::Missing => crate::i18n::trc("缺失"),
         }
     }
 }

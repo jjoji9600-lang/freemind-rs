@@ -37,9 +37,9 @@ pub enum ChildSort {
 impl ChildSort {
     pub fn label(self) -> &'static str {
         match self {
-            ChildSort::Text => "文字",
-            ChildSort::Natural => "自然数",
-            ChildSort::Date => "日期",
+            ChildSort::Text => crate::i18n::trc("文字"),
+            ChildSort::Natural => crate::i18n::trc("自然数"),
+            ChildSort::Date => crate::i18n::trc("日期"),
         }
     }
 }
@@ -68,8 +68,8 @@ impl SearchRange {
     /// 界面显示用的中文标签。
     pub fn label(self) -> &'static str {
         match self {
-            SearchRange::WholeMap => "整图",
-            SearchRange::Branch => "当前分支",
+            SearchRange::WholeMap => crate::i18n::trc("整图"),
+            SearchRange::Branch => crate::i18n::trc("当前分支"),
         }
     }
 }
@@ -140,8 +140,8 @@ impl SearchPattern {
                                 .find(|line| !line.trim().is_empty())
                                 .map(|line| line.trim().to_string())
                         })
-                        .unwrap_or_else(|| "语法错误".to_string());
-                    format!("正则表达式无效：{summary}（请检查括号、转义与字符类）")
+                        .unwrap_or_else(|| crate::i18n::trc("语法错误").to_string());
+                    crate::ui_fmt!("正则表达式无效：{summary}（请检查括号、转义与字符类）")
                 })?;
             Ok(SearchPattern::Regex(compiled))
         } else {
@@ -183,11 +183,11 @@ fn search_result_label(title: &str, ancestors: &[String], note_only: bool) -> St
     let clean = |s: &str| s.replace(['\n', '\r'], " ").trim().to_string();
     let mut label = String::new();
     if note_only {
-        label.push_str("〔备注〕");
+        label.push_str(crate::i18n::trc("〔备注〕"));
     }
     let title = clean(title);
     if title.is_empty() {
-        label.push_str("（无标题）");
+        label.push_str(crate::i18n::trc("（无标题）"));
     } else {
         label.push_str(&clamp_chars(&title, 32));
     }
@@ -196,7 +196,7 @@ fn search_result_label(title: &str, ancestors: &[String], note_only: bool) -> St
         for ancestor in ancestors {
             let text = clean(ancestor);
             path.push(if text.is_empty() {
-                "（无标题）".to_string()
+                crate::i18n::trc("（无标题）").to_string()
             } else {
                 clamp_chars(&text, 16)
             });
@@ -321,10 +321,10 @@ impl ArrowDirection {
     /// 界面显示标签。
     pub fn label(self) -> &'static str {
         match self {
-            ArrowDirection::Forward => "正向（指向目标）",
-            ArrowDirection::Backward => "反向（指向起点）",
-            ArrowDirection::Both => "双向",
-            ArrowDirection::None => "无箭头",
+            ArrowDirection::Forward => crate::i18n::trc("正向（指向目标）"),
+            ArrowDirection::Backward => crate::i18n::trc("反向（指向起点）"),
+            ArrowDirection::Both => crate::i18n::trc("双向"),
+            ArrowDirection::None => crate::i18n::trc("无箭头"),
         }
     }
 
@@ -1059,9 +1059,9 @@ impl FilterColorField {
     /// 界面显示与预设序列化用的标签。
     pub fn label(self) -> &'static str {
         match self {
-            FilterColorField::Text => "文字色",
-            FilterColorField::Background => "背景色",
-            FilterColorField::Any => "文字或背景色",
+            FilterColorField::Text => crate::i18n::trc("文字色"),
+            FilterColorField::Background => crate::i18n::trc("背景色"),
+            FilterColorField::Any => crate::i18n::trc("文字或背景色"),
         }
     }
 }
@@ -1080,8 +1080,8 @@ impl FilterTimeField {
     /// 界面显示与预设序列化用的标签。
     pub fn label(self) -> &'static str {
         match self {
-            FilterTimeField::Created => "创建时间",
-            FilterTimeField::Modified => "修改时间",
+            FilterTimeField::Created => crate::i18n::trc("创建时间"),
+            FilterTimeField::Modified => crate::i18n::trc("修改时间"),
         }
     }
 }
@@ -1100,8 +1100,8 @@ impl FilterTimeOp {
     /// 界面显示与预设序列化用的标签。
     pub fn label(self) -> &'static str {
         match self {
-            FilterTimeOp::WithinDays => "最近 N 天内",
-            FilterTimeOp::OlderThanDays => "早于 N 天前",
+            FilterTimeOp::WithinDays => crate::i18n::trc("最近 N 天内"),
+            FilterTimeOp::OlderThanDays => crate::i18n::trc("早于 N 天前"),
         }
     }
 }
@@ -1130,10 +1130,10 @@ impl FilterCondition {
     /// 条件类型的中文名（UI/状态提示）。
     pub fn kind_label(&self) -> &'static str {
         match self {
-            FilterCondition::Icon { .. } => "图标",
-            FilterCondition::Color { .. } => "颜色",
-            FilterCondition::Time { .. } => "时间",
-            FilterCondition::Attribute { .. } => "属性",
+            FilterCondition::Icon { .. } => crate::i18n::trc("图标"),
+            FilterCondition::Color { .. } => crate::i18n::trc("颜色"),
+            FilterCondition::Time { .. } => crate::i18n::trc("时间"),
+            FilterCondition::Attribute { .. } => crate::i18n::trc("属性"),
         }
     }
 
@@ -1199,13 +1199,13 @@ impl FilterCondition {
         match self {
             FilterCondition::Icon { icon } => {
                 if icon.trim() == "*" {
-                    "含任意图标".to_string()
+                    crate::i18n::trc("含任意图标").to_string()
                 } else {
-                    format!("图标 = {}", icon.trim())
+                    crate::ui_fmt!("图标 = {}", icon.trim())
                 }
             }
             FilterCondition::Color { field, hex } => {
-                format!("{} = {}", field.label(), hex.trim())
+                crate::ui_fmt!("{} = {}", field.label(), hex.trim())
             }
             FilterCondition::Time { field, op, days } => {
                 format!(
@@ -1215,8 +1215,8 @@ impl FilterCondition {
                 )
             }
             FilterCondition::Attribute { key, value } => match value {
-                Some(v) => format!("属性 {} = {v}", key.trim()),
-                None => format!("存在属性 {}", key.trim()),
+                Some(v) => crate::ui_fmt!("属性 {} = {v}", key.trim()),
+                None => crate::ui_fmt!("存在属性 {}", key.trim()),
             },
         }
     }
@@ -1465,9 +1465,10 @@ impl MindMap {
                 };
                 if unresolved {
                     let key = if a.destination.trim().is_empty() {
-                        "缺少 DESTINATION 的 arrowlink".to_string()
+                        crate::i18n::trc("缺少 DESTINATION 的 arrowlink").to_string()
                     } else {
-                        "无法解析目标的 arrowlink（原样保留 DESTINATION）".to_string()
+                        crate::i18n::trc("无法解析目标的 arrowlink（原样保留 DESTINATION）")
+                            .to_string()
                     };
                     *merged.entry(key).or_insert(0) += 1;
                 }
@@ -2606,10 +2607,10 @@ impl MindMap {
     /// 界面在压入撤销记录前调用，避免失败操作清空重做栈。
     pub fn can_clone_node(&self, source: NodeId) -> Result<(), String> {
         if self.is_root(source) {
-            return Err("根节点不能创建克隆节点".into());
+            return Err(crate::i18n::trc("根节点不能创建克隆节点").into());
         }
         if self.find(source).is_none() {
-            return Err("源节点已不存在".into());
+            return Err(crate::i18n::trc("源节点已不存在").into());
         }
         // 禁止嵌套/重叠克隆：源节点位于已有克隆组内，或源子树包含已有克隆成员，
         // 都会让两个克隆组互相包含，形成无法安全同步的循环关系。
@@ -2619,15 +2620,18 @@ impl MindMap {
                     || self.is_descendant_of(source, m)
                     || self.is_descendant_of(m, source)
                 {
-                    return Err("源节点位于已有克隆组内（或包含克隆成员），暂不支持嵌套克隆".into());
+                    return Err(crate::i18n::trc(
+                        "源节点位于已有克隆组内（或包含克隆成员），暂不支持嵌套克隆",
+                    )
+                    .into());
                 }
             }
         }
         let Some(parent) = self.parent_of(source) else {
-            return Err("源节点没有父节点".into());
+            return Err(crate::i18n::trc("源节点没有父节点").into());
         };
         if self.index_of(parent, source).is_none() {
-            return Err("源节点位置已变化".into());
+            return Err(crate::i18n::trc("源节点位置已变化").into());
         }
         Ok(())
     }
@@ -2635,13 +2639,13 @@ impl MindMap {
     pub fn clone_node_after(&mut self, source: NodeId) -> Result<NodeId, String> {
         self.can_clone_node(source)?;
         let Some(source_node) = self.find(source).cloned() else {
-            return Err("源节点已不存在".into());
+            return Err(crate::i18n::trc("源节点已不存在").into());
         };
         let Some(parent) = self.parent_of(source) else {
-            return Err("源节点没有父节点".into());
+            return Err(crate::i18n::trc("源节点没有父节点").into());
         };
         let Some(index) = self.index_of(parent, source) else {
-            return Err("源节点位置已变化".into());
+            return Err(crate::i18n::trc("源节点位置已变化").into());
         };
         let mut used: HashSet<String> = self.build_file_id_map().into_keys().collect();
         let mut next_id = self.next_id;
@@ -2650,7 +2654,7 @@ impl MindMap {
         self.next_id = next_id;
         {
             let Some(p) = self.find_mut(parent) else {
-                return Err("父节点已不存在".into());
+                return Err(crate::i18n::trc("父节点已不存在").into());
             };
             p.children.insert((index + 1).min(p.children.len()), copy);
         }
@@ -2684,11 +2688,11 @@ impl MindMap {
         let mut invalid_reasons: HashMap<usize, String> = HashMap::new();
         for (i, g) in self.clone_groups.iter().enumerate() {
             if g.members.len() < 2 {
-                invalid_reasons.insert(i, "成员不足两个".to_string());
+                invalid_reasons.insert(i, crate::i18n::trc("成员不足两个").to_string());
                 continue;
             }
             if g.members.iter().any(|m| self.find(*m).is_none()) {
-                invalid_reasons.insert(i, "成员节点已不存在".to_string());
+                invalid_reasons.insert(i, crate::i18n::trc("成员节点已不存在").to_string());
                 continue;
             }
             let mut overlap = false;
@@ -2701,7 +2705,10 @@ impl MindMap {
                 }
             }
             if overlap {
-                invalid_reasons.insert(i, "成员子树相互重叠（可能形成了循环）".to_string());
+                invalid_reasons.insert(
+                    i,
+                    crate::i18n::trc("成员子树相互重叠（可能形成了循环）").to_string(),
+                );
             }
         }
         for i in 0..self.clone_groups.len() {
@@ -2718,10 +2725,10 @@ impl MindMap {
                 if overlap {
                     invalid_reasons
                         .entry(i)
-                        .or_insert_with(|| "与另一克隆组子树重叠".to_string());
+                        .or_insert_with(|| crate::i18n::trc("与另一克隆组子树重叠").to_string());
                     invalid_reasons
                         .entry(j)
-                        .or_insert_with(|| "与另一克隆组子树重叠".to_string());
+                        .or_insert_with(|| crate::i18n::trc("与另一克隆组子树重叠").to_string());
                 }
             }
         }
@@ -2739,7 +2746,7 @@ impl MindMap {
                     self.clone_groups.push(group);
                 }
             }
-            notices.push(format!(
+            notices.push(crate::ui_fmt!(
                 "有 {removed} 个克隆组已解除（{}），各节点保留当前数据，不再自动同步",
                 reasons.join("、")
             ));
@@ -2777,8 +2784,10 @@ impl MindMap {
             }
             if changed.len() != 1 {
                 notices.push(
-                    "克隆组多个成员同时被改为不同内容，无法自动合并；已解除克隆关系并保留各成员当前数据"
-                        .to_string(),
+                    crate::i18n::trc(
+                        "克隆组多个成员同时被改为不同内容，无法自动合并；已解除克隆关系并保留各成员当前数据",
+                    )
+                    .to_string(),
                 );
                 self.clone_groups.remove(i);
                 continue;
@@ -2820,7 +2829,10 @@ impl MindMap {
                 let mut opt = Some(old);
                 let _ = replace_node_in_place(&mut self.root, t, &mut opt);
             }
-            notices.push("克隆同步无法兼容当前结构；已保留各成员原数据并解除克隆关系".to_string());
+            notices.push(
+                crate::i18n::trc("克隆同步无法兼容当前结构；已保留各成员原数据并解除克隆关系")
+                    .to_string(),
+            );
             self.clone_groups.remove(i);
         }
         notices

@@ -133,11 +133,11 @@ impl MapTheme {
 
     pub fn label(self) -> &'static str {
         match self {
-            MapTheme::Classic => "经典",
-            MapTheme::Business => "商务",
-            MapTheme::Colorful => "彩色",
-            MapTheme::Print => "打印",
-            MapTheme::Custom => "自定义",
+            MapTheme::Classic => crate::i18n::trc("经典"),
+            MapTheme::Business => crate::i18n::trc("商务"),
+            MapTheme::Colorful => crate::i18n::trc("彩色"),
+            MapTheme::Print => crate::i18n::trc("打印"),
+            MapTheme::Custom => crate::i18n::trc("自定义"),
         }
     }
 
@@ -167,11 +167,11 @@ impl MapTheme {
     /// 主题说明（界面提示）。
     pub fn description(self) -> &'static str {
         match self {
-            MapTheme::Classic => "浅色纸张 + 经典八色分支",
-            MapTheme::Business => "低饱和蓝灰/青绿，适合汇报",
-            MapTheme::Colorful => "高饱和多色，适合头脑风暴",
-            MapTheme::Print => "白底黑灰，节省彩色墨水",
-            MapTheme::Custom => "自定义画布背景、根节点填充与主色",
+            MapTheme::Classic => crate::i18n::trc("浅色纸张 + 经典八色分支"),
+            MapTheme::Business => crate::i18n::trc("低饱和蓝灰/青绿，适合汇报"),
+            MapTheme::Colorful => crate::i18n::trc("高饱和多色，适合头脑风暴"),
+            MapTheme::Print => crate::i18n::trc("白底黑灰，节省彩色墨水"),
+            MapTheme::Custom => crate::i18n::trc("自定义画布背景、根节点填充与主色"),
         }
     }
 }
@@ -647,12 +647,12 @@ impl DashKind {
     /// 面板显示名。
     pub fn label(self) -> &'static str {
         match self {
-            Self::Solid => "实线",
-            Self::CloseDots => "密点线",
-            Self::Dashes => "虚线",
-            Self::DistantDots => "点线",
-            Self::DotsAndDashes => "点划线",
-            Self::Unknown => "未知线型（保留原值，按实线显示）",
+            Self::Solid => crate::i18n::trc("实线"),
+            Self::CloseDots => crate::i18n::trc("密点线"),
+            Self::Dashes => crate::i18n::trc("虚线"),
+            Self::DistantDots => crate::i18n::trc("点线"),
+            Self::DotsAndDashes => crate::i18n::trc("点划线"),
+            Self::Unknown => crate::i18n::trc("未知线型（保留原值，按实线显示）"),
         }
     }
 }

@@ -2,6 +2,95 @@
 
 > 仓库随本次任务提供的配套文档只有 `AGENTS.md` 与 `../freemind-rs-TODO.md`；ROADMAP.md / COMPATIBILITY.md / TEST_PLAN.md / CHANGELOG.md 模板未随附。本文件从 2026-12-15 起按批次记录交接；`COMPATIBILITY.md` 为 T10 补建的兼容矩阵。任务状态以 `../freemind-rs-TODO.md` 为准。
 
+## 2026-12-16 · Android：新增触屏双指缩放/平移与状态栏缩放按钮
+
+- 问题：用户反馈 Android 上“没有缩放功能”。排查：画布此前只处理鼠标滚轮（`smooth_scroll_delta`）、快捷键与视图菜单，不读取 egui 的 `multi_touch()`；Android 单指触摸由 egui-winit 模拟成鼠标指针，不会产生缩放；底部“缩放 %”是只读标签。egui 0.31 已通过 `Event::Touch` 计算 `MultiTouchInfo`。
+- 实现：`app.rs::zoom_about` 围绕触点中心缩放并限制在 0.15–4.0（`zoom_at` 复用）。`canvas.rs::canvas_ui` 通过 `handle_touch_canvas_gesture` 读取 `MultiTouchInfo`，按逐帧 `zoom_delta`（单帧限制 0.5–2.0）缩放、`translation_delta` 双指平移；第二指落下时取消已开始的单指节点拖动/框选/落点，并在双指手势期间直至所有触点抬起前抑制画布单指指针与缩略图交互，避免 egui-winit 模拟的首要触点误拖、误点或额外平移。手势仅在画布内起手、排除缩略图并处于非文字编辑状态时识别；桌面滚轮/快捷键/菜单缩放路径不变。
+- 触屏入口：`ui.rs::bottom_bar` 在检测到触摸输入（`InputState::has_touch_screen()`）后，于缩放百分比旁显示 `+` / `-` / `适应` 按钮（复用 `zoom_by` / `fit_pending`）；帮助文本补充触屏说明。`android/app/build.gradle` 的 `versionCode` 升至 4。
+- 验证：新增 `app::tests::围绕触点的缩放保持交点并限幅` 与 `canvas::tests::双指捏合缩放平移并抑制单指交互` 2 项测试（模拟触摸事件与首触点指针序列：2 倍捏合放大、首触点移动不额外平移、双指 20px 平移、抬手后解除抑制）。`cargo test --locked` **166 项通过**（`--features perf` 同为 166）；fmt、默认/perf clippy、screenshot/perf-screenshot check、wrapper fmt、`git diff --check` 通过。Android 双 ABI release 构建与 `gradlew assembleDebug` 通过；当前 APK 为 `freemind-rs-0.4.0-android-zoom.apk`（versionCode 4，v2 签名，仅含 arm64-v8a/x86_64 两个 `libfreemind_rs_android.so`，无诊断浮层标记，SHA-256 `343864BA10C94FA7B12B626B63EE2247C11E9EAB6B7D04310C46048BC9499EC2`）。触屏缩放与状态栏按钮尚待真机确认。
+
+## 2026-12-16 · Android：真机确认输入与安全区生效，移除诊断浮层
+
+- 用户反馈安装带诊断浮层的 APK（versionCode 2，`app-debug-ime-diag1.apk`）后可以正常输入。截图显示节点由“中心主题”更新为“中心主题可坎坎坷坷”，状态栏显示“已修改节点文字”；诊断浮层记录 IME 事件 `E2 P2 C2 D2`，说明 Android 候选输入已经进入 egui 并提交成功。同一截图显示顶部菜单栏位于系统状态栏下方、底部状态栏位于系统手势导航栏上方，安全区留白生效。
+- 此前同目录多次交付都名为 `app-debug.apk` 且 `versionCode` 均为 1，存在选到旧安装包的可能；本次确认版本为 `versionCode 2`。后续交付统一使用唯一文件名并递增 `versionCode`。
+- 清理：移除仅诊断用的核心库 `android-ime-debug` / 包装层 `ime-debug` feature、`src/android_debug.rs` 与应用内调试浮层；vendored winit 的 Android IME 功能代码保持不变。Android `versionCode` 升至 3，重新构建最终 debug APK：无诊断浮层标记、仅含两个 ABI 的 `libfreemind_rs_android.so`、签名校验通过；桌面 **164 项测试**通过，wrapper `--locked` release 构建通过。
+- 仍待验证：IME 发起的删除/退格、光标与选区同步未处理；动作键不合成 Enter；其他输入法、物理键盘和键盘显隐。
+
+## 2026-12-16 · 实验性 Android：修复候选选词后节点不更新
+
+- 现象：用户装上接入基础 IME 的 APK 后，软键盘可弹出并输入组合文本，但选择候选词时节点没有反应。
+- 根因：此前固定的 winit PR #4451 把 GameActivity `TextEvent` 全部映射为 `Preedit`，仅对 `TextAction` 发 `Commit`；实际 Android 输入法选词通常不发 `TextAction`。另外，egui 0.31 的 TextEdit 对没有前置 `Preedit` 的裸 `Commit` 不会可靠插入。
+- 方案：删除 git 固定依赖，改为在 `android/rust/vendor/winit` vendored winit 0.30.13（Apache-2.0），新增 `src/platform_impl/android/ime.rs` 并修改 `mod.rs`。按上游 PR #4837 / #4736 的思路从 GameTextInput 快照跟踪已提交文本：候选选词和直接追加发出 `Preedit(新增后缀)` + `Commit(后缀)`，组合区保留 `Preedit`、取消组合清空预编辑、动作键提交剩余预编辑并收起软键盘。桌面根包仍使用 crates.io winit 0.30.13，根 Cargo.lock 未变；`android/rust/Cargo.lock` 改为记录本地 winit 路径。
+- 验证：用桩类型直接编译新增 `ime.rs` 并跑断言测试（组合、两次候选提交、直接追加、取消组合、`finish`、英文整词提交、emoji 的 UTF-16 偏移均通过）；egui 0.31 事件级探针验证 `Preedit` + `Commit` 可靠落字；wrapper release 构建与 `gradlew assembleDebug` 通过，APK 仅含两个 ABI 的 `libfreemind_rs_android.so`。设备上的候选选词提交仍待复测。
+- 限制：winit 0.30 没有 `Ime::DeleteSurrounding`，当前不处理 IME 发起的删除/退格、光标/选区同步；动作键不合成 Enter；未在真机验证。上游 0.30 具备等效支持后应删除 vendored 副本。
+
+## 2026-12-16 · 实验性 Android：接入基础 IME 文本输入
+
+- 问题：用户反馈 Android 上无法输入内容。根因是 winit 0.30.13 的 Android 后端只显示/隐藏软键盘，不处理 `android_activity::input::InputEvent::TextEvent` / `TextAction`，也不发出 `WindowEvent::Ime`，字符无法进入 egui。winit 上游 [PR #4451](https://github.com/rust-windowing/winit/pull/4451)（0.30.12 基线）补上了基础 Android IME 事件。
+- 方案：新增独立 Cargo workspace `android/rust`，产出 cdylib `libfreemind_rs_android.so` 并直接导出 `android_main` 与 JNI 回调；在该 workspace 的 `[patch.crates-io]` 中把 winit 固定到 PR #4451 的提交 `ecb961694691ce80d066abb67784ace6713f9980`（仓库 `rib/winit`，Apache-2.0）。核心库 `[lib]` 改为 rlib，`android` feature 仍启用 eframe 的 GameActivity；桌面根包继续用 crates.io winit 0.30.13，根 Cargo.lock 不变。MainActivity / Manifest 动态库名改为 `freemind_rs_android`。`android/rust/Cargo.lock` 固定 git 源；android-activity 仍为 crates.io 0.6.1，且该版本已包含所需 TextEvent/TextAction API。
+- 验证：桌面 `cargo test --locked` **164 通过**（`--features perf` 同）、fmt / 默认与 perf clippy / screenshot 与 perf-screenshot check / `git diff --check` 通过；`android/rust` 的 `cargo ndk -t arm64-v8a -t x86_64 ... build --release` 与 `gradlew assembleDebug` 通过；APK 仅含两个 ABI 的 `libfreemind_rs_android.so`，`android_main`、JNI 与 GameActivity 符号已核对。
+- 风险与限制：临时依赖未合并的 winit PR，基线为 0.30.12，不包含 0.30.13 的 Android `KeyEvent::text` 等补丁；后续已改用上一节的 vendored winit 0.30.13 方案。设备上的软键盘输入（英文/中文、候选、退格、换行、键盘显隐）与物理键盘行为仍待复测。
+
+## 2026-12-16 · 实验性 Android：修复系统栏遮挡菜单栏
+
+- 背景：在 Android 15+ 强制 edge-to-edge 后，用户设备启动时顶部菜单栏与系统状态栏重叠，底部状态栏贴近手势导航区。
+- 修复：`android/.../MainActivity` 在 `onCreate` 显式调用 `WindowCompat.setDecorFitsSystemWindows(false)`，并覆写 `onApplyWindowInsets` 读取 `systemBars() | displayCutout()`，通过 JNI `nativeSetSafeArea(left, top, right, bottom)` 将物理像素留白交给 Rust。`platform::safe_area_insets` 按 `pixels_per_point` 换算成逻辑点，`ui.rs` 的顶部/底部面板用 `Frame` 内边距避开系统栏；左右留白同样作用于这两个面板，桌面端恒为 0。
+- 测试与验证：新增 2 项 `platform::tests`（安全区像素换算、面板边框叠加留白）；`cargo test --locked` **164 通过**（`--features perf` 同为 164），fmt、默认/perf clippy、screenshot/perf-screenshot check、Android arm64 clippy 通过；`cargo ndk -t arm64-v8a -t x86_64 ... --lib --features android --release` 与 `gradlew assembleDebug` 通过（当时入口；现已迁移到 `android/rust` 包装层）；新 JNI 符号与 APK manifest/native libs 已核对。修复后的 APK 尚待设备复测。
+- 限制：IME/软键盘 insets 尚未纳入；顶部工具栏在窄屏仍横向溢出；状态栏图标明暗未与主题同步；侧栏与画布尚未针对横屏挖孔做左右避让。未提交/未推送。
+
+## 2026-12-15 · 批次 17（团队并行）：T22 高级查找、T69 渲染优化（部分）、T58 离线 HTML、T53 JSON/CSV 导入
+
+> 本批由团队并行推进，非自动轮次计数；共享界面接线（导入/导出菜单等）由 lead 统一完成。工作区改动未提交、未推送，等用户确认。T22/T58/T53 勾选 `[x]`，T69 仅完成部分，保持 `[~]`。
+
+### 完成
+
+- **T22 高级查找（已勾选）**：
+  - 模型：新增 `SearchRange::{WholeMap, Branch}`（默认整图）、`SearchOptions { scope, case_sensitive, regex }`、`SearchPattern`（字面量/正则，正则只编译一次）与 `SearchResult { matches, occurrences, note_only, labels }`；`MindMap::search_advanced(query, options, branch_root)` 支持整图或分支子树（含折叠隐藏后代）、标题按 `node_title_plain`、按文档顺序返回、空查询返回空结果、非法正则返回中文 `Err` 且不 panic、不修改地图；`branch_root` 无效时回退整图；新增 `ancestor_ids` 供临时展开/恢复；旧 `search`/`search_in_scope` 保留。结果标签为标题 + 祖先路径（截断），仅备注命中带标记。
+  - 搜索栏与结果列表：新增范围下拉「整图 / 当前分支」、分支根提示（当前分支根标题）、「区分大小写」「正则」复选框与非法表达式红色提示；计数错误时显示「表达式错误」且清空旧匹配。结果列表（`show_results`，默认展开）使用 `ScrollArea::show_rows` 虚拟滚动，最大高度 220、最大宽度 540，显示序号 + 标签 + 仅备注标记，点击条目跳转，当前项自动滚动定位。
+  - 临时展开与恢复：搜索跳转经 `search_jump_to` 临时展开折叠祖先并记录到 `fold_backup`；关闭搜索（`close_search`，Esc/×/顶栏统一入口）、清空查询/条件变化、隐藏结果列表、切换分支/主选时恢复搜索前折叠；用户手动折叠/展开的节点会从备份移除，不被恢复逻辑覆盖。撤销快照（`map_snapshot_without_search_folds`）与保存剔除临时展开；撤销/重做恢复地图后若搜索仍开启则重新应用临时展开。搜索内部跳转保留本次分支根，主选变化后（`sync_search_selection`）清空旧分支根并按新主选刷新。
+  - 替换联动：`replace_advanced_disabled` 在正则、区分大小写或当前分支任一启用时禁用「替换当前/全部替换」并在搜索栏提示；默认 T06 行为不变。
+  - 测试：新增 8 项（model 3、app 5）：`model::tests::{t22_模型高级查找_默认兼容与分支隐藏后代, t22_模型大小写正则与错误提示, t22_模型结果标签与仅备注命中}`；`app::tests::{t22_默认行为兼容与分支范围含隐藏后代, t22_区分大小写与正则错误恢复, t22_结果列表顺序与上下跳转, t22_折叠临时展开与恢复, t22_撤销与保存不写入搜索临时展开}`；既有 `t06_*` 6 项继续通过。
+- **T69 渲染优化（部分完成，保持 `[~]`）**：
+  - `layout.rs`：`NodeBox` 新增 `pub subtree_bounds`（节点及全部可见后代的外接矩形，折叠时为节点自身矩形）；布局容器 `sizes`/`block_h`/`boxes` 按容量预分配。
+  - `canvas.rs`：节点交互/右键循环由遍历全部 `layout.boxes` 且每节点 `MindMap::find`/`can_promote`/`can_demote` 的 O(N) 查询，改为按树遍历 + 子树包围盒视口裁剪，元数据直接取自 `&Node` 并跳过整棵屏幕外子树；节点绘制复用可见遍历；树边按端点/子树包围盒裁剪，收集后一次 `painter.extend` 批量提交；树边贝塞尔采样在离开画布后提前停止（保留可见部分）；拖拽落点与框选起点统一为子树/点裁剪遍历；箭头链为空时先判；缩略图非根节点按 2px 网格去重槽位。
+  - 测试：新增 12 项（layout 2、canvas 10）：`layout::tests::{子树外接矩形包含自身与全部可见后代, 折叠后子树外接矩形收缩为节点自身矩形}`；`canvas::tests::{视口裁剪遍历与朴素过滤一致且保持文档顺序, 父节点在视口外时仍遍历到可见子节点, 宽树视口裁剪只访问画布附近节点, 右键菜单升降级判定与模型方法等价, 树边端点与包围盒裁剪, 树边贝塞尔采样在离开画布后提前停止且保留可见部分, 缩略图网格去重槽位计算, 拖拽落点与全量扫描一致且排除拖拽节点, 框选起点命中检测与全量矩形判定一致, 画布整帧渲染冒烟测试}`。
+  - **同机基准**（Windows 11，非独占，交错 3 轮，release `target\agent-render`，`perf` feature）：wide 100k GUI drag 平均约 495–514 ms → 63.0–63.4 ms，idle 534–591 ms → 60–64 ms；deep 100k drag 93.9–99.5 ms → 10.6–11.2 ms，idle 91–95 ms → 9.5–10.0 ms（约 8–9×）；headless wide layout 101.55 → 91.34 ms、drag_frame 118.39 → 104.78 ms；deep layout 94.49 → 83.42 ms、drag_frame 105.49 → 93.16 ms。本轮 before 受并行负载影响（wide 约 495–514 ms，高于 T68 基线 405.7 ms；deep 约 93.9–99.5 ms，高于 89.0 ms），非独占测量；after 明显低于 T68 基线。
+  - **未完成（保持 `[~]` 的原因）**：增量布局（需 app.rs 接口）、大纲虚拟化（ui.rs）、跨帧文字测量缓存（依赖 egui galley 缓存，text.rs 未改）、缩略图跨帧形状缓存（当前仅每帧网格去重）。
+- **T58 离线 HTML（已勾选）**：
+  - 新增 `src/offline_html.rs`：`to_offline_html` 生成单文件自包含 HTML——内联 CSS、Rust 侧服务端渲染的嵌套静态大纲、`<script type="application/json">` 数据与内联 vanilla JS（用 DOM API 绘制 SVG 交互导图）；支持离线查找、上下跳转、缩放/平移、适应窗口、折叠/展开与节点详情（备注/链接）。标题/备注/链接按纯文本处理，HTML 与 JSON 严格转义（`<`/`>`/`&`/U+2028/U+2029 转 `\uXXXX`）；CSP 为 `default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'`；JS 不使用 `innerHTML`/`eval`，链接只显示文本、不生成可点击 `href`，不执行导图内脚本或网络请求。
+  - 导出入口：`export::to_html`、`export_headless` 支持 `"html"`；`main.rs` 注册 `mod offline_html`，CLI `--export html <输入.mm> <输出.html>`，帮助与错误文案列出 html。
+  - 界面接线（lead）：`ExportKind::Html`、导出对话框过滤/内容类型、导出菜单「离线 HTML 网页…」，帮助/关于文案更新；未做真实点击。
+  - 测试与冒烟：新增 6 项 `t58_*`：`t58_离线html基本结构与离线自包含`、`t58_恶意内容严格转义不产生可执行内容`、`t58_转义函数边界`、`t58_空标题与深树离线html`、`t58_无头导出html与错误路径`、`t58_样本库离线html冒烟`。成员另用 headless Chrome + CDP 执行 37 项检查通过（脚本与产物在 `target\t58-cli`，不在仓库源码）；lead CLI 冒烟生成约 31042 字节、2 个 `script`、无外部 http URL。
+- **T53 JSON/CSV 导入（已勾选）**：
+  - `import.rs` 新增 `from_json`/`from_json_bytes`/`from_csv`/`from_csv_bytes -> anyhow::Result<MindMap>`；schema 与规则集中在导入模块注释。
+  - schema：`id` 必需（字符串或 JSON 整数，去首尾空白后非空且唯一）；`parent_id` 可选（缺省/null/空=根）；`order` 可选整数（同级升序稳定，缺省取记录 1 基序号）；`text` 必需字符串（除根外非空，原样保留仅统一换行，唯一根为空时用 JSON `title`/`fallback_title` 兜底）；`note` 可选（逐行 trim、去首尾空行、保留内部空行，空→None）。未知字段/列忽略。JSON 顶层支持数组或 `{"title":...,"nodes":[...]}`。
+  - CSV：必须带表头、逗号分隔、RFC 4180 引号字段（逗号/换行/`""` 转义）；表头大小写与顺序不敏感，必需 `id,text`，可选 `parent_id,order,note`；完全空行忽略，数据行列数须与表头一致；行号按源物理行统计（字段内换行计入）。
+  - 编码与错误：`*_bytes` 支持 UTF-8（含 BOM）优先、无 BOM 回退 GB18030/GBK，UTF-16 BOM 与无法解码明确报错；JSON 语法错误带行列；记录级错误（重复 ID、缺父、成环含自引用、多根、无根）带源行号，用轻量扫描器定位 JSON 记录起始物理行，CSV 报物理行；根必须恰好 1 条；控制字符按 XML 1.0 非法字符拒绝；层级上限 1024；外部 ID 不写入 `file_id`，运行期 `Node.id` 先序重编号 1..N；`note` 只写 `node.note`，不写 `note_html`/`rich_html`。
+  - 测试：新增 11 项 `t53_*`：`t53_json_正常导入与顺序`、`t53_csv_正常导入与引号换行`、`t53_csv_表头顺序大小写与未知列`、`t53_重复id报行号`、`t53_缺父与成环报行号`、`t53_多根与无根报错`、`t53_非法输入报行号`、`t53_记录字段类型与文本约束报行号`、`t53_json_对象包装与行号定位`、`t53_字节编码与标题兜底`、`t53_往返保存重开保持中文引号换行与顺序`。
+  - 界面接线（lead）：`ImportKind::{Json, Csv}`、菜单「JSON 数据 (.json)…」「CSV 表格数据 (.csv)…」、`load_structured_file`；未真实点击文件选择器。
+
+### 依赖与许可
+
+- 新增 `regex = "1"`（Cargo.lock 解析 1.13.2，T22 正则查找）与 `serde_json = "1"`（解析 1.0.157，T53 JSON 导入）；两者均为 **MIT OR Apache-2.0**、纯 Rust、无新增系统库。
+- `Cargo.lock` 新增相关传递依赖：`aho-corasick`、`regex-automata`、`regex-syntax`、`itoa`、`zmij` 等；**未单独量化 release 二进制的体积增量**。
+
+### 验证
+
+`cargo fmt --all -- --check`、`cargo test --locked`（**162 通过**、0 失败）、`cargo test --locked --features perf`（162 通过）、默认与 `--features perf` 的 `cargo clippy --locked --all-targets -- -D warnings`、`cargo check --locked --features screenshot`、`cargo check --locked --features "perf screenshot"`、`git diff --check` 均通过；顺带修复 `import.rs` 一处 `while_let_loop` clippy 问题。测试总数 125 → 162（T22 +8、T69 +12、T58 +6、T53 +11）。
+
+### 限制与未验证
+
+- 未做真实 GUI 手工操作/截图：覆盖搜索栏按钮、范围/选项下拉与结果列表点击、导出菜单的「离线 HTML 网页…」、导入菜单的文件选择器与 JSON/CSV 加载、以及本批所有新增的界面警告提示；核心逻辑由 app/export/import 测试与整帧渲染冒烟覆盖。
+- T22：正则/区分大小写/当前分支模式下替换禁用（有意设计）；默认 T06 替换仍为整图、不区分大小写的字面量匹配；T23 条件过滤未做。
+- T69：仅完成视口裁剪、树边裁剪批量提交、布局预分配与缩略图网格去重；增量布局、大纲虚拟化、跨帧文字测量缓存、缩略图跨帧形状缓存未做，未做真实鼠标 GUI 手测/截图；基准为单机非独占交错 3 轮，before 受并行负载影响，不是自动回归门禁。
+- T58：富文本节点/备注按纯文本回退，不内嵌图片；Firefox/Safari/移动端/触摸双指未测；超大图在浏览器中的性能未测；成员执行 rustfmt 曾按模块递归格式化 app.rs 两处空白，已由 lead 统一验证为纯格式改动。
+- T53：未支持分号/Tab CSV、UTF-16、富字段；JSON 行号定位器若 schema 扩展需同步维护；标题换行写入 `.mm` 属性可能被严格 XML 外部解析器规范化（既有 `mm.rs` 行为，T05 另行覆盖）。
+- T05 真实 FreeMind 1.0.1 互操作仍待原版环境；三平台远端 CI 未运行（改动未提交/推送）。
+
+### 下一步
+
+- 按 TODO 推进可执行的 P1/P2：T70 内存与异步评估、T23 条件过滤、T24–T26 多文档、T27/T28 富文本与备注面板等；T69 的增量布局（需 app.rs 接口）、大纲虚拟化（ui.rs）与跨帧缓存留待后续批次；T05 仍 blocked；提交/推送待用户确认。
+
 ## 2026-12-15 · 批次 16（第 14 轮）：T06 查找替换完成
 
 ### 完成

@@ -1,8 +1,8 @@
 //! 画布绘制、命中测试、三区拖拽、右键菜单、内联编辑、箭头连线拾取与缩略图（Minimap）。
 
-use crate::app::{Dragging, DropTarget, DropZone, FreemindApp, Marquee};
+use crate::app::{Dragging, DropTarget, DropZone, FreemindApp, Marquee, View};
 use crate::icons;
-use crate::layout::{self, NodeBox, Side};
+use crate::layout::{self, Layout, NodeBox, Side};
 use crate::model::{ChildSort, Node, NodeId};
 use crate::text;
 use crate::theme;
@@ -12,6 +12,49 @@ use eframe::egui::{
 };
 
 impl FreemindApp {
+    /// 处理触屏双指捏合缩放与双指平移。
+    ///
+    /// 返回 `true` 表示当前处于双指手势（或手势后仍有触点未抬起）：此时跳过单指画布
+    /// 点击/拖动，避免 egui-winit 把首个触点模拟成鼠标后误拖节点、框选、清空选区或拖动缩略图。
+    fn handle_touch_canvas_gesture(
+        &mut self,
+        ctx: &Context,
+        canvas: Rect,
+        minimap_rect: Option<Rect>,
+    ) -> bool {
+        let multi_touch = ctx.input(|i| i.multi_touch());
+        // 仅在画布内起手（排除缩略图区域与文字编辑状态）识别手势，避免抢占缩略图或编辑框触摸。
+        let pinch_in_canvas = multi_touch.is_some_and(|mt| {
+            self.editing.is_none()
+                && canvas.contains(mt.start_pos)
+                && !minimap_rect.is_some_and(|mr| mr.contains(mt.start_pos))
+        });
+        if pinch_in_canvas {
+            let mt = multi_touch.expect("pinch_in_canvas 已保证双指信息存在");
+            if !self.touch_gesture_suppress {
+                // 第二根手指落下时取消已开始的单指节点拖动/框选，手势结束后也不提交拖动结果。
+                self.drag = None;
+                self.drop_target = None;
+                self.marquee = None;
+            }
+            self.touch_gesture_suppress = true;
+            // zoom_delta 与 translation_delta 都是 egui 基于相邻触摸帧计算的逐帧增量；
+            // 单帧限制倍率，避免触点跳变造成缩放突变。
+            let zoom_delta = if mt.zoom_delta.is_finite() {
+                mt.zoom_delta.clamp(0.5, 2.0)
+            } else {
+                1.0
+            };
+            self.zoom_about(mt.center_pos, canvas, zoom_delta);
+            if mt.translation_delta.x.is_finite() && mt.translation_delta.y.is_finite() {
+                self.view.pan += mt.translation_delta;
+            }
+            // 触摸移动事件通常已触发重绘，这里显式请求一帧以保证手势跟手。
+            ctx.request_repaint();
+        }
+        self.touch_gesture_suppress
+    }
+
     pub(crate) fn canvas_ui(&mut self, ui: &mut Ui, ctx: &Context) {
         let rect = ui.available_rect_before_wrap();
         self.canvas = rect;
@@ -68,7 +111,6 @@ impl FreemindApp {
         if let Some(id) = self.ensure_visible_pending.take() {
             self.ensure_node_visible(id, rect);
         }
-
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, self.prefs.theme.canvas_bg());
 
@@ -90,9 +132,20 @@ impl FreemindApp {
             .map(|(mr, p)| mr.contains(p))
             .unwrap_or(false);
 
+        // 双指缩放/平移优先：手势期间及抬手前不响应单指画布指针。
+        let suppress_pointer = self.handle_touch_canvas_gesture(ctx, rect, minimap_rect);
+
         // 背景交互：点击空白取消选择/取消连线模式、拖动平移
-        let bg = ui.interact(rect, Id::new("mindmap_canvas"), Sense::click_and_drag());
-        if bg.clicked() && !pointer_in_minimap {
+        let bg = ui.interact(
+            rect,
+            Id::new("mindmap_canvas"),
+            if suppress_pointer {
+                Sense::hover()
+            } else {
+                Sense::click_and_drag()
+            },
+        );
+        if !suppress_pointer && bg.clicked() && !pointer_in_minimap {
             if self.editing.is_some() {
                 self.commit_edit(ctx);
             }
@@ -103,7 +156,8 @@ impl FreemindApp {
         }
         // T20：Shift + 空白拖动框选；不按 Shift 的空白拖动仍平移，不抢占原有平移。
         let shift_held = ctx.input(|i| i.modifiers.shift);
-        if bg.drag_started()
+        if !suppress_pointer
+            && bg.drag_started()
             && shift_held
             && !pointer_in_minimap
             && self.marquee.is_none()
@@ -111,11 +165,7 @@ impl FreemindApp {
         {
             if let Some(origin) = ctx.input(|i| i.pointer.press_origin()) {
                 // 指针落点必须在空白处；从节点上开始的 Shift 拖动仍是节点拖拽/范围点选。
-                let origin_on_node = self
-                    .layout
-                    .boxes
-                    .values()
-                    .any(|nb| self.view.rect_to_screen(rect, nb.rect).contains(origin));
+                let origin_on_node = self.node_at_screen(rect, origin);
                 if !origin_on_node {
                     self.marquee = Some(Marquee {
                         start: origin,
@@ -124,18 +174,25 @@ impl FreemindApp {
                 }
             }
         }
-        if let Some(marquee) = self.marquee.as_mut() {
-            if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
-                marquee.current = pos;
+        if !suppress_pointer {
+            if let Some(marquee) = self.marquee.as_mut() {
+                if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                    marquee.current = pos;
+                }
             }
         }
-        if self.marquee.is_some() && !ctx.input(|i| i.pointer.primary_down()) {
+        if !suppress_pointer && self.marquee.is_some() && !ctx.input(|i| i.pointer.primary_down()) {
             self.finish_marquee(ctx, rect);
-        } else if self.marquee.is_none() && bg.dragged() && !pointer_in_minimap && !shift_held {
+        } else if !suppress_pointer
+            && self.marquee.is_none()
+            && bg.dragged()
+            && !pointer_in_minimap
+            && !shift_held
+        {
             self.view.pan += bg.drag_delta();
         }
         // 中键拖动平移（在画布内）
-        if ctx.input(|i| i.pointer.middle_down()) {
+        if !suppress_pointer && ctx.input(|i| i.pointer.middle_down()) {
             if let Some(p) = ctx.input(|i| i.pointer.hover_pos()) {
                 if rect.contains(p) && !pointer_in_minimap {
                     self.view.pan += ctx.input(|i| i.pointer.delta());
@@ -163,59 +220,70 @@ impl FreemindApp {
         // T08/T09：选区在帧开始时取一次，供节点右键菜单的批量入口使用
         let selection_ids = self.selected_ids();
         let selection_count = selection_ids.len();
-
         {
             let view = self.view;
             let root_id = self.map.root.id;
-            for (id, nb) in &self.layout.boxes {
-                if Some(*id) == editing_id {
+            // T69：先按视口裁剪收集真正与画布相交的节点（文档顺序；整棵屏幕外子树由
+            // `NodeBox::subtree_bounds` 跳过），再只对它们注册交互与右键菜单。旧实现遍历
+            // 全部 layout.boxes，并对每个可见节点反复 `MindMap::find`/`parent_of`/`index_of`
+            // （均为 O(N) 线性查找），100k 宽树上退化成 O(可见节点数 × 节点总数)；现在节点
+            // 数据直接取自遍历到的 `&Node` 与同级下标。
+            let mut visible_nodes: Vec<(&Node, &NodeBox, usize)> = Vec::new();
+            let vp = Viewport {
+                view,
+                canvas: rect,
+                query: rect,
+                margin: 0.0,
+            };
+            visit_visible_nodes(
+                &self.map.root,
+                0,
+                &self.layout,
+                vp,
+                &mut |node, nb, index| visible_nodes.push((node, nb, index)),
+            );
+            for (node, nb, index) in visible_nodes {
+                if suppress_pointer {
+                    continue;
+                }
+                let nid = node.id;
+                if Some(nid) == editing_id {
                     continue;
                 }
                 let scr = view.rect_to_screen(rect, nb.rect);
-                if !scr.intersects(rect) {
-                    continue;
-                }
-                let resp = ui.interact(scr, Id::new(("node", *id)), Sense::click_and_drag());
+                let resp = ui.interact(scr, Id::new(("node", nid)), Sense::click_and_drag());
                 if resp.hovered() {
-                    hovered_node = Some(*id);
+                    hovered_node = Some(nid);
                 }
                 if resp.clicked() {
-                    clicked_node = Some(*id);
+                    clicked_node = Some(nid);
                 }
                 if resp.double_clicked() && !is_linking {
-                    dbl_node = Some(*id);
+                    dbl_node = Some(nid);
                 }
                 if resp.drag_started() && !is_linking {
                     drag_start = Some((
-                        *id,
+                        nid,
                         ctx.input(|i| i.pointer.interact_pos())
                             .unwrap_or(scr.center()),
                     ));
                 }
 
                 // 节点右键上下文菜单
-                let nid = *id;
                 let is_root = nid == root_id;
                 let is_l1 = nb.depth == 1;
-                let node_has_link = self
-                    .map
-                    .find(nid)
-                    .and_then(|n| n.link.as_deref())
+                let node_has_link = node
+                    .link
+                    .as_deref()
                     .map(|s| !s.trim().is_empty())
                     .unwrap_or(false);
-                let node_has_cloud = self.map.find(nid).and_then(|n| n.cloud.as_ref()).is_some();
-                let node_icons = self
-                    .map
-                    .find(nid)
-                    .map(|n| n.icons.clone())
-                    .unwrap_or_default();
-                let node_has_rich = self
-                    .map
-                    .find(nid)
-                    .map(|n| n.rich_html.is_some())
-                    .unwrap_or(false);
-                let node_can_promote = self.map.can_promote(nid);
-                let node_can_demote = self.map.can_demote(nid);
+                let node_has_cloud = node.cloud.is_some();
+                let node_icons = node.icons.clone();
+                let node_has_rich = node.rich_html.is_some();
+                // 与 MindMap::can_promote / can_demote 等价：深度 >= 2 才可升一级；
+                // 存在前一个同级节点（同级下标 > 0）才可降一级。
+                let node_can_promote = nb.depth >= 2;
+                let node_can_demote = index > 0;
                 let node_in_selection = selection_ids.contains(&nid);
                 let batch_context = node_in_selection && selection_count > 1;
                 resp.context_menu(|ui| {
@@ -447,15 +515,14 @@ impl FreemindApp {
                     let mr =
                         Rect::from_center_size(c, vec2(18.0 * z, 18.0 * z).max(vec2(16.0, 16.0)));
                     if ui
-                        .interact(mr, Id::new(("fold", *id)), Sense::click())
+                        .interact(mr, Id::new(("fold", nid)), Sense::click())
                         .clicked()
                     {
-                        fold_toggle = Some(*id);
+                        fold_toggle = Some(nid);
                     }
                 }
             }
         }
-
         // 执行右键菜单动作
         if let Some(action) = context_action {
             self.apply_context_action(action, ctx);
@@ -521,7 +588,7 @@ impl FreemindApp {
 
         // 绘制（沿树递归，O(N) 复杂度）
         self.paint_edges(&painter, rect);
-        self.paint_nodes_rec(&painter, &self.map.root, rect, editing_id);
+        self.paint_nodes_rec(&painter, rect, editing_id);
         self.paint_arrowlinks(&painter, rect);
         if let Some(marquee) = self.marquee {
             let r = Rect::from_two_pos(marquee.start, marquee.current);
@@ -585,7 +652,7 @@ impl FreemindApp {
 
         // 右下角缩略图（Minimap）：PNG 截图帧不绘制
         if let Some(mr) = minimap_rect {
-            self.paint_minimap(ui, &painter, rect, mr);
+            self.paint_minimap(ui, &painter, rect, mr, !suppress_pointer);
         }
 
         // 截图（导出 PNG）：在完成布局与 fit 的这一帧请求，下一帧拿到图像
@@ -594,6 +661,30 @@ impl FreemindApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
             ctx.request_repaint();
         }
+
+        // 所有触点/指针都抬起后才解除双指手势抑制，避免抬起最后一根手指时产生误点击。
+        if self.touch_gesture_suppress && !ctx.input(|i| i.any_touches() || i.pointer.any_down()) {
+            self.touch_gesture_suppress = false;
+        }
+    }
+
+    /// 屏幕坐标 `pos` 是否落在任一布局节点内（用于判断 Shift 框选起点是否在空白处）。
+    ///
+    /// 与鼠标命中同理使用视口裁剪，避免每次框选起点都遍历全部节点。
+    fn node_at_screen(&self, canvas: Rect, pos: Pos2) -> bool {
+        let vp = Viewport {
+            view: self.view,
+            canvas,
+            query: Rect::from_center_size(pos, vec2(0.0, 0.0)),
+            margin: 0.0,
+        };
+        let mut hit = false;
+        visit_visible_nodes(&self.map.root, 0, &self.layout, vp, &mut |_, nb, _| {
+            if vp.screen(nb.rect).contains(pos) {
+                hit = true;
+            }
+        });
+        hit
     }
 
     /// 命中检测拖拽的三区落点（根节点区分左/右，普通节点区分上插入/子节点/下插入）。
@@ -602,19 +693,25 @@ impl FreemindApp {
         let drag_group = self.drag_group_for(drag_id);
         let root_id = self.map.root.id;
         let mut best: Option<(f32, NodeId, Rect)> = None;
-        for (id, nb) in &self.layout.boxes {
+        // T69：落点必须包含指针，因此只遍历“子树外接矩形（外扩 4px）包含指针”的节点。
+        let vp = Viewport {
+            view: self.view,
+            canvas,
+            query: Rect::from_center_size(pos, vec2(0.0, 0.0)),
+            margin: 4.0,
+        };
+        visit_visible_nodes(&self.map.root, 0, &self.layout, vp, &mut |node, nb, _| {
+            let id = node.id;
             // 拖拽节点及同一批量组内的节点都不能作为落点（T21）。
-            if *id == drag_id || drag_group.contains(id) {
-                continue;
+            if id == drag_id || drag_group.contains(&id) {
+                return;
             }
-            let scr = self.view.rect_to_screen(canvas, nb.rect);
-            if scr.expand(4.0).contains(pos) {
-                let area = scr.width() * scr.height();
-                if best.map(|(a, _, _)| area < a).unwrap_or(true) {
-                    best = Some((area, *id, scr));
-                }
+            let scr = vp.screen(nb.rect);
+            let area = scr.width() * scr.height();
+            if best.map(|(a, _, _)| area < a).unwrap_or(true) {
+                best = Some((area, id, scr));
             }
-        }
+        });
         let (_, target_id, scr) = best?;
         let zone = if target_id == root_id {
             if pos.x < scr.center().x {
@@ -786,71 +883,100 @@ impl FreemindApp {
     }
 
     fn paint_edges(&self, painter: &egui::Painter, canvas: Rect) {
-        let zoom = self.view.zoom;
-        self.map.for_each(|parent| {
-            let Some(pb) = self.layout.boxes.get(&parent.id) else {
-                return;
+        // T69：边按视口裁剪后批量提交（一次 `painter.extend`），既跳过屏幕外连线，
+        // 也避免逐条加形状时反复获取绘制列表锁。父/子节点都在屏幕外但连线穿过画布时
+        // 仍会绘制，保持原有视觉行为。
+        let mut shapes: Vec<egui::Shape> = Vec::new();
+        self.collect_edges_rec(&mut shapes, &self.map.root, canvas, self.view.zoom);
+        if !shapes.is_empty() {
+            painter.extend(shapes);
+        }
+    }
+
+    /// 递归收集需要绘制的树边，追加到 `shapes`（由 `paint_edges` 统一提交）。
+    ///
+    /// - 整棵子树（含描边余量）在视口外时跳过，不再进入其后代；
+    /// - 单条边按两端点包围盒裁剪，屏幕外且不穿过画布的边不构建采样点；
+    /// - 父节点在屏幕外但子节点/连线在屏幕内时仍会绘制该边。
+    fn collect_edges_rec(
+        &self,
+        shapes: &mut Vec<egui::Shape>,
+        parent: &Node,
+        canvas: Rect,
+        zoom: f32,
+    ) {
+        let Some(pb) = self.layout.boxes.get(&parent.id) else {
+            return;
+        };
+        if parent.folded || parent.children.is_empty() {
+            return;
+        }
+        // 描边宽度随缩放增大，子树裁剪余量按最大边宽（theme 中上限 8.0）计算。
+        let margin = (8.0 * zoom).max(2.0);
+        let vp = Viewport {
+            view: self.view,
+            canvas,
+            query: canvas,
+            margin,
+        };
+        if !vp.intersects(pb.subtree_bounds) {
+            return;
+        }
+        let p_rect = vp.screen(pb.rect);
+        for c in &parent.children {
+            let Some(cb) = self.layout.boxes.get(&c.id) else {
+                continue;
             };
-            let p_rect = self.view.rect_to_screen(canvas, pb.rect);
-            for c in &parent.children {
-                let Some(cb) = self.layout.boxes.get(&c.id) else {
-                    continue;
-                };
-                let c_rect = self.view.rect_to_screen(canvas, cb.rect);
-                let (p1, p2) = if cb.side == Side::Left {
-                    (
-                        pos2(p_rect.left(), p_rect.center().y),
-                        pos2(c_rect.right(), c_rect.center().y),
-                    )
-                } else {
-                    (
-                        pos2(p_rect.right(), p_rect.center().y),
-                        pos2(c_rect.left(), c_rect.center().y),
-                    )
-                };
-                let color = theme::edge_color_for(c, cb.branch);
-                let width = (theme::edge_width_for(c) * zoom).max(1.0);
-                let stroke = Stroke::new(width, color);
+            let c_rect = vp.screen(cb.rect);
+            let (p1, p2) = edge_endpoints(p_rect, c_rect, cb.side);
+            let width = (theme::edge_width_for(c) * zoom).max(1.0);
+            if segment_visible(p1, p2, width.max(2.0), canvas) {
+                let stroke = Stroke::new(width, theme::edge_color_for(c, cb.branch));
                 if theme::edge_is_linear(c) {
-                    painter.line_segment([p1, p2], stroke);
+                    shapes.push(egui::Shape::line_segment([p1, p2], stroke));
                 } else {
                     let mid = (p2.x - p1.x).abs() * 0.5;
                     let s = if cb.side == Side::Left { -1.0 } else { 1.0 };
                     let c1 = pos2(p1.x + s * mid, p1.y);
                     let c2 = pos2(p2.x - s * mid, p2.y);
-                    paint_bezier(painter, p1, c1, c2, p2, stroke);
+                    shapes.push(bezier_shape_culled(
+                        p1,
+                        c1,
+                        c2,
+                        p2,
+                        stroke,
+                        canvas,
+                        width.max(2.0),
+                    ));
                 }
             }
-        });
+            if !c.folded && vp.intersects(cb.subtree_bounds) {
+                self.collect_edges_rec(shapes, c, canvas, zoom);
+            }
+        }
     }
 
-    /// 递归绘制所有可见节点（O(N) 复杂度，同时做视口裁剪）。
-    fn paint_nodes_rec(
-        &self,
-        painter: &egui::Painter,
-        node: &Node,
-        canvas: Rect,
-        editing_id: Option<NodeId>,
-    ) {
-        let Some(nb) = self.layout.boxes.get(&node.id) else {
-            return;
+    /// 绘制所有可见节点（视口裁剪；整棵屏幕外子树由 `subtree_bounds` 跳过）。
+    fn paint_nodes_rec(&self, painter: &egui::Painter, canvas: Rect, editing_id: Option<NodeId>) {
+        let vp = Viewport {
+            view: self.view,
+            canvas,
+            query: canvas,
+            margin: 24.0,
         };
-        let scr = self.view.rect_to_screen(canvas, nb.rect);
-        if scr.expand(24.0).intersects(canvas) {
+        visit_visible_nodes(&self.map.root, 0, &self.layout, vp, &mut |node, nb, _| {
             self.paint_node(painter, node, nb, canvas, Some(node.id) == editing_id);
-        }
-        if node.folded {
-            return;
-        }
-        for c in &node.children {
-            self.paint_nodes_rec(painter, c, canvas, editing_id);
-        }
+        });
     }
 
     /// 绘制可见节点之间的箭头链接（`<arrowlink>`）。
     fn paint_arrowlinks(&self, painter: &egui::Painter, canvas: Rect) {
         let z = self.view.zoom;
         self.map.for_each(|node| {
+            // 绝大多数节点没有箭头链接；先判空，避免给每个节点都查一次布局映射。
+            if node.arrowlinks.is_empty() {
+                return;
+            }
             let Some(src) = self.layout.boxes.get(&node.id) else {
                 return;
             };
@@ -1272,7 +1398,14 @@ impl FreemindApp {
     }
 
     /// 右下角缩略图（Minimap）：显示全图节点分布与当前视口范围，支持点击/拖动定位。
-    fn paint_minimap(&mut self, ui: &mut Ui, painter: &egui::Painter, canvas: Rect, mr: Rect) {
+    fn paint_minimap(
+        &mut self,
+        ui: &mut Ui,
+        painter: &egui::Painter,
+        canvas: Rect,
+        mr: Rect,
+        interactive: bool,
+    ) {
         let b = self.layout.bounds;
         if !b.is_finite() || b.width() < 1.0 || b.height() < 1.0 {
             return;
@@ -1303,10 +1436,28 @@ impl FreemindApp {
         };
 
         // 画节点色块
+        // T69：大图下成百上千的节点会映射到缩略图同一小块区域，逐个提交形状既慢又互相覆盖。
+        // 按 2px 网格去重：同一网格只画第一个非根节点，根节点始终绘制；形状数从节点数降到
+        // 网格数上限（176×116 的缩略图约为 4000 格），视觉上重叠色块本来就无法区分。
+        const MINIMAP_GRID: f32 = 2.0;
+        let grid_w = ((inner.width() / MINIMAP_GRID).ceil() as usize + 1).max(1);
+        let grid_h = ((inner.height() / MINIMAP_GRID).ceil() as usize + 1).max(1);
+        let mut seen = vec![false; grid_w * grid_h];
+        let root_id = self.map.root.id;
         for (id, nb) in &self.layout.boxes {
             let r = Rect::from_min_max(to_mini(nb.rect.min), to_mini(nb.rect.max));
             let r = Rect::from_center_size(r.center(), r.size().max(vec2(3.0, 2.0)));
-            let c = if *id == self.map.root.id {
+            if *id != root_id {
+                if let Some(slot) =
+                    minimap_grid_slot(r.center(), inner, MINIMAP_GRID, grid_w, grid_h)
+                {
+                    if seen[slot] {
+                        continue;
+                    }
+                    seen[slot] = true;
+                }
+            }
+            let c = if *id == root_id {
                 self.prefs.theme.root_fill()
             } else {
                 theme::branch_color(nb.branch)
@@ -1329,8 +1480,16 @@ impl FreemindApp {
         }
 
         // 点击或拖动缩略图，直接平移主画布到对应世界坐标
-        let resp = ui.interact(mr, Id::new("mindmap_minimap"), Sense::click_and_drag());
-        if resp.clicked() || resp.dragged() {
+        let resp = ui.interact(
+            mr,
+            Id::new("mindmap_minimap"),
+            if interactive {
+                Sense::click_and_drag()
+            } else {
+                Sense::hover()
+            },
+        );
+        if interactive && (resp.clicked() || resp.dragged()) {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let target_world = world_b.center() + (pos - inner.center()) / scale;
                 self.view.pan = -(target_world.to_vec2() * self.view.zoom);
@@ -1379,20 +1538,168 @@ fn quantize(size: f32) -> f32 {
     (size * 2.0).round() / 2.0
 }
 
-/// 采样三次贝塞尔曲线并绘制。
-fn paint_bezier(painter: &egui::Painter, p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2, stroke: Stroke) {
+/// 视口裁剪上下文（T69）。
+///
+/// - `view` + `canvas`：把世界坐标变换到屏幕坐标（`canvas` 同时决定屏幕原点，必须始终是真实画布）；
+/// - `query`：用于“是否与视口相交/是否命中”的屏幕矩形，通常等于 `canvas`；拖拽落点/框选起点
+///   命中检测时是目标点处的零尺寸矩形；
+/// - `margin`：把屏幕矩形外扩的像素数（节点绘制留 24px，边留描边余量，命中留 0 或 4px）。
+#[derive(Clone, Copy)]
+struct Viewport {
+    view: View,
+    canvas: Rect,
+    query: Rect,
+    margin: f32,
+}
+
+impl Viewport {
+    /// 世界坐标矩形变换到屏幕坐标（使用真实画布原点，不受 `query` 影响）。
+    fn screen(&self, world: Rect) -> Rect {
+        self.view.rect_to_screen(self.canvas, world)
+    }
+
+    /// 世界坐标矩形变换到屏幕并外扩 `margin` 后，是否与 `query` 相交。
+    fn intersects(&self, world: Rect) -> bool {
+        self.screen(world)
+            .expand(self.margin)
+            .intersects(self.query)
+    }
+}
+
+/// 按文档顺序遍历与视口可能相交的节点（T69 视口裁剪的统一入口）。
+///
+/// 用布局阶段记录的 `NodeBox::subtree_bounds` 剪枝：节点及其全部可见后代的并集都在视口外时
+/// 整棵子树跳过；否则仅当节点自身矩形（外扩边距）与判定区域相交时回调
+/// `f(node, nodebox, 同级下标)`，并继续遍历其后代（父节点在屏幕外但子节点在屏幕内的情况
+/// 仍会访问到子节点）。折叠节点的后代不在布局中，直接跳过。
+///
+/// 调用方不再需要 `MindMap::find`（O(N) 线性查找）获取节点数据。
+fn visit_visible_nodes<'a, F>(
+    node: &'a Node,
+    index: usize,
+    layout: &'a Layout,
+    vp: Viewport,
+    f: &mut F,
+) where
+    F: FnMut(&'a Node, &'a NodeBox, usize),
+{
+    let Some(nb) = layout.boxes.get(&node.id) else {
+        return;
+    };
+    if !vp.intersects(nb.subtree_bounds) {
+        return;
+    }
+    if vp.intersects(nb.rect) {
+        f(node, nb, index);
+    }
+    if node.folded {
+        return;
+    }
+    for (i, c) in node.children.iter().enumerate() {
+        visit_visible_nodes(c, i, layout, vp, f);
+    }
+}
+
+/// 父子节点之间的树边端点（屏幕坐标）：左分支从父节点左侧连到子节点右侧，
+/// 其余从父节点右侧连到子节点左侧。
+fn edge_endpoints(p_rect: Rect, c_rect: Rect, side: Side) -> (Pos2, Pos2) {
+    if side == Side::Left {
+        (
+            pos2(p_rect.left(), p_rect.center().y),
+            pos2(c_rect.right(), c_rect.center().y),
+        )
+    } else {
+        (
+            pos2(p_rect.right(), p_rect.center().y),
+            pos2(c_rect.left(), c_rect.center().y),
+        )
+    }
+}
+
+/// 连线两端点包围盒外扩 `pad` 像素后是否与画布相交。
+/// 贝塞尔控制点落在两端点包围盒内，因此该判定对直线与曲线都成立，可用来跳过屏幕外连线。
+fn segment_visible(p1: Pos2, p2: Pos2, pad: f32, canvas: Rect) -> bool {
+    Rect::from_two_pos(p1, p2).expand(pad).intersects(canvas)
+}
+
+/// 缩略图去重网格：把屏幕点映射到 `inner` 内边长为 `grid` 的格子下标；落在网格外或
+/// 网格参数非法时返回 `None`（调用方应直接绘制，不做去重）。
+fn minimap_grid_slot(
+    center: Pos2,
+    inner: Rect,
+    grid: f32,
+    grid_w: usize,
+    grid_h: usize,
+) -> Option<usize> {
+    if !grid.is_finite() || grid <= 0.0 {
+        return None;
+    }
+    let gx = ((center.x - inner.left()) / grid).floor();
+    let gy = ((center.y - inner.top()) / grid).floor();
+    if gx < 0.0 || gy < 0.0 {
+        return None;
+    }
+    let (gx, gy) = (gx as usize, gy as usize);
+    if gx < grid_w && gy < grid_h {
+        Some(gy * grid_w + gx)
+    } else {
+        None
+    }
+}
+
+/// 采样树边的三次贝塞尔曲线并做提前停止，返回折线点（用于视口裁剪后的绘制）。
+///
+/// 树边控制点满足 c1.y = p0.y、c2.y = p3.y 且 c1.x、c2.x 落在两端点之间，因此曲线在
+/// x、y 两个坐标上各自单调。某个坐标沿前进方向越过画布（外扩 `pad`）后，剩余采样点
+/// 不可能再回到画布内，直接停止采样；被丢弃的部分原本也会被绘制裁剪矩形裁掉，视觉一致。
+fn bezier_points_culled(
+    p0: Pos2,
+    c1: Pos2,
+    c2: Pos2,
+    p3: Pos2,
+    canvas: Rect,
+    pad: f32,
+) -> Vec<Pos2> {
     const N: usize = 24;
+    let bounds = canvas.expand(pad);
+    let dx = p3.x - p0.x;
+    let dy = p3.y - p0.y;
     let mut pts = Vec::with_capacity(N + 1);
-    for i in 0..=N {
+    pts.push(p0);
+    for i in 1..=N {
         let t = i as f32 / N as f32;
         let u = 1.0 - t;
         let x =
-            u * u * u * p0.x + 3.0 * u * u * t * p1.x + 3.0 * u * t * t * p2.x + t * t * t * p3.x;
+            u * u * u * p0.x + 3.0 * u * u * t * c1.x + 3.0 * u * t * t * c2.x + t * t * t * p3.x;
         let y =
-            u * u * u * p0.y + 3.0 * u * u * t * p1.y + 3.0 * u * t * t * p2.y + t * t * t * p3.y;
+            u * u * u * p0.y + 3.0 * u * u * t * c1.y + 3.0 * u * t * t * c2.y + t * t * t * p3.y;
         pts.push(pos2(x, y));
+        let past_x = (dx > 0.0 && x > bounds.right()) || (dx < 0.0 && x < bounds.left());
+        let past_y = (dy > 0.0 && y > bounds.bottom()) || (dy < 0.0 && y < bounds.top());
+        if past_x || past_y {
+            break;
+        }
     }
-    painter.add(egui::Shape::line(pts, stroke));
+    pts
+}
+
+/// 生成树边的贝塞尔折线形状；只有两个点（多数屏幕外长边在首段就离开画布）时用
+/// `Shape::line_segment`，避免为短桩分配点集。
+fn bezier_shape_culled(
+    p0: Pos2,
+    c1: Pos2,
+    c2: Pos2,
+    p3: Pos2,
+    stroke: Stroke,
+    canvas: Rect,
+    pad: f32,
+) -> egui::Shape {
+    let pts = bezier_points_culled(p0, c1, c2, p3, canvas, pad);
+    if pts.len() == 2 {
+        egui::Shape::line_segment([pts[0], pts[1]], stroke)
+    } else {
+        egui::Shape::line(pts, stroke)
+    }
 }
 
 /// 画节点右侧状态小徽标（备注 `N` / 链接 `L`）。
@@ -1422,5 +1729,762 @@ fn paint_quad_dashed(painter: &egui::Painter, p0: Pos2, p1: Pos2, p2: Pos2, stro
             painter.line_segment([prev, cur], stroke);
         }
         prev = cur;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{AppPrefs, SearchState};
+    use crate::layout::LayoutStyle;
+    use crate::model::MindMap;
+    use eframe::egui::Vec2;
+
+    /// 测试用近似文本测量（与 layout.rs 测试一致）：中文按字号宽、ASCII 按 0.55 字号宽，
+    /// 行高 = 字号 × 1.2。
+    fn fake_measure(n: &Node, font: f32) -> egui::Vec2 {
+        let w: f32 = n
+            .text
+            .chars()
+            .map(|c| if c.is_ascii() { font * 0.55 } else { font })
+            .sum();
+        vec2(w, font * 1.2)
+    }
+
+    /// 构造带左右分支、多层子树和折叠分支的测试树；返回地图与折叠节点 id。
+    fn sample_map() -> (MindMap, NodeId) {
+        let mut map = MindMap::with_root_text("根");
+        let a = map.add_child(1, "甲", None).unwrap();
+        let a1 = map.add_child(a, "甲一", None).unwrap();
+        map.add_child(a, "甲二", None);
+        map.add_child(a1, "甲一子", None);
+        let b = map.add_child(1, "乙", None).unwrap();
+        map.find_mut(b).unwrap().position = Some("left".into());
+        map.add_child(b, "乙一", None);
+        let c = map.add_child(1, "丙", None).unwrap();
+        map.add_child(c, "丙一", None);
+        map.find_mut(c).unwrap().folded = true;
+        let d = map.add_child(1, "丁", None).unwrap();
+        let d1 = map.add_child(d, "丁一", None).unwrap();
+        map.add_child(d1, "丁一子", None);
+        (map, c)
+    }
+
+    /// 不做子树剪枝的朴素遍历：所有自身矩形与视口相交的节点（文档顺序、含同级下标）。
+    /// 用于核对 `visit_visible_nodes` 的剪枝既不漏也不多。
+    #[allow(clippy::too_many_arguments)]
+    fn naive_visible(
+        node: &Node,
+        index: usize,
+        layout: &Layout,
+        view: View,
+        canvas: Rect,
+        margin: f32,
+        out: &mut Vec<(NodeId, usize)>,
+    ) {
+        let Some(nb) = layout.boxes.get(&node.id) else {
+            return;
+        };
+        if view
+            .rect_to_screen(canvas, nb.rect)
+            .expand(margin)
+            .intersects(canvas)
+        {
+            out.push((node.id, index));
+        }
+        if node.folded {
+            return;
+        }
+        for (i, c) in node.children.iter().enumerate() {
+            naive_visible(c, i, layout, view, canvas, margin, out);
+        }
+    }
+
+    fn collect_visible(
+        map: &MindMap,
+        layout: &Layout,
+        view: View,
+        canvas: Rect,
+        margin: f32,
+    ) -> Vec<(NodeId, usize)> {
+        let vp = Viewport {
+            view,
+            canvas,
+            query: canvas,
+            margin,
+        };
+        let mut got = Vec::new();
+        visit_visible_nodes(&map.root, 0, layout, vp, &mut |node, _, index| {
+            got.push((node.id, index));
+        });
+        got
+    }
+
+    /// 构造仅用于画布测试的 FreemindApp（字段与 app.rs 测试辅助函数一致）。
+    fn test_app(map: MindMap) -> FreemindApp {
+        let layout = layout::layout(&map, &LayoutStyle::default(), fake_measure);
+        let total = map.total_nodes();
+        let visible = map.visible_nodes();
+        FreemindApp {
+            map,
+            style: LayoutStyle::default(),
+            layout,
+            layout_rev: 0,
+            map_rev: 1,
+            layout_editing: None,
+            view: View {
+                pan: Vec2::ZERO,
+                zoom: 1.0,
+            },
+            selected: Some(1),
+            multi_selected: vec![1],
+            selection_anchor: Some(1),
+            editing: None,
+            drag: None,
+            marquee: None,
+            touch_gesture_suppress: false,
+            drop_target: None,
+            linking_from: None,
+            clipboard: Vec::new(),
+            clipboard_text: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            file_path: None,
+            dirty: false,
+            status: String::new(),
+            status_until: 0.0,
+            show_help: false,
+            show_about: false,
+            show_close_dialog: false,
+            allow_close: false,
+            pending_png: None,
+            png_need_frame: false,
+            note_editor: None,
+            rich_editor: None,
+            pending_save: None,
+            backup_root: None,
+            draft_recovery: None,
+            history_view: None,
+            drafts_scanned: false,
+            disk_state: None,
+            doc_lock: None,
+            other_instance: false,
+            pending_conflict: None,
+            pending_keep_delete: None,
+            pending_merge: None,
+            search: SearchState::default(),
+            prefs: AppPrefs::default(),
+            canvas: Rect::NOTHING,
+            fit_pending: false,
+            ensure_visible_pending: None,
+            center_node_pending: None,
+            font_loaded: None,
+            cached_title: String::new(),
+            cached_total_nodes: total,
+            cached_visible_nodes: visible,
+            last_autosave_time: 0.0,
+            last_autosave_rev: 1,
+            last_history_time: 0.0,
+            last_history_rev: 1,
+            initial_path: None,
+        }
+    }
+
+    #[test]
+    fn 视口裁剪遍历与朴素过滤一致且保持文档顺序() {
+        let (map, folded) = sample_map();
+        let lay = layout::layout(&map, &LayoutStyle::default(), fake_measure);
+        assert!(lay.boxes.contains_key(&folded), "折叠节点自身仍在布局中");
+        // 折叠节点的后继（丙一）不应出现在布局中。
+        let hidden = map.find(folded).unwrap().children[0].id;
+        assert!(!lay.boxes.contains_key(&hidden));
+
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let views = [
+            (Vec2::ZERO, 1.0),
+            (vec2(180.0, -90.0), 2.0),
+            (vec2(-260.0, 60.0), 0.5),
+            (Vec2::ZERO, 0.2),
+            // 平移让根节点移出画布，靠后的分支仍在视口内
+            (vec2(-350.0, 0.0), 1.0),
+            // 视口完全在整图之外
+            (vec2(5000.0, 5000.0), 1.5),
+        ];
+        for (pan, zoom) in views {
+            let view = View { pan, zoom };
+            for margin in [0.0f32, 24.0] {
+                let mut naive = Vec::new();
+                naive_visible(&map.root, 0, &lay, view, canvas, margin, &mut naive);
+                let got = collect_visible(&map, &lay, view, canvas, margin);
+                assert_eq!(got, naive, "pan={pan:?} zoom={zoom} margin={margin}");
+            }
+        }
+    }
+
+    #[test]
+    fn 父节点在视口外时仍遍历到可见子节点() {
+        let mut map = MindMap::with_root_text("根");
+        let mut parent = map.root.id;
+        for i in 0..6 {
+            parent = map.add_child(parent, format!("链{i}"), None).unwrap();
+        }
+        let lay = layout::layout(&map, &LayoutStyle::default(), fake_measure);
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 400.0));
+        // 平移让根节点落到画布左侧之外；水平排列的链条后段仍进入视口。
+        let view = View {
+            pan: vec2(-350.0, 0.0),
+            zoom: 1.0,
+        };
+        let vp = Viewport {
+            view,
+            canvas,
+            query: canvas,
+            margin: 0.0,
+        };
+        let mut got = Vec::new();
+        visit_visible_nodes(&map.root, 0, &lay, vp, &mut |node, _, _| got.push(node.id));
+        assert!(!got.contains(&map.root.id), "根节点应已移出视口");
+        assert!(!got.is_empty(), "链条后段应仍有节点位于视口内");
+        let mut naive = Vec::new();
+        naive_visible(&map.root, 0, &lay, view, canvas, 0.0, &mut naive);
+        let naive_ids: Vec<NodeId> = naive.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(got, naive_ids);
+        // 必然存在“父节点不在视口内但子节点在视口内”的节点，防止子树剪枝漏遍历。
+        assert!(got
+            .iter()
+            .any(|&id| map.parent_of(id).is_some_and(|p| !got.contains(&p))));
+    }
+
+    #[test]
+    fn 宽树视口裁剪只访问画布附近节点() {
+        let mut map = MindMap::with_root_text("根");
+        for i in 0..2000 {
+            map.add_child(1, format!("节点{i}"), None).unwrap();
+        }
+        let lay = layout::layout(&map, &LayoutStyle::default(), fake_measure);
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 820.0));
+        let view = View {
+            pan: Vec2::ZERO,
+            zoom: 0.2,
+        };
+        let got = collect_visible(&map, &lay, view, canvas, 0.0);
+        let mut naive = Vec::new();
+        naive_visible(&map.root, 0, &lay, view, canvas, 0.0, &mut naive);
+        assert_eq!(got, naive);
+        assert!(got.iter().any(|(id, _)| *id == map.root.id));
+        assert!(
+            got.len() < 150,
+            "视口附近只应有少量节点，实际访问 {} 个",
+            got.len()
+        );
+        // 同一张图平移到屏幕外后一个节点都不应访问。
+        let far = collect_visible(
+            &map,
+            &lay,
+            View {
+                pan: vec2(0.0, 1_000_000.0),
+                zoom: 0.2,
+            },
+            canvas,
+            0.0,
+        );
+        assert!(far.is_empty(), "整图在屏幕外时不应访问任何节点");
+    }
+
+    #[test]
+    fn 右键菜单升降级判定与模型方法等价() {
+        let (map, _) = sample_map();
+        let lay = layout::layout(&map, &LayoutStyle::default(), fake_measure);
+        // 画布足够大，让所有可见节点都进入视口，逐一核对。
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(4000.0, 4000.0));
+        let view = View {
+            pan: Vec2::ZERO,
+            zoom: 1.0,
+        };
+        let vp = Viewport {
+            view,
+            canvas,
+            query: canvas,
+            margin: 0.0,
+        };
+        let mut checked = 0usize;
+        let mut checked_promote = 0usize;
+        let mut checked_demote = 0usize;
+        visit_visible_nodes(&map.root, 0, &lay, vp, &mut |node, nb, index| {
+            checked += 1;
+            // 右键菜单的“升一级/降一级”可用性：深度 >= 2 ⇔ can_promote；同级下标 > 0 ⇔ can_demote。
+            let promote = nb.depth >= 2;
+            let demote = index > 0;
+            assert_eq!(
+                promote,
+                map.can_promote(node.id),
+                "节点 {} 的升一级可用性不一致",
+                node.id
+            );
+            assert_eq!(
+                demote,
+                map.can_demote(node.id),
+                "节点 {} 的降一级可用性不一致",
+                node.id
+            );
+            checked_promote += usize::from(promote);
+            checked_demote += usize::from(demote);
+        });
+        assert_eq!(checked, lay.boxes.len(), "应覆盖全部布局节点");
+        assert!(
+            checked_promote > 0 && checked_demote > 0,
+            "样例应同时覆盖可升/可降情况"
+        );
+    }
+
+    #[test]
+    fn 树边端点与包围盒裁剪() {
+        let p_rect = Rect::from_min_max(pos2(100.0, 100.0), pos2(160.0, 130.0));
+        let right = Rect::from_min_max(pos2(250.0, 100.0), pos2(310.0, 130.0));
+        let left = Rect::from_min_max(pos2(-100.0, 100.0), pos2(-40.0, 130.0));
+        // 右分支：从父节点右侧连到子节点左侧；左分支相反。
+        assert_eq!(
+            edge_endpoints(p_rect, right, Side::Right),
+            (pos2(160.0, 115.0), pos2(250.0, 115.0))
+        );
+        assert_eq!(
+            edge_endpoints(p_rect, left, Side::Left),
+            (pos2(100.0, 115.0), pos2(-40.0, 115.0))
+        );
+
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        // 两端点都在画布内。
+        assert!(segment_visible(
+            pos2(160.0, 115.0),
+            pos2(250.0, 115.0),
+            2.0,
+            canvas
+        ));
+        // 两端点都在画布外，但连线穿过画布：不能裁掉。
+        assert!(segment_visible(
+            pos2(-100.0, 300.0),
+            pos2(900.0, 300.0),
+            2.0,
+            canvas
+        ));
+        // 整条线都在画布外：裁掉。
+        assert!(!segment_visible(
+            pos2(1000.0, 700.0),
+            pos2(1400.0, 900.0),
+            2.0,
+            canvas
+        ));
+        // 描边余量内视为可见，余量外裁掉。
+        assert!(segment_visible(
+            pos2(801.0, 100.0),
+            pos2(805.0, 100.0),
+            2.0,
+            canvas
+        ));
+        assert!(!segment_visible(
+            pos2(803.0, 100.0),
+            pos2(805.0, 100.0),
+            2.0,
+            canvas
+        ));
+    }
+
+    /// 完整采样（不做提前停止），用于对照裁剪采样保留了所有可能可见的点。
+    fn full_bezier_points(p0: Pos2, c1: Pos2, c2: Pos2, p3: Pos2) -> Vec<Pos2> {
+        const N: usize = 24;
+        (0..=N)
+            .map(|i| {
+                let t = i as f32 / N as f32;
+                let u = 1.0 - t;
+                pos2(
+                    u * u * u * p0.x
+                        + 3.0 * u * u * t * c1.x
+                        + 3.0 * u * t * t * c2.x
+                        + t * t * t * p3.x,
+                    u * u * u * p0.y
+                        + 3.0 * u * u * t * c1.y
+                        + 3.0 * u * t * t * c2.y
+                        + t * t * t * p3.y,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn 树边贝塞尔采样在离开画布后提前停止且保留可见部分() {
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let pad = 2.0;
+        // 完全在画布内的小边：不提前停止，保留完整 25 个采样点。
+        let p0 = pos2(200.0, 300.0);
+        let p3 = pos2(300.0, 300.0);
+        let c1 = pos2(240.0, 300.0);
+        let c2 = pos2(260.0, 300.0);
+        let full = full_bezier_points(p0, c1, c2, p3);
+        let culled = bezier_points_culled(p0, c1, c2, p3, canvas, pad);
+        assert_eq!(culled, full);
+        assert_eq!(culled.len(), 25);
+
+        // 宽树典型长边：起点在画布中心附近，终点远在画布上方；首个采样点已越界，只保留 2 点。
+        let p0 = pos2(400.0, 300.0);
+        let p3 = pos2(409.2, -420_000.0);
+        let mid = (p3.x - p0.x) * 0.5;
+        let c1 = pos2(p0.x + mid, p0.y);
+        let c2 = pos2(p3.x - mid, p3.y);
+        let full = full_bezier_points(p0, c1, c2, p3);
+        let culled = bezier_points_culled(p0, c1, c2, p3, canvas, pad);
+        assert_eq!(culled.len(), 2);
+        assert_eq!(culled[..], full[..2]);
+
+        // 两端点都在画布外但曲线穿过画布（左→右）：裁剪结果是完整采样的前缀，
+        // 仍在画布（含描边余量）内的采样点都被保留；丢弃的尾部沿前进方向已越界。
+        let p0 = pos2(-100.0, 320.0);
+        let p3 = pos2(900.0, 280.0);
+        let mid = (p3.x - p0.x) * 0.5;
+        let c1 = pos2(p0.x + mid, p0.y);
+        let c2 = pos2(p3.x - mid, p3.y);
+        let full = full_bezier_points(p0, c1, c2, p3);
+        let culled = bezier_points_culled(p0, c1, c2, p3, canvas, pad);
+        assert!(culled.len() < full.len());
+        assert_eq!(culled[..], full[..culled.len()]);
+        let bounds = canvas.expand(pad);
+        for pt in &full {
+            if bounds.contains(*pt) {
+                assert!(
+                    culled.contains(pt),
+                    "画布内的采样点 {pt:?} 不应被提前停止丢弃"
+                );
+            }
+        }
+        for pt in &full[culled.len()..] {
+            assert!(pt.x > bounds.right(), "被丢弃的采样点 {pt:?} 应已越过画布");
+        }
+    }
+
+    #[test]
+    fn 缩略图网格去重槽位计算() {
+        let inner = Rect::from_min_max(pos2(10.0, 20.0), pos2(170.0, 120.0));
+        assert_eq!(
+            minimap_grid_slot(pos2(10.0, 20.0), inner, 2.0, 80, 50),
+            Some(0)
+        );
+        assert_eq!(
+            minimap_grid_slot(pos2(11.9, 21.9), inner, 2.0, 80, 50),
+            Some(0)
+        );
+        assert_eq!(
+            minimap_grid_slot(pos2(12.0, 20.0), inner, 2.0, 80, 50),
+            Some(1)
+        );
+        assert_eq!(
+            minimap_grid_slot(pos2(10.0, 22.0), inner, 2.0, 80, 50),
+            Some(80)
+        );
+        // 左/上越界及超出网格宽高时返回 None（调用方照常绘制，不做去重）。
+        assert_eq!(minimap_grid_slot(pos2(9.9, 20.0), inner, 2.0, 80, 50), None);
+        assert_eq!(
+            minimap_grid_slot(pos2(10.0, 19.9), inner, 2.0, 80, 50),
+            None
+        );
+        assert_eq!(
+            minimap_grid_slot(pos2(170.0, 120.0), inner, 2.0, 80, 50),
+            None
+        );
+        // 同一格子内的不同点映射到同一槽位。
+        assert_eq!(
+            minimap_grid_slot(pos2(100.0, 60.0), inner, 2.0, 80, 50),
+            minimap_grid_slot(pos2(101.5, 61.5), inner, 2.0, 80, 50)
+        );
+        // 非法网格边长不做去重。
+        assert_eq!(
+            minimap_grid_slot(pos2(50.0, 50.0), inner, 0.0, 80, 50),
+            None
+        );
+    }
+
+    /// 旧实现的全量落点扫描（逐节点 rect_to_screen + contains），用于对照。
+    fn naive_drop_target(app: &FreemindApp, canvas: Rect, pos: Pos2) -> Option<DropTarget> {
+        let drag_id = app.drag.as_ref()?.id;
+        let drag_group = app.drag_group_for(drag_id);
+        let root_id = app.map.root.id;
+        let mut best: Option<(f32, NodeId, Rect)> = None;
+        for (id, nb) in &app.layout.boxes {
+            if *id == drag_id || drag_group.contains(id) {
+                continue;
+            }
+            let scr = app.view.rect_to_screen(canvas, nb.rect);
+            if scr.expand(4.0).contains(pos) {
+                let area = scr.width() * scr.height();
+                if best.map(|(a, _, _)| area < a).unwrap_or(true) {
+                    best = Some((area, *id, scr));
+                }
+            }
+        }
+        let (_, target_id, scr) = best?;
+        let zone = if target_id == root_id {
+            if pos.x < scr.center().x {
+                DropZone::RootLeft
+            } else {
+                DropZone::RootRight
+            }
+        } else {
+            let rel_y = ((pos.y - scr.top()) / scr.height().max(1.0)).clamp(0.0, 1.0);
+            if rel_y < 0.25 {
+                DropZone::Before
+            } else if rel_y > 0.75 {
+                DropZone::After
+            } else {
+                DropZone::Into
+            }
+        };
+        Some(DropTarget {
+            node_id: target_id,
+            zone,
+        })
+    }
+
+    #[test]
+    fn 拖拽落点与全量扫描一致且排除拖拽节点() {
+        let mut map = MindMap::with_root_text("根");
+        let a = map.add_child(1, "甲", None).unwrap();
+        let b = map.add_child(1, "乙", None).unwrap();
+        let a1 = map.add_child(a, "甲一", None).unwrap();
+        map.add_child(b, "乙一", None);
+        let mut app = test_app(map);
+        app.view = View {
+            pan: vec2(-40.0, 25.0),
+            zoom: 1.25,
+        };
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 640.0));
+        let root_id = app.map.root.id;
+        app.drag = Some(Dragging {
+            id: a,
+            pointer: pos2(0.0, 0.0),
+            copy: false,
+        });
+        let screen_of = |id: NodeId| {
+            let nb = &app.layout.boxes[&id];
+            app.view.rect_to_screen(canvas, nb.rect)
+        };
+        let b_rect = screen_of(b);
+        let probes = [
+            screen_of(root_id).center(),
+            pos2(
+                screen_of(root_id).left() + 4.0,
+                screen_of(root_id).center().y,
+            ),
+            screen_of(a).center(),
+            b_rect.center(),
+            screen_of(a1).center(),
+            pos2(b_rect.center().x, b_rect.top() + 1.0),
+            pos2(b_rect.center().x, b_rect.bottom() - 1.0),
+            pos2(5.0, 5.0),
+            pos2(890.0, 630.0),
+        ];
+        for pos in probes {
+            let got = app.drop_target_at(canvas, pos);
+            let expected = naive_drop_target(&app, canvas, pos);
+            assert_eq!(got, expected, "pos={pos:?}");
+        }
+        // 拖拽节点自身不作为落点（该点上没有其它节点覆盖）。
+        let self_target = app.drop_target_at(canvas, screen_of(a).center());
+        assert_ne!(self_target.map(|t| t.node_id), Some(a));
+        // 根节点左/右侧分别给出 RootLeft / RootRight。
+        let root_rect = screen_of(root_id);
+        let left = app
+            .drop_target_at(canvas, pos2(root_rect.left() + 1.0, root_rect.center().y))
+            .unwrap();
+        let right = app
+            .drop_target_at(canvas, pos2(root_rect.right() - 1.0, root_rect.center().y))
+            .unwrap();
+        assert_eq!(left.zone, DropZone::RootLeft);
+        assert_eq!(right.zone, DropZone::RootRight);
+    }
+
+    #[test]
+    fn 框选起点命中检测与全量矩形判定一致() {
+        let (map, _) = sample_map();
+        let mut app = test_app(map);
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0));
+        for (pan, zoom) in [
+            (Vec2::ZERO, 1.0),
+            (vec2(-120.0, 80.0), 1.5),
+            (Vec2::ZERO, 0.2),
+        ] {
+            app.view = View { pan, zoom };
+            let mut probes = vec![pos2(450.0, 300.0), pos2(3.0, 3.0), pos2(897.0, 597.0)];
+            for nb in app.layout.boxes.values() {
+                let scr = app.view.rect_to_screen(canvas, nb.rect);
+                probes.push(scr.center());
+                probes.push(scr.min + vec2(1.0, 1.0));
+                probes.push(scr.max - vec2(1.0, 1.0));
+            }
+            for pos in probes {
+                let expected = app
+                    .layout
+                    .boxes
+                    .values()
+                    .any(|nb| app.view.rect_to_screen(canvas, nb.rect).contains(pos));
+                assert_eq!(
+                    app.node_at_screen(canvas, pos),
+                    expected,
+                    "pan={pan:?} zoom={zoom} pos={pos:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn 画布整帧渲染冒烟测试() {
+        let (map, _) = sample_map();
+        let mut app = test_app(map);
+        // 首帧会真实走一次带 egui 字体测量的布局；第二帧走缓存布局与全部绘制路径
+        // （树边批量提交、节点视口裁剪、箭头链接、缩略图去重、节点交互遍历）。
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0))),
+            ..Default::default()
+        };
+        let first = ctx.run(input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.canvas_ui(ui, ctx));
+        });
+        assert!(!first.shapes.is_empty(), "首帧画布应产生绘制形状");
+        let second = ctx.run(input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.canvas_ui(ui, ctx));
+        });
+        assert!(
+            !second.shapes.is_empty(),
+            "缓存布局帧画布应继续产生绘制形状"
+        );
+        assert!(
+            app.layout.boxes.contains_key(&app.map.root.id),
+            "根节点应在布局中"
+        );
+        // 两帧渲染后节点与选区状态不应被意外修改。
+        assert_eq!(app.selected, Some(app.map.root.id));
+        assert!(app.editing.is_none() && app.drag.is_none());
+        assert_eq!(
+            app.layout.boxes.len(),
+            app.map.visible_nodes(),
+            "布局应包含全部可见节点"
+        );
+    }
+
+    #[test]
+    fn 双指捏合缩放平移并抑制单指交互() {
+        let (map, _) = sample_map();
+        let mut app = test_app(map);
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0));
+        let raw = |time: f64, events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(screen),
+            time: Some(time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let touch = |id: u64, phase: egui::TouchPhase, pos: Pos2| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(7),
+            id: egui::TouchId(id),
+            phase,
+            pos,
+            force: None,
+        };
+        let render = |ctx: &egui::Context, app: &mut FreemindApp| {
+            egui::CentralPanel::default().show(ctx, |ui| app.canvas_ui(ui, ctx));
+        };
+
+        let pointer_button = |pos: Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+
+        // 预热一帧完成布局，取画布中心作为双指中心。
+        let _ = ctx.run(raw(0.0, Vec::new()), |ctx| render(ctx, &mut app));
+        let zoom_before = app.view.zoom;
+        let c = app.canvas.center();
+        let start = [c + vec2(-50.0, 0.0), c + vec2(50.0, 0.0)];
+        let open = [c + vec2(-100.0, 0.0), c + vec2(100.0, 0.0)];
+        let pan_shift = vec2(20.0, 0.0);
+        let pan_pos = [open[0] + pan_shift, open[1] + pan_shift];
+
+        // 首指落下；像 egui-winit 一样把首个触点模拟成主指针按下。
+        let _ = ctx.run(
+            raw(
+                1.0,
+                vec![
+                    touch(1, egui::TouchPhase::Start, start[0]),
+                    egui::Event::PointerMoved(start[0]),
+                    pointer_button(start[0], true),
+                ],
+            ),
+            |ctx| render(ctx, &mut app),
+        );
+        assert!(!app.touch_gesture_suppress, "单指不应进入双指手势抑制");
+        // 第二指落下：egui 从下一帧开始报告多点触控手势；画布进入单指交互抑制。
+        let _ = ctx.run(
+            raw(1.05, vec![touch(2, egui::TouchPhase::Start, start[1])]),
+            |ctx| render(ctx, &mut app),
+        );
+        assert!(app.touch_gesture_suppress, "双指落下后应进入单指交互抑制");
+        // 两指距离 100 -> 200：应放大 2 倍；模拟的首指指针移动不得额外平移画布。
+        let _ = ctx.run(
+            raw(
+                1.1,
+                vec![
+                    touch(1, egui::TouchPhase::Move, open[0]),
+                    touch(2, egui::TouchPhase::Move, open[1]),
+                    egui::Event::PointerMoved(open[0]),
+                ],
+            ),
+            |ctx| render(ctx, &mut app),
+        );
+        assert!(
+            (app.view.zoom - zoom_before * 2.0).abs() < 1e-3,
+            "双指张开的缩放倍率应生效：before={zoom_before} after={}",
+            app.view.zoom
+        );
+        assert!(
+            app.view.pan.length() < 1e-3,
+            "手势期间不得被首要触点拖动平移：pan={:?}",
+            app.view.pan
+        );
+        // 两指同向移动：保持倍率并平移视图。
+        let pan_before = app.view.pan;
+        let _ = ctx.run(
+            raw(
+                1.2,
+                vec![
+                    touch(1, egui::TouchPhase::Move, pan_pos[0]),
+                    touch(2, egui::TouchPhase::Move, pan_pos[1]),
+                    egui::Event::PointerMoved(pan_pos[0]),
+                ],
+            ),
+            |ctx| render(ctx, &mut app),
+        );
+        assert!(
+            (app.view.pan - pan_before - pan_shift).length() < 1e-3,
+            "双指平移应移动画布：pan_before={pan_before:?} pan_after={:?}",
+            app.view.pan
+        );
+        // 抬起所有触点后解除抑制。
+        let _ = ctx.run(
+            raw(
+                1.3,
+                vec![
+                    touch(1, egui::TouchPhase::End, pan_pos[0]),
+                    touch(2, egui::TouchPhase::End, pan_pos[1]),
+                    egui::Event::PointerMoved(pan_pos[0]),
+                    pointer_button(pan_pos[0], false),
+                    egui::Event::PointerGone,
+                ],
+            ),
+            |ctx| render(ctx, &mut app),
+        );
+        assert!(
+            !app.touch_gesture_suppress,
+            "所有触点抬起后应解除单指交互抑制"
+        );
     }
 }

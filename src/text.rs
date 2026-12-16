@@ -40,7 +40,29 @@ const BOLD_CANDIDATES: &[&str] = &[
     "/System/Library/Fonts/Hiragino Sans GB.ttc",
 ];
 
-#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+/// Android 系统字体候选（不同厂商/版本路径略有差异）。
+#[cfg(target_os = "android")]
+const CJK_CANDIDATES: &[&str] = &[
+    "/system/fonts/NotoSansCJK-Regular.ttc",
+    "/system/fonts/NotoSansCJKsc-Regular.otf",
+    "/system/fonts/NotoSansSC-Regular.otf",
+    "/system/fonts/DroidSansFallbackFull.ttf",
+    "/system/fonts/DroidSansFallback.ttf",
+];
+
+/// Android 粗体字体候选。
+#[cfg(target_os = "android")]
+const BOLD_CANDIDATES: &[&str] = &[
+    "/system/fonts/NotoSansCJK-Bold.ttc",
+    "/system/fonts/NotoSansCJKsc-Bold.otf",
+    "/system/fonts/NotoSansSC-Bold.otf",
+];
+
+#[cfg(all(
+    not(target_os = "windows"),
+    not(target_os = "macos"),
+    not(target_os = "android")
+))]
 const CJK_CANDIDATES: &[&str] = &[
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
@@ -51,7 +73,11 @@ const CJK_CANDIDATES: &[&str] = &[
     "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
 ];
 
-#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+#[cfg(all(
+    not(target_os = "windows"),
+    not(target_os = "macos"),
+    not(target_os = "android")
+))]
 const BOLD_CANDIDATES: &[&str] = &[
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
     "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",

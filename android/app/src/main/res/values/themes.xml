@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- GameActivity 基于 AppCompatActivity，需使用 AppCompat 主题。 -->
+    <style name="ActivityTheme" parent="Theme.AppCompat.Light.NoActionBar" />
+</resources>

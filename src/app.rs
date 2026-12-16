@@ -10,8 +10,8 @@ use crate::import;
 use crate::layout::{self, Layout, LayoutMode, LayoutStyle};
 use crate::mm;
 use crate::model::{
-    node_title_plain, ArrowLink, ChildSort, EdgeStyle, ExtraXml, MindMap, Node, NodeFont, NodeId,
-    SaveRisk, SearchScope,
+    ci_match_ranges, node_title_plain, ArrowLink, ChildSort, EdgeStyle, ExtraXml, MindMap, Node,
+    NodeFont, NodeId, SaveRisk, SearchOptions, SearchRange, SearchScope,
 };
 use crate::text;
 use crate::theme::ThemeMode;
@@ -294,8 +294,20 @@ pub(crate) struct HistoryView {
     pub(crate) diff_map_rev: u64,
 }
 
-/// 搜索/替换栏状态（`Ctrl+F` 查找、`Ctrl+H` 查找替换；T06）。
-#[derive(Default)]
+/// 查找条件指纹（T22）：任一字段变化都需要恢复临时折叠并重新搜索。
+#[derive(Clone, PartialEq, Eq)]
+struct SearchKey {
+    /// 去掉首尾空白后的查询文本
+    query: String,
+    scope: SearchScope,
+    range: SearchRange,
+    case_sensitive: bool,
+    regex: bool,
+    /// 实际生效的分支根（仅当前分支范围有效）
+    branch_root: Option<NodeId>,
+}
+
+/// 搜索/替换栏状态（`Ctrl+F` 查找、`Ctrl+H` 查找替换；T06/T22）。
 pub(crate) struct SearchState {
     pub(crate) open: bool,
     pub(crate) query: String,
@@ -312,6 +324,59 @@ pub(crate) struct SearchState {
     pub(crate) confirm_lossy: bool,
     /// 当前范围下的总命中次数（同一节点多处分别计数，T06）
     pub(crate) occurrences: usize,
+    /// 查找范围：整图或当前分支（T22）
+    pub(crate) range: SearchRange,
+    /// 是否区分大小写（T22）
+    pub(crate) case_sensitive: bool,
+    /// 是否按正则表达式匹配（T22）
+    pub(crate) regex: bool,
+    /// 当前结果对应的分支根（仅当前分支范围有效；T22）
+    pub(crate) branch_root: Option<NodeId>,
+    /// 非法正则等查找错误提示（T22）
+    pub(crate) error: Option<String>,
+    /// 是否展开结果列表（T22）
+    pub(crate) show_results: bool,
+    /// 结果列表标签（标题 + 祖先路径；与 matches 等长；T22）
+    pub(crate) labels: Vec<String>,
+    /// 与 matches 等长：该节点是否仅备注命中（T22）
+    pub(crate) note_only: Vec<bool>,
+    /// 搜索临时展开的折叠祖先（节点 id, 搜索前是否折叠；T22），用于恢复
+    pub(crate) fold_backup: Vec<(NodeId, bool)>,
+    /// 下一次绘制结果列表时滚动到当前项（T22）
+    pub(crate) scroll_to_current: bool,
+    /// 上次刷新时的主选，用于识别用户主选变化并更新分支范围（T22）
+    pub(crate) last_primary: Option<NodeId>,
+    /// 上次搜索实际采用的条件指纹（T22）
+    applied: Option<SearchKey>,
+}
+
+impl Default for SearchState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            query: String::new(),
+            matches: Vec::new(),
+            current: 0,
+            focus_input: false,
+            replace: String::new(),
+            replace_open: false,
+            scope: SearchScope::default(),
+            confirm_lossy: false,
+            occurrences: 0,
+            range: SearchRange::default(),
+            case_sensitive: false,
+            regex: false,
+            branch_root: None,
+            error: None,
+            show_results: true,
+            labels: Vec::new(),
+            note_only: Vec::new(),
+            fold_backup: Vec::new(),
+            scroll_to_current: false,
+            last_primary: None,
+            applied: None,
+        }
+    }
 }
 
 /// 方向键导航方向。
@@ -330,6 +395,7 @@ pub(crate) enum ExportKind {
     Svg,
     Opml,
     Markdown,
+    Html,
 }
 
 /// 导入类型。
@@ -337,6 +403,8 @@ pub(crate) enum ExportKind {
 pub(crate) enum ImportKind {
     Markdown,
     Opml,
+    Json,
+    Csv,
 }
 
 /// 持久化偏好与最近打开的文件列表（零额外依赖的轻量纯文本存储）。
@@ -514,6 +582,8 @@ pub struct FreemindApp {
     pub(crate) drag: Option<Dragging>,
     /// 空白画布 Shift 拖动形成的框选矩形；松开时结算选区（T20）
     pub(crate) marquee: Option<Marquee>,
+    /// 双指缩放/平移手势期间及抬手前抑制单指画布交互，避免首个触点被当作鼠标指针误拖或误点。
+    pub(crate) touch_gesture_suppress: bool,
     /// 拖拽时的三区落点目标
     pub(crate) drop_target: Option<DropTarget>,
     /// 正在创建跨分支箭头链接的源节点
@@ -625,6 +695,7 @@ impl FreemindApp {
             editing: None,
             drag: None,
             marquee: None,
+            touch_gesture_suppress: false,
             drop_target: None,
             linking_from: None,
             clipboard: Vec::new(),
@@ -682,11 +753,50 @@ impl FreemindApp {
     }
 
     pub(crate) fn push_undo(&mut self) {
-        self.undo.push(self.map.clone());
+        // T22：撤销快照不应包含搜索临时展开的折叠状态，否则关闭搜索后再撤销
+        // 会把临时展开永久带回文档。
+        let snapshot = self.map_snapshot_without_search_folds();
+        self.undo.push(snapshot);
         if self.undo.len() > 120 {
             self.undo.remove(0);
         }
         self.redo.clear();
+    }
+
+    /// 返回当前地图副本，并把搜索临时展开的节点还原为搜索前的折叠状态（T22）。
+    fn map_snapshot_without_search_folds(&self) -> MindMap {
+        let mut snapshot = self.map.clone();
+        self.restore_search_folds_in_map(&mut snapshot);
+        snapshot
+    }
+
+    /// 在一个地图副本上还原搜索临时展开的折叠状态（T22）。
+    fn restore_search_folds_in_map(&self, map: &mut MindMap) {
+        for (id, was_folded) in &self.search.fold_backup {
+            if let Some(node) = map.find_mut(*id) {
+                node.folded = *was_folded;
+            }
+        }
+    }
+
+    /// 撤销/重做恢复地图后，重新应用当前搜索的临时展开（T22）。
+    fn reapply_search_folds(&mut self) {
+        if self.search.fold_backup.is_empty() {
+            return;
+        }
+        let ids: Vec<NodeId> = self.search.fold_backup.iter().map(|(id, _)| *id).collect();
+        let mut changed = false;
+        for id in ids {
+            if let Some(node) = self.map.find_mut(id) {
+                if node.folded {
+                    node.folded = false;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.map_rev += 1;
+        }
     }
 
     pub(crate) fn touch(&mut self) {
@@ -723,6 +833,7 @@ impl FreemindApp {
         self.selected = Some(id);
         self.multi_selected = vec![id];
         self.selection_anchor = Some(id);
+        self.sync_search_selection();
     }
 
     /// 清空选区（点击画布空白；T08）。
@@ -730,12 +841,14 @@ impl FreemindApp {
         self.selected = None;
         self.multi_selected.clear();
         self.selection_anchor = None;
+        self.sync_search_selection();
     }
 
     /// 更新主选区但保留已有多选（用于编辑主节点等单节点操作；T08）。
     pub(crate) fn set_primary_selection(&mut self, id: NodeId) {
         if self.multi_selected.contains(&id) {
             self.selected = Some(id);
+            self.sync_search_selection();
         } else {
             self.select_only(id);
         }
@@ -769,6 +882,7 @@ impl FreemindApp {
             self.selected = Some(id);
             self.selection_anchor = Some(id);
         }
+        self.sync_search_selection();
     }
 
     /// Shift 点选：选择锚点与当前节点之间的同父连续兄弟（T08）。
@@ -816,6 +930,7 @@ impl FreemindApp {
         self.multi_selected = siblings[lo..=hi].to_vec();
         self.selected = Some(id);
         // 锚点保持不变，允许再次 Shift 从同一锚点扩展/收缩范围
+        self.sync_search_selection();
     }
 
     /// 取主选节点为根的子树 ID（含自身，按文档顺序）；T20。
@@ -847,6 +962,7 @@ impl FreemindApp {
         self.selected = Some(primary);
         self.multi_selected = ids;
         self.selection_anchor = Some(primary);
+        self.sync_search_selection();
         self.set_status(
             ctx,
             format!("已选择全部 {} 个节点（含根）", self.multi_selected.len()),
@@ -903,6 +1019,7 @@ impl FreemindApp {
         self.selected = Some(first);
         self.multi_selected = children;
         self.selection_anchor = Some(first);
+        self.sync_search_selection();
         self.set_status(
             ctx,
             format!(
@@ -967,6 +1084,7 @@ impl FreemindApp {
             self.selected = primary;
             self.multi_selected = merged;
             self.selection_anchor = primary;
+            self.sync_search_selection();
             self.set_status(
                 ctx,
                 format!(
@@ -988,6 +1106,7 @@ impl FreemindApp {
             self.selected = Some(primary);
             self.multi_selected = valid;
             self.selection_anchor = Some(primary);
+            self.sync_search_selection();
             self.set_status(ctx, format!("框选了 {} 个节点", self.multi_selected.len()));
         }
     }
@@ -1096,6 +1215,7 @@ impl FreemindApp {
         self.selected = Some(primary);
         self.multi_selected = valid;
         self.selection_anchor = Some(primary);
+        self.sync_search_selection();
     }
 
     /// 多个顶层子树的缩进文字，换行连接；用于系统剪贴板文本（T21）。
@@ -1163,9 +1283,12 @@ impl FreemindApp {
         if self.selection_anchor.is_none() {
             self.selection_anchor = self.selected;
         }
+        self.sync_search_selection();
     }
 
     pub(crate) fn reset_transient_state(&mut self) {
+        // T22：切换/新建文档前关闭搜索并恢复临时展开，避免旧分支状态套用到新文档。
+        self.close_search();
         self.editing = None;
         self.note_editor = None;
         self.rich_editor = None;
@@ -1261,7 +1384,9 @@ impl FreemindApp {
         if !self.dirty {
             return None;
         }
-        let xml = mm::to_xml(&self.map).ok()?;
+        // T22：备份草稿同样不得写入搜索的临时展开。
+        let snapshot = self.map_snapshot_without_search_folds();
+        let xml = mm::to_xml(&snapshot).ok()?;
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -1292,7 +1417,9 @@ impl FreemindApp {
         }
         self.last_autosave_time = now;
         self.last_autosave_rev = self.map_rev;
-        if let Ok(xml) = mm::to_xml(&self.map) {
+        // T22：自动草稿不应记录搜索的临时展开。
+        let snapshot = self.map_snapshot_without_search_folds();
+        if let Ok(xml) = mm::to_xml(&snapshot) {
             let dir = self.backup_dir();
             let path = dir.join("autosave.mm");
             if std::fs::create_dir_all(&dir).is_ok()
@@ -1441,7 +1568,9 @@ impl FreemindApp {
     /// 为当前已命名文件写一个全 ID 历史快照；与最新版本内容相同则跳过（T14）。
     pub(crate) fn capture_history_version(&mut self) -> Option<PathBuf> {
         let source = self.file_path.clone()?;
-        let xml = mm::to_xml_with_all_ids(&self.map).ok()?;
+        // T22：历史快照不记录搜索的临时展开。
+        let snapshot = self.map_snapshot_without_search_folds();
+        let xml = mm::to_xml_with_all_ids(&snapshot).ok()?;
         let entries = self.history_entries_for_source(&source);
         if let Some((latest, _)) = entries.first() {
             if std::fs::read(latest)
@@ -1885,13 +2014,10 @@ impl FreemindApp {
     }
 
     pub(crate) fn action_open(&mut self, ctx: &Context) {
-        let picked = rfd::FileDialog::new()
-            .add_filter(
-                "思维导图与大纲",
-                &["mm", "mindmap", "opml", "md", "markdown"],
-            )
-            .pick_file();
-        if let Some(path) = picked {
+        if let Some(path) = crate::platform::pick_file(
+            "思维导图与大纲",
+            &["mm", "mindmap", "opml", "md", "markdown"],
+        ) {
             self.open_path_with_backup(&path, ctx);
         }
     }
@@ -1970,14 +2096,18 @@ impl FreemindApp {
         let (title, exts): (&str, &[&str]) = match kind {
             ImportKind::Markdown => ("Markdown 大纲", &["md", "markdown", "txt"]),
             ImportKind::Opml => ("OPML 大纲", &["opml", "xml"]),
+            ImportKind::Json => ("JSON 数据", &["json"]),
+            ImportKind::Csv => ("CSV 表格数据", &["csv"]),
         };
-        let Some(path) = rfd::FileDialog::new().add_filter(title, exts).pick_file() else {
+        let Some(path) = crate::platform::pick_file(title, exts) else {
             return;
         };
         let backup = self.backup_current(ctx);
         let ok = match kind {
             ImportKind::Markdown => self.load_markdown_file(&path, ctx),
             ImportKind::Opml => self.load_opml_file(&path, ctx),
+            ImportKind::Json => self.load_structured_file(&path, ctx, true),
+            ImportKind::Csv => self.load_structured_file(&path, ctx, false),
         };
         if ok {
             if let Some(p) = backup {
@@ -2040,6 +2170,42 @@ impl FreemindApp {
         }
     }
 
+    /// 读取 JSON/CSV 结构化数据并导入（格式由 `is_json` 选择）；解析失败时保留后端行号错误。
+    fn load_structured_file(&mut self, path: &Path, ctx: &Context, is_json: bool) -> bool {
+        let label = if is_json { "JSON" } else { "CSV" };
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("导入的大纲");
+                let parsed = if is_json {
+                    import::from_json_bytes(&bytes, stem)
+                } else {
+                    import::from_csv_bytes(&bytes, stem)
+                };
+                match parsed {
+                    Ok(map) => {
+                        self.apply_imported_map(map);
+                        self.set_status(
+                            ctx,
+                            format!("已导入 {label}：{}（请另存为 .mm）", path.display()),
+                        );
+                        true
+                    }
+                    Err(e) => {
+                        self.set_status(ctx, format!("导入 {label} 失败：{e}"));
+                        false
+                    }
+                }
+            }
+            Err(e) => {
+                self.set_status(ctx, format!("读取文件失败：{e}"));
+                false
+            }
+        }
+    }
+
     fn apply_imported_map(&mut self, map: MindMap) {
         self.reset_transient_state();
         self.map = map;
@@ -2091,13 +2257,12 @@ impl FreemindApp {
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "未命名.mm".to_string());
-        let mut dlg = rfd::FileDialog::new()
-            .add_filter("FreeMind 思维导图", &["mm"])
-            .set_file_name(default_name);
-        if let Some(dir) = self.file_path.as_ref().and_then(|p| p.parent()) {
-            dlg = dlg.set_directory(dir);
-        }
-        let Some(path) = dlg.save_file() else {
+        let Some(path) = crate::platform::save_file(
+            "FreeMind 思维导图",
+            &["mm"],
+            &default_name,
+            self.file_path.as_ref().and_then(|p| p.parent()),
+        ) else {
             return false;
         };
         let path = if path.extension().is_none() {
@@ -2348,7 +2513,21 @@ impl FreemindApp {
     }
 
     fn write_file(&mut self, path: &Path, ctx: &Context) -> bool {
-        match mm::to_xml(&self.map) {
+        // T22：搜索临时展开的折叠状态不写入文档；序列化前临时还原为搜索前状态，
+        // 写完后再恢复搜索展开显示（不改变用户文档内容）。
+        let search_folds = self.search.fold_backup.clone();
+        for (id, was_folded) in &search_folds {
+            if let Some(node) = self.map.find_mut(*id) {
+                node.folded = *was_folded;
+            }
+        }
+        let serialized = mm::to_xml(&self.map);
+        for (id, _) in &search_folds {
+            if let Some(node) = self.map.find_mut(*id) {
+                node.folded = false;
+            }
+        }
+        match serialized {
             Ok(xml) => match write_file_atomic(path, xml.as_bytes()) {
                 Ok(_) => {
                     self.dirty = false;
@@ -2379,12 +2558,9 @@ impl FreemindApp {
             ExportKind::Opml => ("OPML 大纲", "opml", "思维导图.opml"),
             ExportKind::Markdown => ("Markdown 文档", "md", "思维导图.md"),
             ExportKind::Png => ("PNG 图片", "png", "思维导图.png"),
+            ExportKind::Html => ("离线 HTML 网页", "html", "思维导图.html"),
         };
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter(filter_name, &[ext])
-            .set_file_name(default_name)
-            .save_file()
-        else {
+        let Some(path) = crate::platform::save_file(filter_name, &[ext], default_name, None) else {
             return;
         };
         let path = if path.extension().is_none() {
@@ -2433,6 +2609,7 @@ impl FreemindApp {
                     )),
                     ExportKind::Opml => Ok(export::to_opml(&self.map)),
                     ExportKind::Markdown => Ok(export::to_markdown(&self.map)),
+                    ExportKind::Html => Ok(export::to_html(&self.map)),
                     ExportKind::Png => unreachable!(),
                 };
                 match content.and_then(|c| {
@@ -3828,6 +4005,8 @@ impl FreemindApp {
         if let Some(n) = self.map.find_mut(id) {
             n.folded = !n.folded;
         }
+        // T22：这是用户手动折叠/展开，不应在关闭搜索时被恢复逻辑覆盖。
+        self.forget_search_fold(id);
         self.touch();
     }
 
@@ -3843,6 +4022,8 @@ impl FreemindApp {
         }
         rec(&mut self.map.root, folded);
         self.map.root.folded = false;
+        // T22：展开全部/折叠全部是用户明确操作，清空搜索临时展开备份。
+        self.search.fold_backup.clear();
         self.touch();
         self.set_status(
             ctx,
@@ -4052,7 +4233,12 @@ impl FreemindApp {
 
     pub(crate) fn do_undo(&mut self, ctx: &Context) {
         if let Some(prev) = self.undo.pop() {
-            self.redo.push(std::mem::replace(&mut self.map, prev));
+            // T22：当前地图若含搜索临时展开，进入重做栈前先还原为搜索前折叠状态。
+            let mut current = std::mem::replace(&mut self.map, prev);
+            self.restore_search_folds_in_map(&mut current);
+            self.redo.push(current);
+            // 搜索仍开启时保持当前搜索命中的临时展开显示。
+            self.reapply_search_folds();
             self.touch();
             self.editing = None;
             self.fix_selection();
@@ -4062,7 +4248,10 @@ impl FreemindApp {
 
     pub(crate) fn do_redo(&mut self, ctx: &Context) {
         if let Some(next) = self.redo.pop() {
-            self.undo.push(std::mem::replace(&mut self.map, next));
+            let mut current = std::mem::replace(&mut self.map, next);
+            self.restore_search_folds_in_map(&mut current);
+            self.undo.push(current);
+            self.reapply_search_folds();
             self.touch();
             self.editing = None;
             self.fix_selection();
@@ -4302,6 +4491,13 @@ impl FreemindApp {
     }
 
     fn open_search_bar(&mut self, replace_open: bool) {
+        let was_open = self.search.open;
+        // T22：重新打开搜索前先恢复上一次搜索的临时展开状态，保证各退出/重开路径一致。
+        self.restore_search_folds();
+        if !was_open {
+            // 从关闭状态新开：分支根跟随当前主选，而不是沿用上次搜索的旧分支。
+            self.search.branch_root = None;
+        }
         self.search.open = true;
         self.search.replace_open = replace_open;
         self.search.focus_input = true;
@@ -4309,44 +4505,217 @@ impl FreemindApp {
         self.refresh_search(false);
     }
 
-    pub(crate) fn refresh_search(&mut self, jump: bool) {
-        self.search.matches = match self.search.scope {
-            SearchScope::Both => self.map.search(&self.search.query),
-            scope => self.map.search_in_scope(&self.search.query, scope),
-        };
-        self.search.occurrences = self.search_occurrence_count();
-        if self.search.matches.is_empty() {
-            self.search.current = 0;
+    /// 关闭搜索栏并恢复搜索临时展开的折叠状态（T22）。
+    ///
+    /// `Esc`、搜索栏 ×、顶栏“搜索”按钮等退出路径统一调用此方法，
+    /// 避免搜索的临时展开残留到用户文档状态。
+    pub(crate) fn close_search(&mut self) {
+        self.restore_search_folds();
+        self.search.open = false;
+        self.search.replace_open = false;
+        self.search.confirm_lossy = false;
+        self.search.error = None;
+        self.search.branch_root = None;
+        self.search.last_primary = self.selected;
+    }
+
+    /// 解析本次查找的分支根（T22）：仅“当前分支”范围有效，无效主选返回 `None`（回退整图）。
+    ///
+    /// 搜索内部跳转改变主选时保留本次搜索的分支根，避免命中列表随上下跳转漂移；
+    /// 用户改变主选时（`sync_search_selection` 会清空旧分支根）则跟随新主选。
+    fn resolve_search_branch_root(&self) -> Option<NodeId> {
+        if self.search.range != SearchRange::Branch {
+            return None;
+        }
+        if self.search.open && self.selected == self.search.last_primary {
+            if let Some(root) = self
+                .search
+                .branch_root
+                .filter(|id| self.map.find(*id).is_some())
+            {
+                return Some(root);
+            }
+        }
+        self.selected.filter(|id| self.map.find(*id).is_some())
+    }
+
+    /// 主选变化后同步搜索（T22）：搜索开启且为“当前分支”范围时立即重新查找。
+    pub(crate) fn sync_search_selection(&mut self) {
+        if self.selected == self.search.last_primary {
             return;
         }
-        if self.search.current >= self.search.matches.len() {
-            self.search.current = 0;
-        }
-        if jump {
-            let id = self.search.matches[self.search.current];
-            self.jump_to_node(id);
+        self.search.last_primary = self.selected;
+        // 主选变化意味着新的当前分支；清空旧分支根，下一次解析跟随新主选。
+        self.search.branch_root = None;
+        if self.search.open && self.search.range == SearchRange::Branch {
+            self.refresh_search(false);
         }
     }
 
-    /// 统计当前范围和查询的总命中次数（同一字段多处分别计数；T06）。
-    fn search_occurrence_count(&self) -> usize {
-        let query = self.search.query.trim();
-        if query.is_empty() {
-            return 0;
+    /// 显示/隐藏匹配结果列表（T22）；关闭结果列表时恢复搜索临时展开的折叠状态。
+    pub(crate) fn set_search_results_visible(&mut self, visible: bool) {
+        if self.search.show_results == visible {
+            return;
         }
-        let scope = self.search.scope;
-        let mut count = 0usize;
-        self.map.for_each(|node| {
-            if matches!(scope, SearchScope::Title | SearchScope::Both) {
-                count += ci_match_ranges(&node_title_plain(node), query).len();
+        self.search.show_results = visible;
+        if visible {
+            if !self.search.matches.is_empty() {
+                self.search.scroll_to_current = true;
             }
-            if matches!(scope, SearchScope::Note | SearchScope::Both) {
-                if let Some(note) = node.note.as_deref() {
-                    count += ci_match_ranges(note, query).len();
+        } else {
+            self.restore_search_folds();
+        }
+    }
+
+    pub(crate) fn refresh_search(&mut self, jump: bool) {
+        let query = self.search.query.trim().to_string();
+        let branch_root = self.resolve_search_branch_root();
+        let key = SearchKey {
+            query: query.clone(),
+            scope: self.search.scope,
+            range: self.search.range,
+            case_sensitive: self.search.case_sensitive,
+            regex: self.search.regex,
+            branch_root,
+        };
+        let criteria_changed = self.search.applied.as_ref() != Some(&key);
+        if criteria_changed {
+            // 查询、选项或分支变化：恢复上次搜索的临时展开，并从第一个命中重新开始。
+            self.restore_search_folds();
+            self.search.current = 0;
+            self.search.applied = Some(key);
+        }
+        let options = SearchOptions {
+            scope: self.search.scope,
+            case_sensitive: self.search.case_sensitive,
+            regex: self.search.regex,
+        };
+        match self.map.search_advanced(&query, options, branch_root) {
+            Ok(result) => {
+                self.search.error = None;
+                self.search.matches = result.matches;
+                self.search.occurrences = result.occurrences;
+                self.search.note_only = result.note_only;
+                self.search.labels = result.labels;
+                self.search.branch_root = branch_root;
+                if self.search.matches.is_empty() {
+                    // 没有命中时不再保留临时展开，避免节点“莫名”保持展开。
+                    self.search.current = 0;
+                    self.restore_search_folds();
+                    self.search.last_primary = self.selected;
+                    return;
+                }
+                if self.search.current >= self.search.matches.len() {
+                    self.search.current = 0;
+                }
+                if jump {
+                    let id = self.search.matches[self.search.current];
+                    self.search.scroll_to_current = true;
+                    self.search_jump_to(id);
+                } else {
+                    self.search.last_primary = self.selected;
                 }
             }
-        });
-        count
+            Err(message) => {
+                // 非法正则：清空旧命中/标签/计数并给出提示，不 panic、不修改文档。
+                self.search.error = Some(message);
+                self.search.matches.clear();
+                self.search.labels.clear();
+                self.search.note_only.clear();
+                self.search.occurrences = 0;
+                self.search.current = 0;
+                self.search.branch_root = branch_root;
+                self.restore_search_folds();
+                self.search.last_primary = self.selected;
+            }
+        }
+    }
+
+    /// 恢复搜索临时展开的折叠状态（T22）。
+    ///
+    /// 只恢复仍由搜索展开的节点；用户手动折叠/展开过的节点已从备份移除，
+    /// 不会被这里的恢复逻辑覆盖。
+    pub(crate) fn restore_search_folds(&mut self) {
+        if self.search.fold_backup.is_empty() {
+            return;
+        }
+        let backup = std::mem::take(&mut self.search.fold_backup);
+        let mut changed = false;
+        for (id, was_folded) in backup {
+            if let Some(node) = self.map.find_mut(id) {
+                if was_folded && !node.folded {
+                    node.folded = true;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.map_rev += 1;
+        }
+    }
+
+    /// 临时展开搜索跳转节点的折叠祖先并记录原始状态（T22）。
+    fn expand_ancestors_for_search(&mut self, id: NodeId) -> bool {
+        if self.map.find(id).is_none() {
+            return false;
+        }
+        let ancestors = self.map.ancestor_ids(id);
+        let mut changed = false;
+        for ancestor in ancestors {
+            let folded = self
+                .map
+                .find(ancestor)
+                .map(|node| node.folded)
+                .unwrap_or(false);
+            if folded {
+                if !self
+                    .search
+                    .fold_backup
+                    .iter()
+                    .any(|(backup_id, _)| *backup_id == ancestor)
+                {
+                    self.search.fold_backup.push((ancestor, true));
+                }
+                if let Some(node) = self.map.find_mut(ancestor) {
+                    node.folded = false;
+                }
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// 搜索跳转：临时展开折叠祖先、选中并居中；不改变本次搜索的分支根（T22）。
+    ///
+    /// 与普通 `jump_to_node` 不同，这里不永久展开祖先，关闭/切换搜索条件时可恢复；
+    /// 同时不经过 `select_only`，避免把“当前分支”范围切换到命中节点自身。
+    pub(crate) fn search_jump_to(&mut self, id: NodeId) {
+        if self.map.find(id).is_none() {
+            return;
+        }
+        if self.expand_ancestors_for_search(id) {
+            self.map_rev += 1;
+        }
+        self.selected = Some(id);
+        self.multi_selected = vec![id];
+        self.selection_anchor = Some(id);
+        self.search.last_primary = Some(id);
+        self.center_node_pending = Some(id);
+    }
+
+    /// 用户手动折叠/展开节点后，不再把该节点当作搜索临时展开来恢复（T22）。
+    fn forget_search_fold(&mut self, id: NodeId) {
+        self.search
+            .fold_backup
+            .retain(|(backup_id, _)| *backup_id != id);
+    }
+
+    /// 高级查找选项（正则/区分大小写/当前分支）启用时禁用替换（T22）。
+    ///
+    /// 替换规则始终是“不区分大小写的字面量、整图范围”；高级模式下若继续允许替换，
+    /// 会出现按钮可用但替换内容与当前命中不一致的误导，因此直接禁用并在界面提示。
+    pub(crate) fn replace_advanced_disabled(&self) -> bool {
+        self.search.regex || self.search.case_sensitive || self.search.range == SearchRange::Branch
     }
 
     /// 生成“全部替换”计划：只包含实际发生变化的字段，并统计会丢失格式的
@@ -4406,6 +4775,14 @@ impl FreemindApp {
     /// 若该字段含富文本格式且未确认，则不修改任何内容并请求确认（T02）。
     /// 存在活动节点编辑或有待确认对话框时拒绝替换，避免覆盖未提交的编辑。
     pub(crate) fn replace_current(&mut self, ctx: &Context, allow_lossy: bool) {
+        if self.replace_advanced_disabled() {
+            self.search.confirm_lossy = false;
+            self.set_status(
+                ctx,
+                "高级查找（正则/区分大小写/当前分支）启用时不能替换；请切回“整图 + 不区分大小写 + 字面量”后重试",
+            );
+            return;
+        }
         if self.replace_blocked() {
             self.search.confirm_lossy = false;
             self.set_status(ctx, "请先完成当前编辑或关闭对话框，再执行替换");
@@ -4510,6 +4887,14 @@ impl FreemindApp {
     /// 全部替换：替换当前范围内所有节点、所有字段的全部出现，一次撤销（T06）。
     /// 需要降级富文本标题/备注格式时先确认；未确认时不写入任何内容（T02）。
     pub(crate) fn replace_all(&mut self, ctx: &Context, allow_lossy: bool) {
+        if self.replace_advanced_disabled() {
+            self.search.confirm_lossy = false;
+            self.set_status(
+                ctx,
+                "高级查找（正则/区分大小写/当前分支）启用时不能替换；请切回“整图 + 不区分大小写 + 字面量”后重试",
+            );
+            return;
+        }
         if self.replace_blocked() {
             self.search.confirm_lossy = false;
             self.set_status(ctx, "请先完成当前编辑或关闭对话框，再执行替换");
@@ -4583,7 +4968,8 @@ impl FreemindApp {
             (self.search.current + len - 1) % len
         };
         let id = self.search.matches[self.search.current];
-        self.jump_to_node(id);
+        self.search_jump_to(id);
+        self.search.scroll_to_current = true;
     }
 
     /// 跳转到指定节点：自动展开其折叠祖先、选中并在下一帧居中显示。
@@ -4618,8 +5004,11 @@ impl FreemindApp {
         self.view.pan = -(b.center().to_vec2() * zoom);
     }
 
-    pub(crate) fn zoom_at(&mut self, pointer: Pos2, canvas: Rect, scroll: f32) {
-        let factor = (scroll * 0.0015).exp();
+    /// 围绕指定画布屏幕点缩放：该点下方的世界坐标在缩放前后保持不动（双指捏合触点中心）。
+    pub(crate) fn zoom_about(&mut self, pointer: Pos2, canvas: Rect, factor: f32) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
         let new_zoom = (self.view.zoom * factor).clamp(0.15, 4.0);
         if (new_zoom - self.view.zoom).abs() < 1e-4 {
             return;
@@ -4627,6 +5016,11 @@ impl FreemindApp {
         let world = self.view.to_world(canvas, pointer);
         self.view.zoom = new_zoom;
         self.view.pan = pointer - canvas.center() - world.to_vec2() * new_zoom;
+    }
+
+    pub(crate) fn zoom_at(&mut self, pointer: Pos2, canvas: Rect, scroll: f32) {
+        let factor = (scroll * 0.0015).exp();
+        self.zoom_about(pointer, canvas, factor);
     }
 
     pub(crate) fn zoom_by(&mut self, canvas: Rect, factor: f32) {
@@ -5071,7 +5465,8 @@ impl FreemindApp {
             if self.linking_from.take().is_some() {
                 self.set_status(ctx, "已取消创建箭头链接");
             } else if self.search.open {
-                self.search.open = false;
+                // T22：与搜索栏 Esc/× 等退出路径一致：关闭并恢复临时折叠。
+                self.close_search();
             } else {
                 self.clear_selection();
             }
@@ -5357,6 +5752,8 @@ impl eframe::App for FreemindApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(bg))
             .show(ctx, |ui| self.canvas_ui(ui, ctx));
+        // T22：画布/大纲在本次交互中可能改变主选；在绘制搜索栏前同步“当前分支”结果。
+        self.sync_search_selection();
         if self.search.open && !self.png_need_frame {
             self.search_bar(ctx);
         }
@@ -5382,50 +5779,6 @@ struct ReplaceAllPlan {
     occurrences: usize,
     lossy_titles: usize,
     lossy_notes: usize,
-}
-
-/// 查找 `needle` 的不区分大小写字面量出现区间（非重叠，原串字节下标）。
-///
-/// 使用逐字符小写映射保留原串下标，避免 Unicode 小写展开（例如 `İ`）时
-/// 用 `to_lowercase()` 结果直接替换造成下标错位（T06）。
-fn ci_match_ranges(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
-    if needle.is_empty() {
-        return Vec::new();
-    }
-    let needle_lower = needle.to_lowercase();
-    if needle_lower.is_empty() {
-        return Vec::new();
-    }
-    let mut lower = String::with_capacity(haystack.len());
-    let mut map: Vec<(usize, usize)> = Vec::with_capacity(haystack.len());
-    for (orig_start, ch) in haystack.char_indices() {
-        let orig_end = orig_start + ch.len_utf8();
-        let low = ch.to_lowercase().to_string();
-        lower.push_str(&low);
-        for _ in 0..low.len() {
-            map.push((orig_start, orig_end));
-        }
-    }
-    let mut ranges = Vec::new();
-    let mut from = 0usize;
-    while from < lower.len() {
-        let Some(rel) = lower[from..].find(&needle_lower) else {
-            break;
-        };
-        let ls = from + rel;
-        let le = ls + needle_lower.len();
-        let (orig_start, _) = map[ls];
-        let (_, orig_end) = map[le - 1];
-        if let Some(&(_, prev_end)) = ranges.last() {
-            if orig_start < prev_end {
-                from = le;
-                continue;
-            }
-        }
-        ranges.push((orig_start, orig_end));
-        from = le;
-    }
-    ranges
 }
 
 /// 不区分大小写地将 `haystack` 中的 `needle` 字面量替换为 `replacement`。
@@ -6170,6 +6523,7 @@ mod tests {
             editing: None,
             drag: None,
             marquee: None,
+            touch_gesture_suppress: false,
             drop_target: None,
             linking_from: None,
             clipboard: Vec::new(),
@@ -6215,6 +6569,40 @@ mod tests {
             last_history_rev: 1,
             initial_path: None,
         }
+    }
+
+    #[test]
+    fn 围绕触点的缩放保持交点并限幅() {
+        use eframe::egui::{pos2, vec2};
+
+        let mut app = test_app();
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        app.view = View {
+            pan: vec2(37.0, -19.0),
+            zoom: 1.0,
+        };
+        let pointer = pos2(610.0, 140.0);
+        let before = app.view.to_world(canvas, pointer);
+        app.zoom_about(pointer, canvas, 1.5);
+        assert!((app.view.zoom - 1.5).abs() < 1e-5);
+        let after = app.view.to_world(canvas, pointer);
+        assert!(
+            (after - before).length() < 1e-3,
+            "缩放应围绕双指中心保持世界坐标不动：before={before:?} after={after:?}"
+        );
+
+        // 缩放上下限与非法倍率不应破坏视图。
+        app.zoom_about(pointer, canvas, 100.0);
+        assert!((app.view.zoom - 4.0).abs() < 1e-5);
+        app.zoom_about(pointer, canvas, 0.001);
+        assert!((app.view.zoom - 0.15).abs() < 1e-5);
+        let zoom = app.view.zoom;
+        let pan = app.view.pan;
+        app.zoom_about(pointer, canvas, f32::NAN);
+        app.zoom_about(pointer, canvas, 0.0);
+        app.zoom_about(pointer, canvas, -1.0);
+        assert_eq!(app.view.zoom, zoom);
+        assert_eq!(app.view.pan, pan);
     }
 
     #[test]
@@ -9416,5 +9804,378 @@ mod tests {
 
         app.do_undo(&ctx);
         assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+    }
+
+    /// T22：默认选项保持 T06 行为；当前分支包含折叠隐藏后代；主选变化自动刷新；无效主选回退整图。
+    #[test]
+    fn t22_默认行为兼容与分支范围含隐藏后代() {
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "Alpha 分支", None).unwrap();
+        let a1 = app.map.add_child(a, "隐藏 alpha 后代", None).unwrap();
+        let a2 = app.map.add_child(a1, "更深 alpha", None).unwrap();
+        let b = app.map.add_child(root, "beta", None).unwrap();
+        let b1 = app.map.add_child(b, "alpha 其他分支", None).unwrap();
+        app.map.find_mut(a).unwrap().folded = true;
+        // 富文本标题以显示纯文本匹配（T02）
+        let rich = app.map.add_child(root, "旧文本", None).unwrap();
+        app.map.find_mut(rich).unwrap().rich_html =
+            Some("<html><head></head><body><p><b>Alpha</b> 富文本</p></body></html>".into());
+
+        // 默认：整图、不区分大小写、字面量、标题+备注
+        assert_eq!(app.search.range, SearchRange::WholeMap);
+        assert!(!app.search.case_sensitive);
+        assert!(!app.search.regex);
+        assert_eq!(app.search.scope, SearchScope::Both);
+        app.open_search();
+        app.search.query = "alpha".into();
+        app.refresh_search(false);
+        assert_eq!(app.search.matches, vec![a, a1, a2, b1, rich]);
+        assert_eq!(app.search.occurrences, 5);
+        assert!(app.search.error.is_none());
+        assert_eq!(app.map.search("alpha").len(), 5, "旧搜索接口保持兼容");
+        assert!(app.map.find(a).unwrap().folded, "整图查找不展开折叠节点");
+        assert_eq!(app.search.labels.len(), 5);
+        assert_eq!(app.search.note_only.len(), 5);
+
+        // 当前分支：主选变化后自动刷新，且包含折叠节点下的隐藏后代
+        app.search.range = SearchRange::Branch;
+        app.select_only(a);
+        assert_eq!(app.search.branch_root, Some(a));
+        assert_eq!(app.search.matches, vec![a, a1, a2]);
+        assert_eq!(app.search.occurrences, 3);
+        assert!(app.map.find(a).unwrap().folded, "刷新分支结果不改变折叠");
+        app.select_only(b);
+        assert_eq!(app.search.branch_root, Some(b));
+        assert_eq!(app.search.matches, vec![b1]);
+        // 根作为分支 = 整图
+        app.select_only(root);
+        assert_eq!(app.search.matches, vec![a, a1, a2, b1, rich]);
+
+        // 跳转命中节点不改变“当前分支”根，命中集不漂移
+        app.select_only(a);
+        assert_eq!(app.search.matches, vec![a, a1, a2]);
+        app.search_step(true);
+        assert_eq!(app.selected, Some(a1));
+        app.map.find_mut(a).unwrap().folded = true;
+        app.sync_search_selection();
+        assert_eq!(app.search.branch_root, Some(a));
+        assert_eq!(app.search.matches, vec![a, a1, a2]);
+
+        // 无有效主选：回退整图
+        app.clear_selection();
+        assert_eq!(app.search.branch_root, None);
+        assert_eq!(app.search.matches, vec![a, a1, a2, b1, rich]);
+        // 主选指向已不存在的节点：同样回退整图
+        app.selected = Some(999_999);
+        app.refresh_search(false);
+        assert_eq!(app.search.branch_root, None);
+        assert_eq!(app.search.matches, vec![a, a1, a2, b1, rich]);
+
+        // 高级模式（当前分支）下替换禁用：不写文档、不产生撤销
+        let ctx = Context::default();
+        app.search.query = "alpha".into();
+        app.select_only(a);
+        app.search.replace = "X".into();
+        let before = mm::to_xml(&app.map).unwrap();
+        app.replace_current(&ctx, false);
+        app.replace_all(&ctx, false);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+        assert!(app.undo.is_empty());
+        assert!(app.status.contains("高级查找"));
+    }
+
+    /// T22：区分大小写、正则匹配、非法表达式提示与修正后恢复。
+    #[test]
+    fn t22_区分大小写与正则错误恢复() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "Alpha alpha", None).unwrap();
+        app.map.find_mut(a).unwrap().note = Some("note Alpha".into());
+        let b = app.map.add_child(root, "报告2024", None).unwrap();
+
+        app.open_search();
+        app.search.query = "Alpha".into();
+        app.refresh_search(false);
+        assert_eq!(app.search.matches, vec![a]);
+        assert_eq!(app.search.occurrences, 3, "标题 2 处 + 备注 1 处");
+
+        // 区分大小写：标题 "Alpha" + 备注 "Alpha"
+        app.search.case_sensitive = true;
+        app.refresh_search(false);
+        assert_eq!(app.search.matches, vec![a]);
+        assert_eq!(app.search.occurrences, 2);
+
+        // 正则：默认不区分大小写
+        app.search.case_sensitive = false;
+        app.search.regex = true;
+        app.search.query = "^报告\\d+$".into();
+        app.refresh_search(false);
+        assert!(app.search.error.is_none());
+        assert_eq!(app.search.matches, vec![b]);
+        assert_eq!(app.search.occurrences, 1);
+
+        // 非法正则：明确提示、清空旧匹配/标签/计数、不修改文档、保留修正能力
+        let before = mm::to_xml(&app.map).unwrap();
+        let dirty_before = app.dirty;
+        app.search.query = "(".into();
+        app.refresh_search(true);
+        let err = app.search.error.clone().expect("非法正则应给出提示");
+        assert!(err.contains("正则表达式无效"), "{err}");
+        assert!(app.search.matches.is_empty(), "非法表达式不显示旧匹配");
+        assert!(app.search.labels.is_empty());
+        assert_eq!(app.search.occurrences, 0);
+        assert_eq!(app.search.current, 0);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before, "非法正则不修改文档");
+        assert_eq!(app.dirty, dirty_before);
+        // 修正后恢复
+        app.search.query = "报告".into();
+        app.refresh_search(false);
+        assert!(app.search.error.is_none());
+        assert_eq!(app.search.matches, vec![b]);
+        assert_eq!(app.search.occurrences, 1);
+        // 正则 + 区分大小写
+        app.search.case_sensitive = true;
+        app.search.query = "alpha".into();
+        app.refresh_search(false);
+        assert_eq!(app.search.matches, vec![a]);
+        assert_eq!(app.search.occurrences, 1, "仅标题中的小写 alpha");
+        // 仅备注范围 + 正则
+        app.search.scope = SearchScope::Note;
+        app.search.case_sensitive = false;
+        app.refresh_search(false);
+        assert_eq!(app.search.matches, vec![a]);
+        assert_eq!(app.search.occurrences, 1);
+
+        // 高级模式（正则/区分大小写）下替换禁用
+        app.search.replace = "X".into();
+        let before = mm::to_xml(&app.map).unwrap();
+        app.replace_current(&ctx, false);
+        app.replace_all(&ctx, false);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+        assert!(app.undo.is_empty());
+        assert!(app.status.contains("高级查找"));
+    }
+
+    /// T22：结果列表标签/顺序、上下循环跳转与点击跳转。
+    #[test]
+    fn t22_结果列表顺序与上下跳转() {
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A 分支", None).unwrap();
+        let a1 = app.map.add_child(a, "项 alpha 1", None).unwrap();
+        let a2 = app.map.add_child(a, "项 alpha 2", None).unwrap();
+        let b = app.map.add_child(root, "B 分支", None).unwrap();
+        let b1 = app.map.add_child(b, "项 alpha 3", None).unwrap();
+        // 仅备注命中
+        let c = app.map.add_child(root, "备注节点", None).unwrap();
+        app.map.find_mut(c).unwrap().note = Some("这里有 alpha".into());
+
+        app.open_search();
+        app.search.query = "alpha".into();
+        app.refresh_search(false);
+        assert_eq!(app.search.matches, vec![a1, a2, b1, c]);
+        assert_eq!(app.search.occurrences, 4);
+        // 标签与 matches 等长、可区分、标注仅备注命中
+        assert_eq!(app.search.labels.len(), app.search.matches.len());
+        assert_eq!(app.search.note_only, vec![false, false, false, true]);
+        assert!(app.search.labels[3].starts_with("〔备注〕"));
+        assert!(app.search.labels[0].contains("根 › A 分支"));
+        assert!(app.search.labels[2].contains("根 › B 分支"));
+        assert_ne!(app.search.labels[0], app.search.labels[1]);
+        assert!(app.search.labels.iter().all(|l| l.chars().count() <= 96));
+
+        // 向下循环
+        app.search_step(true);
+        assert_eq!(app.search.current, 1);
+        assert_eq!(app.selected, Some(a2));
+        app.search_step(true);
+        assert_eq!(app.search.current, 2);
+        assert_eq!(app.selected, Some(b1));
+        app.search_step(true);
+        assert_eq!(app.search.current, 3);
+        assert_eq!(app.selected, Some(c));
+        app.search_step(true);
+        assert_eq!(app.search.current, 0);
+        assert_eq!(app.selected, Some(a1));
+        // 向上循环
+        app.search_step(false);
+        assert_eq!(app.search.current, 3);
+        assert_eq!(app.selected, Some(c));
+
+        // 点击结果列表某条：设置 current 并跳转
+        app.search.current = 1;
+        app.search_jump_to(app.search.matches[1]);
+        assert_eq!(app.search.current, 1);
+        assert_eq!(app.selected, Some(a2));
+        // 结果列表可隐藏（关闭结果恢复折叠由单独测试覆盖），重新显示后仍可访问全部结果
+        app.set_search_results_visible(false);
+        assert!(!app.search.show_results);
+        assert_eq!(app.search.matches.len(), 4);
+        app.set_search_results_visible(true);
+        assert!(app.search.show_results);
+        assert!(app.search.scroll_to_current);
+    }
+
+    /// T22：搜索跳转临时展开祖先；关闭/清空/关闭结果/切换分支均恢复；手动折叠不被覆盖。
+    #[test]
+    fn t22_折叠临时展开与恢复() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let a1 = app.map.add_child(a, "alpha 命中", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let b1 = app.map.add_child(b, "alpha 另一处", None).unwrap();
+        app.map.find_mut(a).unwrap().folded = true;
+        app.map.find_mut(b).unwrap().folded = true;
+
+        // 跳转临时展开 A，并记录原始折叠状态
+        app.open_search();
+        app.search.query = "alpha".into();
+        app.refresh_search(true);
+        assert_eq!(app.search.matches, vec![a1, b1]);
+        assert_eq!(app.selected, Some(a1));
+        assert!(!app.map.find(a).unwrap().folded, "搜索跳转临时展开折叠祖先");
+        assert!(app.map.find(b).unwrap().folded);
+        assert_eq!(app.search.fold_backup, vec![(a, true)]);
+
+        // 关闭搜索（Esc/×/顶栏统一入口）：恢复搜索前折叠
+        app.close_search();
+        assert!(app.map.find(a).unwrap().folded);
+        assert!(app.search.fold_backup.is_empty());
+        assert!(!app.search.open);
+
+        // 重新打开后跳转到 B 分支临时展开 B；清空查询恢复折叠
+        app.open_search();
+        app.search_step(true); // 当前 0 → 1，跳 b1
+        assert_eq!(app.selected, Some(b1));
+        assert!(!app.map.find(b).unwrap().folded);
+        app.search.query.clear();
+        app.refresh_search(true);
+        assert!(app.search.matches.is_empty());
+        assert!(app.map.find(b).unwrap().folded, "清空查询应恢复临时展开");
+
+        // 关闭结果列表：恢复临时展开
+        app.search.query = "alpha".into();
+        app.refresh_search(true);
+        assert!(!app.map.find(a).unwrap().folded);
+        app.set_search_results_visible(false);
+        assert!(!app.search.show_results);
+        assert!(
+            app.map.find(a).unwrap().folded,
+            "关闭结果列表应恢复临时展开"
+        );
+        app.set_search_results_visible(true);
+
+        // 切换分支（主选改为 B）：恢复旧分支 A 的临时展开，结果按 B 子树刷新
+        app.search_jump_to(app.search.matches[0]);
+        assert!(!app.map.find(a).unwrap().folded);
+        app.search.range = SearchRange::Branch;
+        app.select_only(b);
+        assert!(
+            app.map.find(a).unwrap().folded,
+            "切换分支应恢复旧分支临时展开"
+        );
+        assert_eq!(app.search.branch_root, Some(b));
+        assert_eq!(app.search.matches, vec![b1]);
+        assert_eq!(app.selected, Some(b));
+        assert!(app.map.find(b).unwrap().folded, "仅切换分支不跳转、不展开");
+
+        // 手动折叠：搜索临时展开 B 后用户手动折叠，关闭搜索不得重新展开
+        app.search_step(true);
+        assert!(!app.map.find(b).unwrap().folded);
+        app.select_only(b);
+        assert!(!app.map.find(b).unwrap().folded);
+        app.toggle_fold(&ctx);
+        assert!(app.map.find(b).unwrap().folded);
+        app.close_search();
+        assert!(app.map.find(b).unwrap().folded, "用户手动折叠应被保留");
+
+        // 手动展开：搜索临时展开后用户手动折叠再展开，关闭搜索不得重新折叠
+        app.open_search();
+        app.search.query = "alpha".into();
+        app.search.range = SearchRange::Branch;
+        app.select_only(b);
+        app.refresh_search(true);
+        assert!(!app.map.find(b).unwrap().folded);
+        app.select_only(b);
+        app.toggle_fold(&ctx);
+        assert!(app.map.find(b).unwrap().folded);
+        app.toggle_fold(&ctx);
+        assert!(!app.map.find(b).unwrap().folded);
+        app.close_search();
+        assert!(
+            !app.map.find(b).unwrap().folded,
+            "用户手动展开后关闭搜索不得重新折叠"
+        );
+    }
+
+    /// T22：撤销快照与保存不写入搜索临时展开；撤销后搜索仍开启时保持临时展开显示。
+    #[test]
+    fn t22_撤销与保存不写入搜索临时展开() {
+        let ctx = Context::default();
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("t22-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("demo.mm");
+
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.file_path = Some(path.clone());
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let _a1 = app.map.add_child(a, "alpha", None).unwrap();
+        app.map.find_mut(a).unwrap().folded = true;
+
+        app.open_search();
+        app.search.query = "alpha".into();
+        app.refresh_search(true);
+        assert!(!app.map.find(a).unwrap().folded);
+
+        // 撤销快照：临时展开的 A 应保存为搜索前的折叠状态
+        app.push_undo();
+        assert!(
+            app.undo.last().unwrap().find(a).unwrap().folded,
+            "撤销快照不应包含搜索临时展开"
+        );
+        // 保存：文档中 A 仍为折叠状态，当前界面保持临时展开
+        assert!(app.write_file(&path, &ctx));
+        let saved = mm::parse(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(
+            saved.root.children[0].folded,
+            "保存文件不得写入搜索临时展开"
+        );
+        assert!(
+            !app.map.find(a).unwrap().folded,
+            "保存后界面仍保持搜索临时展开"
+        );
+
+        // 关闭搜索后撤销：临时展开不会借撤销永久回到文档
+        app.close_search();
+        app.do_undo(&ctx);
+        assert!(
+            app.map.find(a).unwrap().folded,
+            "撤销恢复的地图不应带有搜索临时展开"
+        );
+
+        // 搜索仍开启时撤销：恢复地图后重新应用临时展开以显示命中
+        app.open_search();
+        app.search_step(true);
+        assert!(!app.map.find(a).unwrap().folded);
+        app.push_undo();
+        app.do_undo(&ctx);
+        assert!(
+            !app.map.find(a).unwrap().folded,
+            "搜索开启时撤销后应重新应用临时展开"
+        );
+
+        // 清理测试目录（先释放文档锁）
+        app.reset_transient_state();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -11,11 +11,14 @@ cargo fmt --all -- --check
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 cargo check --locked --features screenshot
-# perf 工具改动或发版前另跑：cargo clippy --locked --features perf --all-targets -- -D warnings
+# perf 相关改动或发版前另跑：
+#   cargo clippy --locked --features perf --all-targets -- -D warnings
+#   cargo check --locked --features "perf screenshot"
+#   cargo test --locked --features perf
 git diff --check
 ```
 
-`.github/workflows/ci.yml` 在 Linux 上运行 fmt 与 clippy，并在 ubuntu / windows / macos 三平台运行 `cargo test --locked`。本仓库尚未提交/推送，远端 CI 结果尚未产生；本地以同一条测试与检查命令为准。
+`.github/workflows/ci.yml` 在 Linux 上运行 fmt 与 clippy，并在 ubuntu / windows / macos 三平台运行 `cargo test --locked`。仓库已有本地提交；批次 17 的改动未提交/推送，远端 CI 结果尚未产生；本地以同一条测试与检查命令为准。
 
 ## 自动化覆盖地图
 
@@ -30,6 +33,10 @@ git diff --check
 | 框选与范围命令（T20） | `app::tests::t20_范围命令明确区分全选同级孩子与整分支`、`t20_框选按屏幕矩形命中且缩放平移后仍准确` | 全选/选同级/直接孩子/整分支及根叶边界；框选在缩放平移后按屏幕矩形命中、反向拖动、只命中目标节点、Ctrl 追加保留原主选；Shift+空白拖动为框选，普通空白/中键平移未变。 |
 | 批量移动复制（T21） | `app::tests::t21_*`（6 项） | 批量复制/剪切忽略根、祖先去重、文档顺序、粘贴唯一 ID 与一次撤销；共同父节点归组/方向/取消/根拒绝；整组移动去重与顺序；循环落点不改文档、不产生撤销且保留重做栈；整组 Ctrl 复制；CRLF 系统文本仍走内部子树粘贴。 |
 | 查找替换（T06） | `app::tests::t06_*`（6 项） | 搜索范围 Title/Note/Both 与命中计数、默认 `search` 保持“标题+备注”；「替换当前」标题优先且每次只替换一处、逐次定位到当前/下一命中；「全部替换」不区分大小写并一次撤销；空查询与替换无变化不写文档、不产生撤销、活动编辑中拒绝；`Ctrl+H` 展开替换行与 `Ctrl+F` 切回仅查找（注入键盘事件）；富文本标题/带格式备注降级前需确认、保留 head/body 外框、替换标题与备注互不覆盖、撤销恢复。 |
+| 高级查找（T22） | `model::tests::t22_*`（3 项）、`app::tests::t22_*`（5 项） | 整图/当前分支（含折叠隐藏后代）与默认兼容；区分大小写、正则与非法表达式错误恢复；结果标签/仅备注命中；结果列表顺序与上下跳转；搜索跳转临时展开并在关闭/清空/隐藏结果/切分支恢复、手动折叠不被覆盖；撤销快照与保存剔除临时展开；正则/区分大小写/当前分支禁用替换。 |
+| 渲染优化（T69，部分） | `layout::tests` 新增 2 项、`canvas::tests` 新增 10 项；`src/perf.rs` 同机基准 | 视口裁剪遍历与全量扫描一致且保持文档顺序、父节点在视口外仍遍历到可见子节点、宽树只访问画布附近节点；右键升降级判定与模型等价；树边端点/包围盒裁剪与贝塞尔采样提前停止；缩略图 2px 网格去重槽位；拖拽落点/框选起点与全量判定一致；画布整帧渲染冒烟。同机交错 3 轮：wide 100k GUI drag 约 495–514→63.0–63.4 ms、deep 93.9–99.5→10.6–11.2 ms。剩余增量布局、大纲虚拟化、跨帧文字/缩略图缓存。 |
+| 离线 HTML（T58） | `export::tests::t58_*`（6 项）；headless Chrome/CDP 37 项检查（产物 `target/t58-cli`）；CLI 冒烟 | 单文件自包含结构与离线自包含、静态大纲/交互导图标记；恶意内容严格转义不产生可执行内容；转义函数边界；空标题与深树；无头导出 html 与错误路径；样本库离线 HTML 冒烟。 |
+| JSON/CSV 导入（T53） | `import::tests::t53_*`（11 项） | JSON/CSV 正常导入与顺序、CSV 引号换行、表头顺序大小写与未知列、重复 ID/缺父/成环/多根/无根/非法输入/字段类型约束报行号、JSON 对象包装与行号定位、字节编码与标题兜底、往返保存重开保持中文引号换行与顺序。 |
 | 富文本、图片与 SVG | `rich::tests`、`export::tests`、`t02_*` 与相关截图 | 富文本原文保留、NOTE/NODE 互不覆盖、图片路径/尺寸、SVG 节点/图标/备注/箭头；原版 FreeMind 互操作仍待 T05。 |
 | 性能基线（T68） | `src/perf.rs`（`perf` feature）、`perf-baseline.ps1`、`PERF_BASELINE.md` | 宽树/深树 1k/10k/50k/100k 的启动、打开、搜索、布局、无头拖拽重排帧、GUI 拖拽更新帧与 120 步撤销峰值内存；单独进程隔离失败点，默认 6 GiB 安全预算，100k 完整撤销另用 8 GiB 补测。不是自动回归门禁，不进入默认二进制。 |
 
@@ -41,11 +48,13 @@ git diff --check
 - `export::tests::t78_深树导出与布局可完成`：400 层链导出 OPML/Markdown、完成布局与 SVG。
 - `export::tests::t78_导出入口错误与样本冒烟`：无头导出的不支持格式、缺失输入、输出不可写路径，以及样本库 OPML/Markdown 全量冒烟。
 
-当前本地结果：`cargo test --locked` **125 项通过、0 失败**；fmt / 默认与 `--features perf` clippy / `--features screenshot` 与 `--features "perf screenshot"` 的 check / diff check 通过。测试数：T78 完成后 106→111，T20 后 111→113，T21 后 113→119，T06 后 119→125（新增 6 项 T06 测试）。
+当前本地结果：`cargo test --locked` **166 项通过、0 失败**（`cargo test --locked --features perf` 同为 166 项）；fmt / 默认与 `--features perf` clippy / `--features screenshot` 与 `--features "perf screenshot"` 的 check / diff check 通过。测试数：T78 完成后 106→111，T20 后 111→113，T21 后 113→119，T06 后 119→125，批次 17 后 125→162（T22 +8、T69 +12、T58 +6、T53 +11），Android 安全区适配 +2（`platform::tests` 像素换算/面板留白），触屏双指缩放/平移 +2（`围绕触点的缩放保持交点并限幅`、`双指捏合缩放平移并抑制单指交互`）。Android 构建检查（`android/rust` 包装层 `cargo ndk ... build --release`、`gradlew assembleDebug`）通过；用户 2026-12-16 真机反馈中文软键盘输入与候选提交已可用（诊断包 versionCode 2），随后移除诊断浮层；当前 versionCode 4 的 debug 包新增触屏双指缩放/平移与状态栏 + / - / 适应 按钮，尚待真机验证；IME 删除/光标等限制仍待验证。
 
 ## T68 性能基线
 
 T68 已完成并记录在 [PERF_BASELINE.md](PERF_BASELINE.md)：当前机器为 i7-8750H / 23.88 GiB / Windows 11 Build 26300，release 配置 `opt-level="z"` + LTO。可加载的 1k/10k/50k/100k 宽树与深树均完成无头与 GUI 测量。主要结论：100k 宽树 GUI 拖拽更新帧约 406 ms（仅 update，不含 GPU 呈现/垂直同步）；100k 完整 120 步撤销峰值工作集约 6.66 GiB，6 GiB 安全预算会停在 111 步；纯链超过 200 层被解析器拒绝，调试构建在 200 层深树解析时曾栈溢出（release 成功）。配套的基准脚本、原始日志位置、失败点和复现命令见该报告。基准数据是单机非独占测量，不是自动回归门禁。
+
+批次 17 的 T69 部分优化后同机交错 3 轮结果（Windows 11，release `target\agent-render`，`perf` feature）：wide 100k GUI drag 平均约 495–514 ms → 63.0–63.4 ms，idle 534–591 → 60–64 ms；deep 100k drag 93.9–99.5 → 10.6–11.2 ms，idle 91–95 → 9.5–10.0 ms（约 8–9×）；headless wide layout 101.55 → 91.34 ms、drag_frame 118.39 → 104.78 ms，deep layout 94.49 → 83.42 ms、drag_frame 105.49 → 93.16 ms。本轮 before 受并行负载影响高于 T68 基线（405.7 / 89.0 ms），为非独占测量；after 明显低于 T68 基线。增量布局、大纲虚拟化、跨帧文字测量缓存与缩略图跨帧形状缓存仍未做。
 
 ## 失败处理
 
@@ -56,9 +65,13 @@ T68 已完成并记录在 [PERF_BASELINE.md](PERF_BASELINE.md)：当前机器为
 ## 尚未自动化或待验证
 
 - T05：真实 FreeMind 1.0.1 的打开→改旁支→保存→原版重开交叉验证，需原版环境。
-- T69/T70：依据 T68 的绘制/撤销内存瓶颈做渲染优化、增量撤销与异步加载/保存/导出评估；尚未实现，T68 的失败点（200 层限制、调试栈溢出、100k 帧耗时与内存）也未在本批修复。
+- T69：仅完成视口裁剪、树边裁剪批量提交、布局预分配与缩略图网格去重；剩余增量布局（需 app.rs 接口）、大纲虚拟化（ui.rs）、跨帧文字测量缓存（依赖 egui galley 缓存，text.rs 未改）、缩略图跨帧形状缓存。未做真实鼠标 GUI 手测/截图；基准为单机非独占交错 3 轮，before 受并行负载影响。T70（增量撤销、异步加载/保存/导出评估）未实现；T68 的 200 层限制与调试栈溢出未在本批修复。
 - T20：真实鼠标 `Shift`+空白拖动框选、普通空白拖动平移与缩放后的实际手势未做 GUI 手测；框选几何、修饰键追加和范围命令已由测试覆盖。
 - T21：真实鼠标多选拖动、右键/编辑菜单批量入口未做 GUI 手测/截图；拖拽幽灵仍只画锚点节点；系统剪贴板 CRLF 归一化与内部粘贴由测试覆盖，外部文本粘贴分支未改。
-- T06：真实搜索栏按钮点击、替换输入框与范围下拉、富文本降级确认警示未做 GUI 手测/截图；`Ctrl+H`/`Ctrl+F` 由注入键盘事件覆盖，替换与富文本确认核心由 app 测试覆盖。替换为不区分大小写的字面量匹配，不支持正则/大小写敏感/仅整词；T22 高级查找（分支范围、大小写、正则、结果列表）与 T23 条件过滤未做。
+- T06：真实搜索栏按钮点击、替换输入框与范围下拉、富文本降级确认警示未做 GUI 手测/截图；`Ctrl+H`/`Ctrl+F` 由注入键盘事件覆盖，替换与富文本确认核心由 app 测试覆盖。替换固定为整图、不区分大小写的字面量匹配（不支持正则/区分大小写/仅整词）；T23 条件过滤未做。
+- T22：真实搜索栏范围/选项下拉、结果列表条目点击、分支根提示与红色错误提示未做 GUI 手测/截图；核心由 model/app 测试覆盖。正则/区分大小写/当前分支启用时替换禁用为有意设计。
+- T58：真实导出菜单点击与文件对话框未手测；富文本节点/备注按纯文本回退、不内嵌图片；Firefox/Safari/移动端/触摸双指未测；超大图在浏览器中的性能未测。
+- T53：真实导入菜单点击与文件选择器未手测；未支持分号/Tab CSV、UTF-16、富字段；JSON 行号定位器若 schema 扩展需同步维护；标题换行写入 `.mm` 属性可能被严格 XML 外部解析器规范化（既有 `mm.rs` 行为，T05 另行覆盖）。
+- 批次 17 新增搜索/导入/导出界面（高级查找选项与结果列表、导出离线 HTML、导入 JSON/CSV）均未做真实 GUI 手工操作与截图。
 - 真实系统中文输入法的预编辑显示与候选交互、真实 `Ctrl+Shift+K` 光标读取与鼠标拖动帧；目前由事件注入或命令级测试覆盖。
 - 三平台远端 CI 尚未运行（改动未提交/推送）；本机为 Windows 11 下的本地验证。

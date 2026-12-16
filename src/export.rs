@@ -1,7 +1,8 @@
-//! 导出功能：OPML、Markdown、SVG、PNG。
+//! 导出功能：OPML、Markdown、SVG、PNG、离线 HTML。
 //!
 //! - OPML / Markdown 只依赖数据模型，适合导入其他大纲工具；
 //! - SVG 依据布局坐标直接生成矢量图，不依赖窗口大小；
+//! - 离线 HTML 是单个自包含文件（静态大纲 + 交互导图），实现见 `offline_html` 模块；
 //! - PNG 由 egui 截图得到（见 `save_color_image`）。
 
 use crate::layout::{Layout, LayoutStyle, Side};
@@ -93,6 +94,18 @@ fn write_md(out: &mut String, n: &Node, depth: usize) {
     for c in &n.children {
         write_md(out, c, depth + 1);
     }
+}
+
+// ---------------------------------------------------------------------------
+// 离线 HTML（T58）
+// ---------------------------------------------------------------------------
+
+/// 导出为单文件离线 HTML（静态大纲 + 交互导图），不依赖窗口与任何外部资源。
+///
+/// 具体实现与安全转义见 `crate::offline_html::to_offline_html`；这里提供与
+/// `to_opml` / `to_markdown` 一致的导出入口，供界面导出菜单与命令行复用。
+pub fn to_html(map: &MindMap) -> String {
+    crate::offline_html::to_offline_html(map)
 }
 
 // ---------------------------------------------------------------------------
@@ -419,6 +432,7 @@ pub fn export_headless(input: &Path, kind: &str, output: &Path) -> Result<()> {
     let content = match kind {
         "opml" => to_opml(&map),
         "md" | "markdown" => to_markdown(&map),
+        "html" => to_html(&map),
         "svg" => {
             let ctx = egui::Context::default();
             ctx.set_visuals(egui::Visuals::light());
@@ -441,7 +455,7 @@ pub fn export_headless(input: &Path, kind: &str, output: &Path) -> Result<()> {
             });
             to_svg_with_base(&map, &lay, &style, base_dir)
         }
-        other => anyhow::bail!("不支持的导出格式：{other}（可选 svg / opml / md）"),
+        other => anyhow::bail!("不支持的导出格式：{other}（可选 svg / opml / md / html）"),
     };
     std::fs::write(output, content).map_err(|e| anyhow!("写入 {} 失败：{e}", output.display()))?;
     Ok(())
@@ -695,5 +709,327 @@ mod tests {
         }
         assert!(sample_count >= 6, "样本库应至少包含 6 个 .mm 文件");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // T58 离线 HTML
+    // -----------------------------------------------------------------------
+
+    /// T58：离线 HTML 的基本结构、静态大纲、交互导图标记与单文件自包含。
+    #[test]
+    fn t58_离线html基本结构与离线自包含() {
+        let mut m = MindMap::with_root_text("项目 \"计划\" & <根>");
+        let a = m.add_child(1, "需求", None).unwrap();
+        m.add_child(a, "调研 <用户> & 竞品", None);
+        let b = m.add_child(1, "开发", None).unwrap();
+        {
+            let n = m.find_mut(b).unwrap();
+            n.note = Some("第一行\n第二行 <b>不加粗</b>".into());
+        }
+        // 折叠一个有子节点的分支（“需求”下已有“调研”），静态大纲应给出折叠标记
+        {
+            let n = m.find_mut(a).unwrap();
+            n.folded = true;
+        }
+        let html = to_html(&m);
+
+        // 文档骨架与元信息
+        assert!(html.starts_with("<!DOCTYPE html>\n<html lang=\"zh-CN\">"));
+        assert!(html.contains("<meta charset=\"utf-8\">"));
+        assert!(html.contains("<title>项目 &quot;计划&quot; &amp; &lt;根&gt; - 离线导图</title>"));
+        assert!(html.ends_with("</body>\n</html>\n"));
+
+        // 静态大纲：标题、备注（保留换行）、折叠标记都按转义文本输出
+        assert!(html.contains("<ul id=\"outline\" class=\"outline\">"));
+        assert!(html.contains("<div class=\"o-title\">调研 &lt;用户&gt; &amp; 竞品</div>"));
+        assert!(html.contains("第一行\n第二行 &lt;b&gt;不加粗&lt;/b&gt;"));
+        assert!(html.contains("<span class=\"o-folded\">（已折叠）</span>"));
+        // 嵌套结构：根 > 需求 > 调研
+        let root_pos = html
+            .find("<div class=\"o-title\">项目 &quot;计划&quot; &amp; &lt;根&gt;</div>")
+            .unwrap();
+        let need_pos = html.find("<div class=\"o-title\">需求").unwrap();
+        let sub_pos = html
+            .find("<div class=\"o-title\">调研 &lt;用户&gt; &amp; 竞品</div>")
+            .unwrap();
+        assert!(root_pos < need_pos && need_pos < sub_pos);
+
+        // 交互导图标记：查找、缩放/平移、折叠/展开、备注详情
+        for marker in [
+            "id=\"map-svg\"",
+            "id=\"fmm-data\"",
+            "id=\"search\"",
+            "id=\"prev-match\"",
+            "id=\"next-match\"",
+            "id=\"zoom-in\"",
+            "id=\"zoom-out\"",
+            "id=\"zoom-fit\"",
+            "id=\"zoom-reset\"",
+            "id=\"expand-all\"",
+            "id=\"collapse-all\"",
+            "id=\"detail-note\"",
+            "id=\"detail-link\"",
+            "fold-toggle",
+            "addEventListener('wheel'",
+            "addEventListener('pointerdown'",
+        ] {
+            assert!(html.contains(marker), "离线 HTML 缺少交互标记：{marker}");
+        }
+
+        // 单文件离线：CSS/JS/数据全部内联，没有任何外部资源引用或网络地址
+        assert!(!html.contains("<link"));
+        assert!(!html.contains("src="));
+        assert!(!html.contains("href="));
+        assert!(!html.contains("@import"));
+        assert!(!html.contains("url(http"));
+        assert!(!html.contains("http://"));
+        assert!(!html.contains("https://"));
+        assert!(!html.contains("fetch("));
+        assert!(!html.contains("XMLHttpRequest"));
+        assert!(!html.contains("WebSocket"));
+        assert!(!html.contains("innerHTML"));
+        // 只有模板自带的 JSON 数据与交互脚本两段内联脚本
+        assert_eq!(html.matches("<script").count(), 2);
+        assert_eq!(html.matches("</script>").count(), 2);
+
+        // 内嵌 JSON 数据与地图一致、为合法 JSON 字符串结构
+        let data = extract_data_block(&html);
+        assert!(!data.contains('<'), "JSON 数据块内不得出现裸 '<'：{data}");
+        assert!(data.contains("\"title\":\"项目 \\\"计划\\\" \\u0026 \\u003c根\\u003e\""));
+        assert!(data.contains("\"t\":\"调研 \\u003c用户\\u003e \\u0026 竞品\""));
+        assert!(data.contains("\"f\":true"));
+        assert!(data.contains("\"n\":\"第一行\\n第二行 \\u003cb\\u003e不加粗\\u003c/b\\u003e\""));
+        // 同一份数据在静态大纲与数据块中都存在（不会丢节点）
+        assert_eq!(data.matches("\"t\":").count(), 4);
+    }
+
+    /// T58：恶意标题/备注/链接按数据展示，不产生可执行脚本、标签或事件属性。
+    #[test]
+    fn t58_恶意内容严格转义不产生可执行内容() {
+        let evil_title = "</script><script>alert(1)</script>";
+        let evil_child = "<svg onload=alert(3)> & \"引号\"";
+        let evil_note = "note\":\"><img src=x onerror=alert(2)>\n第二行 '单引号'";
+        let mut m = MindMap::with_root_text(evil_title);
+        let a = m.add_child(1, evil_child, None).unwrap();
+        {
+            let n = m.find_mut(a).unwrap();
+            n.note = Some(evil_note.into());
+            n.link = Some("javascript:alert(4)".into());
+        }
+        let b = m
+            .add_child(1, "\u{2028}行分隔\u{2029}段分隔", None)
+            .unwrap();
+        {
+            m.find_mut(b).unwrap().note = Some("</SCRIPT><script>alert(5)</script>".into());
+        }
+        let html = to_html(&m);
+
+        // 1) 脚本标签数量固定为模板自带的 2 段（数据块 + 交互脚本），恶意内容没有新增标签
+        assert_eq!(
+            html.matches("<script").count(),
+            2,
+            "恶意内容不得产生新的 <script 标签"
+        );
+        assert_eq!(html.matches("</script>").count(), 2);
+        assert!(!html.contains("<SCRIPT"));
+        // 2) 来自地图的 HTML 标签不会以原始形式出现（`<` 全部转义）
+        assert!(!html.contains("<img"));
+        assert!(!html.contains("<svg onload"));
+        assert!(!html.contains("</script><script>alert"));
+        assert!(!html.contains("alert(1)</script>"));
+        // 3) 不生成 href/src 等可触发行为或加载的属性；链接只作为文本出现
+        //    注意：恶意文本里的 `src=x` 会作为已转义的纯文本出现，因此检查属性写法
+        assert!(!html.contains("href=\""));
+        assert!(!html.contains("href='"));
+        assert!(!html.contains("src=\""));
+        assert!(!html.contains("src='"));
+        assert!(!html.contains("<a "));
+        assert!(html.contains("javascript:alert(4)"));
+        // 4) 静态大纲里以转义文本出现
+        assert!(html.contains("&lt;/script&gt;&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains("&lt;svg onload=alert(3)&gt; &amp; &quot;引号&quot;"));
+        assert!(html.contains("note&quot;:&quot;&gt;&lt;img src=x onerror=alert(2)&gt;"));
+        assert!(html.contains("第二行 &#39;单引号&#39;"));
+        assert!(html.contains("&lt;/SCRIPT&gt;&lt;script&gt;alert(5)&lt;/script&gt;"));
+        // U+2028/U+2029 在静态大纲中只是普通文本
+        assert!(html.contains("\u{2028}行分隔\u{2029}段分隔"));
+
+        // 5) JSON 数据块内不得出现裸 '<'，所有危险序列都转成 \uXXXX
+        let data = extract_data_block(&html);
+        assert!(!data.contains('<'), "JSON 数据块内不得出现裸 '<'");
+        assert!(
+            data.contains("\\u003c/script\\u003e\\u003cscript\\u003ealert(1)\\u003c/script\\u003e")
+        );
+        assert!(data.contains("\\u003cimg src=x onerror=alert(2)\\u003e"));
+        assert!(data.contains("\\u003csvg onload=alert(3)\\u003e \\u0026 \\\"引号\\\""));
+        assert!(data.contains("\\u2028") && data.contains("\\u2029"));
+        assert!(data.contains("\\n第二行 '单引号'"));
+        // 链接在数据中只是字符串值，不含可点击标记
+        assert!(data.contains("\"l\":\"javascript:alert(4)\""));
+    }
+
+    /// T58：HTML/JSON 转义函数边界（引号、控制字符、脚本闭合序列、行分隔符）。
+    #[test]
+    fn t58_转义函数边界() {
+        assert_eq!(
+            crate::offline_html::esc_html("a<b>c&d\"e'"),
+            "a&lt;b&gt;c&amp;d&quot;e&#39;"
+        );
+        assert_eq!(crate::offline_html::json_string("a\"b\\c"), r#""a\"b\\c""#);
+        assert_eq!(
+            crate::offline_html::json_string("</script>&\u{2028}\u{2029}\n\r\t"),
+            r#""\u003c/script\u003e\u0026\u2028\u2029\n\r\t""#
+        );
+        assert_eq!(
+            crate::offline_html::json_string("\u{0001}\u{0008}\u{000c}"),
+            r#""\u0001\b\f""#
+        );
+        // 普通中文、emoji、单引号无需转义，保持原样
+        assert_eq!(crate::offline_html::json_string("中文😀'"), "\"中文😀'\"");
+    }
+
+    /// T58：空标题与较深树也能生成离线 HTML（不 panic、脚本数量固定）。
+    #[test]
+    fn t58_空标题与深树离线html() {
+        let mut m = MindMap::with_root_text("");
+        let mut parent = 1;
+        for i in 0..300 {
+            parent = m.add_child(parent, format!("层{i}"), None).unwrap();
+        }
+        m.find_mut(parent).unwrap().note = Some("末尾备注".into());
+        let html = to_html(&m);
+        assert!(html.contains("<title>（空节点） - 离线导图</title>"));
+        assert!(html.contains("<div class=\"o-title\">（空节点）</div>"));
+        assert!(html.contains("<div class=\"o-title\">层299</div>"));
+        assert!(html.contains("末尾备注"));
+        assert_eq!(html.matches("<script").count(), 2);
+        assert_eq!(html.matches("</script>").count(), 2);
+        let data = extract_data_block(&html);
+        assert!(!data.contains('<'));
+        assert!(data.contains("\"t\":\"层299\""));
+    }
+
+    /// T58：无头导出支持 html；旧格式与错误路径保持兼容。
+    #[test]
+    fn t58_无头导出html与错误路径() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("t58-headless-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("in.mm");
+        std::fs::write(
+            &input,
+            "<map version=\"1.0.1\"><node TEXT=\"根 &amp; 子\"><node TEXT=\"子&lt;/script&gt;&lt;script&gt;alert(1)&lt;/script&gt;\"><richcontent TYPE=\"NOTE\"><html><head></head><body><p>备注 &quot;引号&quot; 换行</p></body></html></richcontent></node></node></map>",
+        )
+        .unwrap();
+
+        let out = dir.join("out.html");
+        export_headless(&input, "html", &out).unwrap();
+        let html = std::fs::read_to_string(&out).unwrap();
+        assert!(html.starts_with("<!DOCTYPE html>\n<html lang=\"zh-CN\">"));
+        assert!(html.contains("<h1 id=\"doc-title\">根 &amp; 子</h1>"));
+        assert!(html.contains(
+            "<div class=\"o-title\">子&lt;/script&gt;&lt;script&gt;alert(1)&lt;/script&gt;</div>"
+        ));
+        assert!(html.contains("备注 &quot;引号&quot; 换行"));
+        assert_eq!(
+            html.matches("<script").count(),
+            2,
+            "写入的 HTML 不得夹带地图脚本"
+        );
+        assert_eq!(html.matches("</script>").count(), 2);
+        assert!(!html.starts_with('\u{feff}'), "输出不应带 BOM");
+
+        // 旧格式回归
+        let out_md = dir.join("out.md");
+        export_headless(&input, "md", &out_md).unwrap();
+        assert!(std::fs::read_to_string(&out_md)
+            .unwrap()
+            .starts_with("# 根 & 子\n"));
+        let out_opml = dir.join("out.opml");
+        export_headless(&input, "opml", &out_opml).unwrap();
+        assert!(std::fs::read_to_string(&out_opml)
+            .unwrap()
+            .starts_with("<?xml"));
+
+        // 不支持格式：报错、列出 html、不写输出
+        let bad = dir.join("bad.html");
+        let err = export_headless(&input, "pdf", &bad).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("不支持的导出格式"), "{msg}");
+        assert!(msg.contains("html"), "错误提示应列出可选格式 html：{msg}");
+        assert!(!bad.exists());
+
+        // 输入缺失与输出不可写
+        let missing_out = dir.join("missing.html");
+        assert!(export_headless(&dir.join("missing.mm"), "html", &missing_out).is_err());
+        assert!(!missing_out.exists());
+        let as_dir = dir.join("as-dir");
+        std::fs::create_dir_all(&as_dir).unwrap();
+        let err = export_headless(&input, "html", &as_dir).unwrap_err();
+        assert!(
+            err.to_string().contains("写入"),
+            "错误应说明写入失败：{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T58：样本库全部 `.mm` 可无头导出离线 HTML，脚本标签数量始终固定。
+    #[test]
+    fn t58_样本库离线html冒烟() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("t58-samples-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let samples = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("samples");
+        let mut count = 0;
+        for entry in std::fs::read_dir(&samples)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+        {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("mm") {
+                continue;
+            }
+            count += 1;
+            let stem = path
+                .file_stem()
+                .unwrap()
+                .to_string_lossy()
+                .replace('.', "_");
+            let out = dir.join(format!("{stem}.html"));
+            export_headless(&path, "html", &out).unwrap();
+            let html = std::fs::read_to_string(&out).unwrap();
+            assert!(
+                html.starts_with("<!DOCTYPE html>"),
+                "{stem} 不是完整 HTML 文档"
+            );
+            assert_eq!(
+                html.matches("<script").count(),
+                2,
+                "{stem} 出现额外脚本标签"
+            );
+            assert_eq!(
+                html.matches("</script>").count(),
+                2,
+                "{stem} 出现额外脚本闭合标签"
+            );
+            assert!(!html.contains("<link"), "{stem} 引用了外部样式");
+            assert!(!html.contains("@import"), "{stem} 引用了外部样式");
+            let data = extract_data_block(&html);
+            assert!(!data.contains('<'), "{stem} 的 JSON 数据块出现裸 '<'");
+        }
+        assert!(count >= 6, "样本库应至少包含 6 个 .mm 文件");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 提取 `<script type="application/json" id="fmm-data">` 数据块的正文。
+    fn extract_data_block(html: &str) -> &str {
+        let marker = "id=\"fmm-data\">";
+        let start = html.find(marker).expect("缺少 fmm-data 数据块") + marker.len();
+        let end = html[start..].find("</script>").expect("数据块未闭合") + start;
+        &html[start..end]
     }
 }

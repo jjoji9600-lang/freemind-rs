@@ -3,7 +3,7 @@
 use crate::app::{ExportKind, FreemindApp, ImportKind};
 use crate::icons;
 use crate::layout::LayoutMode;
-use crate::model::{ChildSort, Node, NodeId, SearchScope};
+use crate::model::{node_title_plain, ChildSort, Node, NodeId, SearchRange, SearchScope};
 use crate::theme::{self, ThemeMode};
 use eframe::egui::{self, Align2, Color32, Context, Key, Sense, Stroke, StrokeKind, Ui, Vec2};
 
@@ -13,138 +13,147 @@ impl FreemindApp {
     // -----------------------------------------------------------------------
 
     pub(crate) fn top_bar(&mut self, ctx: &Context) {
-        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            egui::menu::bar(ui, |ui| {
-                ui.menu_button("文件", |ui| self.file_menu(ui, ctx));
-                ui.menu_button("编辑", |ui| self.edit_menu(ui, ctx));
-                ui.menu_button("视图", |ui| self.view_menu(ui, ctx));
-                ui.menu_button("帮助", |ui| {
-                    if ui.button("快捷键与操作").clicked() {
-                        self.show_help = true;
-                        ui.close_menu();
-                    }
-                    if ui.button("关于").clicked() {
-                        self.show_about = true;
-                        ui.close_menu();
-                    }
-                });
+        // Android 上把系统状态栏/挖孔安全区计入面板内边距，菜单与工具栏不再被系统 UI 遮挡。
+        let mut frame = egui::Frame::side_top_panel(&ctx.style());
+        crate::platform::apply_safe_area(
+            &mut frame,
+            crate::platform::safe_area_insets(ctx),
+            true,
+            false,
+        );
+        egui::TopBottomPanel::top("toolbar")
+            .frame(frame)
+            .show(ctx, |ui| {
+                egui::menu::bar(ui, |ui| {
+                    ui.menu_button("文件", |ui| self.file_menu(ui, ctx));
+                    ui.menu_button("编辑", |ui| self.edit_menu(ui, ctx));
+                    ui.menu_button("视图", |ui| self.view_menu(ui, ctx));
+                    ui.menu_button("帮助", |ui| {
+                        if ui.button("快捷键与操作").clicked() {
+                            self.show_help = true;
+                            ui.close_menu();
+                        }
+                        if ui.button("关于").clicked() {
+                            self.show_about = true;
+                            ui.close_menu();
+                        }
+                    });
 
-                ui.separator();
-                let has_sel = self.selected.is_some();
-                if ui
-                    .add_enabled(has_sel, egui::Button::new("＋ 子节点"))
-                    .on_hover_text("Tab / Insert")
-                    .clicked()
-                {
-                    self.add_child_node(ctx);
-                }
-                if ui
-                    .add_enabled(has_sel, egui::Button::new("＋ 兄弟"))
-                    .on_hover_text("Enter")
-                    .clicked()
-                {
-                    self.add_sibling_node(ctx);
-                }
-                if ui
-                    .add_enabled(has_sel, egui::Button::new("删除"))
-                    .on_hover_text("Delete")
-                    .clicked()
-                {
-                    self.delete_selected(ctx);
-                }
-                ui.separator();
-                if ui
-                    .add_enabled(!self.undo.is_empty(), egui::Button::new("撤销"))
-                    .on_hover_text("Ctrl+Z")
-                    .clicked()
-                {
-                    self.do_undo(ctx);
-                }
-                if ui
-                    .add_enabled(!self.redo.is_empty(), egui::Button::new("重做"))
-                    .on_hover_text("Ctrl+Y")
-                    .clicked()
-                {
-                    self.do_redo(ctx);
-                }
-                ui.separator();
-                if ui
-                    .button("适应窗口")
-                    .on_hover_text("Ctrl+Shift+F")
-                    .clicked()
-                {
-                    self.fit_pending = true;
-                }
-                if ui
-                    .selectable_label(self.search.open, "🔍 搜索")
-                    .on_hover_text("Ctrl+F 查找；Ctrl+H 查找替换")
-                    .clicked()
-                {
-                    if self.search.open {
-                        self.search.open = false;
-                        self.search.replace_open = false;
-                        self.search.confirm_lossy = false;
-                    } else {
-                        self.open_search();
+                    ui.separator();
+                    let has_sel = self.selected.is_some();
+                    if ui
+                        .add_enabled(has_sel, egui::Button::new("＋ 子节点"))
+                        .on_hover_text("Tab / Insert")
+                        .clicked()
+                    {
+                        self.add_child_node(ctx);
                     }
-                }
-                if ui
-                    .selectable_label(self.prefs.show_outline, "大纲")
-                    .on_hover_text("显示/隐藏左侧大纲树")
-                    .clicked()
-                {
-                    self.prefs.show_outline = !self.prefs.show_outline;
-                    self.prefs.save();
-                }
-                if ui
-                    .selectable_label(self.prefs.show_inspector, "样式")
-                    .on_hover_text("显示/隐藏右侧节点属性与样式面板")
-                    .clicked()
-                {
-                    self.prefs.show_inspector = !self.prefs.show_inspector;
-                    self.prefs.save();
-                }
-                // 常用图标快捷菜单（FreeMind 风格的图标工具条）
-                ui.menu_button("图标", |ui| {
-                    ui.set_max_width(300.0);
-                    let Some(id) = self.selected else {
-                        ui.label("请先选择一个节点");
-                        return;
-                    };
-                    let selected_icons = self
-                        .map
-                        .find(id)
-                        .map(|n| n.icons.clone())
-                        .unwrap_or_default();
-                    if let Some(code) = icon_palette_ui(ui, &selected_icons, 26.0) {
-                        self.toggle_node_icon(id, code, ctx);
-                        ui.close_menu();
+                    if ui
+                        .add_enabled(has_sel, egui::Button::new("＋ 兄弟"))
+                        .on_hover_text("Enter")
+                        .clicked()
+                    {
+                        self.add_sibling_node(ctx);
                     }
-                    if !selected_icons.is_empty() && ui.button("清除全部图标").clicked() {
-                        self.clear_node_icons(id, ctx);
-                        ui.close_menu();
+                    if ui
+                        .add_enabled(has_sel, egui::Button::new("删除"))
+                        .on_hover_text("Delete")
+                        .clicked()
+                    {
+                        self.delete_selected(ctx);
                     }
-                });
-
-                // 右侧显示当前文件名
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let name = self
-                        .file_path
-                        .as_ref()
-                        .and_then(|p| p.file_name())
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "未命名".to_string());
-                    ui.label(
-                        egui::RichText::new(if self.dirty {
-                            format!("{name} *")
+                    ui.separator();
+                    if ui
+                        .add_enabled(!self.undo.is_empty(), egui::Button::new("撤销"))
+                        .on_hover_text("Ctrl+Z")
+                        .clicked()
+                    {
+                        self.do_undo(ctx);
+                    }
+                    if ui
+                        .add_enabled(!self.redo.is_empty(), egui::Button::new("重做"))
+                        .on_hover_text("Ctrl+Y")
+                        .clicked()
+                    {
+                        self.do_redo(ctx);
+                    }
+                    ui.separator();
+                    if ui
+                        .button("适应窗口")
+                        .on_hover_text("Ctrl+Shift+F")
+                        .clicked()
+                    {
+                        self.fit_pending = true;
+                    }
+                    if ui
+                        .selectable_label(self.search.open, "🔍 搜索")
+                        .on_hover_text("Ctrl+F 查找；Ctrl+H 查找替换")
+                        .clicked()
+                    {
+                        if self.search.open {
+                            // T22：关闭搜索时统一恢复临时展开的折叠状态。
+                            self.close_search();
                         } else {
-                            name
-                        })
-                        .color(self.prefs.theme.text_muted()),
-                    );
+                            self.open_search();
+                        }
+                    }
+                    if ui
+                        .selectable_label(self.prefs.show_outline, "大纲")
+                        .on_hover_text("显示/隐藏左侧大纲树")
+                        .clicked()
+                    {
+                        self.prefs.show_outline = !self.prefs.show_outline;
+                        self.prefs.save();
+                    }
+                    if ui
+                        .selectable_label(self.prefs.show_inspector, "样式")
+                        .on_hover_text("显示/隐藏右侧节点属性与样式面板")
+                        .clicked()
+                    {
+                        self.prefs.show_inspector = !self.prefs.show_inspector;
+                        self.prefs.save();
+                    }
+                    // 常用图标快捷菜单（FreeMind 风格的图标工具条）
+                    ui.menu_button("图标", |ui| {
+                        ui.set_max_width(300.0);
+                        let Some(id) = self.selected else {
+                            ui.label("请先选择一个节点");
+                            return;
+                        };
+                        let selected_icons = self
+                            .map
+                            .find(id)
+                            .map(|n| n.icons.clone())
+                            .unwrap_or_default();
+                        if let Some(code) = icon_palette_ui(ui, &selected_icons, 26.0) {
+                            self.toggle_node_icon(id, code, ctx);
+                            ui.close_menu();
+                        }
+                        if !selected_icons.is_empty() && ui.button("清除全部图标").clicked() {
+                            self.clear_node_icons(id, ctx);
+                            ui.close_menu();
+                        }
+                    });
+
+                    // 右侧显示当前文件名
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let name = self
+                            .file_path
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "未命名".to_string());
+                        ui.label(
+                            egui::RichText::new(if self.dirty {
+                                format!("{name} *")
+                            } else {
+                                name
+                            })
+                            .color(self.prefs.theme.text_muted()),
+                        );
+                    });
                 });
             });
-        });
     }
 
     fn file_menu(&mut self, ui: &mut Ui, ctx: &Context) {
@@ -216,6 +225,14 @@ impl FreemindApp {
                 self.action_import(ctx, ImportKind::Opml);
                 ui.close_menu();
             }
+            if ui.button("JSON 数据 (.json)…").clicked() {
+                self.action_import(ctx, ImportKind::Json);
+                ui.close_menu();
+            }
+            if ui.button("CSV 表格数据 (.csv)…").clicked() {
+                self.action_import(ctx, ImportKind::Csv);
+                ui.close_menu();
+            }
         });
         ui.menu_button("导出", |ui| {
             if ui.button("PNG 图片…").clicked() {
@@ -232,6 +249,10 @@ impl FreemindApp {
             }
             if ui.button("Markdown 文档…").clicked() {
                 self.export_dialog(ctx, ExportKind::Markdown);
+                ui.close_menu();
+            }
+            if ui.button("离线 HTML 网页…").clicked() {
+                self.export_dialog(ctx, ExportKind::Html);
                 ui.close_menu();
             }
         });
@@ -656,6 +677,9 @@ impl FreemindApp {
             .anchor(Align2::RIGHT_TOP, Vec2::new(-16.0, 42.0))
             .show(ctx, |ui| {
                 egui::Frame::window(ui.style()).show(ui, |ui| {
+                    // 限制搜索条最大宽度，避免长结果标签把浮窗无限撑宽（T22）。
+                    ui.set_max_width(560.0);
+                    let muted = self.prefs.theme.text_muted();
                     ui.horizontal(|ui| {
                         ui.label("查找：");
                         let resp = ui.add(
@@ -699,6 +723,27 @@ impl FreemindApp {
                             self.search.confirm_lossy = false;
                             self.refresh_search(true);
                         }
+                        // T22：查找范围（整图 / 当前分支，当前分支含折叠隐藏后代）
+                        let range_before = self.search.range;
+                        egui::ComboBox::from_id_salt("search_range")
+                            .width(80.0)
+                            .selected_text(self.search.range.label())
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.search.range,
+                                    SearchRange::WholeMap,
+                                    "整图",
+                                );
+                                ui.selectable_value(
+                                    &mut self.search.range,
+                                    SearchRange::Branch,
+                                    "当前分支",
+                                );
+                            });
+                        if self.search.range != range_before {
+                            self.search.confirm_lossy = false;
+                            self.refresh_search(true);
+                        }
                         let enter = resp.has_focus() && ctx.input(|i| i.key_pressed(Key::Enter));
                         let esc = ctx.input(|i| i.key_pressed(Key::Escape));
                         if enter {
@@ -706,12 +751,13 @@ impl FreemindApp {
                             self.search_step(!shift);
                         }
                         if esc {
-                            self.search.open = false;
-                            self.search.replace_open = false;
-                            self.search.confirm_lossy = false;
+                            // T22：Esc 与 ×/顶栏关闭一致，恢复搜索前的折叠状态。
+                            self.close_search();
                         }
 
-                        let count_text = if self.search.query.trim().is_empty() {
+                        let count_text = if self.search.error.is_some() {
+                            "表达式错误".to_string()
+                        } else if self.search.query.trim().is_empty() {
                             "0/0".to_string()
                         } else if self.search.matches.is_empty() {
                             "无匹配".to_string()
@@ -743,12 +789,70 @@ impl FreemindApp {
                         {
                             self.search_step(true);
                         }
+                        // T22：结果列表开关；关闭列表时恢复临时展开的折叠状态。
+                        let results_open = self.search.show_results;
+                        let results_label = if results_open {
+                            "隐藏结果".to_string()
+                        } else {
+                            format!("结果({})", self.search.matches.len())
+                        };
+                        if ui
+                            .selectable_label(results_open, results_label)
+                            .on_hover_text("显示/隐藏匹配结果列表；点击条目可跳转")
+                            .clicked()
+                        {
+                            self.set_search_results_visible(!results_open);
+                        }
                         if ui.button("×").on_hover_text("关闭 (Esc)").clicked() {
-                            self.search.open = false;
-                            self.search.replace_open = false;
-                            self.search.confirm_lossy = false;
+                            self.close_search();
                         }
                     });
+                    // T22：高级查找选项行（区分大小写 / 正则 / 当前分支提示）
+                    ui.horizontal(|ui| {
+                        let case_before = self.search.case_sensitive;
+                        let regex_before = self.search.regex;
+                        ui.checkbox(&mut self.search.case_sensitive, "区分大小写")
+                            .on_hover_text("字面量与正则均按大小写精确匹配");
+                        ui.checkbox(&mut self.search.regex, "正则")
+                            .on_hover_text("按正则表达式匹配，例如 ^报告\\d+$；非法表达式会提示");
+                        if case_before != self.search.case_sensitive
+                            || regex_before != self.search.regex
+                        {
+                            self.search.confirm_lossy = false;
+                            self.refresh_search(true);
+                        }
+                        if self.search.range == SearchRange::Branch {
+                            let branch_label = match self
+                                .search
+                                .branch_root
+                                .and_then(|id| self.map.find(id))
+                            {
+                                Some(node) => {
+                                    let mut title = node_title_plain(node)
+                                        .replace(['\n', '\r'], " ")
+                                        .trim()
+                                        .to_string();
+                                    if title.is_empty() {
+                                        title = "（无标题）".to_string();
+                                    }
+                                    if title.chars().count() > 14 {
+                                        title = title.chars().take(13).collect::<String>() + "…";
+                                    }
+                                    format!("分支：{title}")
+                                }
+                                None => "分支：整图（无有效主选）".to_string(),
+                            };
+                            ui.label(
+                                egui::RichText::new(branch_label)
+                                    .color(muted)
+                                    .small(),
+                            );
+                        }
+                    });
+                    // T22：非法正则等错误明确显示在搜索栏内，不显示旧匹配。
+                    if let Some(error) = self.search.error.clone() {
+                        ui.colored_label(Color32::from_rgb(0xdc, 0x26, 0x26), error);
+                    }
                     if self.search.open && self.search.replace_open {
                         ui.horizontal(|ui| {
                             ui.label("替换：");
@@ -762,7 +866,8 @@ impl FreemindApp {
                             }
                             let can_replace = !self.search.query.trim().is_empty()
                                 && !self.search.matches.is_empty()
-                                && !self.replace_blocked();
+                                && !self.replace_blocked()
+                                && !self.replace_advanced_disabled();
                             let allow_lossy = self.search.confirm_lossy;
                             let current_label = if allow_lossy {
                                 "确认替换当前"
@@ -789,11 +894,71 @@ impl FreemindApp {
                                 self.replace_all(ctx, allow_lossy);
                             }
                         });
+                        // T22：高级模式下替换规则与当前查找不一致，明确禁用提示。
+                        if self.replace_advanced_disabled() {
+                            ui.colored_label(
+                                Color32::from_rgb(0xd9, 0x77, 0x06),
+                                "高级查找（正则/区分大小写/当前分支）启用时替换不可用；请切回“整图 + 不区分大小写 + 字面量”。",
+                            );
+                        }
                         if self.search.confirm_lossy {
                             ui.colored_label(
                                 Color32::from_rgb(0xd9, 0x77, 0x06),
                                 "部分命中含富文本标题或带格式备注，继续替换将只保留纯文本；请再次点击「确认…」按钮。",
                             );
+                        }
+                    }
+                    // T22：结果列表（虚拟滚动 + 最大高度，匹配很多时也不卡死、不无限撑高）
+                    if self.search.show_results && !self.search.query.trim().is_empty() {
+                        if self.search.error.is_none() && self.search.matches.is_empty() {
+                            ui.label(
+                                egui::RichText::new("没有匹配的节点")
+                                    .color(muted)
+                                    .small(),
+                            );
+                        } else if !self.search.matches.is_empty() {
+                            ui.separator();
+                            let total = self.search.matches.len();
+                            let current = self.search.current.min(total.saturating_sub(1));
+                            let row_height =
+                                ui.text_style_height(&egui::TextStyle::Body)
+                                    + ui.spacing().item_spacing.y;
+                            let scroll_to_current = self.search.scroll_to_current;
+                            let mut goto: Option<usize> = None;
+                            {
+                                let search = &self.search;
+                                egui::ScrollArea::vertical()
+                                    .id_salt("search_results")
+                                    .max_height(220.0)
+                                    .max_width(540.0)
+                                    .auto_shrink([false, true])
+                                    .show_rows(ui, row_height, total, |ui, row_range| {
+                                        for i in row_range {
+                                            let label = search
+                                                .labels
+                                                .get(i)
+                                                .map(String::as_str)
+                                                .unwrap_or("（无标题）");
+                                            let item = ui.selectable_label(
+                                                i == current,
+                                                format!("{}. {}", i + 1, label),
+                                            );
+                                            if i == current && scroll_to_current {
+                                                item.scroll_to_me(Some(egui::Align::Center));
+                                            }
+                                            if item.clicked() {
+                                                goto = Some(i);
+                                            }
+                                        }
+                                    });
+                            }
+                            self.search.scroll_to_current = false;
+                            if let Some(i) = goto {
+                                self.search.current = i;
+                                if let Some(&id) = self.search.matches.get(i) {
+                                    self.search_jump_to(id);
+                                }
+                            }
                         }
                     }
                 });
@@ -1233,7 +1398,15 @@ impl FreemindApp {
     // -----------------------------------------------------------------------
 
     pub(crate) fn bottom_bar(&mut self, ctx: &Context) {
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+        // 底部状态栏避开系统栏/手势区；中央画布仍可铺满安全区之外的可视区域。
+        let mut frame = egui::Frame::side_top_panel(&ctx.style());
+        crate::platform::apply_safe_area(
+            &mut frame,
+            crate::platform::safe_area_insets(ctx),
+            false,
+            true,
+        );
+        egui::TopBottomPanel::bottom("status").frame(frame).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let now = ctx.input(|i| i.time);
                 if self.linking_from.is_some() {
@@ -1254,6 +1427,34 @@ impl FreemindApp {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(format!("缩放 {:.0}%", self.view.zoom * 100.0));
+                    // 触屏设备在缩放百分比旁提供可点按的缩放/适应按钮；桌面未收到触摸输入时不改变状态栏。
+                    if ctx.input(|i| i.has_touch_screen()) {
+                        let zoom = self.view.zoom;
+                        if ui
+                            .add_enabled(
+                                zoom < 4.0 - 1e-4,
+                                egui::Button::new("+").min_size(egui::vec2(32.0, 26.0)),
+                            )
+                            .clicked()
+                        {
+                            self.zoom_by(self.canvas, 1.2);
+                        }
+                        if ui
+                            .add_enabled(
+                                zoom > 0.15 + 1e-4,
+                                egui::Button::new("-").min_size(egui::vec2(32.0, 26.0)),
+                            )
+                            .clicked()
+                        {
+                            self.zoom_by(self.canvas, 1.0 / 1.2);
+                        }
+                        if ui
+                            .add(egui::Button::new("适应").min_size(egui::vec2(48.0, 26.0)))
+                            .clicked()
+                        {
+                            self.fit_pending = true;
+                        }
+                    }
                     ui.separator();
                     ui.label(format!(
                         "节点 {} · 可见 {}",
@@ -1347,9 +1548,16 @@ impl FreemindApp {
                         "查找替换：范围可选标题/备注/两者；显示“当前/节点数 · 命中处数”；替换当前每次只换一处，全部替换一步撤销",
                     );
                     ui.label(
+                        "高级查找：范围可选整图/当前分支（含折叠隐藏后代）；可区分大小写或按正则匹配，非法表达式会在搜索栏提示",
+                    );
+                    ui.label(
+                        "结果列表可滚动并点击跳转；关闭搜索或清空条件会恢复搜索前的折叠状态；正则/区分大小写/当前分支启用时替换不可用",
+                    );
+                    ui.label(
                         "富文本标题或带格式备注的替换会先提示，再次点击确认才转为纯文本；空查询不修改文档",
                     );
                     ui.label("滚轮：缩放；拖动空白处 / 中键拖动 / 缩略图拖动：平移");
+                    ui.label("触屏：双指捏合缩放、双指拖动平移；状态栏 + / - / 适应可直接点按");
                     ui.label("Ctrl+Shift+F：适应窗口；Ctrl+0 / Ctrl+= / Ctrl+-：100% / 放大 / 缩小");
                     ui.separator();
                     ui.strong("文件");
@@ -1358,6 +1566,7 @@ impl FreemindApp {
                     ui.label("文件 → 恢复草稿…：列出备份草稿；按副本恢复，不覆盖原文件");
                     ui.label("文件 → 历史版本…：按 ID 对比历史快照，可恢复单分支；可配置间隔与保留上限");
                     ui.label("外部修改或另一实例编辑时：保存前提示冲突，可选重新加载/另存为/取消");
+                    ui.label("文件 → 导入：Markdown / OPML / JSON / CSV；导出：SVG / OPML / Markdown / 离线 HTML");
                     ui.separator();
                     ui.label(
                         egui::RichText::new("导出的 .mm 文件可直接用 FreeMind / Freeplane 打开")
@@ -1377,7 +1586,7 @@ impl FreemindApp {
                     ui.heading("freemind-rs");
                     ui.label("用 Rust + egui 编写的 FreeMind 兼容思维导图编辑器。");
                     ui.label(
-                        "支持 .mm 读写、Markdown/OPML 双向导入导出、大纲视图、缩略图、样式编辑、搜索与深浅色主题。",
+                        "支持 .mm 读写、Markdown/OPML 双向导入导出、JSON/CSV 导入、离线 HTML 导出、大纲视图、缩略图、样式编辑、搜索与深浅色主题。",
                     );
                     ui.label("渲染字体来自系统字体，导图数据完全保存在本地。");
                     ui.label(
@@ -1787,10 +1996,10 @@ impl FreemindApp {
 
             // 插入图片：放在窗口外处理文件对话框与地图目录复制
             if pending_image {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("图片", &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
-                    .pick_file()
-                {
+                if let Some(path) = crate::platform::pick_file(
+                    "图片",
+                    &["png", "jpg", "jpeg", "gif", "webp", "bmp"],
+                ) {
                     match self.rich_image_src(&path) {
                         Ok(src) => {
                             let markup = crate::rich::image_markup(&src);
@@ -1895,13 +2104,12 @@ impl FreemindApp {
                         .and_then(|s| s.to_str())
                         .map(|s| format!("{s}-副本.mm"))
                         .unwrap_or_else(|| "副本.mm".to_string());
-                    let mut dlg = rfd::FileDialog::new()
-                        .add_filter("FreeMind 思维导图", &["mm"])
-                        .set_file_name(suggested);
-                    if let Some(dir) = parent {
-                        dlg = dlg.set_directory(dir);
-                    }
-                    if let Some(new_path) = dlg.save_file() {
+                    if let Some(new_path) = crate::platform::save_file(
+                        "FreeMind 思维导图",
+                        &["mm"],
+                        &suggested,
+                        parent.as_deref(),
+                    ) {
                         let new_path = if new_path.extension().is_none() {
                             new_path.with_extension("mm")
                         } else {

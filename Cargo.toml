@@ -9,17 +9,32 @@ description = "FreeMind (.mm) 兼容的思维导图编辑器（Rust + egui）"
 screenshot = ["eframe/__screenshot"]
 # T68 性能基线工具：启用 `--perf` / `--perf-gui` 子命令；不进入默认发布二进制
 perf = []
+# Android 目标使用 GameActivity（支持软键盘/IME）；供 Android 包装 crate 启用，桌面构建不启用
+android = ["eframe/android-game-activity"]
+
+[lib]
+name = "freemind_rs"
+crate-type = ["rlib"]
 
 [dependencies]
 eframe = "0.31"
 egui = "0.31"
 quick-xml = "0.37"
 anyhow = "1"
-rfd = "0.15"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 encoding_rs = "0.8"
 webbrowser = "1.0"
 base64 = "0.22"
+regex = "1"
+serde_json = "1"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+# rfd 没有 Android 后端；桌面对话框由 platform 模块封装，Android 后续接入 SAF
+rfd = "0.15"
+
+[target.'cfg(target_os = "android")'.dependencies]
+# winit 的 Android GameActivity 胶水通过 eframe 特性引入；此处提供 run_android_ui 的参数类型 AndroidApp
+android-activity = "0.6"
 
 [profile.release]
 opt-level = "z"

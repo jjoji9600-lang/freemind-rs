@@ -1,0 +1,35 @@
+[package]
+name = "freemind-rs-android"
+version = "0.4.0"
+edition = "2021"
+publish = false
+description = "freemind-rs 的 Android cdylib 包装层（独立 workspace）"
+
+[lib]
+name = "freemind_rs_android"
+crate-type = ["cdylib"]
+
+[dependencies]
+# 复用桌面/核心库；android feature 打开 eframe 的 GameActivity 支持与 Android 依赖。
+freemind-rs = { path = "../..", features = ["android"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# 仅用于 android_main 的参数类型；GameActivity 特性由 eframe/egui-winit 统一启用。
+android-activity = "0.6"
+
+[patch.crates-io]
+# 临时方案：winit 0.30.13 的 Android 后端不会把 GameActivity 的 TextEvent/TextAction
+# 转成 WindowEvent::Ime，导致软键盘字符无法进入 egui。这里改用仓库内 vendored 的
+# winit 0.30.13，并在其 Android 后端补上基于 GameTextInput 快照的提交/预编辑转换
+# （参考上游 PR #4451 与 #4837）；桌面根包仍使用 crates.io 的 winit 0.30.13。
+winit = { path = "vendor/winit" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Android 包装层是独立 Cargo workspace，避免 winit 补丁影响仓库根目录的桌面构建。
+[workspace]

@@ -1,0 +1,40 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'io.github.jjoji9600.freemindrs'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId "io.github.jjoji9600.freemindrs"
+        minSdk 24
+        targetSdk 36
+        versionCode 4
+        versionName "0.4.0"
+
+        // 预编译的 Rust 动态库由 cargo-ndk 输出到 jniLibs；这里只打包这两个 ABI。
+        ndk {
+            abiFilters 'arm64-v8a', 'x86_64'
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation 'androidx.appcompat:appcompat:1.7.1'
+    // GameActivity 4.4.0 与 android-activity 0.6.x 的 Rust glue 版本匹配。
+    // 不要额外启用 prefab，否则会与 android-activity 自带的 native glue 冲突。
+    implementation 'androidx.games:games-activity:4.4.0'
+}

@@ -21,6 +21,8 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
+use regex::{Regex, RegexBuilder};
+
 /// 运行期节点唯一 id（自增分配）。
 pub type NodeId = u64;
 
@@ -49,6 +51,154 @@ pub enum SearchScope {
     Note,
     #[default]
     Both,
+}
+
+/// 查找范围（T22）：整图，或以当前主选节点为根的当前分支。
+///
+/// “当前分支”包含主选节点自身及其全部后代（含被折叠隐藏的后代）；
+/// 没有有效主选时由调用方回退到整图/根。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SearchRange {
+    #[default]
+    WholeMap,
+    Branch,
+}
+
+impl SearchRange {
+    /// 界面显示用的中文标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            SearchRange::WholeMap => "整图",
+            SearchRange::Branch => "当前分支",
+        }
+    }
+}
+
+/// 高级查找选项（T22）：与 `SearchRange` 组合使用。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct SearchOptions {
+    /// 字段范围：仅标题、仅备注或两者（T06）
+    pub scope: SearchScope,
+    /// 区分大小写；默认不区分（保持 T06 行为）
+    pub case_sensitive: bool,
+    /// 按正则表达式匹配；默认按字面量（保持 T06 行为）
+    pub regex: bool,
+}
+
+/// 高级查找结果（T22）：节点 id、总命中处数以及结果列表所需的展示信息。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchResult {
+    /// 命中节点，按深度优先（文档）顺序
+    pub matches: Vec<NodeId>,
+    /// 当前范围内所有字段的总命中处数（同一节点多处分别计数）
+    pub occurrences: usize,
+    /// 与 `matches` 等长：该节点是否仅备注命中（标题未命中）
+    pub note_only: Vec<bool>,
+    /// 与 `matches` 等长：结果列表标签（标题 + 祖先路径，已截断）
+    pub labels: Vec<String>,
+}
+
+/// 已编译的查找模式（T22）：正则只编译一次，字面量预先准备。
+pub enum SearchPattern {
+    /// 字面量匹配；区分/不区分大小写
+    Literal {
+        needle: String,
+        case_sensitive: bool,
+    },
+    /// 正则匹配（大小写由“区分大小写”选项控制）
+    Regex(Regex),
+}
+
+impl SearchPattern {
+    /// 编译查找模式；正则语法错误返回中文提示（不 panic）。
+    pub fn compile(query: &str, case_sensitive: bool, regex: bool) -> Result<Self, String> {
+        if regex {
+            let compiled = RegexBuilder::new(query)
+                .case_insensitive(!case_sensitive)
+                .build()
+                .map_err(|e| {
+                    let detail = e.to_string();
+                    // regex 的错误常为多行；优先取最后一行 “error: ...” 作为摘要。
+                    let summary = detail
+                        .lines()
+                        .rev()
+                        .find_map(|line| {
+                            let trimmed = line.trim();
+                            trimmed
+                                .strip_prefix("error:")
+                                .map(|rest| rest.trim().to_string())
+                        })
+                        .or_else(|| {
+                            detail
+                                .lines()
+                                .find(|line| !line.trim().is_empty())
+                                .map(|line| line.trim().to_string())
+                        })
+                        .unwrap_or_else(|| "语法错误".to_string());
+                    format!("正则表达式无效：{summary}（请检查括号、转义与字符类）")
+                })?;
+            Ok(SearchPattern::Regex(compiled))
+        } else {
+            Ok(SearchPattern::Literal {
+                needle: query.to_string(),
+                case_sensitive,
+            })
+        }
+    }
+
+    /// 统计文本中的非重叠命中处数。
+    pub fn count(&self, text: &str) -> usize {
+        match self {
+            SearchPattern::Regex(re) => re.find_iter(text).count(),
+            SearchPattern::Literal {
+                needle,
+                case_sensitive: true,
+            } => literal_ranges(text, needle).len(),
+            SearchPattern::Literal {
+                needle,
+                case_sensitive: false,
+            } => ci_match_ranges(text, needle).len(),
+        }
+    }
+}
+
+/// 截断字符串到指定字符数（超出时以省略号结尾），避免结果列表被长标题撑宽。
+fn clamp_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// 生成结果列表中的节点标签（T22）：标题 + 祖先路径，并标注“仅备注命中”。
+fn search_result_label(title: &str, ancestors: &[String], note_only: bool) -> String {
+    let clean = |s: &str| s.replace(['\n', '\r'], " ").trim().to_string();
+    let mut label = String::new();
+    if note_only {
+        label.push_str("〔备注〕");
+    }
+    let title = clean(title);
+    if title.is_empty() {
+        label.push_str("（无标题）");
+    } else {
+        label.push_str(&clamp_chars(&title, 32));
+    }
+    if !ancestors.is_empty() {
+        let mut path: Vec<String> = Vec::with_capacity(ancestors.len());
+        for ancestor in ancestors {
+            let text = clean(ancestor);
+            path.push(if text.is_empty() {
+                "（无标题）".to_string()
+            } else {
+                clamp_chars(&text, 16)
+            });
+        }
+        label.push_str("  ·  ");
+        label.push_str(&clamp_chars(&path.join(" › "), 48));
+    }
+    clamp_chars(&label, 96)
 }
 
 /// 节点标题的显示纯文本：富文本节点以 `rich_html` 的显示内容为准（T02），
@@ -835,6 +985,7 @@ impl MindMap {
 
     /// 按关键词搜索节点（匹配文字与备注，大小写不敏感），返回深度优先顺序的节点 id 列表。
     /// 按范围搜索，忽略大小写的字面量包含；富文本标题以显示纯文本匹配（T06）。
+    #[allow(dead_code)] // T06 兼容接口；T22 高级查找统一走 search_advanced
     pub fn search_in_scope(&self, query: &str, scope: SearchScope) -> Vec<NodeId> {
         let q = query.trim().to_lowercase();
         if q.is_empty() {
@@ -857,8 +1008,102 @@ impl MindMap {
     }
 
     /// 保持既有调用兼容：默认在标题与备注中搜索。
+    #[allow(dead_code)] // T06 兼容接口（测试与旧调用使用）
     pub fn search(&self, query: &str) -> Vec<NodeId> {
         self.search_in_scope(query, SearchScope::Both)
+    }
+
+    /// 高级查找（T22）：在整图或 `branch_root` 子树（含折叠隐藏后代）内按选项搜索。
+    ///
+    /// - 返回匹配节点（深度优先文档顺序）、总命中处数、仅备注命中标记与结果标签；
+    /// - 标题以 `node_title_plain`（富文本显示纯文本，T02）为准；
+    /// - 空查询返回空结果；非法正则返回 `Err(中文提示)`，不 panic、不修改地图；
+    /// - `branch_root` 无效时回退到整图（根）。
+    pub fn search_advanced(
+        &self,
+        query: &str,
+        options: SearchOptions,
+        branch_root: Option<NodeId>,
+    ) -> Result<SearchResult, String> {
+        let query = query.trim();
+        let mut result = SearchResult::default();
+        if query.is_empty() {
+            return Ok(result);
+        }
+        // 正则只在这里编译一次，整次搜索复用（T22 性能要求）。
+        let pattern = SearchPattern::compile(query, options.case_sensitive, options.regex)?;
+        let root = branch_root
+            .and_then(|id| self.find(id))
+            .unwrap_or(&self.root);
+
+        fn rec(
+            n: &Node,
+            pattern: &SearchPattern,
+            options: SearchOptions,
+            ancestors: &mut Vec<String>,
+            result: &mut SearchResult,
+        ) {
+            let title = node_title_plain(n);
+            let mut title_hit = false;
+            let mut note_hit = false;
+            if matches!(options.scope, SearchScope::Title | SearchScope::Both) {
+                let count = pattern.count(&title);
+                if count > 0 {
+                    result.occurrences += count;
+                    title_hit = true;
+                }
+            }
+            if matches!(options.scope, SearchScope::Note | SearchScope::Both) {
+                if let Some(note) = n.note.as_deref() {
+                    let count = pattern.count(note);
+                    if count > 0 {
+                        result.occurrences += count;
+                        note_hit = true;
+                    }
+                }
+            }
+            if title_hit || note_hit {
+                let note_only = !title_hit && note_hit;
+                result.matches.push(n.id);
+                result.note_only.push(note_only);
+                result
+                    .labels
+                    .push(search_result_label(&title, ancestors, note_only));
+            }
+            ancestors.push(title);
+            for child in &n.children {
+                rec(child, pattern, options, ancestors, result);
+            }
+            ancestors.pop();
+        }
+
+        let mut ancestors: Vec<String> = Vec::new();
+        rec(root, &pattern, options, &mut ancestors, &mut result);
+        Ok(result)
+    }
+
+    /// 返回从根到 `id` 的祖先节点 id 列表（不含 `id` 自身，根在前）；
+    /// 节点不存在时返回空列表（T22 搜索临时展开/恢复）。
+    pub fn ancestor_ids(&self, id: NodeId) -> Vec<NodeId> {
+        fn rec(n: &Node, id: NodeId, path: &mut Vec<NodeId>) -> bool {
+            if n.id == id {
+                return true;
+            }
+            path.push(n.id);
+            for child in &n.children {
+                if rec(child, id, path) {
+                    return true;
+                }
+            }
+            path.pop();
+            false
+        }
+        let mut path = Vec::new();
+        if rec(&self.root, id, &mut path) {
+            path
+        } else {
+            Vec::new()
+        }
     }
 
     /// 把单个节点及其子树格式化为缩进大纲文本（用于同步写入系统剪贴板）。
@@ -1044,6 +1289,61 @@ fn days_in_month(year: i32, month: u32) -> u32 {
         }
         _ => 0,
     }
+}
+
+/// 查找 `needle` 的不区分大小写字面量出现区间（非重叠，原串字节下标）。
+///
+/// 使用逐字符小写映射保留原串下标，避免 Unicode 小写展开（例如 `İ`）时
+/// 用 `to_lowercase()` 结果直接替换造成下标错位（T06/T22）。
+pub(crate) fn ci_match_ranges(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let needle_lower = needle.to_lowercase();
+    if needle_lower.is_empty() {
+        return Vec::new();
+    }
+    let mut lower = String::with_capacity(haystack.len());
+    let mut map: Vec<(usize, usize)> = Vec::with_capacity(haystack.len());
+    for (orig_start, ch) in haystack.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
+        let low = ch.to_lowercase().to_string();
+        lower.push_str(&low);
+        for _ in 0..low.len() {
+            map.push((orig_start, orig_end));
+        }
+    }
+    let mut ranges = Vec::new();
+    let mut from = 0usize;
+    while from < lower.len() {
+        let Some(rel) = lower[from..].find(&needle_lower) else {
+            break;
+        };
+        let ls = from + rel;
+        let le = ls + needle_lower.len();
+        let (orig_start, _) = map[ls];
+        let (_, orig_end) = map[le - 1];
+        if let Some(&(_, prev_end)) = ranges.last() {
+            if orig_start < prev_end {
+                from = le;
+                continue;
+            }
+        }
+        ranges.push((orig_start, orig_end));
+        from = le;
+    }
+    ranges
+}
+
+/// 查找 `needle` 的区分大小写字面量出现区间（非重叠，字节下标；T22）。
+pub(crate) fn literal_ranges(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    haystack
+        .match_indices(needle)
+        .map(|(start, matched)| (start, start + matched.len()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1538,5 +1838,177 @@ mod tests {
             assert_eq!(outline_texts(&again2), outline_texts(&map));
         }
         assert_tree_invariants(&map);
+    }
+
+    /// T22：模型级高级查找——默认兼容、分支范围含折叠隐藏后代、无效分支回退整图。
+    #[test]
+    fn t22_模型高级查找_默认兼容与分支隐藏后代() {
+        let mut map = MindMap::with_root_text("根");
+        let a = map.add_child(1, "Alpha 分支", None).unwrap();
+        let a1 = map.add_child(a, "隐藏 alpha 后代", None).unwrap();
+        let a2 = map.add_child(a1, "更深 alpha", None).unwrap();
+        let b = map.add_child(1, "beta", None).unwrap();
+        // 折叠 A：A1/A2 不可见，但分支范围仍应包含它们
+        map.find_mut(a).unwrap().folded = true;
+
+        let defaults = map
+            .search_advanced("alpha", SearchOptions::default(), None)
+            .unwrap();
+        assert_eq!(defaults.matches, vec![a, a1, a2]);
+        assert_eq!(defaults.occurrences, 3);
+        assert_eq!(
+            defaults.matches,
+            map.search_in_scope("alpha", SearchScope::Both),
+            "默认高级查找应与 T06 默认搜索一致"
+        );
+        // 当前分支：仅 A 子树（含折叠隐藏后代）
+        let branch = map
+            .search_advanced("alpha", SearchOptions::default(), Some(a))
+            .unwrap();
+        assert_eq!(branch.matches, vec![a, a1, a2]);
+        assert_eq!(branch.occurrences, 3);
+        let branch_b = map
+            .search_advanced("alpha", SearchOptions::default(), Some(b))
+            .unwrap();
+        assert!(branch_b.matches.is_empty());
+        // 无效分支根回退整图（根）
+        let fallback = map
+            .search_advanced("alpha", SearchOptions::default(), Some(999_999))
+            .unwrap();
+        assert_eq!(fallback.matches, vec![a, a1, a2]);
+        // 祖先列表（根在前、不含自身）
+        assert_eq!(map.ancestor_ids(a2), vec![1, a, a1]);
+        assert_eq!(map.ancestor_ids(1), Vec::<NodeId>::new());
+        assert!(map.ancestor_ids(999_999).is_empty());
+    }
+
+    /// T22：区分大小写、正则、非法表达式与空查询。
+    #[test]
+    fn t22_模型大小写正则与错误提示() {
+        let mut map = MindMap::with_root_text("根");
+        let a = map.add_child(1, "Alpha alpha ALPHA", None).unwrap();
+        map.find_mut(a).unwrap().note = Some("note Alpha".into());
+        let _b = map.add_child(1, "beta 42", None).unwrap();
+        let c = map.add_child(1, "报告2024", None).unwrap();
+
+        // 区分大小写字面量：标题小写 alpha 1 处 + 备注小写 alpha 0 处
+        let cs = map
+            .search_advanced(
+                "alpha",
+                SearchOptions {
+                    scope: SearchScope::Both,
+                    case_sensitive: true,
+                    regex: false,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(cs.matches, vec![a]);
+        assert_eq!(cs.occurrences, 1);
+        // 不区分大小写：标题 3 处 + 备注 1 处
+        let ci = map
+            .search_advanced("alpha", SearchOptions::default(), None)
+            .unwrap();
+        assert_eq!(ci.matches, vec![a]);
+        assert_eq!(ci.occurrences, 4);
+        // 正则：默认不区分大小写，因此 “alpha” 命中标题 3 处 + 备注 1 处
+        let re_ci = map
+            .search_advanced(
+                "alpha",
+                SearchOptions {
+                    regex: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(re_ci.matches, vec![a]);
+        assert_eq!(re_ci.occurrences, 4);
+        // 正则 + 区分大小写
+        let re_cs = map
+            .search_advanced(
+                "alpha",
+                SearchOptions {
+                    regex: true,
+                    case_sensitive: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(re_cs.matches, vec![a]);
+        assert_eq!(re_cs.occurrences, 1);
+        // 数字/锚点正则
+        let re_digits = map
+            .search_advanced(
+                r"^报告\d+$",
+                SearchOptions {
+                    regex: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(re_digits.matches, vec![c]);
+        assert_eq!(re_digits.occurrences, 1);
+        // 非法正则：返回中文错误，不 panic、不修改地图
+        let before = crate::mm::to_xml(&map).unwrap();
+        let err = map
+            .search_advanced(
+                "(",
+                SearchOptions {
+                    regex: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap_err();
+        assert!(err.contains("正则表达式无效"), "{err}");
+        assert_eq!(crate::mm::to_xml(&map).unwrap(), before);
+        // 空查询不报错、不匹配（即使是正则模式）
+        let empty = map
+            .search_advanced(
+                "   ",
+                SearchOptions {
+                    regex: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert!(empty.matches.is_empty());
+        assert_eq!(empty.occurrences, 0);
+    }
+
+    /// T22：结果标签包含标题与祖先路径，仅备注命中带标记，同名节点可区分。
+    #[test]
+    fn t22_模型结果标签与仅备注命中() {
+        let mut map = MindMap::with_root_text("根");
+        let a = map.add_child(1, "A", None).unwrap();
+        let a1 = map.add_child(a, "同名", None).unwrap();
+        map.find_mut(a1).unwrap().note = Some("含关键词 KEY".into());
+        let b = map.add_child(1, "B", None).unwrap();
+        let b1 = map.add_child(b, "同名", None).unwrap();
+
+        let res = map
+            .search_advanced("key", SearchOptions::default(), None)
+            .unwrap();
+        assert_eq!(res.matches, vec![a1]);
+        assert_eq!(res.note_only, vec![true]);
+        assert!(res.labels[0].starts_with("〔备注〕"), "{}", res.labels[0]);
+        assert!(res.labels[0].contains("同名"), "{}", res.labels[0]);
+        assert!(res.labels[0].contains("根 › A"), "{}", res.labels[0]);
+
+        let res2 = map
+            .search_advanced("同名", SearchOptions::default(), None)
+            .unwrap();
+        assert_eq!(res2.matches, vec![a1, b1]);
+        assert_eq!(res2.note_only, vec![false, false]);
+        assert!(res2.labels[0].contains("根 › A"), "{}", res2.labels[0]);
+        assert!(res2.labels[1].contains("根 › B"), "{}", res2.labels[1]);
+        assert_ne!(
+            res2.labels[0], res2.labels[1],
+            "同名节点应能通过祖先路径区分"
+        );
     }
 }

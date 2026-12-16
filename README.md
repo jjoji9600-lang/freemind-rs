@@ -1,5 +1,7 @@
 # freemind-rs
 
+**简体中文** | [English](README_EN.md)
+
 [![CI](https://github.com/jjoji9600-lang/freemind-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/jjoji9600-lang/freemind-rs/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/jjoji9600-lang/freemind-rs)](https://github.com/jjoji9600-lang/freemind-rs/releases/latest)
 
@@ -62,6 +64,7 @@
   - `Ctrl+F` 实时查找节点文字、富文本与备注，高亮匹配项并自动展开折叠祖先居中跳转；`Ctrl+H` 打开搜索栏并展开替换行，`Ctrl+F` 可切回仅查找
   - 查找范围可选「标题+备注 / 仅标题 / 仅备注」（默认标题+备注），显示「当前/节点数 · N 处」命中数；不区分大小写的字面量匹配，富文本标题按显示纯文本参与查找
   - 替换：「替换当前」每次只替换当前命中节点的第一处（同一节点标题优先，替换后定位到当前或下一命中），「全部替换」替换当前范围内所有出现并只产生一次撤销；空查询或替换前后无变化不改文档、不产生撤销；活动节点编辑或确认弹窗期间拒绝替换。富文本标题或带格式备注在替换会降级为纯文本时先提示、再次点击确认才执行，保留原 `<head>`/`<body>` 外框并重建纯文本正文；替换标题不触碰备注，替换备注不触碰标题富文本
+  - 高级查找（T22）：搜索栏可切换查找范围「整图 / 当前分支」（当前分支含折叠隐藏后代），并勾选「区分大小写」「正则」；非法正则等表达式错误在搜索栏以红色提示且不显示旧匹配。结果列表虚拟滚动显示命中（标题 + 祖先路径、仅备注标记），点击条目或上下按钮跳转。搜索跳转临时展开折叠祖先，关闭搜索 / 清空条件 / 隐藏结果 / 切换分支后恢复，手动折叠不被覆盖；撤销快照与保存不写入临时展开。正则 / 区分大小写 / 当前分支启用时替换禁用并提示，默认 T06 替换行为不变
   - 右键节点上下文菜单 + 可收起的**右侧属性与样式面板**：可视化编辑图标、颜色、字号/粗斜体、云框、直线/曲线连线与跨分支箭头链接（`<arrowlink>`）
   - `Ctrl+E` 编辑备注与超链接（FreeMind `NOTE` / `LINK`），节点右侧显示 `N` / `L` 徽标并支持悬停预览，`Ctrl+Enter` 安全打开 `http/https/mailto` 链接
   - **富文本节点**：粗体/斜体/颜色/字号/标题/列表/链接与图片；通过菜单、右键，或双击富文本节点打开富文本编辑器（工具栏 + 实时预览），详情见上文「富文本与图片」
@@ -74,14 +77,15 @@
 - **视图与排版**
   - 两种布局模式：**双向思维导图（左右分支）** 与 **逻辑结构图（全向右展开）**
   - **长文本自动折行**（默认最大 280px，可一键开关）
-  - 导航/编辑自动跟随滚动（Auto-Pan）、滚轮缩放（跟随鼠标）、拖动空白/中键平移、适应窗口
+  - 导航/编辑自动跟随滚动（Auto-Pan）、滚轮缩放（跟随鼠标）、触屏双指捏合缩放/平移与状态栏 + / - / 适应 按钮、拖动空白/中键平移、适应窗口
+  - 大图渲染按视口裁剪：节点交互与绘制沿树遍历并用子树包围盒跳过屏幕外分支，树边端点裁剪后批量提交，缩略图非根节点按 2px 网格去重；T69 其余优化（增量布局、大纲虚拟化、跨帧文字/缩略图缓存）见 [freemind-rs-TODO.md](freemind-rs-TODO.md)
   - **浅色纸张 / 深色护眼**双主题切换，自动持久化界面偏好
   - 可切换的**左侧大纲树面板**与**右下角交互缩略图（Minimap）**
-  - 跨平台自动加载系统中文字体（Windows / macOS / Linux）
+  - 跨平台自动加载系统中文字体（Windows / macOS / Linux；Android 实验性构建使用系统字体候选路径）
 - **导入与导出**
-  - **导入**：Markdown 大纲（`#` 标题、缩进列表、`>` 引用备注、链接）与 OPML 2.0
-  - **导出**：PNG（仅裁剪纯净导图画布，自动隐藏浮层）、SVG（矢量，含富文本样式与内嵌图片、折行、连线、云框、箭头链接、徽标）、OPML 2.0、Markdown 大纲
-  - 命令行批量导出：`--export svg|opml|md`
+  - **导入**：Markdown 大纲（`#` 标题、缩进列表、`>` 引用备注、链接）、OPML 2.0，以及 JSON / CSV 节点数据（`id` / `parent_id` / `order` / `text` / `note` 字段；UTF-8/GBK 自动识别，重复 ID、缺父、成环、多根/无根按源行号报错）
+  - **导出**：PNG（仅裁剪纯净导图画布，自动隐藏浮层）、SVG（矢量，含富文本样式与内嵌图片、折行、连线、云框、箭头链接、徽标）、OPML 2.0、Markdown 大纲、离线 HTML（单文件自包含：静态大纲 + 内联脚本交互导图，支持离线查找、缩放平移、折叠与备注；不引用外部资源，不执行导图内脚本）
+  - 命令行批量导出：`--export svg|opml|md|html`
 
 ## 下载
 
@@ -106,7 +110,11 @@ cargo build --release
 # 产物：target\release\freemind-rs.exe
 ```
 
-要求：Rust 1.80+，Windows / Linux / macOS（本仓库主要在 Windows 上验证）。
+要求：Rust 1.80+，Windows / Linux / macOS（本仓库主要在 Windows 上验证）；Android 构建见下文。
+
+### Android（实验性）
+
+仓库内提供最小 Android 工程壳（`android/`，使用 GameActivity）：Rust 动态库由 `android/rust` 包装层构建（`arm64-v8a` / `x86_64`），Gradle 生成 debug APK，并已在用户 Android 设备上启动。顶部菜单与底部状态栏已加入系统栏/挖孔安全区留白；系统软键盘中文输入与候选选词提交已通过 Android 真机截图确认可用（桌面端仍使用 crates.io winit 0.30.13，不受影响）。触屏画布已接入双指捏合缩放、双指平移，并在触屏状态栏提供 `+` / `-` / `适应` 按钮（桌面缩放交互不变；新触屏缩放尚待真机确认）。Android 文件选择器（SAF）、应用私有存储路径与剪贴板等适配仍在进行；构建步骤、环境要求与已知限制见 [android/README.md](android/README.md)。
 
 ## 命令行导出
 
@@ -114,9 +122,10 @@ cargo build --release
 freemind-rs --export svg  assets/demo.mm demo.svg
 freemind-rs --export opml assets/demo.mm demo.opml
 freemind-rs --export md   assets/demo.mm demo.md
+freemind-rs --export html assets/demo.mm demo.html
 ```
 
-无窗口运行，内部用离屏 egui 上下文测量文字，SVG 布局与界面一致。
+无窗口运行，内部用离屏 egui 上下文测量文字，SVG 布局与界面一致；`html` 生成单文件离线 HTML（内联 CSS/JS 与导图数据，无外部资源）。离线 HTML 的交互视图支持离线查找、上下跳转、缩放平移、适应窗口、折叠展开与节点详情，富文本标题/备注与图片按纯文本回退。
 
 > Windows Release 版为 GUI 子系统（双击不弹黑框），命令行模式下会自动附着父终端输出；在 PowerShell 批处理脚本中若需同步等待导出完成，可附加管道（如 `.\freemind-rs.exe --export svg assets/demo.mm demo.svg | Out-Host`）或在 CMD 中使用 `start /wait`。
 
@@ -132,7 +141,7 @@ freemind-rs --export md   assets/demo.mm demo.md
 | 快速复制分支 | `Ctrl+D`（复制为下一个同级兄弟） |
 | 拖动复制 / 整组移动 | 按住 `Ctrl` 拖动节点复制；多选时拖动任一已选节点整组移动，`Ctrl` 拖动整组复制 |
 | 排序同级 / 子节点 | 编辑菜单或右键菜单：文字 / 自然数 / 日期 |
-| 查找节点 | `Ctrl+F`（`Enter` / `Shift+Enter` 跳转；替换行展开时切回仅查找） |
+| 查找节点 | `Ctrl+F`（`Enter` / `Shift+Enter` 跳转；替换行展开时切回仅查找；搜索栏内可切换整图/当前分支、区分大小写、正则与结果列表） |
 | 查找与替换 | `Ctrl+H` 展开替换行；「替换当前」每次一处，「全部替换」一步撤销 |
 | 编辑文字 / 换行 | 双击 或 `F2`（编辑中 `Shift+Enter` 换行；富文本节点会打开富文本编辑器） |
 | 编辑富文本 | 菜单「编辑 → 编辑富文本…」/ 右键节点 / 双击富文本节点 |
@@ -157,30 +166,34 @@ freemind-rs --export md   assets/demo.mm demo.md
 | 打开节点链接 | `Ctrl+Enter` |
 | 右键样式与快捷菜单 | 右键点击节点 |
 | 按方位跳转 | 方向键（自动跟随滚动） |
-| 平移 / 缩放 | 拖动空白（或中键 / 缩略图）/ 滚轮 |
+| 平移 / 缩放 | 桌面：拖动空白（或中键 / 缩略图）/ 滚轮；触屏：双指拖动 / 双指捏合，或状态栏 + / - / 适应 |
 | 适应窗口 / 100% / 缩放 | `Ctrl+Shift+F` / `Ctrl+0` / `Ctrl+=` / `Ctrl+-` |
 
 ## 项目结构
 
 ```
 src/
-├── main.rs      入口：GUI 启动、Windows 终端附着、命令行导出
+├── main.rs      桌面/CLI 薄入口（调用 lib.rs）
+├── lib.rs       库入口：共享 GUI 启动、命令行分发（Android 入口由 android/rust 包装层提供）
 ├── app.rs       应用核心状态、命令、剪贴板、搜索、偏好持久化与文件操作
-├── canvas.rs    画布渲染、三区拖拽、右键菜单、内联编辑、箭头拾取与缩略图
+├── canvas.rs    画布渲染（视口裁剪）、三区拖拽、右键菜单、内联编辑、箭头拾取与缩略图
 ├── ui.rs        菜单栏、工具栏、搜索条、左侧大纲面板、右侧样式面板与弹窗
 ├── model.rs     节点树数据模型与树操作（移动 / 排序 / 子树粘贴 / 搜索）
 ├── mm.rs        FreeMind .mm 的解析与序列化
-├── import.rs    OPML 2.0 / Markdown / 剪贴板缩进大纲导入
-├── layout.rs    思维导图与逻辑图双模式自动布局
+├── import.rs    OPML 2.0 / Markdown / 剪贴板缩进大纲 / JSON / CSV 导入
+├── layout.rs    思维导图与逻辑图双模式自动布局（含子树包围盒）
 ├── theme.rs     浅色/深色主题配色、节点外观与连线样式
 ├── icons.rs     40 个内置图标的矢量图元、别名映射与 SVG 输出
 ├── rich.rs      富文本 HTML 解析/渲染、图片加载缓存与 SVG 输出
 ├── text.rs      跨平台系统字体加载（含粗体族）与自动折行文本测量
-└── export.rs    SVG / OPML / Markdown / 纯净画布 PNG 导出
+├── platform.rs  平台适配（文件对话框；Android 安全区留白，文件选择待 SAF）
+├── export.rs    SVG / OPML / Markdown / 离线 HTML / 纯净画布 PNG 导出
+└── offline_html.rs 单文件离线 HTML（内联 CSS/JS、静态大纲与交互导图）
 assets/
 ├── demo.mm      示例导图
 ├── rich-demo.mm 富文本与图片示例
 └── rich-sample.png 示例图片
+android/         Android Gradle 工程与包装层（GameActivity 壳、manifest；rust/ 为 cdylib 包装 crate，内含 vendored winit Android IME 补丁）
 ```
 
 ## FreeMind 兼容性说明
@@ -203,11 +216,13 @@ assets/
 cargo test --locked
 ```
 
-覆盖：树操作（移动/同级排序/子树粘贴/展开祖先/搜索）、层级编辑（插入父节点/升一级/降一级，保留 ID 与引用）、多选（Ctrl/Shift 同父范围）、框选与范围命令（Shift+空白拖动屏幕矩形、缩放平移后命中、Ctrl 追加、全选/选同级/直接孩子/整分支）与批量改色/删除（一次撤销、只删最上层）、批量移动复制（多选整组拖动移动/Ctrl 整组复制、忽略根与祖先去重、按文档顺序、插入共同父节点、循环/非法落点整组拒绝、剪贴板 CRLF 换行归一化、一次撤销）、删除但保留孩子（顺序与位置、引用确认、箭头清理、一次撤销）、复制与排序（纯文字复制、Ctrl+D 快速复制、Ctrl 拖动复制、同级/子节点文字/自然数/日期稳定排序）、拆分与合并（按光标拆分与组合字符/emoji 边界、合并相邻同级、备注预览、引用重映射、拒绝非相邻/多链接）、快速录入（Insert 加子、Shift+Enter 上方兄弟、直接键入与 IME 候选保护、UTC 时间插入、Esc 取消空节点）、查找替换（T06：范围切换与命中计数、单个/全部替换、标题优先、空查询与无变化不改文档、富文本降级确认与标题/备注互不覆盖、`Ctrl+H`/`Ctrl+F` 切换）、历史版本（全 ID 快照、按来源保留上限与只清理本应用生成文件、按 ID 对比新增/删除/修改/移动、单分支恢复含冲突拒绝与箭头重映射、间隔配置）、`.mm` 解析与往返、ID/LINK/arrowlink 保留、NODE/NOTE 原文保留、未知 map/node XML 与属性、保存风险拦截（取消 / 另存副本 / 明确保存）、GBK 兼容、OPML/Markdown/剪贴板导入、双向与逻辑图布局、折行与自定义样式导出、安全链接校验、撤销栈状态机、原子写与失败/重试路径（关闭取消、保存失败不关闭窗口、切换文件备份、临时文件命名）、草稿恢复（备份扫描/来源区分/按副本恢复/损坏拒绝）、外部修改/删除/第二实例冲突与同路径复用及 `samples/` 样本库往返。样本库说明见 [samples/README.md](samples/README.md)。
+当前本地结果：`cargo test --locked` **166 项通过、0 失败**（125 + 批次 17 新增 37 + Android 安全区适配 2：像素换算、面板留白 + 触屏双指缩放/平移 2：围绕触点缩放与限幅、手势缩放平移及单指抑制）。
+
+覆盖：树操作（移动/同级排序/子树粘贴/展开祖先/搜索）、层级编辑（插入父节点/升一级/降一级，保留 ID 与引用）、多选（Ctrl/Shift 同父范围）、框选与范围命令（Shift+空白拖动屏幕矩形、缩放平移后命中、Ctrl 追加、全选/选同级/直接孩子/整分支）与批量改色/删除（一次撤销、只删最上层）、批量移动复制（多选整组拖动移动/Ctrl 整组复制、忽略根与祖先去重、按文档顺序、插入共同父节点、循环/非法落点整组拒绝、剪贴板 CRLF 换行归一化、一次撤销）、删除但保留孩子（顺序与位置、引用确认、箭头清理、一次撤销）、复制与排序（纯文字复制、Ctrl+D 快速复制、Ctrl 拖动复制、同级/子节点文字/自然数/日期稳定排序）、拆分与合并（按光标拆分与组合字符/emoji 边界、合并相邻同级、备注预览、引用重映射、拒绝非相邻/多链接）、快速录入（Insert 加子、Shift+Enter 上方兄弟、直接键入与 IME 候选保护、UTC 时间插入、Esc 取消空节点）、查找替换（T06：范围切换与命中计数、单个/全部替换、标题优先、空查询与无变化不改文档、富文本降级确认与标题/备注互不覆盖、`Ctrl+H`/`Ctrl+F` 切换）、高级查找（T22：整图/当前分支含折叠隐藏后代、区分大小写与正则及非法表达式恢复、结果列表顺序与上下跳转、临时展开与折叠恢复、撤销/保存不写入临时展开）、历史版本（全 ID 快照、按来源保留上限与只清理本应用生成文件、按 ID 对比新增/删除/修改/移动、单分支恢复含冲突拒绝与箭头重映射、间隔配置）、`.mm` 解析与往返、ID/LINK/arrowlink 保留、NODE/NOTE 原文保留、未知 map/node XML 与属性、保存风险拦截（取消 / 另存副本 / 明确保存）、GBK 兼容、OPML/Markdown/剪贴板导入、JSON/CSV 导入（字段与顺序、引号换行、错误行号、编码、往返保存）、双向与逻辑图布局、折行与自定义样式导出、离线 HTML（T58：结构/自包含、恶意内容转义、空标题与深树、错误路径、样本冒烟）、渲染优化（T69：视口裁剪与全量扫描一致、子树包围盒、树边端点裁剪、缩略图网格去重、拖拽落点/框选起点一致性与整帧渲染冒烟）、安全链接校验、撤销栈状态机、原子写与失败/重试路径（关闭取消、保存失败不关闭窗口、切换文件备份、临时文件命名）、草稿恢复（备份扫描/来源区分/按副本恢复/损坏拒绝）、外部修改/删除/第二实例冲突与同路径复用及 `samples/` 样本库往返。样本库说明见 [samples/README.md](samples/README.md)。
 
 自动回归（T78）另覆盖：UTF-8 BOM 与 GB18030 四字节解码、固定种子随机树操作不变量与两次写回解析对照、OPML/Markdown 空标题与转义、SVG 空布局与文本转义、400 层深树导出布局、导出入口错误路径（不支持格式/缺失输入/输出不可写）及每个样本的 OPML/Markdown 冒烟。每批必跑命令、覆盖地图与未验证项见 [TEST_PLAN.md](freemind-rs-plan/TEST_PLAN.md)。
 
-性能基线（开发用，不进入默认二进制）：T68 通过 `perf` feature 提供 `--perf` / `--perf-gui` 子命令，并由 [perf-baseline.ps1](freemind-rs-plan/perf-baseline.ps1) 驱动 1k/10k/50k/100k 宽树/深树的启动、打开、搜索、拖拽帧与 120 步撤销内存测量；当前机器结果、失败点、限制与复现命令见 [PERF_BASELINE.md](freemind-rs-plan/PERF_BASELINE.md)。构建：`cargo build --release --locked --features perf`。该工具不改变默认构建。
+性能基线（开发用，不进入默认二进制）：T68 通过 `perf` feature 提供 `--perf` / `--perf-gui` 子命令，并由 [perf-baseline.ps1](freemind-rs-plan/perf-baseline.ps1) 驱动 1k/10k/50k/100k 宽树/深树的启动、打开、搜索、拖拽帧与 120 步撤销内存测量；当前机器结果、失败点、限制与复现命令见 [PERF_BASELINE.md](freemind-rs-plan/PERF_BASELINE.md)。构建：`cargo build --release --locked --features perf`。该工具不改变默认构建。批次 17 的 T69 部分优化（视口裁剪、树边裁剪批量提交、缩略图网格去重）已使同机 100k 宽/深树 GUI 拖拽更新帧降至约 63 ms / 11 ms；完整前后数据、剩余项与限制见 [CHANGELOG.md](freemind-rs-plan/CHANGELOG.md) 与 TODO。
 
 ## 许可证
 

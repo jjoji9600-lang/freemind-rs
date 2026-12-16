@@ -42,6 +42,9 @@ pub struct NodeBox {
     pub hidden_children: usize,
     /// 所属主分支序号（用于配色；左侧分支从 4 起偏移）
     pub branch: usize,
+    /// 该节点及其全部可见后代的外接矩形（世界坐标；折叠节点以下不计）。
+    /// 画布用它在视口裁剪时跳过整棵屏幕外子树，避免逐节点遍历/绘制不可见内容。
+    pub subtree_bounds: Rect,
 }
 
 /// 整张图的布局结果。
@@ -182,12 +185,14 @@ impl LayoutStyle {
 ///
 /// `measure(node, font_size)` 返回该节点文本在指定字号下的宽高，由调用方（egui）提供。
 pub fn layout(map: &MindMap, style: &LayoutStyle, measure: impl Fn(&Node, f32) -> Vec2) -> Layout {
+    // 可见节点数用于预分配三个映射，避免大图逐次扩容/重哈希（只多一次 O(N) 计数）。
+    let capacity = map.visible_nodes();
     let mut b = Builder {
         style,
         measure,
-        sizes: HashMap::new(),
-        block_h: HashMap::new(),
-        boxes: HashMap::new(),
+        sizes: HashMap::with_capacity(capacity),
+        block_h: HashMap::with_capacity(capacity),
+        boxes: HashMap::with_capacity(capacity),
     };
     b.measure_node(&map.root, 0);
     b.calc_block(&map.root);
@@ -261,11 +266,15 @@ impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
                 side: Side::Center,
                 hidden_children: hidden,
                 branch: 0,
+                subtree_bounds: rect,
             },
         );
         if root.folded {
             return;
         }
+
+        // 根节点的子树外接矩形 = 自身 + 左右两组分支的并集。
+        let mut subtree = rect;
 
         // 逻辑图模式所有分支统一向右；思维导图模式按 POSITION 分为左右两组
         let (right, left) = match self.style.mode {
@@ -295,7 +304,7 @@ impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
                 let ch = self.block_h[&c.id];
                 let cy = y + ch / 2.0;
                 let cx = rect.right() + self.style.h_gap + self.sizes[&c.id].x / 2.0;
-                self.place(c, cx, cy, Side::Right, 1, *branch);
+                subtree = subtree.union(self.place(c, cx, cy, Side::Right, 1, *branch));
                 y += ch + self.style.v_gap;
             }
         }
@@ -307,9 +316,12 @@ impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
                 let ch = self.block_h[&c.id];
                 let cy = y + ch / 2.0;
                 let cx = rect.left() - self.style.h_gap - self.sizes[&c.id].x / 2.0;
-                self.place(c, cx, cy, Side::Left, 1, *branch + 4);
+                subtree = subtree.union(self.place(c, cx, cy, Side::Left, 1, *branch + 4));
                 y += ch + self.style.v_gap;
             }
+        }
+        if let Some(nb) = self.boxes.get_mut(&root.id) {
+            nb.subtree_bounds = subtree;
         }
     }
 
@@ -325,8 +337,16 @@ impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
         total
     }
 
-    /// 递归放置一个节点及其子树（`cx` 为节点中心 x）。
-    fn place(&mut self, n: &Node, cx: f32, cy: f32, side: Side, depth: usize, branch: usize) {
+    /// 递归放置一个节点及其子树（`cx` 为节点中心 x），返回该子树的世界坐标外接矩形。
+    fn place(
+        &mut self,
+        n: &Node,
+        cx: f32,
+        cy: f32,
+        side: Side,
+        depth: usize,
+        branch: usize,
+    ) -> Rect {
         let size = self.sizes[&n.id];
         let rect = Rect::from_center_size(pos2(cx, cy), size);
         let hidden = if n.folded { n.children.len() } else { 0 };
@@ -338,10 +358,12 @@ impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
                 side,
                 hidden_children: hidden,
                 branch,
+                subtree_bounds: rect,
             },
         );
+        let mut subtree = rect;
         if n.folded || n.children.is_empty() {
-            return;
+            return subtree;
         }
 
         let block_top = cy - self.block_h[&n.id] / 2.0;
@@ -353,9 +375,13 @@ impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
                 Side::Left => rect.left() - self.style.h_gap - cs.x / 2.0,
                 _ => rect.right() + self.style.h_gap + cs.x / 2.0,
             };
-            self.place(c, ccx, ccy, side, depth + 1, branch);
+            subtree = subtree.union(self.place(c, ccx, ccy, side, depth + 1, branch));
             y += self.block_h[&c.id] + self.style.v_gap;
         }
+        if let Some(nb) = self.boxes.get_mut(&n.id) {
+            nb.subtree_bounds = subtree;
+        }
+        subtree
     }
 }
 
@@ -479,5 +505,63 @@ mod tests {
         assert_eq!(lay.boxes[&r].side, Side::Right);
         assert!(lay.rect_of(l).unwrap().left() > root.right());
         assert!(lay.rect_of(r).unwrap().left() > root.right());
+    }
+
+    #[test]
+    fn 子树外接矩形包含自身与全部可见后代() {
+        let mut map = MindMap::with_root_text("根");
+        let a = map.add_child(1, "甲", None).unwrap();
+        let a1 = map.add_child(a, "甲1", None).unwrap();
+        let a2 = map.add_child(a, "甲2", None).unwrap();
+        let b = map.add_child(1, "乙", None).unwrap();
+        map.find_mut(b).unwrap().position = Some("left".into());
+        let lay = layout(&map, &LayoutStyle::default(), fake_measure);
+
+        // 根节点的子树外接矩形覆盖所有可见节点，且与整图 bounds 一致。
+        let root_sub = lay.boxes[&1].subtree_bounds;
+        for nb in lay.boxes.values() {
+            assert!(
+                root_sub.contains_rect(nb.rect),
+                "根子树外接矩形应包含所有节点"
+            );
+        }
+        assert_eq!(root_sub.min, lay.bounds.min);
+        assert_eq!(root_sub.max, lay.bounds.max);
+
+        // 中间节点的子树包含自身与全部后代，但不包含兄弟分支。
+        let a_sub = lay.boxes[&a].subtree_bounds;
+        assert!(a_sub.contains_rect(lay.rect_of(a).unwrap()));
+        assert!(a_sub.contains_rect(lay.rect_of(a1).unwrap()));
+        assert!(a_sub.contains_rect(lay.rect_of(a2).unwrap()));
+        assert!(!a_sub.contains_rect(lay.rect_of(b).unwrap()));
+        // 叶子节点的子树矩形就是自身矩形。
+        assert_eq!(lay.boxes[&a1].subtree_bounds, lay.rect_of(a1).unwrap());
+        assert_eq!(lay.boxes[&b].subtree_bounds, lay.rect_of(b).unwrap());
+    }
+
+    #[test]
+    fn 折叠后子树外接矩形收缩为节点自身矩形() {
+        let mut map = MindMap::with_root_text("根");
+        let a = map.add_child(1, "甲", None).unwrap();
+        let a1 = map.add_child(a, "甲1", None).unwrap();
+        map.add_child(a, "甲2", None);
+        let b = map.add_child(1, "乙", None).unwrap();
+        let style = LayoutStyle::default();
+        let open = layout(&map, &style, fake_measure);
+        assert!(open.boxes[&a]
+            .subtree_bounds
+            .contains_rect(open.rect_of(a1).unwrap()));
+
+        map.find_mut(a).unwrap().folded = true;
+        let closed = layout(&map, &style, fake_measure);
+        // 折叠节点的后代不在布局中，子树矩形收缩为自身矩形。
+        assert!(!closed.boxes.contains_key(&a1));
+        assert_eq!(closed.boxes[&a].subtree_bounds, closed.rect_of(a).unwrap());
+        // 根节点的子树外接矩形也不再包含被隐藏的后代（仍包含 a 与 b）。
+        let root_sub = closed.boxes[&1].subtree_bounds;
+        assert!(root_sub.contains_rect(closed.rect_of(a).unwrap()));
+        assert!(root_sub.contains_rect(closed.rect_of(b).unwrap()));
+        assert_eq!(root_sub.min, closed.bounds.min);
+        assert_eq!(root_sub.max, closed.bounds.max);
     }
 }

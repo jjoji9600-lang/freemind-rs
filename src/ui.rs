@@ -4,6 +4,7 @@ use crate::app::{
     classify_link, node_time_label, ArrowEditorState, ExportKind, FreemindApp, ImportKind,
     LinkOpenKind, LinkTarget, TextImportKind,
 };
+use crate::commands::{self, CommandId};
 use crate::i18n::{tr, Language, UiLocale};
 use crate::icons;
 use crate::layout::LayoutMode;
@@ -67,6 +68,17 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn take_outline_editor_rendered_rows() -> usize {
     OUTLINE_EDITOR_RENDERED_ROWS.with(|c| c.replace(0))
+}
+
+/// T73：带占位符的界面文本（资源缺失时回退中文原文并填充参数）。
+fn tr_fmt(lang: UiLocale, zh: &'static str, args: &[&str]) -> String {
+    let mut out = tr(lang, zh).to_string();
+    for arg in args {
+        if let Some(pos) = out.find("{}") {
+            out.replace_range(pos..pos + 2, arg);
+        }
+    }
+    out
 }
 
 /// 导出设置窗口里的分支名称摘要：折叠空白并限长。
@@ -259,6 +271,40 @@ fn link_kind_label(target: LinkTarget) -> &'static str {
 
 impl FreemindApp {
     // -----------------------------------------------------------------------
+    // T61：菜单/帮助/命令面板共用的快捷键文本辅助
+    // -----------------------------------------------------------------------
+
+    /// 命令当前主快捷键文本（平台感知：macOS 显示 Cmd/Option）。
+    fn primary_key_text(&self, id: CommandId) -> String {
+        self.prefs.primary_shortcut_text(id)
+    }
+
+    /// 命令全部生效快捷键文本（多个别名用 ` / ` 连接）。
+    fn all_keys_text(&self, id: CommandId) -> String {
+        self.prefs.shortcut_text(id)
+    }
+
+    /// 菜单标签后缀（主快捷键，如 ` (Ctrl+S)`）；无绑定时为空串。
+    fn key_hint(&self, id: CommandId) -> String {
+        let text = self.primary_key_text(id);
+        if text.is_empty() {
+            String::new()
+        } else {
+            format!(" ({text})")
+        }
+    }
+
+    /// 全部快捷键的菜单标签后缀（含别名，如 ` (Tab / Insert)`）。
+    fn all_keys_hint(&self, id: CommandId) -> String {
+        let text = self.all_keys_text(id);
+        if text.is_empty() {
+            String::new()
+        } else {
+            format!(" ({text})")
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // 顶部菜单栏与工具栏
     // -----------------------------------------------------------------------
 
@@ -280,7 +326,14 @@ impl FreemindApp {
                     ui.menu_button(tr(lang, "编辑"), |ui| self.edit_menu(ui, ctx));
                     ui.menu_button(tr(lang, "视图"), |ui| self.view_menu(ui, ctx));
                     ui.menu_button(tr(lang, "帮助"), |ui| {
-                        if ui.button(tr(lang, "快捷键与操作")).clicked() {
+                        if ui
+                            .button(format!(
+                                "{}{}",
+                                tr(lang, "快捷键与操作"),
+                                self.key_hint(CommandId::Help)
+                            ))
+                            .clicked()
+                        {
                             self.show_help = true;
                             ui.close_menu();
                         }
@@ -294,7 +347,7 @@ impl FreemindApp {
                     let has_sel = self.selected.is_some();
                     if ui
                         .add_enabled(has_sel, egui::Button::new(tr(lang, "＋ 子节点")))
-                        .on_hover_text("Tab / Insert")
+                        .on_hover_text(self.all_keys_text(CommandId::AddChild))
                         .clicked()
                     {
                         self.add_child_node(ctx);
@@ -316,14 +369,14 @@ impl FreemindApp {
                     ui.separator();
                     if ui
                         .add_enabled(!self.undo.is_empty(), egui::Button::new(tr(lang, "撤销")))
-                        .on_hover_text("Ctrl+Z")
+                        .on_hover_text(self.all_keys_text(CommandId::Undo))
                         .clicked()
                     {
                         self.do_undo(ctx);
                     }
                     if ui
                         .add_enabled(!self.redo.is_empty(), egui::Button::new(tr(lang, "重做")))
-                        .on_hover_text("Ctrl+Y")
+                        .on_hover_text(self.all_keys_text(CommandId::Redo))
                         .clicked()
                     {
                         self.do_redo(ctx);
@@ -331,14 +384,21 @@ impl FreemindApp {
                     ui.separator();
                     if ui
                         .button(tr(lang, "适应窗口"))
-                        .on_hover_text("Ctrl+Shift+F")
+                        .on_hover_text(self.all_keys_text(CommandId::FitView))
                         .clicked()
                     {
                         self.fit_pending = true;
                     }
                     if ui
                         .selectable_label(self.search.open, tr(lang, "🔍 搜索"))
-                        .on_hover_text(tr(lang, "Ctrl+F 查找；Ctrl+H 查找替换"))
+                        .on_hover_text(tr_fmt(
+                            lang,
+                            "{} 查找；{} 查找替换",
+                            &[
+                                &self.primary_key_text(CommandId::Find),
+                                &self.primary_key_text(CommandId::Replace),
+                            ],
+                        ))
                         .clicked()
                     {
                         if self.search.open {
@@ -539,6 +599,9 @@ impl FreemindApp {
             })
             .collect();
         let has_closed = !self.tabs.closed.is_empty();
+        let close_hint = self.all_keys_hint(CommandId::CloseTab);
+        let reopened_hint = self.all_keys_hint(CommandId::ReopenTab);
+        let new_hint = self.key_hint(CommandId::New);
         let mut clicked: Option<usize> = None;
         let mut close: Option<usize> = None;
         let mut pin_toggle: Option<usize> = None;
@@ -576,20 +639,29 @@ impl FreemindApp {
                                         ui.close_menu();
                                     }
                                     if !view.pinned
-                                        && ui.button(tr(lang, "关闭标签页 (Ctrl+W)")).clicked()
+                                        && ui
+                                            .button(format!(
+                                                "{}{close_hint}",
+                                                tr(lang, "关闭标签页")
+                                            ))
+                                            .clicked()
                                     {
                                         close = Some(i);
                                         ui.close_menu();
                                     }
                                 });
                                 if view.pinned {
-                                    ui.label("📌").on_hover_text(tr(
+                                    ui.label("📌").on_hover_text(tr_fmt(
                                         lang,
-                                        "已固定：不会随 Ctrl+W 关闭，排在最前",
+                                        "已固定：不会随 {} 关闭，排在最前",
+                                        &[&self.primary_key_text(CommandId::CloseTab)],
                                     ));
                                 } else if ui
                                     .small_button("×")
-                                    .on_hover_text(tr(lang, "关闭标签页 (Ctrl+W)"))
+                                    .on_hover_text(format!(
+                                        "{}{close_hint}",
+                                        tr(lang, "关闭标签页")
+                                    ))
                                     .clicked()
                                 {
                                     close = Some(i);
@@ -600,7 +672,7 @@ impl FreemindApp {
                     }
                     if ui
                         .button("＋")
-                        .on_hover_text(tr(lang, "新建标签页 (Ctrl+N)"))
+                        .on_hover_text(format!("{}{new_hint}", tr(lang, "新建标签页")))
                         .clicked()
                     {
                         new_tab = true;
@@ -608,7 +680,10 @@ impl FreemindApp {
                     if has_closed
                         && ui
                             .button("↺")
-                            .on_hover_text(tr(lang, "恢复关闭的标签页 (Ctrl+Shift+T)"))
+                            .on_hover_text(format!(
+                                "{}{reopened_hint}",
+                                tr(lang, "恢复关闭的标签页")
+                            ))
                             .clicked()
                     {
                         reopen = true;
@@ -654,16 +729,23 @@ impl FreemindApp {
 
     fn file_menu(&mut self, ui: &mut Ui, ctx: &Context) {
         let lang = self.ui_lang();
-        if ui.button(tr(lang, "新建 (Ctrl+N)")).clicked() {
+        if ui
+            .button(format!(
+                "{}{}",
+                tr(lang, "新建"),
+                self.key_hint(CommandId::New)
+            ))
+            .clicked()
+        {
             self.action_new(ctx);
             ui.close_menu();
         }
         // T34：从内置内容模板新建副本（会议 / 项目 / 学习 / SWOT）。
-        ui.menu_button("从模板新建", |ui| {
+        ui.menu_button(tr(lang, "从模板新建"), |ui| {
             for kind in TemplateKind::ALL {
                 if ui
-                    .button(kind.label())
-                    .on_hover_text("基于内置模板创建一份新副本，不会修改模板")
+                    .button(tr(lang, kind.label()))
+                    .on_hover_text(tr(lang, "基于内置模板创建一份新副本，不会修改模板"))
                     .clicked()
                 {
                     self.action_new_from_template(kind, ctx);
@@ -671,14 +753,25 @@ impl FreemindApp {
                 }
             }
         });
-        if ui.button(tr(lang, "打开… (Ctrl+O)")).clicked() {
+        if ui
+            .button(format!(
+                "{}{}",
+                tr(lang, "打开…"),
+                self.key_hint(CommandId::Open)
+            ))
+            .clicked()
+        {
             self.action_open(ctx);
             ui.close_menu();
         }
         ui.separator();
         // T25：标签页命令
         if ui
-            .button(tr(lang, "关闭标签页 (Ctrl+W)"))
+            .button(format!(
+                "{}{}",
+                tr(lang, "关闭标签页"),
+                self.key_hint(CommandId::CloseTab)
+            ))
             .on_hover_text(tr(
                 lang,
                 "关闭当前标签页；有未保存修改时先确认，固定标签页需先取消固定",
@@ -692,7 +785,11 @@ impl FreemindApp {
         if ui
             .add_enabled(
                 has_closed,
-                egui::Button::new(tr(lang, "恢复关闭的标签页 (Ctrl+Shift+T)")),
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "恢复关闭的标签页"),
+                    self.key_hint(CommandId::ReopenTab)
+                )),
             )
             .on_hover_text(tr(lang, "重新打开最近关闭的标签页"))
             .clicked()
@@ -712,7 +809,11 @@ impl FreemindApp {
             } else {
                 tr(lang, "固定当前标签页")
             })
-            .on_hover_text(tr(lang, "固定标签页排在最前，且不会被 Ctrl+W 直接关闭"))
+            .on_hover_text(tr_fmt(
+                lang,
+                "固定标签页排在最前，且不会被 {} 直接关闭",
+                &[&self.primary_key_text(CommandId::CloseTab)],
+            ))
             .clicked()
         {
             self.toggle_pin_active_tab(ctx);
@@ -808,11 +909,25 @@ impl FreemindApp {
             self.open_history_view(ctx);
             ui.close_menu();
         }
-        if ui.button(tr(lang, "保存 (Ctrl+S)")).clicked() {
+        if ui
+            .button(format!(
+                "{}{}",
+                tr(lang, "保存"),
+                self.key_hint(CommandId::Save)
+            ))
+            .clicked()
+        {
             self.save_document(ctx);
             ui.close_menu();
         }
-        if ui.button(tr(lang, "另存为… (Ctrl+Shift+S)")).clicked() {
+        if ui
+            .button(format!(
+                "{}{}",
+                tr(lang, "另存为…"),
+                self.key_hint(CommandId::SaveAs)
+            ))
+            .clicked()
+        {
             self.save_as(ctx);
             ui.close_menu();
         }
@@ -942,7 +1057,11 @@ impl FreemindApp {
         if ui
             .add_enabled(
                 !self.replace_blocked(),
-                egui::Button::new(tr(lang, "查找与替换 (Ctrl+H)")),
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "查找与替换"),
+                    self.key_hint(CommandId::Replace)
+                )),
             )
             .clicked()
         {
@@ -953,7 +1072,11 @@ impl FreemindApp {
         if ui
             .add_enabled(
                 !self.undo.is_empty(),
-                egui::Button::new(tr(lang, "撤销 (Ctrl+Z)")),
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "撤销"),
+                    self.key_hint(CommandId::Undo)
+                )),
             )
             .clicked()
         {
@@ -963,7 +1086,11 @@ impl FreemindApp {
         if ui
             .add_enabled(
                 !self.redo.is_empty(),
-                egui::Button::new(tr(lang, "重做 (Ctrl+Y)")),
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "重做"),
+                    self.key_hint(CommandId::Redo)
+                )),
             )
             .clicked()
         {
@@ -987,19 +1114,29 @@ impl FreemindApp {
         let insert_parent_count = self.batch_top_level_selected().len();
         let can_insert_parent = insert_parent_count > 0;
         let copy_label = if selected_count > 1 {
-            format!("复制选中节点（{selected_count} 个） (Ctrl+C)")
+            format!(
+                "复制选中节点（{selected_count} 个）{}",
+                self.key_hint(CommandId::Copy)
+            )
         } else {
-            "复制子树 (Ctrl+C)".to_string()
+            format!("复制子树{}", self.key_hint(CommandId::Copy))
         };
         let cut_label = if selected_count > 1 {
-            format!("剪切选中节点（{selected_count} 个） (Ctrl+X)")
+            format!(
+                "剪切选中节点（{selected_count} 个）{}",
+                self.key_hint(CommandId::Cut)
+            )
         } else {
-            "剪切子树 (Ctrl+X)".to_string()
+            format!("剪切子树{}", self.key_hint(CommandId::Cut))
         };
         let paste_label = if self.clipboard.len() > 1 {
-            format!("粘贴 {} 个节点为子节点 (Ctrl+V)", self.clipboard.len())
+            format!(
+                "粘贴 {} 个节点为子节点{}",
+                self.clipboard.len(),
+                self.key_hint(CommandId::Paste)
+            )
         } else {
-            "粘贴为子节点 (Ctrl+V)".to_string()
+            format!("粘贴为子节点{}", self.key_hint(CommandId::Paste))
         };
         let insert_parent_label = if insert_parent_count > 1 {
             format!("插入共同父节点（{insert_parent_count} 个）")
@@ -1007,7 +1144,14 @@ impl FreemindApp {
             "插入父节点".to_string()
         };
         ui.menu_button(tr(lang, "选择"), |ui| {
-            if ui.button(tr(lang, "全选 (Ctrl+A)")).clicked() {
+            if ui
+                .button(format!(
+                    "{}{}",
+                    tr(lang, "全选"),
+                    self.key_hint(CommandId::SelectAll)
+                ))
+                .clicked()
+            {
                 self.select_all_nodes(ctx);
                 ui.close_menu();
             }
@@ -1047,7 +1191,11 @@ impl FreemindApp {
         if ui
             .add_enabled(
                 has_sel,
-                egui::Button::new(tr(lang, "复制节点纯文字 (Ctrl+Shift+C)")),
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "复制节点纯文字"),
+                    self.key_hint(CommandId::CopyText)
+                )),
             )
             .clicked()
         {
@@ -1057,7 +1205,11 @@ impl FreemindApp {
         if ui
             .add_enabled(
                 not_root,
-                egui::Button::new(tr(lang, "快速复制分支 (Ctrl+D)")),
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "快速复制分支"),
+                    self.key_hint(CommandId::Duplicate)
+                )),
             )
             .clicked()
         {
@@ -1085,7 +1237,11 @@ impl FreemindApp {
         if ui
             .add_enabled(
                 has_sel,
-                egui::Button::new(tr(lang, "添加子节点 (Tab / Insert)")),
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "添加子节点"),
+                    self.all_keys_hint(CommandId::AddChild)
+                )),
             )
             .clicked()
         {
@@ -1093,7 +1249,14 @@ impl FreemindApp {
             ui.close_menu();
         }
         if ui
-            .add_enabled(has_sel, egui::Button::new(tr(lang, "添加兄弟节点 (Enter)")))
+            .add_enabled(
+                has_sel,
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "添加兄弟节点"),
+                    self.all_keys_hint(CommandId::AddSibling)
+                )),
+            )
             .clicked()
         {
             self.add_sibling_node(ctx);
@@ -1102,7 +1265,11 @@ impl FreemindApp {
         if ui
             .add_enabled(
                 has_sel,
-                egui::Button::new(tr(lang, "在上方插入兄弟节点 (Shift+Enter)")),
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "在上方插入兄弟节点"),
+                    self.all_keys_hint(CommandId::AddSiblingBefore)
+                )),
             )
             .clicked()
         {
@@ -1117,21 +1284,42 @@ impl FreemindApp {
             ui.close_menu();
         }
         if ui
-            .add_enabled(can_promote, egui::Button::new(tr(lang, "升一级 (Alt+←)")))
+            .add_enabled(
+                can_promote,
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "升一级"),
+                    self.key_hint(CommandId::Promote)
+                )),
+            )
             .clicked()
         {
             self.promote_selected(ctx);
             ui.close_menu();
         }
         if ui
-            .add_enabled(can_demote, egui::Button::new(tr(lang, "降一级 (Alt+→)")))
+            .add_enabled(
+                can_demote,
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "降一级"),
+                    self.key_hint(CommandId::Demote)
+                )),
+            )
             .clicked()
         {
             self.demote_selected(ctx);
             ui.close_menu();
         }
         if ui
-            .add_enabled(has_sel, egui::Button::new(tr(lang, "重命名 (F2)")))
+            .add_enabled(
+                has_sel,
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "重命名"),
+                    self.key_hint(CommandId::EditNode)
+                )),
+            )
             .clicked()
         {
             if let Some(id) = self.selected {
@@ -1166,7 +1354,11 @@ impl FreemindApp {
         if ui
             .add_enabled(
                 has_sel,
-                egui::Button::new(tr(lang, "插入当前时间 (UTC) (F5)")),
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "插入当前时间 (UTC)"),
+                    self.key_hint(CommandId::InsertTime)
+                )),
             )
             .clicked()
         {
@@ -1176,7 +1368,11 @@ impl FreemindApp {
         if ui
             .add_enabled(
                 not_root,
-                egui::Button::new(tr(lang, "上移同级顺序 (Alt+↑)")),
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "上移同级顺序"),
+                    self.key_hint(CommandId::MoveUp)
+                )),
             )
             .clicked()
         {
@@ -1186,7 +1382,11 @@ impl FreemindApp {
         if ui
             .add_enabled(
                 not_root,
-                egui::Button::new(tr(lang, "下移同级顺序 (Alt+↓)")),
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "下移同级顺序"),
+                    self.key_hint(CommandId::MoveDown)
+                )),
             )
             .clicked()
         {
@@ -1225,9 +1425,17 @@ impl FreemindApp {
             ui.close_menu();
         }
         let delete_label = if selected_count > 1 {
-            format!("删除选中节点（{} 个） (Delete)", selected_count)
+            format!(
+                "删除选中节点（{} 个）{}",
+                selected_count,
+                self.key_hint(CommandId::Delete)
+            )
         } else {
-            tr(lang, "删除节点 (Delete)").to_string()
+            format!(
+                "{}{}",
+                tr(lang, "删除节点"),
+                self.key_hint(CommandId::Delete)
+            )
         };
         if ui
             .add_enabled(can_delete, egui::Button::new(delete_label))
@@ -1239,7 +1447,11 @@ impl FreemindApp {
         if ui
             .add_enabled(
                 not_root,
-                egui::Button::new(tr(lang, "删除节点但保留孩子 (Shift+Delete)")),
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "删除节点但保留孩子"),
+                    self.all_keys_hint(CommandId::DeleteKeepChildren)
+                )),
             )
             .on_hover_text(tr(
                 lang,
@@ -1324,12 +1536,26 @@ impl FreemindApp {
             }
         });
         ui.separator();
-        if ui.button(tr(lang, "查找节点 (Ctrl+F)")).clicked() {
+        if ui
+            .button(format!(
+                "{}{}",
+                tr(lang, "查找节点"),
+                self.key_hint(CommandId::Find)
+            ))
+            .clicked()
+        {
             self.open_search();
             ui.close_menu();
         }
         if ui
-            .add_enabled(has_sel, egui::Button::new(tr(lang, "折叠/展开 (空格)")))
+            .add_enabled(
+                has_sel,
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "折叠/展开"),
+                    self.key_hint(CommandId::ToggleFold)
+                )),
+            )
             .clicked()
         {
             self.toggle_fold(ctx);
@@ -1338,7 +1564,11 @@ impl FreemindApp {
         if ui
             .add_enabled(
                 has_sel,
-                egui::Button::new(tr(lang, "编辑备注与链接 (Ctrl+E)")),
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "编辑备注与链接"),
+                    self.key_hint(CommandId::EditNote)
+                )),
             )
             .clicked()
         {
@@ -1348,7 +1578,11 @@ impl FreemindApp {
         if ui
             .add_enabled(
                 has_sel,
-                egui::Button::new(tr(lang, "打开节点链接 (Ctrl+Enter)")),
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "打开节点链接"),
+                    self.key_hint(CommandId::OpenLink)
+                )),
             )
             .clicked()
         {
@@ -1482,19 +1716,47 @@ impl FreemindApp {
             }
         });
         ui.separator();
-        if ui.button(tr(lang, "适应窗口 (Ctrl+Shift+F)")).clicked() {
+        if ui
+            .button(format!(
+                "{}{}",
+                tr(lang, "适应窗口"),
+                self.key_hint(CommandId::FitView)
+            ))
+            .clicked()
+        {
             self.fit_pending = true;
             ui.close_menu();
         }
-        if ui.button(tr(lang, "放大 (Ctrl+=)")).clicked() {
+        if ui
+            .button(format!(
+                "{}{}",
+                tr(lang, "放大"),
+                self.key_hint(CommandId::ZoomIn)
+            ))
+            .clicked()
+        {
             self.zoom_by(self.canvas, 1.2);
             ui.close_menu();
         }
-        if ui.button(tr(lang, "缩小 (Ctrl+-)")).clicked() {
+        if ui
+            .button(format!(
+                "{}{}",
+                tr(lang, "缩小"),
+                self.key_hint(CommandId::ZoomOut)
+            ))
+            .clicked()
+        {
             self.zoom_by(self.canvas, 1.0 / 1.2);
             ui.close_menu();
         }
-        if ui.button(tr(lang, "实际大小 (Ctrl+0)")).clicked() {
+        if ui
+            .button(format!(
+                "{}{}",
+                tr(lang, "实际大小"),
+                self.key_hint(CommandId::ZoomReset)
+            ))
+            .clicked()
+        {
             self.zoom_by(self.canvas, 1.0 / self.view.zoom.max(0.0001));
             ui.close_menu();
         }
@@ -1754,6 +2016,28 @@ impl FreemindApp {
             .clicked()
         {
             self.set_outline_mode(!self.outline_mode, ctx);
+            ui.close_menu();
+        }
+
+        // T61/T62：命令面板与首选项入口（快捷键来自统一命令表）。
+        if ui
+            .button(format!(
+                "命令面板…{}",
+                self.key_hint(CommandId::OpenPalette)
+            ))
+            .clicked()
+        {
+            self.open_command_palette();
+            ui.close_menu();
+        }
+        if ui
+            .button(format!(
+                "首选项…{}",
+                self.key_hint(CommandId::OpenPreferences)
+            ))
+            .clicked()
+        {
+            self.open_preferences();
             ui.close_menu();
         }
     }
@@ -4826,6 +5110,7 @@ impl FreemindApp {
     // -----------------------------------------------------------------------
 
     pub(crate) fn bottom_bar(&mut self, ctx: &Context) {
+        let lang = self.ui_lang();
         // 底部状态栏避开系统栏/手势区；中央画布仍可铺满安全区之外的可视区域。
         let mut frame = egui::Frame::side_top_panel(&ctx.style());
         crate::platform::apply_safe_area(
@@ -4840,7 +5125,11 @@ impl FreemindApp {
                 if self.linking_from.is_some() {
                     ui.colored_label(
                         theme::DROP_TARGET,
-                        "连线模式：点击画布中的目标节点创建箭头链接，按 Esc 取消",
+                        tr_fmt(
+                            lang,
+                            "连线模式：点击画布中的目标节点创建箭头链接，按 {} 取消",
+                            &[&self.primary_key_text(CommandId::Cancel)],
+                        ),
                     );
                 } else if now < self.status_until && !self.status.is_empty() {
                     ui.colored_label(theme::SELECTION, self.status.as_str());
@@ -4848,10 +5137,21 @@ impl FreemindApp {
                     // T42：克隆同步因冲突/失效被解除时的提示（不伪装同步成功）。
                     ui.colored_label(Color32::from_rgb(0xd9, 0x77, 0x06), notice);
                 } else {
+                    // T61：状态栏提示中的快捷键来自命令表当前绑定（平台感知）。
+                    let hint = tr_fmt(
+                        lang,
+                        "双击编辑 · {} 子节点 · {} 兄弟 · {} / {} 排序 · 右键样式 · {} 查找 · {} 替换",
+                        &[
+                            &self.primary_key_text(CommandId::AddChild),
+                            &self.primary_key_text(CommandId::AddSibling),
+                            &self.primary_key_text(CommandId::MoveUp),
+                            &self.primary_key_text(CommandId::MoveDown),
+                            &self.primary_key_text(CommandId::Find),
+                            &self.primary_key_text(CommandId::Replace),
+                        ],
+                    );
                     ui.label(
-                        egui::RichText::new(
-                            "双击编辑 · Tab 子节点 · Enter 兄弟 · Alt+↑↓ 排序 · 右键样式 · Ctrl+F 查找 · Ctrl+H 替换",
-                        )
+                        egui::RichText::new(hint)
                         .color(self.prefs.theme.text_muted())
                         .small(),
                     );
@@ -5564,140 +5864,745 @@ impl FreemindApp {
         }
     }
 
+    /// 释放当前文本输入焦点（关闭首选项/命令面板后避免继续拦截画布快捷键）。
+    fn release_text_focus(ctx: &Context) {
+        if let Some(focused) = ctx.memory(|m| m.focused()) {
+            ctx.memory_mut(|m| m.surrender_focus(focused));
+        }
+    }
+
+    /// T62：命令面板（Ctrl+Shift+P）。
+    ///
+    /// - 输入即按命令名称、英文键、分类或当前快捷键过滤；
+    /// - ↑↓ 选择，Enter 执行，Esc 或关闭按钮退出；
+    /// - 禁用命令仍显示在列表中并标注不可用原因，Enter/点击均不执行；
+    /// - 打开期间由 `commands_modal_blocked` 屏蔽其它快捷键，输入框独占键盘。
+    pub(crate) fn command_palette_window(&mut self, ctx: &Context) {
+        let Some(mut state) = self.palette.take() else {
+            return;
+        };
+        let is_mac = commands::is_macos();
+        let lang = self.ui_lang();
+        let bindings = self.prefs.bindings();
+        let mut open = true;
+        let mut close = false;
+        let mut execute: Option<CommandId> = None;
+        let mut notice = std::mem::take(&mut state.notice);
+        let mut clicked_command: Option<CommandId> = None;
+
+        // 先消费导航键：单行输入框不处理 ↑↓/Esc，Enter 也不应送进查询文本。
+        let filtered_before = commands::search_commands(&state.query, &bindings, is_mac, lang);
+        let (esc, up, down, enter) = ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+            )
+        });
+        // IME 组合期间的 Enter 是候选确认，不执行命令（与 T16 直接键入规则一致）。
+        let ime_active = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))));
+        if esc {
+            close = true;
+        }
+        if !filtered_before.is_empty() {
+            if up {
+                state.selected = if state.selected == 0 {
+                    filtered_before.len() - 1
+                } else {
+                    state.selected - 1
+                };
+            }
+            if down {
+                state.selected = (state.selected + 1) % filtered_before.len();
+            }
+            if state.selected >= filtered_before.len() {
+                state.selected = filtered_before.len() - 1;
+            }
+            if enter && !ime_active && !close {
+                let id = filtered_before[state.selected];
+                if let Some(reason) = self.command_disabled_reason(id) {
+                    notice = tr_fmt(lang, "“{}”不可用：{}", &[id.label_lang(lang), &reason]);
+                } else {
+                    execute = Some(id);
+                    close = true;
+                }
+            }
+        } else if enter {
+            notice = tr(lang, "没有匹配的命令").to_string();
+        }
+
+        let muted = self.prefs.theme.text_muted();
+        let warn = Color32::from_rgb(0xC0, 0x39, 0x2B);
+        egui::Window::new(tr(lang, "命令面板"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(600.0)
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 72.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(tr(lang, "命令："));
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut state.query)
+                            .id(egui::Id::new("command_palette_input"))
+                            .desired_width(400.0)
+                            .hint_text(tr(
+                                lang,
+                                "搜索命令名称、英文键或快捷键，例如：保存、首选项、Ctrl+S…",
+                            )),
+                    );
+                    if state.focus_pending {
+                        resp.request_focus();
+                        state.focus_pending = false;
+                    }
+                    if resp.changed() {
+                        state.selected = 0;
+                        notice.clear();
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(tr(
+                        lang,
+                        "↑↓ 选择 · Enter 执行 · Esc 关闭；灰色项表示不可用并显示原因",
+                    ))
+                    .small()
+                    .color(muted),
+                );
+                ui.separator();
+                // 查询可能在本帧刚变化：按最新查询绘制列表。
+                let results = commands::search_commands(&state.query, &bindings, is_mac, lang);
+                if state.selected >= results.len() {
+                    state.selected = results.len().saturating_sub(1);
+                }
+                if results.is_empty() {
+                    ui.label(
+                        egui::RichText::new(tr(lang, "没有匹配的命令"))
+                            .color(muted)
+                            .italics(),
+                    );
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height(360.0)
+                        .show(ui, |ui| {
+                            for (index, id) in results.iter().enumerate() {
+                                let keys = commands::shortcut_label(&bindings, *id, is_mac);
+                                let reason = self.command_disabled_reason(*id);
+                                let enabled = reason.is_none();
+                                let selected = index == state.selected;
+                                ui.horizontal(|ui| {
+                                    let resp = ui.add_enabled(
+                                        enabled,
+                                        egui::Button::new(id.label_lang(lang))
+                                            .selected(selected)
+                                            .min_size(Vec2::new(210.0, 22.0)),
+                                    );
+                                    if resp.clicked() {
+                                        clicked_command = Some(*id);
+                                    }
+                                    if !keys.is_empty() {
+                                        ui.label(egui::RichText::new(keys).color(muted).small());
+                                    }
+                                    if let Some(reason) = &reason {
+                                        ui.label(
+                                            egui::RichText::new(tr_fmt(
+                                                lang,
+                                                "不可用：{}",
+                                                &[reason],
+                                            ))
+                                            .color(warn)
+                                            .small(),
+                                        );
+                                    }
+                                });
+                            }
+                        });
+                }
+                if !notice.is_empty() {
+                    ui.separator();
+                    ui.colored_label(warn, &notice);
+                }
+            });
+        if let Some(id) = clicked_command {
+            if execute.is_none() {
+                execute = Some(id);
+            }
+            close = true;
+        }
+
+        if !open {
+            close = true;
+        }
+        if close {
+            Self::release_text_focus(ctx);
+            self.palette = None;
+        } else {
+            state.notice = notice;
+            self.palette = Some(state);
+        }
+        if let Some(id) = execute {
+            // 命令面板关闭后再执行命令，避免执行结果窗口被面板遮挡或编辑器抢占焦点。
+            self.execute_command(id, ctx);
+        }
+    }
+
+    /// T62：首选项窗口（Ctrl+,）。
+    ///
+    /// 配置字体、折行、备份与视图；快捷键可改绑、显示冲突并重置为 FreeMind 方案。
+    /// 编辑草稿，仅“应用”才写回并持久化；取消/关闭窗口不修改任何偏好。
+    pub(crate) fn preferences_window(&mut self, ctx: &Context) {
+        if !self.show_preferences {
+            return;
+        }
+        let mut draft = self.prefs_edit.take().unwrap_or_else(|| self.prefs.clone());
+        let mut open = true;
+        let mut apply = false;
+        let mut cancel = false;
+        let mut reset_all = false;
+        let mut reset_keys = false;
+        let mut set_binding: Option<(CommandId, commands::Shortcut)> = None;
+        let mut msg = std::mem::take(&mut self.prefs_msg);
+        let mut shortcut_target = self.prefs_shortcut_target;
+        let mut shortcut_input = std::mem::take(&mut self.prefs_shortcut_input);
+        let issues = self.prefs_issues.clone();
+        let is_mac = commands::is_macos();
+        let lang = draft.language.resolve(crate::i18n::system_locale());
+        let warn = Color32::from_rgb(0xC0, 0x39, 0x2B);
+        egui::Window::new(tr(lang, "首选项"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([620.0, 660.0])
+            .show(ctx, |ui| {
+                let muted = draft.theme.text_muted();
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    if !issues.is_empty() {
+                        ui.colored_label(
+                            warn,
+                            tr_fmt(
+                                lang,
+                                "启动时发现 {} 项无效偏好，已逐项回退默认：",
+                                &[&issues.len().to_string()],
+                            ),
+                        );
+                        for issue in &issues {
+                            ui.label(format!("  • {issue}"));
+                        }
+                        ui.separator();
+                    }
+
+                    // 字体与折行
+                    ui.strong(tr(lang, "字体与折行"));
+                    ui.horizontal(|ui| {
+                        ui.label(tr(lang, "节点字号："));
+                        ui.add(
+                            egui::DragValue::new(&mut draft.node_font_size)
+                                .range(9.0..=28.0)
+                                .speed(0.5)
+                                .suffix(" px"),
+                        );
+                        ui.label(tr(lang, "界面字号："));
+                        ui.add(
+                            egui::DragValue::new(&mut draft.ui_font_size)
+                                .range(11.0..=22.0)
+                                .speed(0.5)
+                                .suffix(" px"),
+                        );
+                        ui.label(
+                            egui::RichText::new(tr(lang, "主节点 +5 / 一级分支 +1.5"))
+                                .color(muted)
+                                .small(),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut draft.auto_wrap, tr(lang, "长文本自动折行"));
+                        ui.add_enabled_ui(draft.auto_wrap, |ui| {
+                            ui.label(tr(lang, "最大宽度："));
+                            ui.add(
+                                egui::DragValue::new(&mut draft.wrap_width)
+                                    .range(120.0..=1200.0)
+                                    .speed(5.0)
+                                    .suffix(" px"),
+                            );
+                        });
+                        ui.label(
+                            egui::RichText::new(tr(lang, "界面字号缩放菜单/面板/弹窗文本"))
+                                .color(muted)
+                                .small(),
+                        );
+                    });
+                    ui.separator();
+
+                    // 备份
+                    ui.strong(tr(lang, "备份与历史版本"));
+                    ui.horizontal(|ui| {
+                        ui.label(tr(lang, "草稿静默备份间隔："));
+                        ui.add(
+                            egui::DragValue::new(&mut draft.autosave_interval_secs)
+                                .range(5..=3600)
+                                .speed(5)
+                                .suffix(tr(lang, " 秒")),
+                        );
+                        ui.label(tr(lang, "历史快照间隔："));
+                        ui.add(
+                            egui::DragValue::new(&mut draft.history_interval_secs)
+                                .range(1..=86_400)
+                                .speed(5)
+                                .suffix(tr(lang, " 秒")),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(tr(lang, "每个来源保留历史版本："));
+                        ui.add(
+                            egui::DragValue::new(&mut draft.history_limit)
+                                .range(1..=200)
+                                .speed(1)
+                                .suffix(tr(lang, " 版")),
+                        );
+                    });
+                    ui.separator();
+
+                    // 视图
+                    ui.strong(tr(lang, "视图"));
+                    ui.horizontal(|ui| {
+                        ui.label(tr(lang, "主题："));
+                        ui.radio_value(&mut draft.theme, ThemeMode::Light, tr(lang, "浅色纸张"));
+                        ui.radio_value(&mut draft.theme, ThemeMode::Dark, tr(lang, "深色护眼"));
+                        ui.separator();
+                        ui.label(tr(lang, "布局："));
+                        ui.radio_value(&mut draft.layout_mode, LayoutMode::MindMap, tr(lang, "双向思维导图"));
+                        ui.radio_value(
+                            &mut draft.layout_mode,
+                            LayoutMode::LogicRight,
+                            tr(lang, "逻辑结构图"),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(tr(lang, "界面语言："));
+                        for language in Language::ALL {
+                            let label = match language {
+                                Language::System => tr(lang, "跟随系统"),
+                                Language::ZhCn => tr(lang, "简体中文"),
+                                Language::En => tr(lang, "English"),
+                            };
+                            ui.radio_value(&mut draft.language, language, label);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut draft.show_outline, tr(lang, "左侧大纲面板"));
+                        ui.checkbox(&mut draft.show_inspector, tr(lang, "右侧样式属性面板"));
+                        ui.checkbox(&mut draft.show_minimap, tr(lang, "右下角缩略图"));
+                        ui.checkbox(&mut draft.show_notes_panel, tr(lang, "底部常驻备注面板"));
+                    });
+                    ui.separator();
+
+                    // 快捷键
+                    ui.strong(tr_fmt(lang, "快捷键（方案：{}）", &[tr(lang, commands::SCHEME_NAME)]));
+                    let draft_bindings = draft.bindings();
+                    let conflicts = commands::conflicts(&draft_bindings);
+                    if conflicts.is_empty() {
+                        ui.label(
+                            egui::RichText::new(tr(
+                                lang,
+                                "当前无快捷键冲突；修改后点击“应用”写入偏好并立即生效。",
+                            ))
+                            .color(muted)
+                            .small(),
+                        );
+                    } else {
+                        ui.colored_label(
+                            warn,
+                            tr_fmt(
+                                lang,
+                                "检测到 {} 处快捷键冲突：冲突组合不会执行任何命令，请修改或恢复默认后再应用。",
+                                &[&conflicts.len().to_string()],
+                            ),
+                        );
+                        for conflict in &conflicts {
+                            let names = conflict
+                                .commands
+                                .iter()
+                                .map(|id| id.label_lang(lang))
+                                .collect::<Vec<_>>()
+                                .join("、");
+                            ui.label(tr_fmt(
+                                lang,
+                                "  • {} 同时绑定到：{}",
+                                &[&conflict.shortcut.display_text(is_mac), &names],
+                            ));
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("prefs_shortcut_target")
+                            .selected_text(format!(
+                                "{}（{}）",
+                                shortcut_target.label_lang(lang),
+                                shortcut_target.spec().category.label_lang(lang)
+                            ))
+                            .width(200.0)
+                            .show_ui(ui, |ui| {
+                                for spec in commands::commands() {
+                                    ui.selectable_value(
+                                        &mut shortcut_target,
+                                        spec.id,
+                                        format!(
+                                            "{}（{}）",
+                                            spec.id.label_lang(lang),
+                                            spec.category.label_lang(lang)
+                                        ),
+                                    );
+                                }
+                            });
+                        ui.label(tr(lang, "新快捷键："));
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut shortcut_input)
+                                .id(egui::Id::new("prefs_shortcut_input"))
+                                .desired_width(140.0)
+                                .hint_text(tr(lang, "如 Ctrl+Shift+P")),
+                        );
+                        let enter =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if ui.button(tr(lang, "设置")).clicked() || enter {
+                            let text = shortcut_input.trim().to_string();
+                            if text.is_empty() {
+                                msg = tr(lang, "请输入组合键，例如 Ctrl+Shift+P（留空不修改）").to_string();
+                            } else {
+                                match commands::Shortcut::parse(&text) {
+                                    Err(e) => msg = tr_fmt(lang, "快捷键无效：{}", &[&e]),
+                                    Ok(combo) => {
+                                        // 先在草稿副本上检测冲突，避免写入冲突绑定。
+                                        let mut probe = draft.clone();
+                                        probe.key_bindings.insert(shortcut_target, combo);
+                                        if let Some(c) =
+                                            probe.conflicts().into_iter().find(|c| c.shortcut == combo)
+                                        {
+                                            let names = c
+                                                .commands
+                                                .iter()
+                                                .map(|id| id.label_lang(lang))
+                                                .collect::<Vec<_>>()
+                                                .join("、");
+                                            msg = tr_fmt(
+                                                lang,
+                                                "冲突：{} 已绑定到 {}，未修改；请先为其它命令改键或恢复默认",
+                                                &[&combo.display_text(is_mac), &names],
+                                            );
+                                        } else {
+                                            set_binding = Some((shortcut_target, combo));
+                                            shortcut_input.clear();
+                                            msg = tr_fmt(
+                                                lang,
+                                                "已修改“{}”为 {}（点击“应用”后生效）",
+                                                &[
+                                                    shortcut_target.label_lang(lang),
+                                                    &combo.display_text(is_mac),
+                                                ],
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(tr_fmt(
+                                lang,
+                                "恢复默认快捷键（{}）",
+                                &[tr(lang, commands::SCHEME_NAME)],
+                            ))
+                            .clicked()
+                        {
+                            reset_keys = true;
+                        }
+                        if shortcut_target.spec().defaults.is_empty() {
+                            ui.label(
+                                egui::RichText::new(tr(lang, "该命令默认无快捷键；设置后覆盖默认"))
+                                    .color(muted)
+                                    .small(),
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}{}",
+                                    tr(lang, "默认："),
+                                    commands::shortcut_label(
+                                        &commands::default_bindings(),
+                                        shortcut_target,
+                                        is_mac
+                                    )
+                                ))
+                                .color(muted)
+                                .small(),
+                            );
+                        }
+                    });
+                    egui::CollapsingHeader::new(tr(lang, "当前快捷键一览"))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            egui::Grid::new("prefs_bindings_grid")
+                                .num_columns(3)
+                                .striped(true)
+                                .spacing([12.0, 2.0])
+                                .show(ui, |ui| {
+                                    ui.strong(tr(lang, "命令"));
+                                    ui.strong(tr(lang, "快捷键"));
+                                    ui.strong(tr(lang, "来源"));
+                                    ui.end_row();
+                                    for spec in commands::commands() {
+                                        let keys = commands::shortcut_label(
+                                            &draft_bindings,
+                                            spec.id,
+                                            is_mac,
+                                        );
+                                        ui.label(spec.id.label_lang(lang));
+                                        ui.label(if keys.is_empty() {
+                                            tr(lang, "（未绑定）").to_string()
+                                        } else {
+                                            keys
+                                        });
+                                        let custom = draft.key_bindings.contains_key(&spec.id);
+                                        ui.label(if custom {
+                                            tr(lang, "自定义")
+                                        } else if spec.defaults.is_empty() {
+                                            "—"
+                                        } else {
+                                            tr(lang, "默认")
+                                        });
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                    if !msg.is_empty() {
+                        ui.separator();
+                        ui.label(msg.as_str());
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button(tr(lang, "应用")).clicked() {
+                            apply = true;
+                        }
+                        if ui.button(tr(lang, "取消")).clicked() {
+                            cancel = true;
+                        }
+                        if ui
+                            .button(tr(lang, "恢复默认设置（保留最近/收藏/预设）"))
+                            .clicked()
+                        {
+                            reset_all = true;
+                        }
+                    });
+                });
+            });
+
+        // 窗口闭包外统一结算操作，避免与界面借用冲突。
+        self.prefs_shortcut_target = shortcut_target;
+        self.prefs_shortcut_input = shortcut_input;
+        if let Some((id, combo)) = set_binding {
+            draft.key_bindings.insert(id, combo);
+        }
+        if reset_keys {
+            draft.key_bindings.clear();
+            msg = tr_fmt(
+                lang,
+                "已恢复默认快捷键（{}），点击“应用”后生效",
+                &[tr(lang, commands::SCHEME_NAME)],
+            );
+        }
+        if reset_all {
+            draft.reset_configurable();
+            msg = "已恢复默认设置（保留最近文件、收藏与过滤预设），点击“应用”后生效".to_string();
+        }
+        if apply {
+            let conflicts = draft.conflicts();
+            if !conflicts.is_empty() {
+                // 有未解决冲突时拒绝应用，避免把不可执行的配置写入磁盘。
+                apply = false;
+                let details = conflicts
+                    .iter()
+                    .map(|c| c.shortcut.display_text(is_mac))
+                    .collect::<Vec<_>>()
+                    .join("、");
+                msg = format!(
+                    "存在未解决的快捷键冲突（{details}）：请修改冲突命令的快捷键或恢复默认后再应用"
+                );
+            }
+        }
+        if apply {
+            self.prefs_msg.clear();
+            self.prefs_edit = None;
+            self.show_preferences = false;
+            self.apply_prefs_draft(ctx, draft);
+        } else if cancel || !open {
+            Self::release_text_focus(ctx);
+            self.prefs_edit = None;
+            self.show_preferences = false;
+            self.prefs_msg.clear();
+        } else {
+            self.prefs_msg = msg;
+            self.prefs_edit = Some(draft);
+        }
+    }
+
     pub(crate) fn show_windows(&mut self, ctx: &Context) {
         self.link_windows(ctx);
         self.export_dialog_window(ctx);
+        // T62：首选项窗口（草稿编辑，应用后才写回）。
+        self.preferences_window(ctx);
         let muted = self.prefs.theme.text_muted();
+        let lang = self.ui_lang();
 
         if self.show_help {
             let mut open = true;
-            egui::Window::new("快捷键与操作")
+            egui::Window::new(tr(lang, "快捷键与操作"))
                 .open(&mut open)
-                .resizable(false)
+                .resizable(true)
+                .default_size([680.0, 640.0])
                 .show(ctx, |ui| {
-                    ui.strong("节点编辑");
-                    ui.label("双击 / F2：编辑文字（Shift+Enter 换行，Enter 确认）；富文本节点会打开富文本编辑器");
-                    ui.label("菜单「编辑 → 编辑富文本…」：局部字体、颜色、粗斜体、下划线、删除线、链接、列表与图片；双击普通节点重命名");
-                    ui.label("「备注」按钮：底部可收起的常驻富文本备注面板，实时显示表格；复杂表格只读；取消/收起恢复已保存备注弹窗入口不变");
-                    ui.label("富文本图片：菜单里插入本地图片，地图已保存时复制到 map 同级的 images/ 目录，SVG 导出会内嵌");
-                    ui.label("Tab / Insert：添加子节点；Enter：添加下方兄弟；Shift+Enter：上方插入兄弟");
-                    ui.label("直接键入：编辑选中节点（追加到原文字后）；F5：插入当前 UTC 时间");
-                    ui.label(
-                        "拆分：编辑中 Ctrl+Shift+K 按光标拆分；组合字符/emoji 不截断，原节点保留子树、备注与 ID",
-                    );
-                    ui.label(
-                        "合并：编辑/右键菜单；单选并下一个同级，多选连续同级；备注冲突先预览，箭头与 LINK 改指保留节点",
-                    );
-                    ui.label(
-                        "合并限制：富文本节点、多个不同 LINK、冲突扩展属性或非相邻选择会拒绝；视觉样式以第一个节点为准",
-                    );
-                    ui.label("Delete：删除节点；空格：折叠 / 展开");
-                    ui.label("Shift+Delete：删除节点但保留孩子（提升直接孩子；引用受影响时确认，根不可用）");
-                    ui.label("多选：Ctrl+点击增减，Shift+点击选同父连续兄弟；画布与大纲同步高亮");
-                    ui.label("批量操作：Delete 批量删除选中（只删最上层，根不删）；编辑菜单/右键可批量改色");
-                    ui.label(
-                        "框选：空白处按住 Shift 拖动；普通空白拖动与中键仍平移。Ctrl/Cmd+框选追加到原选区",
-                    );
-                    ui.label(
-                        "范围选择：编辑菜单「选择」含全选 (Ctrl+A)、选同级（全部兄弟）、直接孩子（仅下一层）、整分支（含自身与后代）",
-                    );
-                    ui.label(
-                        "多选移动/复制：拖动任一已选节点整组移动，按住 Ctrl 整组复制；去重祖先并按文档顺序；循环/非法落点整组拒绝",
-                    );
-                    ui.label(
-                        "多选剪贴：Ctrl+C / X / V 批量处理顶层节点（根节点不参与批量操作）；每次操作一次撤销；Ctrl+Shift+C 仍只复制主选纯文字",
-                    );
-                    ui.label(
-                        "共同父节点：编辑/右键菜单「插入共同父节点」按第一个目标的位置归组全部顶层选中节点",
-                    );
-                    ui.label("Alt+↑ / Alt+↓：上移 / 下移同级节点顺序");
-                    ui.label("排序：编辑/右键菜单按文字、自然数或日期稳定排序同级或子节点；缺日期排末尾");
-                    ui.label(
-                        "Alt+← / Alt+→：升一级 / 降一级；插入父节点/共同父节点在编辑菜单或右键菜单",
-                    );
-                    ui.label(
-                        "Ctrl+C / X / V：复制 / 剪切 / 粘贴子树；多选时批量处理顶层节点（忽略根、祖先去重、文档顺序；兼容外部多行大纲）",
-                    );
-                    ui.label("Ctrl+Shift+C：复制节点纯文字；Ctrl+D：快速复制分支");
-                    ui.label(
-                        "拖动节点：三区插入（节点上方/下方为兄弟，中部为子节点，根左/右换侧）；按住 Ctrl 拖动复制；多选时整组移动/复制",
-                    );
-                    ui.label("右键节点：弹出样式、图标、云框、箭头链接等快捷菜单");
-                    ui.label(
-                        "顶部「图标」菜单或右侧样式面板：按分类给节点添加/移除图标（可叠加多个）",
-                    );
-                    ui.label("Ctrl+E：编辑选中节点的备注与链接；Ctrl+Enter：安全打开链接");
-                    ui.label(
-                        "链接导航：Ctrl+Enter 打开首选链接；支持图内 #ID、跨图 相对路径.mm#ID、相对文件/目录与 url；外部资源打开前先确认",
-                    );
-                    ui.label(
-                        "链接管理：编辑菜单「链接与导航」或右侧面板「管理链接…」可添加/删除/设为主链接（多链接）并选择目标节点；Ctrl+Shift+←/→ 链接后退/前进",
-                    );
-                    ui.label(
-                        "箭头编辑：右侧面板箭头「改」或编辑菜单「编辑箭头链接…」；可编辑方向（起/终点箭头）、颜色、形状与控制点（倾斜），折叠后展开自动恢复显示，无法解析的目标保留 DESTINATION 并交保存风险提示",
-                    );
-                    ui.label(
-                        "克隆节点：Ctrl+Shift+D 创建与普通复制分开的同步副本，双向同步子树；解除后独立，禁止嵌套/循环；无法兼容时只保留各成员原数据并解除关系",
-                    );
-                    ui.label(
-                        "边界：多链接的额外链接保存在 freemind-rs 扩展中，FreeMind 1.0 只读取主 LINK；克隆同步关系仅当前会话有效，保存后的每个克隆节点都含完整子树，重开或原版软件中为独立节点",
-                    );
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        let bindings = self.prefs.bindings();
+                        let is_mac = commands::is_macos();
+                        let conflicts = commands::conflicts(&bindings);
+                        ui.strong(tr_fmt(
+                            lang,
+                            "命令与快捷键（方案：{}）",
+                            &[tr(lang, commands::SCHEME_NAME)],
+                        ));
+                        ui.label(tr(lang, "菜单、快捷键、帮助与命令面板共用同一命令表；快捷键可在 视图 → 首选项 → 快捷键 中修改或重置。"));
+                        ui.label(tr(lang, "上下文：“全局”命令在输入框聚焦时仍可用（查找/替换、首选项、命令面板、帮助）；“画布”命令只在没有输入框聚焦、没有编辑/弹窗时触发。"));
+                        if is_mac {
+                            ui.label(tr(lang, "macOS：主修饰键显示为 Cmd（物理 Ctrl 也可作为主修饰键），Alt 显示为 Option。"));
+                        }
+                        if !conflicts.is_empty() {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(0xC0, 0x39, 0x2B),
+                                tr_fmt(
+                                    lang,
+                                    "检测到 {} 处快捷键冲突：冲突组合不会执行任何命令，请到 首选项 → 快捷键 重置或修改。",
+                                    &[&conflicts.len().to_string()],
+                                ),
+                            );
+                            for conflict in &conflicts {
+                                let names = conflict
+                                    .commands
+                                    .iter()
+                                    .map(|id| id.label_lang(lang))
+                                    .collect::<Vec<_>>()
+                                    .join("、");
+                                ui.label(tr_fmt(
+                                    lang,
+                                    "  • {}：{}",
+                                    &[&conflict.shortcut.display_text(is_mac), &names],
+                                ));
+                            }
+                        }
+                        ui.add_space(4.0);
+                        egui::Grid::new("help_command_grid")
+                            .num_columns(4)
+                            .striped(true)
+                            .spacing([12.0, 3.0])
+                            .show(ui, |ui| {
+                                ui.strong(tr(lang, "命令"));
+                                ui.strong(tr(lang, "快捷键"));
+                                ui.strong(tr(lang, "上下文"));
+                                ui.strong(tr(lang, "分类"));
+                                ui.end_row();
+                                for spec in commands::commands() {
+                                    let keys =
+                                        commands::shortcut_label(&bindings, spec.id, is_mac);
+                                    ui.label(spec.id.label_lang(lang));
+                                    if keys.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new(tr(lang, "未绑定"))
+                                                .color(muted)
+                                                .small(),
+                                        );
+                                    } else {
+                                        ui.label(keys);
+                                    }
+                                    ui.label(spec.context.label_lang(lang));
+                                    ui.label(spec.category.label_lang(lang));
+                                    ui.end_row();
+                                }
+                            });
+                        ui.separator();
+                        ui.strong(tr(lang, "操作说明"));
+                        ui.label(tr_fmt(
+                            lang,
+                            "首选项（{}）：配置节点与界面字号、折行与宽度、备份间隔与历史版本、视图与主题；坏配置逐项回退默认并提示。命令面板（{}）：搜索并执行命令，禁用项显示不可用原因；快捷键冲突时提示并禁止执行冲突组合，可一键重置为 {}。",
+                            &[
+                                &self.primary_key_text(CommandId::OpenPreferences),
+                                &self.primary_key_text(CommandId::OpenPalette),
+                                tr(lang, commands::SCHEME_NAME),
+                            ],
+                        ));
+                        ui.label(tr(lang, "切换主题、字号、布局或其它界面设置只影响显示，不改写文档内容（节点文字、备注、属性等）。"));
+                    ui.strong(tr(lang, "节点编辑"));
+                    ui.label(tr(lang, "双击 / F2：编辑文字（Shift+Enter 换行，Enter 确认）；富文本节点会打开富文本编辑器"));
+                    ui.label(tr(lang, "菜单「编辑 → 编辑富文本…」：局部字体、颜色、粗斜体、下划线、删除线、链接、列表与图片；双击普通节点重命名"));
+                    ui.label(tr(lang, "「备注」按钮：底部可收起的常驻富文本备注面板，实时显示表格；复杂表格只读；取消/收起恢复已保存备注弹窗入口不变"));
+                    ui.label(tr(lang, "富文本图片：菜单里插入本地图片，地图已保存时复制到 map 同级的 images/ 目录，SVG 导出会内嵌"));
+                    ui.label(tr(lang, "Tab / Insert：添加子节点；Enter：添加下方兄弟；Shift+Enter：上方插入兄弟"));
+                    ui.label(tr(lang, "直接键入：编辑选中节点（追加到原文字后）；F5：插入当前 UTC 时间"));
+                    ui.label(tr(lang, "拆分：编辑中 Ctrl+Shift+K 按光标拆分；组合字符/emoji 不截断，原节点保留子树、备注与 ID"));
+                    ui.label(tr(lang, "合并：编辑/右键菜单；单选并下一个同级，多选连续同级；备注冲突先预览，箭头与 LINK 改指保留节点"));
+                    ui.label(tr(lang, "合并限制：富文本节点、多个不同 LINK、冲突扩展属性或非相邻选择会拒绝；视觉样式以第一个节点为准"));
+                    ui.label(tr(lang, "Delete：删除节点；空格：折叠 / 展开"));
+                    ui.label(tr(lang, "Shift+Delete：删除节点但保留孩子（提升直接孩子；引用受影响时确认，根不可用）"));
+                    ui.label(tr(lang, "多选：Ctrl+点击增减，Shift+点击选同父连续兄弟；画布与大纲同步高亮"));
+                    ui.label(tr(lang, "批量操作：Delete 批量删除选中（只删最上层，根不删）；编辑菜单/右键可批量改色"));
+                    ui.label(tr(lang, "框选：空白处按住 Shift 拖动；普通空白拖动与中键仍平移。Ctrl/Cmd+框选追加到原选区"));
+                    ui.label(tr(lang, "范围选择：编辑菜单「选择」含全选 (Ctrl+A)、选同级（全部兄弟）、直接孩子（仅下一层）、整分支（含自身与后代）"));
+                    ui.label(tr(lang, "多选移动/复制：拖动任一已选节点整组移动，按住 Ctrl 整组复制；去重祖先并按文档顺序；循环/非法落点整组拒绝"));
+                    ui.label(tr(lang, "多选剪贴：Ctrl+C / X / V 批量处理顶层节点（根节点不参与批量操作）；每次操作一次撤销；Ctrl+Shift+C 仍只复制主选纯文字"));
+                    ui.label(tr(lang, "共同父节点：编辑/右键菜单「插入共同父节点」按第一个目标的位置归组全部顶层选中节点"));
+                    ui.label(tr(lang, "Alt+↑ / Alt+↓：上移 / 下移同级节点顺序"));
+                    ui.label(tr(lang, "排序：编辑/右键菜单按文字、自然数或日期稳定排序同级或子节点；缺日期排末尾"));
+                    ui.label(tr(lang, "Alt+← / Alt+→：升一级 / 降一级；插入父节点/共同父节点在编辑菜单或右键菜单"));
+                    ui.label(tr(lang, "Ctrl+C / X / V：复制 / 剪切 / 粘贴子树；多选时批量处理顶层节点（忽略根、祖先去重、文档顺序；兼容外部多行大纲）"));
+                    ui.label(tr(lang, "Ctrl+Shift+C：复制节点纯文字；Ctrl+D：快速复制分支"));
+                    ui.label(tr(lang, "拖动节点：三区插入（节点上方/下方为兄弟，中部为子节点，根左/右换侧）；按住 Ctrl 拖动复制；多选时整组移动/复制"));
+                    ui.label(tr(lang, "右键节点：弹出样式、图标、云框、箭头链接等快捷菜单"));
+                    ui.label(tr(lang, "顶部「图标」菜单或右侧样式面板：按分类给节点添加/移除图标（可叠加多个）"));
+                    ui.label(tr(lang, "Ctrl+E：编辑选中节点的备注与链接；Ctrl+Enter：安全打开链接"));
+                    ui.label(tr(lang, "链接导航：Ctrl+Enter 打开首选链接；支持图内 #ID、跨图 相对路径.mm#ID、相对文件/目录与 url；外部资源打开前先确认"));
+                    ui.label(tr(lang, "链接管理：编辑菜单「链接与导航」或右侧面板「管理链接…」可添加/删除/设为主链接（多链接）并选择目标节点；Ctrl+Shift+←/→ 链接后退/前进"));
+                    ui.label(tr(lang, "箭头编辑：右侧面板箭头「改」或编辑菜单「编辑箭头链接…」；可编辑方向（起/终点箭头）、颜色、形状与控制点（倾斜），折叠后展开自动恢复显示，无法解析的目标保留 DESTINATION 并交保存风险提示"));
+                    ui.label(tr(lang, "克隆节点：Ctrl+Shift+D 创建与普通复制分开的同步副本，双向同步子树；解除后独立，禁止嵌套/循环；无法兼容时只保留各成员原数据并解除关系"));
+                    ui.label(tr(lang, "边界：多链接的额外链接保存在 freemind-rs 扩展中，FreeMind 1.0 只读取主 LINK；克隆同步关系仅当前会话有效，保存后的每个克隆节点都含完整子树，重开或原版软件中为独立节点"));
                     ui.separator();
-                    ui.strong("导航与视图");
-                    ui.label(
-                        "方向键：按方位跳转（自动滚动跟随）；Ctrl+F：查找节点；Ctrl+H：查找与替换",
-                    );
-                    ui.label(
-                        "查找替换：范围可选标题/备注/两者；显示“当前/节点数 · 命中处数”；替换当前每次只换一处，全部替换一步撤销",
-                    );
-                    ui.label(
-                        "高级查找：范围可选整图/当前分支（含折叠隐藏后代）；可区分大小写或按正则匹配，非法表达式会在搜索栏提示",
-                    );
-                    ui.label(
-                        "结果列表可滚动并点击跳转；关闭搜索或清空条件会恢复搜索前的折叠状态；正则/区分大小写/当前分支启用时替换不可用",
-                    );
-                    ui.label(
-                        "富文本标题或带格式备注的替换会先提示，再次点击确认才转为纯文本；空查询不修改文档",
-                    );
-                    ui.label("滚轮：缩放；拖动空白处 / 中键拖动 / 缩略图拖动：平移");
-                    ui.label("触屏：双指捏合缩放、双指拖动平移；状态栏 + / - / 适应可直接点按");
-                    ui.label("Ctrl+Shift+F：适应窗口；Ctrl+0 / Ctrl+= / Ctrl+-：100% / 放大 / 缩小");
-                    ui.label(
-                        "层级折叠（视图 → 层级折叠）：展开至 1–4 层、递归展开当前分支、折叠其他分支、仅显示当前路径、恢复原状态；隐藏节点仍在文档中",
-                    );
-                    ui.label(
-                        "专注与只读（视图 → 专注与只读 / 顶栏「专注」）：临时根专注、面包屑、上级/全图、Esc 退出；Home 回到根节点；F11 全屏；只读模式禁止修改/撤销/保存，仍可导航、搜索、复制",
-                    );
-                    ui.label(
-                        "独占大纲编辑（顶栏「大纲编辑」）：双击/F2 行内改名，Enter 新增，Tab 降级，Shift+Tab 升级，多行粘贴，拖动行排序，批量备注；与画布共用选择/折叠/撤销栈，退出后画布 Tab 继续添加子节点",
-                    );
+                    ui.strong(tr(lang, "导航与视图"));
+                    ui.label(tr(lang, "方向键：按方位跳转（自动滚动跟随）；Ctrl+F：查找节点；Ctrl+H：查找与替换"));
+                    ui.label(tr(lang, "查找替换：范围可选标题/备注/两者；显示“当前/节点数 · 命中处数”；替换当前每次只换一处，全部替换一步撤销"));
+                    ui.label(tr(lang, "高级查找：范围可选整图/当前分支（含折叠隐藏后代）；可区分大小写或按正则匹配，非法表达式会在搜索栏提示"));
+                    ui.label(tr(lang, "结果列表可滚动并点击跳转；关闭搜索或清空条件会恢复搜索前的折叠状态；正则/区分大小写/当前分支启用时替换不可用"));
+                    ui.label(tr(lang, "富文本标题或带格式备注的替换会先提示，再次点击确认才转为纯文本；空查询不修改文档"));
+                    ui.label(tr(lang, "滚轮：缩放；拖动空白处 / 中键拖动 / 缩略图拖动：平移"));
+                    ui.label(tr(lang, "触屏：双指捏合缩放、双指拖动平移；状态栏 + / - / 适应可直接点按"));
+                    ui.label(tr(lang, "Ctrl+Shift+F：适应窗口；Ctrl+0 / Ctrl+= / Ctrl+-：100% / 放大 / 缩小"));
+                    ui.label(tr(lang, "层级折叠（视图 → 层级折叠）：展开至 1–4 层、递归展开当前分支、折叠其他分支、仅显示当前路径、恢复原状态；隐藏节点仍在文档中"));
+                    ui.label(tr(lang, "专注与只读（视图 → 专注与只读 / 顶栏「专注」）：临时根专注、面包屑、上级/全图、Esc 退出；Home 回到根节点；F11 全屏；只读模式禁止修改/撤销/保存，仍可导航、搜索、复制"));
+                    ui.label(tr(lang, "独占大纲编辑（顶栏「大纲编辑」）：双击/F2 行内改名，Enter 新增，Tab 降级，Shift+Tab 升级，多行粘贴，拖动行排序，批量备注；与画布共用选择/折叠/撤销栈，退出后画布 Tab 继续添加子节点"));
                     ui.separator();
-                    ui.strong("文件");
-                    ui.label("Ctrl+N / O / S：新建 / 打开 / 保存；Ctrl+Shift+S：另存为");
-                    ui.label(
-                        "标签页：Ctrl+Tab / Ctrl+Shift+Tab 循环切换；Ctrl+W 关闭当前标签页；Ctrl+Shift+T 恢复关闭的标签页",
-                    );
-                    ui.label(
-                        "标签页栏：点击切换，拖动排序，× 关闭，右键固定/取消固定；固定标签页排在最前且不会随 Ctrl+W 关闭",
-                    );
-                    ui.label(
-                        "多标签：每个标签页独立保存文件路径、未保存标记、撤销/重做、选区、搜索、缩放与平移；退出或关闭标签页前会逐个确认未保存修改，可取消",
-                    );
-                    ui.label(
-                        "会话还原：退出时保存标签页顺序、固定状态、活动标签页与各页缩放/平移，下次启动自动还原（文件缺失或损坏会跳过并提示）",
-                    );
-                    ui.label("文件 → 收藏夹：收藏/取消收藏当前文件，或打开已收藏文件；文件 → 最近打开：最近使用的文件");
-                    ui.label("Ctrl+Z / Ctrl+Y：撤销 / 重做；拖入 .mm / .opml / .md 直接打开");
-                    ui.label("文件 → 恢复草稿…：列出备份草稿；按副本恢复，不覆盖原文件");
-                    ui.label("文件 → 历史版本…：按 ID 对比历史快照，可恢复单分支；可配置间隔与保留上限");
-                    ui.label("外部修改或另一实例编辑时：保存前提示冲突，可选重新加载/另存为/取消");
-                    ui.label("文件 → 导入：Markdown / OPML / JSON / CSV / TXT 缩进 / 结构化 HTML / 目录树（预览）/ XMind（多画布+报告）；导出：SVG / OPML / Markdown / 离线 HTML");
+                    ui.strong(tr(lang, "文件"));
+                    ui.label(tr(lang, "Ctrl+N / O / S：新建 / 打开 / 保存；Ctrl+Shift+S：另存为"));
+                    ui.label(tr(lang, "标签页：Ctrl+Tab / Ctrl+Shift+Tab 循环切换；Ctrl+W 关闭当前标签页；Ctrl+Shift+T 恢复关闭的标签页"));
+                    ui.label(tr(lang, "标签页栏：点击切换，拖动排序，× 关闭，右键固定/取消固定；固定标签页排在最前且不会随 Ctrl+W 关闭"));
+                    ui.label(tr(lang, "多标签：每个标签页独立保存文件路径、未保存标记、撤销/重做、选区、搜索、缩放与平移；退出或关闭标签页前会逐个确认未保存修改，可取消"));
+                    ui.label(tr(lang, "会话还原：退出时保存标签页顺序、固定状态、活动标签页与各页缩放/平移，下次启动自动还原（文件缺失或损坏会跳过并提示）"));
+                    ui.label(tr(lang, "文件 → 收藏夹：收藏/取消收藏当前文件，或打开已收藏文件；文件 → 最近打开：最近使用的文件"));
+                    ui.label(tr(lang, "Ctrl+Z / Ctrl+Y：撤销 / 重做；拖入 .mm / .opml / .md 直接打开"));
+                    ui.label(tr(lang, "文件 → 恢复草稿…：列出备份草稿；按副本恢复，不覆盖原文件"));
+                    ui.label(tr(lang, "文件 → 历史版本…：按 ID 对比历史快照，可恢复单分支；可配置间隔与保留上限"));
+                    ui.label(tr(lang, "外部修改或另一实例编辑时：保存前提示冲突，可选重新加载/另存为/取消"));
+                    ui.label(tr(lang, "文件 → 导入：Markdown / OPML / JSON / CSV / TXT 缩进 / 结构化 HTML / 目录树（预览）/ XMind（多画布+报告）；导出：SVG / OPML / Markdown / 离线 HTML"));
                     ui.separator();
                     ui.label(
-                        egui::RichText::new("导出的 .mm 文件可直接用 FreeMind / Freeplane 打开")
+                        egui::RichText::new(tr(lang, "导出的 .mm 文件可直接用 FreeMind / Freeplane 打开"))
                             .color(muted)
                             .small(),
                     );
+                    });
                 });
             self.show_help &= open;
         }
@@ -5853,7 +6758,7 @@ impl FreemindApp {
                             self.discard_and_close();
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
-                        if ui.button("取消").clicked() {
+                        if ui.button(tr(lang, "取消")).clicked() {
                             self.cancel_close_dialog(ctx);
                         }
                     });
@@ -5882,7 +6787,7 @@ impl FreemindApp {
                             if ui.button("不保存并关闭").clicked() {
                                 self.confirm_close_tab_discard(ctx);
                             }
-                            if ui.button("取消").clicked() {
+                            if ui.button(tr(lang, "取消")).clicked() {
                                 self.cancel_close_tab(ctx);
                             }
                         });
@@ -5957,7 +6862,7 @@ impl FreemindApp {
                         if ui.button(save_label).clicked() {
                             save = true;
                         }
-                        if ui.button("取消").clicked() {
+                        if ui.button(tr(lang, "取消")).clicked() {
                             cancel = true;
                         }
                     });
@@ -6144,7 +7049,7 @@ impl FreemindApp {
                         if ui.button("保存").clicked() {
                             save = true;
                         }
-                        if ui.button("取消").clicked() {
+                        if ui.button(tr(lang, "取消")).clicked() {
                             cancel = true;
                         }
                         if !status.is_empty() {
@@ -6278,7 +7183,7 @@ impl FreemindApp {
                             );
                         }
                         ui.horizontal(|ui| {
-                            if ui.button("取消").clicked() {
+                            if ui.button(tr(lang, "取消")).clicked() {
                                 do_cancel = true;
                             }
                             if !from_save_as && ui.button("另存为副本…").clicked() {
@@ -6351,7 +7256,7 @@ impl FreemindApp {
                     ui.separator();
                     ui.label("请选择重新加载、另存为或取消；确认前不会覆盖原文件。");
                     ui.horizontal(|ui| {
-                        if ui.button("取消").clicked() {
+                        if ui.button(tr(lang, "取消")).clicked() {
                             do_cancel = true;
                         }
                         if ui.button("另存为…").clicked() {
@@ -6421,7 +7326,7 @@ impl FreemindApp {
                     ui.separator();
                     ui.label("继续会把直接孩子按原顺序提升到该节点的位置；一次撤销可恢复原树与箭头链接。");
                     ui.horizontal(|ui| {
-                        if ui.button("取消").clicked() {
+                        if ui.button(tr(lang, "取消")).clicked() {
                             cancel = true;
                         }
                         if ui.button("删除并保留孩子").clicked() {
@@ -6503,7 +7408,7 @@ impl FreemindApp {
                     ui.label("视觉样式以第一个节点为准，其它被合并节点的颜色/字体/云框/连线样式不会复制。");
                     ui.separator();
                     ui.horizontal(|ui| {
-                        if ui.button("取消").clicked() {
+                        if ui.button(tr(lang, "取消")).clicked() {
                             cancel = true;
                         }
                         if ui.button("合并").clicked() {
@@ -6843,7 +7748,7 @@ impl FreemindApp {
                         if ui.button("导入并替换当前导图").clicked() {
                             confirm = true;
                         }
-                        if ui.button("取消").clicked() {
+                        if ui.button(tr(lang, "取消")).clicked() {
                             cancel = true;
                         }
                     });
@@ -6964,7 +7869,7 @@ impl FreemindApp {
                             if ui.button("预览并确认导入").clicked() {
                                 start_preview = true;
                             }
-                            if ui.button("取消").clicked() {
+                            if ui.button(tr(lang, "取消")).clicked() {
                                 cancel = true;
                             }
                         });
@@ -7048,7 +7953,7 @@ impl FreemindApp {
                                 if ui.button("返回选择画布").clicked() {
                                     back = true;
                                 }
-                                if ui.button("取消").clicked() {
+                                if ui.button(tr(lang, "取消")).clicked() {
                                     cancel = true;
                                 }
                             });
@@ -7383,7 +8288,7 @@ impl FreemindApp {
                         if ui.button("移到备份并清理").clicked() {
                             confirm = true;
                         }
-                        if ui.button("取消").clicked() {
+                        if ui.button(tr(lang, "取消")).clicked() {
                             cancel = true;
                         }
                     });
@@ -7394,6 +8299,8 @@ impl FreemindApp {
                 self.pending_cleanup = None;
             }
         }
+        // T62：命令面板置于最上层，避免被其它窗口遮挡。
+        self.command_palette_window(ctx);
     }
 }
 

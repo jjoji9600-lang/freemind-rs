@@ -5,11 +5,12 @@
 //! - `canvas.rs`：画布渲染、三区拖拽、右键菜单、内联编辑、箭头连线拾取与缩略图
 //! - `ui.rs`：菜单栏、工具栏、搜索条、左侧大纲面板、右侧样式面板、状态栏与弹窗
 
+use crate::commands::{self, Binding, CommandContext, CommandId, Conflict, Resolve, Shortcut};
 use crate::export;
 use crate::export::{
     BitmapFormat, BitmapOptions, BitmapSize, ExportFold, ExportOptions, ExportScope,
 };
-use crate::i18n::{self, Language, UiLocale};
+use crate::i18n::{self, tr, Language, UiLocale};
 use crate::import;
 use crate::layout::{Layout, LayoutCache, LayoutMode, LayoutStyle};
 use crate::mm;
@@ -25,7 +26,7 @@ use crate::templates::{self, TemplateKind};
 use crate::text;
 use crate::theme::{self, CustomMapTheme, MapTheme, NodeAppearance, ThemeMode};
 use eframe::egui::{self, Color32, Context, Key, Pos2, Rect, Vec2};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -772,6 +773,19 @@ pub(crate) struct AppPrefs {
     pub(crate) read_only: bool,
     /// 界面语言（T73）：跟随系统 / 简体中文 / English；只影响界面文本，不进入文档。
     pub(crate) language: Language,
+    /// T61：用户自定义快捷键覆盖（命令 → 单一组合；覆盖替换该命令全部默认别名）。
+    /// 读取时校验命令键与组合语法，非法项忽略并回退该命令默认绑定。
+    pub(crate) key_bindings: BTreeMap<CommandId, Shortcut>,
+    /// T62：节点默认字号（主节点/一级分支/其余节点按固定差值推导，见 `layout_style`）。
+    pub(crate) node_font_size: f32,
+    /// T62：界面（菜单/面板/弹窗）正文基准字号。
+    pub(crate) ui_font_size: f32,
+    /// T62：长文本自动折行的最大像素宽度（`auto_wrap` 开启时生效）。
+    pub(crate) wrap_width: f32,
+    /// T62：未保存修改的静默草稿备份间隔（秒）。
+    pub(crate) autosave_interval_secs: u64,
+    /// 偏好保存路径覆盖（测试/便携场景；不写入偏好文件本身）。
+    pub(crate) config_path_override: Option<PathBuf>,
 }
 
 impl Default for AppPrefs {
@@ -793,6 +807,12 @@ impl Default for AppPrefs {
             filter_presets: Vec::new(),
             read_only: false,
             language: Language::System,
+            key_bindings: BTreeMap::new(),
+            node_font_size: 13.0,
+            ui_font_size: 14.0,
+            wrap_width: 280.0,
+            autosave_interval_secs: 120,
+            config_path_override: None,
         }
     }
 }
@@ -818,90 +838,152 @@ impl AppPrefs {
         Self::config_dir().map(|d| d.join("session.json"))
     }
 
-    pub(crate) fn load() -> Self {
-        let Some(path) = Self::config_path() else {
-            return Self::default();
-        };
+    /// 读取偏好并返回坏配置问题列表（T62）。
+    ///
+    /// - 缺失文件：静默使用默认值；
+    /// - 无法读取（权限/编码损坏）：回退默认值并报告问题；
+    /// - 单项无效：该项回退默认值并记录问题，其余有效项照常生效。
+    pub(crate) fn load_with_issues() -> (Self, Vec<String>) {
+        match Self::config_path() {
+            Some(path) => Self::load_from(&path),
+            None => (Self::default(), Vec::new()),
+        }
+    }
+
+    /// 从指定路径读取偏好（测试与 `load_with_issues` 共用）。
+    fn load_from(path: &Path) -> (Self, Vec<String>) {
         match std::fs::read_to_string(path) {
-            Ok(content) => Self::from_text(&content),
-            Err(_) => Self::default(),
+            Ok(content) => Self::from_text_report(&content),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Self::default(), Vec::new()),
+            Err(e) => (
+                Self::default(),
+                vec![format!(
+                    "无法读取偏好文件 {}：{e}（已回退默认值）",
+                    path.display()
+                )],
+            ),
         }
     }
 
     /// 从偏好文本解析；未知键忽略，越界的历史配置钳制到允许范围（T14）。
+    #[cfg(test)]
     fn from_text(content: &str) -> Self {
+        Self::from_text_report(content).0
+    }
+
+    /// 从偏好文本解析并报告坏配置（T62）：无效项回退默认值，其余项保留。
+    ///
+    /// - 未知键（如未来版本新增的键）静默忽略，保持前向兼容；
+    /// - 布尔/枚举/数值/快捷键语法无效：记录问题并保留默认；
+    /// - 越界数值：钳制到允许范围（不视为坏配置）；
+    /// - 快捷键覆盖与其它命令冲突：仍记录覆盖但报告冲突，冲突组合不会执行。
+    fn from_text_report(content: &str) -> (Self, Vec<String>) {
         let mut prefs = Self::default();
+        let mut issues: Vec<String> = Vec::new();
         for line in content.lines() {
+            let line_trimmed = line.trim();
+            if line_trimmed.is_empty() || line_trimmed.starts_with('#') {
+                continue;
+            }
             let Some((k, v)) = line.split_once('=') else {
+                issues.push(format!("无法解析的配置行：{line_trimmed}（已忽略）"));
                 continue;
             };
+            let value = v.trim();
+            // 布尔值只接受 true/false，避免拼写错误被当作 true。
+            let parse_bool = |value: &str| -> Option<bool> {
+                match value {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                }
+            };
             match k.trim() {
-                "theme" => {
-                    prefs.theme = if v.trim() == "dark" {
-                        ThemeMode::Dark
-                    } else {
-                        ThemeMode::Light
-                    }
-                }
-                "map_theme" => {
-                    if let Some(theme) = MapTheme::from_id(v) {
-                        prefs.map_theme = theme;
-                    }
-                }
-                "map_custom_bg" => {
-                    if let Some(hex) = theme::normalize_color_input(v) {
-                        prefs.custom_map_theme.background = hex;
-                    }
-                }
-                "map_custom_root" => {
-                    if let Some(hex) = theme::normalize_color_input(v) {
-                        prefs.custom_map_theme.root_fill = hex;
-                    }
-                }
-                "map_custom_accent" => {
-                    if let Some(hex) = theme::normalize_color_input(v) {
-                        prefs.custom_map_theme.accent = hex;
-                    }
-                }
-                "layout" => {
-                    prefs.layout_mode = if v.trim() == "logic" {
-                        LayoutMode::LogicRight
-                    } else {
-                        LayoutMode::MindMap
-                    }
-                }
-                "auto_wrap" => prefs.auto_wrap = v.trim() != "false",
-                "show_outline" => prefs.show_outline = v.trim() == "true",
-                "show_inspector" => prefs.show_inspector = v.trim() == "true",
-                "show_minimap" => prefs.show_minimap = v.trim() != "false",
-                "read_only" => prefs.read_only = v.trim() == "true",
-                "show_notes_panel" => prefs.show_notes_panel = v.trim() == "true",
-                "language" => prefs.language = Language::parse(v.trim()),
+                "map_theme" => match MapTheme::from_id(value) {
+                    Some(theme) => prefs.map_theme = theme,
+                    None => issues.push(format!("导图主题配置无效：{value}（已回退默认主题）")),
+                },
+                "map_custom_bg" => match theme::normalize_color_input(value) {
+                    Some(hex) => prefs.custom_map_theme.background = hex,
+                    None => issues.push(format!("自定义背景色无效：{value}（已回退默认）")),
+                },
+                "map_custom_root" => match theme::normalize_color_input(value) {
+                    Some(hex) => prefs.custom_map_theme.root_fill = hex,
+                    None => issues.push(format!("自定义根节点色无效：{value}（已回退默认）")),
+                },
+                "map_custom_accent" => match theme::normalize_color_input(value) {
+                    Some(hex) => prefs.custom_map_theme.accent = hex,
+                    None => issues.push(format!("自定义强调色无效：{value}（已回退默认）")),
+                },
+                "theme" => match value {
+                    "dark" => prefs.theme = ThemeMode::Dark,
+                    "light" => prefs.theme = ThemeMode::Light,
+                    other => issues.push(format!(
+                        "主题配置无效：{other}（应为 light/dark，已回退浅色）"
+                    )),
+                },
+                "layout" => match value {
+                    "logic" => prefs.layout_mode = LayoutMode::LogicRight,
+                    "mindmap" => prefs.layout_mode = LayoutMode::MindMap,
+                    other => issues.push(format!(
+                        "布局配置无效：{other}（应为 mindmap/logic，已回退双向思维导图）"
+                    )),
+                },
+                "auto_wrap" => match parse_bool(value) {
+                    Some(b) => prefs.auto_wrap = b,
+                    None => issues.push(format!("自动折行配置无效：{value}（已回退默认）")),
+                },
+                "show_outline" => match parse_bool(value) {
+                    Some(b) => prefs.show_outline = b,
+                    None => issues.push(format!("大纲面板配置无效：{value}（已回退默认）")),
+                },
+                "show_inspector" => match parse_bool(value) {
+                    Some(b) => prefs.show_inspector = b,
+                    None => issues.push(format!("属性面板配置无效：{value}（已回退默认）")),
+                },
+                "show_minimap" => match parse_bool(value) {
+                    Some(b) => prefs.show_minimap = b,
+                    None => issues.push(format!("缩略图配置无效：{value}（已回退默认）")),
+                },
+                "read_only" => match parse_bool(value) {
+                    Some(b) => prefs.read_only = b,
+                    None => issues.push(format!("只读模式配置无效：{value}（已回退默认）")),
+                },
+                "show_notes_panel" => match parse_bool(value) {
+                    Some(b) => prefs.show_notes_panel = b,
+                    None => issues.push(format!("备注面板配置无效：{value}（已回退默认）")),
+                },
+                // T73：界面语言解析（未知值回退跟随系统，不阻断其它偏好）。
+                "language" => prefs.language = Language::parse(value),
                 "history_interval_secs" => {
-                    if let Ok(secs) = v.trim().parse::<u64>() {
+                    if let Ok(secs) = value.parse::<u64>() {
                         prefs.history_interval_secs = secs.clamp(1, 86_400);
+                    } else {
+                        issues.push(format!("历史快照间隔无效：{value}（已回退默认）"));
                     }
                 }
                 "history_limit" => {
-                    if let Ok(limit) = v.trim().parse::<usize>() {
+                    if let Ok(limit) = value.parse::<usize>() {
                         prefs.history_limit = limit.clamp(1, 200);
+                    } else {
+                        issues.push(format!("历史版本上限无效：{value}（已回退默认）"));
                     }
                 }
                 "recent" => {
-                    let p = PathBuf::from(v.trim());
-                    if !v.trim().is_empty() && !prefs.recent_files.contains(&p) {
+                    let p = PathBuf::from(value);
+                    if !value.is_empty() && !prefs.recent_files.contains(&p) {
                         prefs.recent_files.push(p);
                     }
                 }
                 "favorite" => {
-                    let p = PathBuf::from(v.trim());
-                    if !v.trim().is_empty() && !prefs.favorite_files.contains(&p) {
+                    let p = PathBuf::from(value);
+                    if !value.is_empty() && !prefs.favorite_files.contains(&p) {
                         prefs.favorite_files.push(p);
                     }
                 }
                 "filter_preset" => {
                     // T23：单行 JSON 预设；损坏/旧格式行忽略，不影响其它偏好。
-                    if let Some(preset) = FilterPreset::from_json(v.trim()) {
+                    if let Some(preset) = FilterPreset::from_json(value) {
                         if let Some(existing) = prefs
                             .filter_presets
                             .iter_mut()
@@ -911,24 +993,85 @@ impl AppPrefs {
                         } else {
                             prefs.filter_presets.push(preset);
                         }
+                    } else {
+                        issues.push("过滤预设损坏（已忽略该条）".to_string());
                     }
                 }
-                _ => {}
+                // T62：字体、折行、备份等可配置项。
+                "node_font_size" => match value.parse::<f32>() {
+                    Ok(size) if size.is_finite() => {
+                        prefs.node_font_size = size.clamp(9.0, 28.0);
+                    }
+                    _ => issues.push(format!("节点字号无效：{value}（已回退默认 13）")),
+                },
+                "ui_font_size" => match value.parse::<f32>() {
+                    Ok(size) if size.is_finite() => {
+                        prefs.ui_font_size = size.clamp(11.0, 22.0);
+                    }
+                    _ => issues.push(format!("界面字号无效：{value}（已回退默认 14）")),
+                },
+                "wrap_width" => match value.parse::<f32>() {
+                    Ok(width) if width.is_finite() => {
+                        prefs.wrap_width = width.clamp(120.0, 1200.0);
+                    }
+                    _ => issues.push(format!("折行宽度无效：{value}（已回退默认 280）")),
+                },
+                "autosave_interval_secs" => match value.parse::<u64>() {
+                    Ok(secs) => prefs.autosave_interval_secs = secs.clamp(5, 3600),
+                    Err(_) => issues.push(format!("自动备份间隔无效：{value}（已回退默认）")),
+                },
+                other => {
+                    // T61：`keybind.<命令键>=<组合键>`；未知命令与非法组合回退默认。
+                    if let Some(command_key) = other.strip_prefix("keybind.") {
+                        match CommandId::from_key(command_key) {
+                            Some(id) => match Shortcut::parse(value) {
+                                Ok(shortcut) => {
+                                    prefs.key_bindings.insert(id, shortcut);
+                                }
+                                Err(e) => issues.push(format!(
+                                    "快捷键配置无效（{}）：{e}（已回退默认）",
+                                    command_key
+                                )),
+                            },
+                            None => issues
+                                .push(format!("未知命令的快捷键配置：{command_key}（已忽略）")),
+                        }
+                    }
+                    // 其余未知键静默忽略（前向兼容）。
+                }
             }
         }
         prefs.recent_files.truncate(10);
         prefs.favorite_files.truncate(20);
-        prefs
+        // 快捷键冲突也作为坏配置提示；冲突组合由分发层拒绝执行。
+        for conflict in prefs.conflicts() {
+            let names = conflict
+                .commands
+                .iter()
+                .map(|id| format!("“{}”", id.label()))
+                .collect::<Vec<_>>()
+                .join("、");
+            issues.push(format!(
+                "快捷键冲突：{} 同时绑定到 {names}（冲突组合不执行；可在首选项重置或修改）",
+                conflict.shortcut.config_text()
+            ));
+        }
+        (prefs, issues)
     }
 
     pub(crate) fn save(&self) {
-        let Some(path) = Self::config_path() else {
+        let Some(path) = self.config_path_override.clone().or_else(Self::config_path) else {
             return;
         };
+        self.save_to(&path);
+    }
+
+    /// 原子写入指定偏好文件路径（测试与持久化共用）。
+    fn save_to(&self, path: &Path) {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = write_file_atomic(&path, self.to_text().as_bytes());
+        let _ = write_file_atomic(path, self.to_text().as_bytes());
     }
 
     /// 序列化偏好文本（保存与 T14 往返测试共用）。
@@ -988,7 +1131,81 @@ impl AppPrefs {
         for preset in &self.filter_presets {
             out.push_str(&format!("filter_preset={}\n", preset.to_json()));
         }
+        // T62：字体、折行与备份配置。
+        out.push_str(&format!("node_font_size={}\n", self.node_font_size));
+        out.push_str(&format!("ui_font_size={}\n", self.ui_font_size));
+        out.push_str(&format!("wrap_width={}\n", self.wrap_width));
+        out.push_str(&format!(
+            "autosave_interval_secs={}\n",
+            self.autosave_interval_secs
+        ));
+        // T61：快捷键覆盖按命令表声明顺序写出，值使用跨平台规范写法（Ctrl/Alt）。
+        for spec in commands::commands() {
+            if let Some(shortcut) = self.key_bindings.get(&spec.id) {
+                out.push_str(&format!(
+                    "keybind.{}={}\n",
+                    spec.key,
+                    shortcut.config_text()
+                ));
+            }
+        }
         out
+    }
+
+    /// T62：由偏好推导布局样式（节点字号与折行宽度）。
+    ///
+    /// 主节点字号 = 节点基准 + 5，一级分支 = 节点基准 + 1.5，其余 = 节点基准；
+    /// 默认 13 时恰好为 18 / 14.5 / 13，与既有 `LayoutStyle::default` 一致。
+    pub(crate) fn layout_style(&self) -> LayoutStyle {
+        LayoutStyle {
+            mode: self.layout_mode,
+            map_theme: self.map_theme,
+            custom_map_theme: self.custom_map_theme.clone(),
+            root_font: self.node_font_size + 5.0,
+            level1_font: self.node_font_size + 1.5,
+            node_font: self.node_font_size,
+            max_text_w: if self.auto_wrap {
+                Some(self.wrap_width)
+            } else {
+                None
+            },
+            ..Default::default()
+        }
+    }
+
+    /// T61：当前生效的全部快捷键绑定（覆盖替换对应命令的默认别名）。
+    pub(crate) fn bindings(&self) -> Vec<Binding> {
+        commands::effective_bindings(&self.key_bindings)
+    }
+
+    /// T61：当前快捷键冲突列表（同一组合被多个命令占用）。
+    pub(crate) fn conflicts(&self) -> Vec<Conflict> {
+        commands::conflicts(&self.bindings())
+    }
+
+    /// T61：命令当前生效的快捷键文本（多个别名用 ` / ` 连接，按平台显示）。
+    pub(crate) fn shortcut_text(&self, id: CommandId) -> String {
+        commands::shortcut_label(&self.bindings(), id, commands::is_macos())
+    }
+
+    /// T61：命令当前主快捷键文本（首个生效绑定，按平台显示）。
+    pub(crate) fn primary_shortcut_text(&self, id: CommandId) -> String {
+        commands::primary_shortcut_label(&self.bindings(), id, commands::is_macos())
+    }
+
+    /// T62：恢复可配置项为默认值（保留最近文件、收藏与过滤预设等用户数据）。
+    pub(crate) fn reset_configurable(&mut self) {
+        let recent = std::mem::take(&mut self.recent_files);
+        let favorites = std::mem::take(&mut self.favorite_files);
+        let presets = std::mem::take(&mut self.filter_presets);
+        let path_override = self.config_path_override.take();
+        *self = Self {
+            recent_files: recent,
+            favorite_files: favorites,
+            filter_presets: presets,
+            config_path_override: path_override,
+            ..Self::default()
+        };
     }
 
     pub(crate) fn record_recent(&mut self, path: &Path) {
@@ -1230,6 +1447,29 @@ impl Tabs {
     }
 }
 
+/// 命令面板状态（T62）：输入框查询、选中行与首次聚焦标记。
+#[derive(Clone, Debug)]
+pub(crate) struct PaletteState {
+    pub(crate) query: String,
+    /// 当前高亮行在过滤结果中的下标。
+    pub(crate) selected: usize,
+    /// 打开后首帧请求输入框聚焦。
+    pub(crate) focus_pending: bool,
+    /// 最近一次操作提示（如选中禁用命令的原因、无匹配）。
+    pub(crate) notice: String,
+}
+
+impl Default for PaletteState {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            selected: 0,
+            focus_pending: true,
+            notice: String::new(),
+        }
+    }
+}
+
 /// 应用状态。
 /// 样式面板 HEX/RGB 颜色输入缓冲（T32）。
 ///
@@ -1443,6 +1683,20 @@ pub struct FreemindApp {
     pub(crate) color_inputs: StyleColorInputs,
     /// 格式刷状态（T33）：复制的节点外观快照；None 表示尚未复制
     pub(crate) style_brush: Option<StyleBrush>,
+    /// T62：首选项窗口是否打开（打开期间屏蔽画布/全局快捷键）。
+    pub(crate) show_preferences: bool,
+    /// T62：首选项窗口草稿；仅点击“应用”才写回 `prefs`，取消不修改。
+    pub(crate) prefs_edit: Option<AppPrefs>,
+    /// T62：启动加载偏好时发现的坏配置问题（回退默认值说明，可在首选项查看）。
+    pub(crate) prefs_issues: Vec<String>,
+    /// T62：首选项窗口内的校验/操作提示。
+    pub(crate) prefs_msg: String,
+    /// T62：首选项快捷键页当前选中的命令。
+    pub(crate) prefs_shortcut_target: CommandId,
+    /// T62：首选项快捷键输入框草稿。
+    pub(crate) prefs_shortcut_input: String,
+    /// T62：命令面板状态（Some 表示打开）。
+    pub(crate) palette: Option<PaletteState>,
     pub(crate) canvas: Rect,
     pub(crate) fit_pending: bool,
     /// 下帧布局后需自动滚动使该节点可见
@@ -1534,11 +1788,13 @@ fn node_has_custom_appearance(n: &Node) -> bool {
 
 impl FreemindApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
-        let prefs = AppPrefs::load();
+        let (prefs, prefs_issues) = AppPrefs::load_with_issues();
         apply_visuals(&cc.egui_ctx, prefs.theme);
+        // T62：应用界面字号偏好（默认 14 与 egui 默认一致）。
+        apply_ui_font(&cc.egui_ctx, prefs.ui_font_size);
         let font_loaded = text::install_fonts(&cc.egui_ctx);
         let now = cc.egui_ctx.input(|i| i.time);
-        let (status, status_until) = if font_loaded.is_none() {
+        let (mut status, mut status_until) = if font_loaded.is_none() {
             (
                 "警告：未找到系统中文字体，中文可能显示为方块".to_string(),
                 now + 12.0,
@@ -1546,17 +1802,23 @@ impl FreemindApp {
         } else {
             (String::new(), 0.0)
         };
+        if !prefs_issues.is_empty() {
+            let notice = format!(
+                "偏好配置有 {} 项无效，已回退默认值；可在 视图 → 首选项… 查看",
+                prefs_issues.len()
+            );
+            status = if status.is_empty() {
+                notice
+            } else {
+                format!("{status}；{notice}")
+            };
+            status_until = now + 12.0;
+        }
         let map = MindMap::new();
         let cached_total_nodes = map.total_nodes();
         let cached_visible_nodes = map.visible_nodes();
         let time_baseline = map.clone();
-        let style = LayoutStyle {
-            mode: prefs.layout_mode,
-            max_text_w: if prefs.auto_wrap { Some(280.0) } else { None },
-            map_theme: prefs.map_theme,
-            custom_map_theme: prefs.custom_map_theme.clone(),
-            ..Default::default()
-        };
+        let style = prefs.layout_style();
         Self {
             map,
             style,
@@ -1626,6 +1888,13 @@ impl FreemindApp {
             prefs,
             color_inputs: StyleColorInputs::default(),
             style_brush: None,
+            show_preferences: false,
+            prefs_edit: None,
+            prefs_issues,
+            prefs_msg: String::new(),
+            prefs_shortcut_target: CommandId::OpenPreferences,
+            prefs_shortcut_input: String::new(),
+            palette: None,
             canvas: Rect::NOTHING,
             fit_pending: true,
             ensure_visible_pending: None,
@@ -3379,8 +3648,9 @@ impl FreemindApp {
 
     pub(crate) fn toggle_auto_wrap(&mut self, ctx: &Context) {
         self.prefs.auto_wrap = !self.prefs.auto_wrap;
+        // T62：折行宽度来自偏好（默认 280），不再写死。
         self.style.max_text_w = if self.prefs.auto_wrap {
-            Some(280.0)
+            Some(self.prefs.wrap_width)
         } else {
             None
         };
@@ -3413,6 +3683,19 @@ impl FreemindApp {
             Some(p) => DraftSource::Named(p.clone()),
             None => DraftSource::Unnamed,
         }
+    }
+
+    /// T62：按当前偏好刷新布局样式（节点字号、折行宽度与布局模式），触发重排。
+    pub(crate) fn refresh_style_from_prefs(&mut self) {
+        let style = self.prefs.layout_style();
+        self.style.mode = style.mode;
+        self.style.root_font = style.root_font;
+        self.style.level1_font = style.level1_font;
+        self.style.node_font = style.node_font;
+        self.style.max_text_w = style.max_text_w;
+        self.style.map_theme = style.map_theme;
+        self.style.custom_map_theme = style.custom_map_theme;
+        self.layout_rev = self.layout_rev.wrapping_sub(1);
     }
 
     /// 新建/打开前自动备份当前未保存内容（避免误操作丢数据），返回备份路径。
@@ -3448,7 +3731,9 @@ impl FreemindApp {
             return;
         }
         let now = ctx.input(|i| i.time);
-        if now - self.last_autosave_time < 120.0 {
+        // T62：草稿静默备份间隔可配置（默认 120 秒）。
+        let interval = self.prefs.autosave_interval_secs.max(1) as f64;
+        if now - self.last_autosave_time < interval {
             return;
         }
         self.last_autosave_time = now;
@@ -10778,52 +11063,22 @@ impl FreemindApp {
     // -----------------------------------------------------------------------
 
     pub(crate) fn handle_shortcuts(&mut self, ctx: &Context) {
-        // 允许在没有节点编辑/弹窗时用 Ctrl+F 查找、Ctrl+H 查找替换（T06）
-        let search_shortcut = ctx.input(|i| {
-            i.modifiers.command
-                && !i.modifiers.shift
-                && (i.key_pressed(Key::F) || i.key_pressed(Key::H))
-        });
-        if search_shortcut
-            && self.editing.is_none()
-            && self.note_editor.is_none()
-            && self.rich_editor.is_none()
-            && self.pending_save.is_none()
-            && self.draft_recovery.is_none()
-            && self.pending_conflict.is_none()
-            && self.pending_keep_delete.is_none()
-            && self.pending_merge.is_none()
-            && self.history_view.is_none()
-            && !self.show_close_dialog
-            && self.tabs.pending_close.is_none()
-        {
-            if ctx.input(|i| i.key_pressed(Key::H)) {
-                self.open_replace();
-            } else {
-                self.open_search();
-            }
+        // T61：编辑/弹窗/首选项/命令面板等模态状态阻止所有命令快捷键。
+        if self.commands_modal_blocked() {
             return;
         }
-
-        // 节点编辑、备注弹窗、确认弹窗、帮助/关于或任意输入框聚焦时屏蔽画布全局快捷键
-        if self.editing.is_some()
-            || self.note_editor.is_some()
-            || self.rich_editor.is_some()
-            || self.pending_save.is_some()
-            || self.draft_recovery.is_some()
-            || self.pending_conflict.is_some()
-            || self.pending_keep_delete.is_some()
-            || self.pending_merge.is_some()
-            || self.history_view.is_some()
-            || self.show_close_dialog
-            || self.tabs.pending_close.is_some()
-            || self.show_help
-            || self.show_about
-            || ctx.wants_keyboard_input()
-        {
+        // 全局上下文命令（查找/替换、首选项、命令面板、帮助）：输入框聚焦时仍可用。
+        if self.dispatch_command_shortcut(ctx, CommandContext::Global) {
             return;
         }
-
+        // 画布上下文：输入框聚焦或帮助/关于打开时不触发，避免抢占输入。
+        if ctx.wants_keyboard_input() || self.show_help || self.show_about {
+            return;
+        }
+        // 系统剪贴板事件（真实窗口后端会把 Ctrl+C/X 转成 Copy/Cut 事件，而非按键事件）。
+        if self.handle_clipboard_events(ctx) {
+            return;
+        }
         // 捕获系统粘贴事件（支持直接把外部多行文本/Markdown 粘贴成树）
         let paste_event = ctx.input(|i| {
             i.events.iter().find_map(|e| match e {
@@ -10841,159 +11096,637 @@ impl FreemindApp {
             }
             return;
         }
-        // 没有外部文字粘贴事件时：Ctrl+V 先尝试剪贴板图片（截图通常无文字），
-        // 没有图片则沿用内部子树粘贴/空剪贴板提示。
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::V)) {
-            if !self.try_paste_clipboard_image(ctx)
-                && (!self.clipboard.is_empty() || self.clipboard_text.is_some())
-            {
-                self.paste_into_selected(ctx, None);
-            }
-            return;
-        }
-
-        // T16：直接键入/IME 事件优先于本帧的全局快捷键，避免候选确认 Enter 建新节点。
+        // T16：直接键入/IME 事件优先于本帧的快捷键，避免候选确认 Enter 建新节点。
         if self.handle_direct_typing(ctx) {
             return;
         }
+        // 画布上下文命令（FreeMind 兼容方案 + 用户覆盖）。
+        self.dispatch_command_shortcut(ctx, CommandContext::Canvas);
+    }
 
-        let ctrl = ctx.input(|i| i.modifiers.command);
-        let shift = ctx.input(|i| i.modifiers.shift);
-        let alt = ctx.input(|i| i.modifiers.alt);
-        let kp = |k: Key| ctx.input(|i| i.key_pressed(k));
+    /// T61：是否存在阻止快捷键分发的活动编辑/弹窗/面板状态。
+    ///
+    /// 注意：`wants_keyboard_input`（输入框聚焦）与帮助/关于窗口不在此列——
+    /// 前者只阻止画布命令（全局命令仍可用），后者允许查找/帮助类全局命令。
+    fn commands_modal_blocked(&self) -> bool {
+        self.editing.is_some()
+            || self.note_editor.is_some()
+            || self.rich_editor.is_some()
+            || self.pending_save.is_some()
+            || self.draft_recovery.is_some()
+            || self.pending_conflict.is_some()
+            || self.pending_keep_delete.is_some()
+            || self.pending_merge.is_some()
+            || self.history_view.is_some()
+            || self.show_close_dialog
+            || self.tabs.pending_close.is_some()
+            || self.show_preferences
+            || self.palette.is_some()
+    }
 
-        if ctrl {
-            // T25：标签页快捷键。Ctrl+Tab / Ctrl+Shift+Tab 循环切换，Ctrl+W 关闭，
-            // Ctrl+Shift+T 恢复最近关闭的标签页。
-            if kp(Key::Tab) {
-                self.cycle_tab(!shift, ctx);
-            } else if kp(Key::W) {
-                self.close_active_tab(ctx);
-            } else if kp(Key::T) && shift {
-                self.reopen_closed_tab(ctx);
-            } else if kp(Key::ArrowLeft) && shift {
-                // T38：链接导航后退（跨标签页历史）。
-                self.link_back(ctx);
-            } else if kp(Key::ArrowRight) && shift {
-                // T38：链接导航前进。
-                self.link_forward(ctx);
-            } else if kp(Key::A) && !shift {
-                self.select_all_nodes(ctx);
-            } else if kp(Key::N) {
-                self.action_new(ctx);
-            } else if kp(Key::O) {
-                self.action_open(ctx);
-            } else if kp(Key::S) {
-                if shift {
-                    self.save_as(ctx);
-                } else {
-                    self.save_document(ctx);
-                }
-            } else if kp(Key::Z) {
-                if shift {
-                    self.do_redo(ctx);
-                } else {
-                    self.do_undo(ctx);
-                }
-            } else if kp(Key::Y) {
-                self.do_redo(ctx);
-            } else if kp(Key::C) {
-                if shift {
-                    self.copy_selected_text(ctx);
-                } else {
-                    self.copy_selected(ctx);
-                }
-            } else if kp(Key::D) {
-                if shift {
-                    // T42：与普通复制分开的克隆节点。
-                    self.clone_selected_branch(ctx);
-                } else {
-                    self.duplicate_selected_branch(ctx);
-                }
-            } else if kp(Key::X) {
-                self.cut_selected(ctx);
-            } else if kp(Key::E) {
-                self.open_note_editor(ctx);
-            } else if kp(Key::F) {
-                // T16：F 让位给直接键入，适应窗口改用 Ctrl+Shift+F
-                self.fit_pending = true;
-            } else if kp(Key::Enter) {
-                self.open_link(ctx);
-            } else if kp(Key::Equals) || kp(Key::Plus) {
-                self.zoom_by(self.canvas, 1.2);
-            } else if kp(Key::Minus) {
-                self.zoom_by(self.canvas, 1.0 / 1.2);
-            } else if kp(Key::Num0) {
-                self.zoom_by(self.canvas, 1.0 / self.view.zoom.max(0.0001));
-            }
-            return;
-        }
-
-        if alt {
-            if kp(Key::ArrowUp) {
-                self.move_selected_sibling(ctx, -1);
-            } else if kp(Key::ArrowDown) {
-                self.move_selected_sibling(ctx, 1);
-            } else if kp(Key::ArrowLeft) {
-                self.promote_selected(ctx);
-            } else if kp(Key::ArrowRight) {
-                self.demote_selected(ctx);
-            }
-            return;
-        }
-
-        if kp(Key::F11) {
-            self.toggle_fullscreen(ctx);
-            return;
-        }
-        if kp(Key::Home) {
-            self.go_home(ctx);
-            return;
-        }
-
-        if kp(Key::Tab) || kp(Key::Insert) {
-            self.add_child_node(ctx);
-        } else if kp(Key::Enter) {
-            if shift {
-                self.add_sibling_before_node(ctx);
-            } else {
-                self.add_sibling_node(ctx);
-            }
-        } else if kp(Key::Delete) {
+    /// T61：处理系统剪贴板 Copy/Cut 事件（保持文本输入聚焦时由输入控件自己处理）。
+    fn handle_clipboard_events(&mut self, ctx: &Context) -> bool {
+        let (copy, cut, shift) = ctx.input(|i| {
+            (
+                i.events.iter().any(|e| matches!(e, egui::Event::Copy)),
+                i.events.iter().any(|e| matches!(e, egui::Event::Cut)),
+                i.modifiers.shift,
+            )
+        });
+        if cut {
+            // 真实 Windows 后端把 Shift+Delete 也转为 Cut 事件：保留“删除但保留孩子”。
             if shift {
                 self.delete_selected_keep_children(ctx);
             } else {
-                self.delete_selected(ctx);
+                self.cut_selected(ctx);
             }
-        } else if kp(Key::F2) {
-            if let Some(id) = self.selected {
-                self.edit_node(id, ctx);
-            }
-        } else if kp(Key::F5) {
-            self.insert_current_time(ctx);
-        } else if kp(Key::Space) {
-            self.toggle_fold(ctx);
-        } else if kp(Key::Escape) {
-            if self.linking_from.take().is_some() {
-                self.set_status(ctx, "已取消创建箭头链接");
-            } else if self.search.open {
-                // T22：与搜索栏 Esc/× 等退出路径一致：关闭并恢复临时折叠。
-                self.close_search();
-            } else if self.focus_root.is_some() {
-                // T47：专注模式 Esc 退出并还原视图。
-                self.exit_focus(ctx);
-            } else {
-                self.clear_selection();
-            }
-        } else if kp(Key::ArrowUp) {
-            self.navigate(NavDir::Up);
-        } else if kp(Key::ArrowDown) {
-            self.navigate(NavDir::Down);
-        } else if kp(Key::ArrowLeft) {
-            self.navigate(NavDir::Left);
-        } else if kp(Key::ArrowRight) {
-            self.navigate(NavDir::Right);
+            return true;
         }
+        if copy {
+            if shift {
+                self.copy_selected_text(ctx);
+            } else {
+                self.copy_selected(ctx);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// T61：按命令表把本帧按键事件解析为命令并执行。
+    ///
+    /// 返回 true 表示已处理（执行了命令或遇到冲突提示），调用方不再继续其它快捷键逻辑。
+    fn dispatch_command_shortcut(&mut self, ctx: &Context, scope: CommandContext) -> bool {
+        let (modifiers, keys) = ctx.input(|i| {
+            let keys: Vec<Key> = i
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    egui::Event::Key {
+                        key, pressed: true, ..
+                    } => Some(*key),
+                    _ => None,
+                })
+                .collect();
+            (i.modifiers, keys)
+        });
+        if keys.is_empty() {
+            return false;
+        }
+        let bindings = self.prefs.bindings();
+        let is_mac = commands::is_macos();
+        let lang = self.ui_lang();
+        for key in keys {
+            let combo = commands::combo_from_modifiers(&modifiers, key, is_mac);
+            match commands::resolve(&bindings, combo, scope) {
+                Resolve::None => continue,
+                Resolve::One(id) => {
+                    self.execute_command(id, ctx);
+                    return true;
+                }
+                Resolve::Conflict(ids) => {
+                    let names = ids
+                        .iter()
+                        .map(|id| format!("“{}”", id.label_lang(lang)))
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    self.set_status(
+                        ctx,
+                        crate::i18n::tr_fmt(
+                            lang,
+                            "快捷键冲突：{} 同时绑定到 {}，未执行任何命令；请在 首选项 → 快捷键 中修改或重置",
+                            &[&combo.display_text(is_mac), &names],
+                        ),
+                    );
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// T61：执行命令表命令（菜单、快捷键、命令面板共用入口）。
+    pub(crate) fn execute_command(&mut self, id: CommandId, ctx: &Context) {
+        match id {
+            CommandId::New => self.action_new(ctx),
+            CommandId::Open => self.action_open(ctx),
+            CommandId::Save => {
+                self.save_document(ctx);
+            }
+            CommandId::SaveAs => {
+                self.save_as(ctx);
+            }
+            CommandId::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            CommandId::CloseTab => self.close_active_tab(ctx),
+            CommandId::ReopenTab => {
+                self.reopen_closed_tab(ctx);
+            }
+            CommandId::NextTab => self.cycle_tab(true, ctx),
+            CommandId::PrevTab => self.cycle_tab(false, ctx),
+            CommandId::ExportSvg => self.open_export_dialog(ExportKind::Svg),
+            CommandId::ExportPng => self.open_export_dialog(ExportKind::Png),
+            CommandId::ExportJpeg => self.open_export_dialog(ExportKind::Jpeg),
+            CommandId::ExportOpml => self.open_export_dialog(ExportKind::Opml),
+            CommandId::ExportMarkdown => self.open_export_dialog(ExportKind::Markdown),
+            CommandId::ExportHtml => self.open_export_dialog(ExportKind::Html),
+            CommandId::Undo => self.do_undo(ctx),
+            CommandId::Redo => self.do_redo(ctx),
+            CommandId::Cut => self.cut_selected(ctx),
+            CommandId::Copy => self.copy_selected(ctx),
+            CommandId::CopyText => self.copy_selected_text(ctx),
+            CommandId::Paste => {
+                // T29：没有文字时先尝试剪贴板图片（截图通常无文字），无图片再沿用内部子树粘贴。
+                if !self.try_paste_clipboard_image(ctx)
+                    && (!self.clipboard.is_empty() || self.clipboard_text.is_some())
+                {
+                    self.paste_into_selected(ctx, None);
+                }
+            }
+            CommandId::Duplicate => self.duplicate_selected_branch(ctx),
+            CommandId::CloneBranch => self.clone_selected_branch(ctx),
+            CommandId::DetachClone => self.detach_clone_selected(ctx),
+            CommandId::SelectAll => self.select_all_nodes(ctx),
+            CommandId::SelectSiblings => self.select_siblings(ctx),
+            CommandId::SelectChildren => self.select_direct_children(ctx),
+            CommandId::SelectBranch => self.select_branch(ctx),
+            CommandId::Find => self.open_search(),
+            CommandId::Replace => self.open_replace(),
+            CommandId::EditNote => self.open_note_editor(ctx),
+            CommandId::OpenLink => self.open_link(ctx),
+            CommandId::LinkManager => self.open_link_editor(ctx),
+            CommandId::LinkBack => self.link_back(ctx),
+            CommandId::LinkForward => self.link_forward(ctx),
+            CommandId::CopyNodeLinkLocal => self.copy_node_link_local(ctx),
+            CommandId::CopyNodeLinkCrossMap => self.copy_node_link_cross_map(ctx),
+            CommandId::ArrowEditor => {
+                if let Some(id) = self.selected {
+                    self.open_arrow_editor(id, 0, ctx);
+                }
+            }
+            CommandId::EditNode => {
+                if let Some(id) = self.selected {
+                    self.edit_node(id, ctx);
+                }
+            }
+            CommandId::EditRich => {
+                if let Some(id) = self.selected {
+                    self.open_rich_editor(id, ctx);
+                }
+            }
+            CommandId::AddChild => self.add_child_node(ctx),
+            CommandId::AddSibling => self.add_sibling_node(ctx),
+            CommandId::AddSiblingBefore => self.add_sibling_before_node(ctx),
+            CommandId::InsertParent => self.insert_parent_node(ctx),
+            CommandId::MergeSiblings => self.merge_selected_siblings(ctx),
+            CommandId::Delete => self.delete_selected(ctx),
+            CommandId::DeleteKeepChildren => self.delete_selected_keep_children(ctx),
+            CommandId::InsertTime => self.insert_current_time(ctx),
+            CommandId::ToggleFold => self.toggle_fold(ctx),
+            CommandId::Cancel => {
+                if self.linking_from.take().is_some() {
+                    self.set_status(ctx, tr(self.ui_lang(), "已取消创建箭头链接"));
+                } else if self.search.open {
+                    // T22：与搜索栏 Esc/× 等退出路径一致：关闭并恢复临时折叠。
+                    self.close_search();
+                } else if self.focus_root.is_some() {
+                    // T47：专注模式 Esc 退出并还原视图。
+                    self.exit_focus(ctx);
+                } else {
+                    self.clear_selection();
+                }
+            }
+            CommandId::MoveUp => self.move_selected_sibling(ctx, -1),
+            CommandId::MoveDown => self.move_selected_sibling(ctx, 1),
+            CommandId::Promote => self.promote_selected(ctx),
+            CommandId::Demote => self.demote_selected(ctx),
+            CommandId::ZoomIn => self.zoom_by(self.canvas, 1.2),
+            CommandId::ZoomOut => self.zoom_by(self.canvas, 1.0 / 1.2),
+            CommandId::ZoomReset => self.zoom_by(self.canvas, 1.0 / self.view.zoom.max(0.0001)),
+            CommandId::FitView => self.fit_pending = true,
+            CommandId::ToggleFullscreen => self.toggle_fullscreen(ctx),
+            CommandId::ToggleReadOnly => self.toggle_read_only(ctx),
+            CommandId::ToggleFocus => {
+                if self.focus_root.is_some() {
+                    self.exit_focus(ctx);
+                } else {
+                    self.enter_focus(ctx);
+                }
+            }
+            CommandId::ToggleNotesPanel => {
+                let visible = !self.prefs.show_notes_panel;
+                self.set_notes_panel_visible(visible, ctx);
+            }
+            CommandId::ToggleOutlineMode => {
+                let enabled = !self.outline_mode;
+                self.set_outline_mode(enabled, ctx);
+            }
+            CommandId::ToggleOutline => {
+                self.prefs.show_outline = !self.prefs.show_outline;
+                let shown = self.prefs.show_outline;
+                self.prefs.save();
+                self.set_status(
+                    ctx,
+                    if shown {
+                        tr(self.ui_lang(), "已显示左侧大纲面板")
+                    } else {
+                        tr(self.ui_lang(), "已隐藏左侧大纲面板")
+                    },
+                );
+            }
+            CommandId::ToggleInspector => {
+                self.prefs.show_inspector = !self.prefs.show_inspector;
+                let shown = self.prefs.show_inspector;
+                self.prefs.save();
+                self.set_status(
+                    ctx,
+                    if shown {
+                        tr(self.ui_lang(), "已显示右侧样式属性面板")
+                    } else {
+                        tr(self.ui_lang(), "已隐藏右侧样式属性面板")
+                    },
+                );
+            }
+            CommandId::ToggleMinimap => {
+                self.prefs.show_minimap = !self.prefs.show_minimap;
+                let shown = self.prefs.show_minimap;
+                self.prefs.save();
+                self.set_status(
+                    ctx,
+                    if shown {
+                        tr(self.ui_lang(), "已显示右下角缩略图")
+                    } else {
+                        tr(self.ui_lang(), "已隐藏右下角缩略图")
+                    },
+                );
+            }
+            CommandId::ToggleWrap => self.toggle_auto_wrap(ctx),
+            CommandId::ThemeLight => self.set_theme(ctx, ThemeMode::Light),
+            CommandId::ThemeDark => self.set_theme(ctx, ThemeMode::Dark),
+            CommandId::LayoutMindMap => self.set_layout_mode(ctx, LayoutMode::MindMap),
+            CommandId::LayoutLogic => self.set_layout_mode(ctx, LayoutMode::LogicRight),
+            CommandId::NavigateUp => self.navigate(NavDir::Up),
+            CommandId::NavigateDown => self.navigate(NavDir::Down),
+            CommandId::NavigateLeft => self.navigate(NavDir::Left),
+            CommandId::NavigateRight => self.navigate(NavDir::Right),
+            CommandId::GoHome => self.go_home(ctx),
+            CommandId::MapThemeClassic => self.set_map_theme(ctx, MapTheme::Classic),
+            CommandId::MapThemeBusiness => self.set_map_theme(ctx, MapTheme::Business),
+            CommandId::MapThemeColorful => self.set_map_theme(ctx, MapTheme::Colorful),
+            CommandId::MapThemePrint => self.set_map_theme(ctx, MapTheme::Print),
+            CommandId::MapThemeCustom => self.set_map_theme(ctx, MapTheme::Custom),
+            CommandId::NewTemplateMeeting => {
+                self.action_new_from_template(TemplateKind::Meeting, ctx)
+            }
+            CommandId::NewTemplateProject => {
+                self.action_new_from_template(TemplateKind::Project, ctx)
+            }
+            CommandId::NewTemplateStudy => self.action_new_from_template(TemplateKind::Study, ctx),
+            CommandId::NewTemplateSwot => self.action_new_from_template(TemplateKind::Swot, ctx),
+            CommandId::StyleBrushCopy => {
+                if let Some(id) = self.selected {
+                    self.copy_node_style(id, ctx);
+                }
+            }
+            CommandId::StyleBrushApply => {
+                self.apply_style_to_selected(ctx, false);
+            }
+            CommandId::StyleBrushApplyLevel => {
+                self.apply_style_to_selected(ctx, true);
+            }
+            CommandId::StyleBrushCancel => self.clear_style_brush(ctx),
+            CommandId::ImportCustomIcon => self.import_custom_icon_dialog(ctx),
+            CommandId::LanguageSystem => {
+                self.set_ui_language(Language::System);
+                self.prefs.save();
+            }
+            CommandId::LanguageZhCn => {
+                self.set_ui_language(Language::ZhCn);
+                self.prefs.save();
+            }
+            CommandId::LanguageEn => {
+                self.set_ui_language(Language::En);
+                self.prefs.save();
+            }
+            CommandId::OpenPreferences => self.open_preferences(),
+            CommandId::OpenPalette => self.open_command_palette(),
+            CommandId::Help => self.show_help = true,
+            CommandId::About => self.show_about = true,
+        }
+    }
+
+    /// T62：命令当前不可用的原因；None 表示可用（命令面板禁用项显示该原因）。
+    pub(crate) fn command_disabled_reason(&self, id: CommandId) -> Option<String> {
+        let lang = self.ui_lang();
+        // T47：只读模式禁止修改/撤销重做/保存；命令面板禁用项显示原因，执行入口仍有守卫。
+        if self.prefs.read_only && commands::is_mutating(id) {
+            return Some(
+                tr(
+                    lang,
+                    "只读模式：已禁止修改、撤销重做与保存（可在 视图 → 专注与只读 关闭）",
+                )
+                .to_string(),
+            );
+        }
+        let has_sel = self.selected.is_some();
+        let not_root = self
+            .selected
+            .map(|id| !self.map.is_root(id))
+            .unwrap_or(false);
+        let can_delete = self.selected_ids().iter().any(|id| !self.map.is_root(*id));
+        match id {
+            CommandId::Undo => self
+                .undo
+                .is_empty()
+                .then(|| tr(lang, "没有可撤销的操作").to_string()),
+            CommandId::Redo => self
+                .redo
+                .is_empty()
+                .then(|| tr(lang, "没有可重做的操作").to_string()),
+            CommandId::ReopenTab => self
+                .tabs
+                .closed
+                .is_empty()
+                .then(|| tr(lang, "没有可恢复的关闭标签页").to_string()),
+            CommandId::NextTab | CommandId::PrevTab => {
+                (self.tabs.entries.len() <= 1).then(|| tr(lang, "只有一个标签页").to_string())
+            }
+            CommandId::Cut | CommandId::Copy | CommandId::CopyText => {
+                (!has_sel).then(|| tr(lang, "未选择节点").to_string())
+            }
+            CommandId::Duplicate => {
+                if !has_sel {
+                    Some(tr(lang, "未选择节点").to_string())
+                } else if !not_root {
+                    Some(tr(lang, "根节点不能快速复制分支").to_string())
+                } else {
+                    None
+                }
+            }
+            CommandId::Paste => {
+                if !has_sel {
+                    Some(tr(lang, "未选择节点").to_string())
+                } else if self.clipboard.is_empty() && self.clipboard_text.is_none() {
+                    Some(tr(lang, "剪贴板为空（外部文本请直接用系统粘贴）").to_string())
+                } else {
+                    None
+                }
+            }
+            CommandId::SelectSiblings => {
+                if !has_sel {
+                    Some(tr(lang, "未选择节点").to_string())
+                } else if !not_root {
+                    Some(tr(lang, "根节点没有同级兄弟").to_string())
+                } else {
+                    None
+                }
+            }
+            CommandId::SelectChildren
+            | CommandId::SelectBranch
+            | CommandId::AddChild
+            | CommandId::AddSibling
+            | CommandId::AddSiblingBefore
+            | CommandId::EditNote
+            | CommandId::EditRich
+            | CommandId::InsertTime
+            | CommandId::ToggleFold => (!has_sel).then(|| tr(lang, "未选择节点").to_string()),
+            CommandId::EditNode => (!has_sel).then(|| tr(lang, "未选择节点").to_string()),
+            CommandId::OpenLink => {
+                if !has_sel {
+                    Some(tr(lang, "未选择节点").to_string())
+                } else {
+                    let has_link = self
+                        .selected
+                        .and_then(|id| self.map.find(id))
+                        .and_then(|n| n.link.as_deref())
+                        .map(|l| !l.trim().is_empty())
+                        .unwrap_or(false);
+                    (!has_link).then(|| {
+                        tr(lang, "当前节点没有链接（可用“编辑备注与链接”添加）").to_string()
+                    })
+                }
+            }
+            CommandId::CloneBranch => {
+                if !has_sel {
+                    Some(tr(lang, "未选择节点").to_string())
+                } else {
+                    match self.selected.map(|id| self.map.can_clone_node(id)) {
+                        Some(Err(msg)) => {
+                            Some(crate::i18n::tr_fmt(lang, "无法创建克隆节点：{}", &[&msg]))
+                        }
+                        _ => None,
+                    }
+                }
+            }
+            CommandId::DetachClone => {
+                if !has_sel {
+                    Some(tr(lang, "未选择节点").to_string())
+                } else if self
+                    .selected
+                    .map(|id| !self.map.is_clone_member(id))
+                    .unwrap_or(true)
+                {
+                    Some(tr(lang, "当前节点不是克隆成员").to_string())
+                } else {
+                    None
+                }
+            }
+            CommandId::LinkManager => (!has_sel).then(|| tr(lang, "未选择节点").to_string()),
+            CommandId::LinkBack => self
+                .link_history
+                .back
+                .is_empty()
+                .then(|| tr(lang, "没有可后退的链接导航").to_string()),
+            CommandId::LinkForward => self
+                .link_history
+                .forward
+                .is_empty()
+                .then(|| tr(lang, "没有可前进的链接导航").to_string()),
+            CommandId::CopyNodeLinkLocal => {
+                if !has_sel {
+                    Some(tr(lang, "未选择节点").to_string())
+                } else {
+                    let missing_id = self
+                        .selected
+                        .and_then(|id| self.map.find(id))
+                        .map(|n| n.file_id.as_deref().map(str::trim).unwrap_or("").is_empty())
+                        .unwrap_or(false);
+                    (missing_id && self.prefs.read_only).then(|| {
+                        tr(lang, "只读模式：目标节点尚未分配链接 ID，无法复制节点链接").to_string()
+                    })
+                }
+            }
+            CommandId::CopyNodeLinkCrossMap => {
+                if !has_sel {
+                    Some(tr(lang, "未选择节点").to_string())
+                } else if self.file_path.is_none() {
+                    Some(tr(lang, "当前文档尚未保存，无法生成跨图相对链接").to_string())
+                } else {
+                    None
+                }
+            }
+            CommandId::ArrowEditor => {
+                if !has_sel {
+                    Some(tr(lang, "未选择节点").to_string())
+                } else if self
+                    .selected
+                    .and_then(|id| self.map.find(id))
+                    .map(|n| n.arrowlinks.is_empty())
+                    .unwrap_or(true)
+                {
+                    Some(tr(lang, "当前节点没有可编辑的箭头").to_string())
+                } else {
+                    None
+                }
+            }
+            CommandId::Delete => {
+                if !has_sel {
+                    Some(tr(lang, "未选择节点").to_string())
+                } else if !can_delete {
+                    Some(tr(lang, "根节点不可删除").to_string())
+                } else {
+                    None
+                }
+            }
+            CommandId::DeleteKeepChildren => {
+                if !has_sel {
+                    Some(tr(lang, "未选择节点").to_string())
+                } else if !not_root {
+                    Some(tr(lang, "根节点不可删除").to_string())
+                } else {
+                    None
+                }
+            }
+            CommandId::MoveUp | CommandId::MoveDown => {
+                if !has_sel {
+                    Some(tr(lang, "未选择节点").to_string())
+                } else if !not_root {
+                    Some(tr(lang, "根节点不能移动").to_string())
+                } else {
+                    None
+                }
+            }
+            CommandId::Promote => {
+                if !has_sel {
+                    Some(tr(lang, "未选择节点").to_string())
+                } else if self
+                    .selected
+                    .map(|id| !self.map.can_promote(id))
+                    .unwrap_or(true)
+                {
+                    Some(tr(lang, "当前节点无法升级（已是根的子节点）").to_string())
+                } else {
+                    None
+                }
+            }
+            CommandId::Demote => {
+                if !has_sel {
+                    Some(tr(lang, "未选择节点").to_string())
+                } else if self
+                    .selected
+                    .map(|id| !self.map.can_demote(id))
+                    .unwrap_or(true)
+                {
+                    Some(tr(lang, "当前节点无法降级（前面没有同级节点可作父节点）").to_string())
+                } else {
+                    None
+                }
+            }
+            CommandId::InsertParent => self
+                .batch_top_level_selected()
+                .is_empty()
+                .then(|| tr(lang, "没有可归组的选中节点").to_string()),
+            CommandId::MergeSiblings => (!has_sel).then(|| tr(lang, "未选择节点").to_string()),
+            CommandId::Replace => self
+                .replace_blocked()
+                .then(|| tr(lang, "请先结束节点编辑或关闭确认窗口").to_string()),
+            CommandId::StyleBrushCopy => (!has_sel).then(|| tr(lang, "未选择节点").to_string()),
+            CommandId::StyleBrushApply => {
+                if self.style_brush.is_none() {
+                    Some(
+                        tr(
+                            lang,
+                            "尚未复制节点样式（请先使用“格式刷：复制选中节点样式”）",
+                        )
+                        .to_string(),
+                    )
+                } else if self.style_brush_targets(false).is_empty() {
+                    Some(tr(lang, "当前选区没有可套用的目标节点").to_string())
+                } else {
+                    None
+                }
+            }
+            CommandId::StyleBrushApplyLevel => {
+                if self.style_brush.is_none() {
+                    Some(
+                        tr(
+                            lang,
+                            "尚未复制节点样式（请先使用“格式刷：复制选中节点样式”）",
+                        )
+                        .to_string(),
+                    )
+                } else if self.style_brush_targets(true).is_empty() {
+                    Some(tr(lang, "当前选区没有与来源同层级的节点").to_string())
+                } else {
+                    None
+                }
+            }
+            CommandId::StyleBrushCancel => self
+                .style_brush
+                .is_none()
+                .then(|| tr(lang, "当前没有活动的格式刷").to_string()),
+            _ => None,
+        }
+    }
+
+    /// T62：打开首选项窗口（复制当前偏好作为草稿；取消不写入）。
+    pub(crate) fn open_preferences(&mut self) {
+        if !self.show_preferences {
+            self.prefs_edit = Some(self.prefs.clone());
+            self.prefs_msg.clear();
+            self.prefs_shortcut_input.clear();
+            self.prefs_shortcut_target = CommandId::OpenPreferences;
+        }
+        self.show_preferences = true;
+    }
+
+    /// T62：应用首选项草稿：写回配置项、刷新样式/主题/界面字号并持久化。
+    ///
+    /// 只覆盖可配置项，不触碰最近文件、收藏与过滤预设等用户数据。
+    pub(crate) fn apply_prefs_draft(&mut self, ctx: &Context, draft: AppPrefs) {
+        self.prefs.theme = draft.theme;
+        self.prefs.layout_mode = draft.layout_mode;
+        self.prefs.auto_wrap = draft.auto_wrap;
+        self.prefs.show_outline = draft.show_outline;
+        self.prefs.show_inspector = draft.show_inspector;
+        self.prefs.show_minimap = draft.show_minimap;
+        self.prefs.show_notes_panel = draft.show_notes_panel;
+        self.prefs.read_only = draft.read_only;
+        // T33/T34：首选项草稿与主题/模板键兼容，应用时不覆盖这些新键。
+        self.prefs.map_theme = draft.map_theme;
+        self.prefs.custom_map_theme = draft.custom_map_theme.clone();
+        // T73：界面语言仅影响后续界面渲染，不改写文档与快捷键绑定。
+        self.prefs.language = draft.language;
+        self.prefs.history_interval_secs = draft.history_interval_secs;
+        self.prefs.history_limit = draft.history_limit;
+        self.prefs.key_bindings = draft.key_bindings;
+        self.prefs.node_font_size = draft.node_font_size;
+        self.prefs.ui_font_size = draft.ui_font_size;
+        self.prefs.wrap_width = draft.wrap_width;
+        self.prefs.autosave_interval_secs = draft.autosave_interval_secs;
+        self.refresh_style_from_prefs();
+        apply_visuals(ctx, self.prefs.theme);
+        apply_ui_font(ctx, self.prefs.ui_font_size);
+        self.prefs.save();
+        // 已应用新配置：旧加载问题不再提示（用户显式保存了新值）。
+        self.prefs_issues.clear();
+        self.prefs_edit = None;
+        self.show_preferences = false;
+        self.set_status(ctx, tr(self.ui_lang(), "首选项已保存并应用"));
+    }
+
+    /// T62：打开命令面板。
+    pub(crate) fn open_command_palette(&mut self) {
+        self.palette = Some(PaletteState::default());
     }
 
     // -----------------------------------------------------------------------
@@ -12377,6 +13110,22 @@ impl eframe::App for FreemindApp {
                 }
             }
             if let Some(path) = open_candidate {
+                // 截图验证辅助：T62 首选项窗口与命令面板（仅 screenshot feature 构建）。
+                #[cfg(feature = "screenshot")]
+                if std::env::var_os("FREEMIND_SCREENSHOT_PREFS").is_some() && !self.show_preferences
+                {
+                    self.open_preferences();
+                }
+                #[cfg(feature = "screenshot")]
+                if std::env::var_os("FREEMIND_SCREENSHOT_PALETTE").is_some()
+                    && self.palette.is_none()
+                {
+                    self.open_command_palette();
+                    if let Some(state) = self.palette.as_mut() {
+                        state.query = "重做".to_string();
+                        state.focus_pending = false;
+                    }
+                }
                 self.open_path_with_backup(&path, ctx);
             }
         }
@@ -12533,6 +13282,24 @@ fn apply_visuals(ctx: &Context, mode: ThemeMode) {
         ThemeMode::Light => ctx.set_visuals(egui::Visuals::light()),
         ThemeMode::Dark => ctx.set_visuals(egui::Visuals::dark()),
     }
+}
+
+/// T62：应用界面字号偏好（以 egui 默认样式为基准缩放全部文本样式，避免重复调用叠加缩放）。
+fn apply_ui_font(ctx: &Context, ui_font_size: f32) {
+    let size = if ui_font_size.is_finite() {
+        ui_font_size.clamp(11.0, 22.0)
+    } else {
+        14.0
+    };
+    let scale = size / 14.0;
+    let base = egui::Style::default();
+    ctx.all_styles_mut(|style| {
+        for (text_style, font_id) in style.text_styles.iter_mut() {
+            if let Some(base_font) = base.text_styles.get(text_style) {
+                font_id.size = base_font.size * scale;
+            }
+        }
+    });
 }
 
 /// 校验外部链接协议白名单，仅允许安全链接（防止恶意 .mm 借 ShellExecute 执行本地程序）。
@@ -13462,6 +14229,13 @@ mod tests {
             prefs: AppPrefs::default(),
             color_inputs: StyleColorInputs::default(),
             style_brush: None,
+            show_preferences: false,
+            prefs_edit: None,
+            prefs_issues: Vec::new(),
+            prefs_msg: String::new(),
+            prefs_shortcut_target: CommandId::OpenPreferences,
+            prefs_shortcut_input: String::new(),
+            palette: None,
             canvas: Rect::NOTHING,
             fit_pending: false,
             ensure_visible_pending: None,
@@ -28349,5 +29123,1302 @@ mod tests {
             .export_dialog_bytes(&ExportDialogState::new(ExportKind::Svg), None)
             .unwrap();
         assert_ne!(svg_clone, svg_arrow, "克隆同步编辑应反映到导出");
+    }
+
+    /// T61 测试辅助：在“输入框聚焦/未聚焦”上下文中注入一帧事件并调用快捷键处理。
+    fn run_shortcuts_with_input(
+        app: &mut FreemindApp,
+        ctx: &Context,
+        events: Vec<eframe::egui::Event>,
+        modifiers: eframe::egui::Modifiers,
+        input_focused: bool,
+    ) {
+        let raw = eframe::egui::RawInput {
+            events,
+            modifiers,
+            focused: true,
+            ..Default::default()
+        };
+        let input_id = eframe::egui::Id::new("t61-test-input");
+        let _ = ctx.run(raw, |ctx| {
+            if input_focused {
+                ctx.memory_mut(|m| m.request_focus(input_id));
+            } else if ctx.memory(|m| m.has_focus(input_id)) {
+                ctx.memory_mut(|m| m.surrender_focus(input_id));
+            }
+            app.handle_shortcuts(ctx);
+        });
+    }
+
+    /// T61 测试辅助：渲染一帧命令面板/首选项窗口（无头 egui，状态机冒烟）。
+    fn run_ui_frame(
+        ctx: &Context,
+        events: Vec<eframe::egui::Event>,
+        modifiers: eframe::egui::Modifiers,
+        app: &mut FreemindApp,
+        mut draw: impl FnMut(&mut FreemindApp, &Context),
+    ) {
+        let raw = eframe::egui::RawInput {
+            events,
+            modifiers,
+            focused: true,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 820.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| draw(app, ctx));
+    }
+
+    #[test]
+    fn t61_快捷键经命令表分发与自定义覆盖可重置() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        // 默认方案：Enter 添加兄弟（Canvas 上下文）。
+        app.select_only(a);
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::Enter)],
+            eframe::egui::Modifiers::default(),
+        );
+        assert!(
+            app.editing.as_ref().map(|e| e.is_new).unwrap_or(false),
+            "默认 Enter 应添加兄弟节点"
+        );
+        app.cancel_edit(&ctx);
+
+        // 覆盖 AddSibling 为 Ctrl+Shift+J：新组合生效，旧 Enter 不再触发。
+        app.prefs.key_bindings.insert(
+            commands::CommandId::AddSibling,
+            commands::Shortcut::parse("Ctrl+Shift+J").unwrap(),
+        );
+        app.select_only(a);
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::Enter)],
+            eframe::egui::Modifiers::default(),
+        );
+        assert!(app.editing.is_none(), "覆盖后旧快捷键不应再触发");
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::J)],
+            eframe::egui::Modifiers {
+                command: true,
+                shift: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            app.editing.is_some(),
+            "自定义组合 Ctrl+Shift+J 应触发添加兄弟"
+        );
+        app.cancel_edit(&ctx);
+
+        // 重置（清空覆盖）恢复 FreeMind 兼容方案。
+        app.prefs.key_bindings.clear();
+        app.select_only(a);
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::Enter)],
+            eframe::egui::Modifiers::default(),
+        );
+        assert!(app.editing.is_some(), "重置后 Enter 应恢复");
+        app.cancel_edit(&ctx);
+
+        // F1（全局）打开帮助；帮助窗口打开时 Ctrl+F 仍可用（既有行为）。
+        assert!(!app.show_help);
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::F1)],
+            eframe::egui::Modifiers::default(),
+        );
+        assert!(app.show_help, "F1 应打开快捷键与操作帮助");
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::F)],
+            eframe::egui::Modifiers {
+                command: true,
+                ..Default::default()
+            },
+        );
+        assert!(app.search.open, "帮助窗口打开时 Ctrl+F 仍应打开搜索");
+        app.close_search();
+        app.show_help = false;
+    }
+
+    #[test]
+    fn t61_冲突绑定不执行且状态栏提示() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        app.select_only(a);
+        let count_before = app.map.total_nodes();
+        let xml_before = mm::to_xml(&app.map).unwrap();
+
+        // 把“添加兄弟”改到 Ctrl+D（与“快速复制分支”冲突）。
+        app.prefs.key_bindings.insert(
+            commands::CommandId::AddSibling,
+            commands::Shortcut::parse("Ctrl+D").unwrap(),
+        );
+        assert_eq!(app.prefs.conflicts().len(), 1);
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::D)],
+            eframe::egui::Modifiers {
+                command: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            mm::to_xml(&app.map).unwrap(),
+            xml_before,
+            "冲突组合不应执行任何命令"
+        );
+        assert_eq!(app.map.total_nodes(), count_before);
+        assert!(app.editing.is_none());
+        assert!(
+            app.status.contains("快捷键冲突"),
+            "状态栏应提示冲突，实际：{}",
+            app.status
+        );
+
+        // 清空冲突后 Ctrl+D 恢复快速复制分支。
+        app.prefs.key_bindings.clear();
+        assert!(app.prefs.conflicts().is_empty());
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::D)],
+            eframe::egui::Modifiers {
+                command: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            app.map.total_nodes() > count_before,
+            "重置冲突后 Ctrl+D 应复制分支"
+        );
+        assert!(app.map.find(b).is_some());
+    }
+
+    #[test]
+    fn t61_输入框与画布快捷键上下文分离() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        app.select_only(a);
+        let count_before = app.map.total_nodes();
+        let ctrl = eframe::egui::Modifiers {
+            command: true,
+            ..Default::default()
+        };
+        let ctrl_shift = eframe::egui::Modifiers {
+            command: true,
+            shift: true,
+            ..Default::default()
+        };
+
+        // 输入框聚焦：画布命令（Enter/Delete/直接键入）均不触发。
+        run_shortcuts_with_input(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::Enter)],
+            eframe::egui::Modifiers::default(),
+            true,
+        );
+        assert!(app.editing.is_none(), "输入框聚焦时 Enter 不应添加兄弟");
+        run_shortcuts_with_input(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::Delete)],
+            eframe::egui::Modifiers::default(),
+            true,
+        );
+        assert_eq!(app.map.total_nodes(), count_before);
+        run_shortcuts_with_input(
+            &mut app,
+            &ctx,
+            vec![eframe::egui::Event::Text("X".into())],
+            eframe::egui::Modifiers::default(),
+            true,
+        );
+        assert!(app.editing.is_none(), "输入框聚焦时直接键入应留给输入框");
+
+        // 全局命令在输入框聚焦时仍可用。
+        run_shortcuts_with_input(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::F)],
+            ctrl,
+            true,
+        );
+        assert!(app.search.open, "输入框聚焦时 Ctrl+F 查找应可用");
+        app.close_search();
+        run_shortcuts_with_input(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::Comma)],
+            ctrl,
+            true,
+        );
+        assert!(app.show_preferences, "输入框聚焦时 Ctrl+, 应打开首选项");
+        app.show_preferences = false;
+        app.prefs_edit = None;
+        run_shortcuts_with_input(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::P)],
+            ctrl_shift,
+            true,
+        );
+        assert!(
+            app.palette.is_some(),
+            "输入框聚焦时 Ctrl+Shift+P 应打开命令面板"
+        );
+        app.palette = None;
+
+        // 帮助窗口打开时：全局查找可用，但画布 Enter 不触发。
+        app.show_help = true;
+        run_shortcuts(&mut app, &ctx, vec![key_event(eframe::egui::Key::F)], ctrl);
+        assert!(app.search.open, "帮助窗口打开时全局查找仍可用");
+        app.close_search();
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::Enter)],
+            eframe::egui::Modifiers::default(),
+        );
+        assert!(app.editing.is_none(), "帮助窗口打开时画布 Enter 不应触发");
+        app.show_help = false;
+
+        // 释放输入焦点后画布 Enter 恢复。
+        run_shortcuts_with_input(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::Enter)],
+            eframe::egui::Modifiers::default(),
+            false,
+        );
+        assert!(app.editing.is_some(), "输入焦点释放后画布快捷键应恢复");
+        app.cancel_edit(&ctx);
+    }
+
+    #[test]
+    fn t61_系统剪切复制事件按上下文处理() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        app.select_only(a);
+        let before = mm::to_xml(&app.map).unwrap();
+
+        // 真实窗口后端的 Ctrl+C 转成 Event::Copy：复制选中子树。
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![eframe::egui::Event::Copy],
+            eframe::egui::Modifiers::default(),
+        );
+        assert_eq!(app.clipboard.len(), 1, "Copy 事件应填入内部剪贴板");
+
+        // Ctrl+X 转成 Event::Cut：剪切并一次撤销。
+        app.select_only(b);
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![eframe::egui::Event::Cut],
+            eframe::egui::Modifiers::default(),
+        );
+        assert!(app.map.find(b).is_none(), "Cut 事件应移除选中节点");
+        assert_eq!(app.undo.len(), 1);
+        app.do_undo(&ctx);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+
+        // Windows 后端把 Shift+Delete 也转成 Cut 事件：保持“删除但保留孩子”。
+        let p = app.map.add_child(root, "P", None).unwrap();
+        let c1 = app.map.add_child(p, "C1", None).unwrap();
+        app.select_only(p);
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![eframe::egui::Event::Cut],
+            eframe::egui::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        assert!(app.map.find(p).is_none(), "应删除 P");
+        assert_eq!(
+            app.map.parent_of(c1),
+            Some(root),
+            "Shift+Delete 应保留孩子并提升到原父节点"
+        );
+        app.do_undo(&ctx);
+        assert!(app.map.find(p).is_some());
+        assert_eq!(app.map.parent_of(c1), Some(p));
+    }
+
+    #[test]
+    fn t61_偏好配置往返与坏配置回退() {
+        let mut prefs = AppPrefs {
+            theme: ThemeMode::Dark,
+            layout_mode: LayoutMode::LogicRight,
+            auto_wrap: true,
+            wrap_width: 360.0,
+            node_font_size: 16.0,
+            ui_font_size: 16.0,
+            autosave_interval_secs: 30,
+            show_outline: true,
+            history_interval_secs: 45,
+            history_limit: 8,
+            map_theme: MapTheme::Custom,
+            custom_map_theme: CustomMapTheme {
+                background: "#112233".into(),
+                root_fill: "#445566".into(),
+                accent: "#778899".into(),
+            },
+            language: Language::En,
+            ..AppPrefs::default()
+        };
+        prefs.recent_files.push(PathBuf::from("C:/样例/最近.mm"));
+        prefs.favorite_files.push(PathBuf::from("C:/样例/收藏.mm"));
+        let custom = commands::Shortcut::parse("Ctrl+Shift+J").unwrap();
+        prefs
+            .key_bindings
+            .insert(commands::CommandId::AddSibling, custom);
+        let text = prefs.to_text();
+        let back = AppPrefs::from_text(&text);
+        assert_eq!(back.theme, ThemeMode::Dark);
+        assert_eq!(back.layout_mode, LayoutMode::LogicRight);
+        assert_eq!(back.wrap_width, 360.0);
+        assert_eq!(back.node_font_size, 16.0);
+        assert_eq!(back.ui_font_size, 16.0);
+        assert_eq!(back.autosave_interval_secs, 30);
+        assert_eq!(back.history_interval_secs, 45);
+        assert_eq!(back.history_limit, 8);
+        assert!(back.show_outline);
+        assert_eq!(back.map_theme, MapTheme::Custom);
+        assert_eq!(back.custom_map_theme.background, "#112233");
+        assert_eq!(back.custom_map_theme.root_fill, "#445566");
+        assert_eq!(back.custom_map_theme.accent, "#778899");
+        assert_eq!(back.language, Language::En);
+        assert_eq!(back.recent_files, prefs.recent_files);
+        assert_eq!(back.favorite_files, prefs.favorite_files);
+        assert_eq!(
+            back.key_bindings.get(&commands::CommandId::AddSibling),
+            Some(&custom)
+        );
+        // 第二次保存保持稳定（不重复字段、不丢有效项）。
+        assert_eq!(back.to_text(), text);
+        // 布局样式由偏好推导：主节点 +5 / 一级分支 +1.5 / 折行宽度。
+        let style = prefs.layout_style();
+        assert_eq!(style.root_font, 21.0);
+        assert_eq!(style.level1_font, 17.5);
+        assert_eq!(style.node_font, 16.0);
+        assert_eq!(style.max_text_w, Some(360.0));
+        assert_eq!(style.map_theme, MapTheme::Custom);
+        assert_eq!(style.custom_map_theme.background, "#112233");
+        assert!(matches!(style.mode, LayoutMode::LogicRight));
+
+        // 越界值钳制到允许范围（不视为坏配置）。
+        let (clamped, issues) = AppPrefs::from_text_report(
+            "node_font_size=100\nui_font_size=1\nwrap_width=9999\nautosave_interval_secs=0\n",
+        );
+        assert!(issues.is_empty(), "钳制不应报坏配置：{issues:?}");
+        assert_eq!(clamped.node_font_size, 28.0);
+        assert_eq!(clamped.ui_font_size, 11.0);
+        assert_eq!(clamped.wrap_width, 1200.0);
+        assert_eq!(clamped.autosave_interval_secs, 5);
+
+        // 坏配置逐项回退默认，有效项保留，并报告问题。
+        let (bad, issues) = AppPrefs::from_text_report(
+            "theme=neon\nmap_theme=neon\nmap_custom_bg=zzz\nlayout=weird\nauto_wrap=yes\nshow_outline=maybe\n\
+             history_interval_secs=abc\nhistory_limit=-3\nnode_font_size=abc\n\
+             ui_font_size=NaN\nwrap_width=inf\nautosave_interval_secs=oops\n\
+             keybind.file.save=Ctrl+???\nkeybind.no.such=Cmd+S\n\
+             keybind.edit.undo=Ctrl+Shift+U\nnot a config line\n",
+        );
+        assert_eq!(bad.theme, ThemeMode::Light);
+        assert_eq!(bad.map_theme, MapTheme::Classic);
+        assert_eq!(bad.custom_map_theme.background, "#f5f6f8");
+        assert_eq!(bad.layout_mode, LayoutMode::MindMap);
+        assert!(bad.auto_wrap, "无效布尔值应保留默认 true");
+        assert!(!bad.show_outline);
+        assert_eq!(bad.history_interval_secs, 300);
+        assert_eq!(bad.history_limit, 30);
+        assert_eq!(bad.node_font_size, 13.0);
+        assert_eq!(bad.ui_font_size, 14.0);
+        assert_eq!(bad.wrap_width, 280.0);
+        assert_eq!(bad.autosave_interval_secs, 120);
+        assert_eq!(
+            bad.key_bindings.get(&commands::CommandId::Undo),
+            Some(&commands::Shortcut::parse("Ctrl+Shift+U").unwrap()),
+            "有效快捷键覆盖应保留"
+        );
+        assert!(
+            !bad.key_bindings.contains_key(&commands::CommandId::Save),
+            "非法快捷键应回退默认"
+        );
+        assert!(issues.len() >= 10, "应逐项报告坏配置：{issues:?}");
+        assert!(issues.iter().any(|i| i.contains("主题")));
+        assert!(issues.iter().any(|i| i.contains("无法解析的配置行")));
+
+        // 配置内冲突也报告（不影响其它配置项）。
+        let (conf, conf_issues) = AppPrefs::from_text_report("keybind.edit.redo=Ctrl+S\n");
+        assert!(
+            conf_issues.iter().any(|i| i.contains("快捷键冲突")),
+            "冲突应进入问题列表：{conf_issues:?}"
+        );
+        assert_eq!(conf.conflicts().len(), 1);
+        assert_eq!(
+            conf.conflicts()[0].commands,
+            vec![commands::CommandId::Save, commands::CommandId::Redo]
+        );
+    }
+
+    #[test]
+    fn t62_偏好文件持久化与坏文件回退() {
+        let dir = t15_dir("t62-prefs");
+        let path = dir.join("prefs.txt");
+        let mut prefs = AppPrefs {
+            theme: ThemeMode::Dark,
+            node_font_size: 15.0,
+            ui_font_size: 15.0,
+            wrap_width: 320.0,
+            autosave_interval_secs: 20,
+            ..AppPrefs::default()
+        };
+        prefs.key_bindings.insert(
+            commands::CommandId::AddChild,
+            commands::Shortcut::parse("Ctrl+Shift+Enter").unwrap(),
+        );
+        prefs.save_to(&path);
+        let first = std::fs::read_to_string(&path).unwrap();
+        let (loaded, issues) = AppPrefs::load_from(&path);
+        assert!(issues.is_empty(), "写入后读取不应有问题：{issues:?}");
+        assert_eq!(loaded.to_text(), first);
+        assert_eq!(loaded.theme, ThemeMode::Dark);
+        assert_eq!(loaded.node_font_size, 15.0);
+        assert_eq!(loaded.wrap_width, 320.0);
+        assert_eq!(loaded.autosave_interval_secs, 20);
+        // 第二次保存仍稳定。
+        loaded.save_to(&path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+
+        // 文本坏配置：回退默认并报告，其余有效项保留。
+        std::fs::write(&path, "theme=neon\nnode_font_size=20\n").unwrap();
+        let (bad, issues) = AppPrefs::load_from(&path);
+        assert_eq!(bad.theme, ThemeMode::Light);
+        assert_eq!(bad.node_font_size, 20.0, "同文件中的有效项应保留");
+        assert!(issues.iter().any(|i| i.contains("主题")));
+
+        // 非 UTF-8 损坏文件：整体回退默认并报告读取问题。
+        std::fs::write(&path, [0xff_u8, 0xfe, 0xfd]).unwrap();
+        let (corrupt, issues) = AppPrefs::load_from(&path);
+        assert_eq!(corrupt.to_text(), AppPrefs::default().to_text());
+        assert!(
+            issues.iter().any(|i| i.contains("无法读取偏好文件")),
+            "应报告文件读取失败：{issues:?}"
+        );
+
+        // 不存在的文件静默使用默认值。
+        let (missing, issues) = AppPrefs::load_from(&dir.join("does-not-exist.txt"));
+        assert!(issues.is_empty());
+        assert_eq!(missing.to_text(), AppPrefs::default().to_text());
+
+        // 恢复默认设置保留最近/收藏与路径覆盖，仅重置可配置项。
+        let mut reset = AppPrefs {
+            theme: ThemeMode::Dark,
+            node_font_size: 22.0,
+            auto_wrap: false,
+            config_path_override: Some(path.clone()),
+            ..AppPrefs::default()
+        };
+        reset.recent_files.push(PathBuf::from("C:/样例/a.mm"));
+        reset.favorite_files.push(PathBuf::from("C:/样例/b.mm"));
+        reset.key_bindings.insert(
+            commands::CommandId::Save,
+            commands::Shortcut::parse("Ctrl+Shift+S").unwrap(),
+        );
+        reset.reset_configurable();
+        assert_eq!(reset.theme, ThemeMode::Light);
+        assert_eq!(reset.node_font_size, 13.0);
+        assert!(reset.auto_wrap);
+        assert!(reset.key_bindings.is_empty());
+        assert_eq!(reset.recent_files, vec![PathBuf::from("C:/样例/a.mm")]);
+        assert_eq!(reset.favorite_files, vec![PathBuf::from("C:/样例/b.mm")]);
+        assert_eq!(reset.config_path_override, Some(path));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t62_首选项应用不改写用户内容并持久化() {
+        let ctx = Context::default();
+        let dir = t15_dir("t62-apply");
+        let prefs_path = dir.join("prefs.txt");
+        let mut app = test_app();
+        app.prefs.config_path_override = Some(prefs_path.clone());
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "中文 😀 名称", None).unwrap();
+        if let Some(node) = app.map.find_mut(a) {
+            node.note = Some("备注 <b>原始内容</b>".into());
+            node.link = Some("https://example.com/原样".into());
+        }
+        let xml_before = mm::to_xml(&app.map).unwrap();
+        let title_before = app.map.find(a).unwrap().text.clone();
+        let note_before = app.map.find(a).unwrap().note.clone();
+        let dirty_before = app.dirty;
+
+        let mut draft = app.prefs.clone();
+        draft.theme = ThemeMode::Dark;
+        draft.node_font_size = 16.0;
+        draft.ui_font_size = 16.0;
+        draft.wrap_width = 360.0;
+        draft.auto_wrap = true;
+        draft.layout_mode = LayoutMode::LogicRight;
+        draft.show_outline = true;
+        draft.show_inspector = true;
+        draft.show_minimap = false;
+        draft.history_interval_secs = 45;
+        draft.history_limit = 8;
+        draft.autosave_interval_secs = 30;
+        let custom = commands::Shortcut::parse("Ctrl+Shift+O").unwrap();
+        draft
+            .key_bindings
+            .insert(commands::CommandId::ToggleOutline, custom);
+        app.open_preferences();
+        app.apply_prefs_draft(&ctx, draft);
+
+        assert!(!app.show_preferences);
+        assert_eq!(app.prefs.theme, ThemeMode::Dark);
+        assert_eq!(app.prefs.node_font_size, 16.0);
+        assert_eq!(app.prefs.ui_font_size, 16.0);
+        assert_eq!(app.prefs.wrap_width, 360.0);
+        assert_eq!(app.prefs.history_interval_secs, 45);
+        assert_eq!(app.prefs.history_limit, 8);
+        assert_eq!(app.prefs.autosave_interval_secs, 30);
+        assert!(app.prefs.show_outline && app.prefs.show_inspector);
+        assert!(!app.prefs.show_minimap);
+        assert_eq!(
+            app.prefs
+                .key_bindings
+                .get(&commands::CommandId::ToggleOutline),
+            Some(&custom)
+        );
+        // 布局样式与字号/折行/模式联动。
+        assert_eq!(app.style.root_font, 21.0);
+        assert_eq!(app.style.level1_font, 17.5);
+        assert_eq!(app.style.node_font, 16.0);
+        assert_eq!(app.style.max_text_w, Some(360.0));
+        assert!(matches!(app.style.mode, LayoutMode::LogicRight));
+        // 界面/主题/字体/折行切换不改写用户内容，不置脏。
+        assert_eq!(mm::to_xml(&app.map).unwrap(), xml_before);
+        assert_eq!(app.map.find(a).unwrap().text, title_before);
+        assert_eq!(app.map.find(a).unwrap().note, note_before);
+        assert_eq!(app.dirty, dirty_before);
+        // 偏好已持久化到覆盖路径，可重新读取且二次保存稳定。
+        let saved = std::fs::read_to_string(&prefs_path).unwrap();
+        let (loaded, issues) = AppPrefs::from_text_report(&saved);
+        assert!(issues.is_empty(), "保存后的配置应无问题：{issues:?}");
+        assert_eq!(loaded.theme, ThemeMode::Dark);
+        assert_eq!(loaded.node_font_size, 16.0);
+        assert_eq!(loaded.wrap_width, 360.0);
+        assert_eq!(loaded.autosave_interval_secs, 30);
+        assert_eq!(
+            loaded.key_bindings.get(&commands::CommandId::ToggleOutline),
+            Some(&custom)
+        );
+        assert_eq!(loaded.to_text(), saved);
+
+        // 再次切换主题/折行仍不改写文档内容。
+        app.set_theme(&ctx, ThemeMode::Light);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), xml_before);
+        assert_eq!(app.dirty, dirty_before);
+        let mut draft2 = app.prefs.clone();
+        draft2.auto_wrap = false;
+        draft2.wrap_width = 420.0;
+        app.apply_prefs_draft(&ctx, draft2);
+        assert_eq!(app.style.max_text_w, None);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), xml_before);
+        // 重新开启折行时使用偏好中的宽度（而非硬编码 280）。
+        app.toggle_auto_wrap(&ctx);
+        assert!(app.prefs.auto_wrap);
+        assert_eq!(app.style.max_text_w, Some(420.0));
+        assert_eq!(mm::to_xml(&app.map).unwrap(), xml_before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t62_命令面板与首选项窗口行为() {
+        let ctx = Context::default();
+        let dir = t15_dir("t62-panels");
+        let mut app = test_app();
+        app.prefs.config_path_override = Some(dir.join("prefs.txt"));
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let ctrl = eframe::egui::Modifiers {
+            command: true,
+            ..Default::default()
+        };
+        let ctrl_shift = eframe::egui::Modifiers {
+            command: true,
+            shift: true,
+            ..Default::default()
+        };
+
+        // 禁用原因：撤销/重做/恢复标签页/切换标签页/根节点复制/无链接。
+        app.select_only(root);
+        assert!(app
+            .command_disabled_reason(commands::CommandId::Undo)
+            .unwrap()
+            .contains("撤销"));
+        assert!(app
+            .command_disabled_reason(commands::CommandId::Redo)
+            .unwrap()
+            .contains("重做"));
+        assert!(app
+            .command_disabled_reason(commands::CommandId::ReopenTab)
+            .is_some());
+        assert!(app
+            .command_disabled_reason(commands::CommandId::NextTab)
+            .is_some());
+        assert!(app
+            .command_disabled_reason(commands::CommandId::Duplicate)
+            .unwrap()
+            .contains("根节点"));
+        assert!(app
+            .command_disabled_reason(commands::CommandId::OpenLink)
+            .unwrap()
+            .contains("没有链接"));
+        assert!(app
+            .command_disabled_reason(commands::CommandId::Paste)
+            .unwrap()
+            .contains("剪贴板为空"));
+        app.select_only(a);
+        assert!(app
+            .command_disabled_reason(commands::CommandId::Duplicate)
+            .is_none());
+        app.clipboard.push(app.map.find(b).unwrap().clone());
+        assert!(app
+            .command_disabled_reason(commands::CommandId::Paste)
+            .is_none());
+        app.map.find_mut(a).unwrap().link = Some("https://example.com".into());
+        assert!(app
+            .command_disabled_reason(commands::CommandId::OpenLink)
+            .is_none());
+        // 有编辑状态时替换禁用并说明原因。
+        let prev_dirty = app.dirty;
+        app.start_edit(a, false, prev_dirty);
+        assert!(app
+            .command_disabled_reason(commands::CommandId::Replace)
+            .unwrap()
+            .contains("编辑"));
+        app.cancel_edit(&ctx);
+
+        // Ctrl+, 打开首选项；打开期间屏蔽画布与全局快捷键。
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::Comma)],
+            ctrl,
+        );
+        assert!(app.show_preferences);
+        assert!(app.prefs_edit.is_some());
+        let count_before = app.map.total_nodes();
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::Enter)],
+            eframe::egui::Modifiers::default(),
+        );
+        assert!(app.editing.is_none(), "首选项打开时画布快捷键应被屏蔽");
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::P)],
+            ctrl_shift,
+        );
+        assert!(app.palette.is_none(), "首选项打开时不应再打开命令面板");
+        assert_eq!(app.map.total_nodes(), count_before);
+
+        // 首选项窗口渲染：草稿编辑不写回，取消/关闭不修改偏好。
+        let prefs_before = app.prefs.to_text();
+        app.prefs_edit.as_mut().unwrap().theme = ThemeMode::Dark;
+        run_ui_frame(
+            &ctx,
+            Vec::new(),
+            eframe::egui::Modifiers::default(),
+            &mut app,
+            |app, ctx| app.preferences_window(ctx),
+        );
+        assert!(app.show_preferences);
+        assert_eq!(
+            app.prefs.to_text(),
+            prefs_before,
+            "首选项草稿未应用前不应写回偏好"
+        );
+        assert_eq!(
+            app.prefs_edit.as_ref().unwrap().theme,
+            ThemeMode::Dark,
+            "草稿修改应在窗口帧之间保留"
+        );
+        app.show_preferences = false;
+        app.prefs_edit = None;
+        app.prefs_msg.clear();
+        assert_eq!(app.prefs.to_text(), prefs_before);
+
+        // Ctrl+Shift+P 打开命令面板。
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::P)],
+            ctrl_shift,
+        );
+        assert!(app.palette.is_some(), "Ctrl+Shift+P 应打开命令面板");
+        app.palette = None;
+
+        // 命令面板：过滤后 Enter 执行并关闭面板。
+        let mut state = PaletteState {
+            query: "隐藏左侧大纲".into(),
+            selected: 0,
+            focus_pending: false,
+            notice: String::new(),
+        };
+        assert!(!app.prefs.show_outline);
+        app.palette = Some(state.clone());
+        run_ui_frame(
+            &ctx,
+            vec![key_event(eframe::egui::Key::Enter)],
+            eframe::egui::Modifiers::default(),
+            &mut app,
+            |app, ctx| app.command_palette_window(ctx),
+        );
+        assert!(app.palette.is_none(), "执行命令后面板应关闭");
+        assert!(app.prefs.show_outline, "应执行“显示/隐藏左侧大纲面板”");
+        assert!(app.status.contains("左侧大纲"));
+
+        // 命令面板：选中禁用命令时 Enter 不执行，提示不可用原因并保持打开。
+        state.query = "重做".into();
+        state.selected = 0;
+        app.palette = Some(state);
+        let status_before = app.status.clone();
+        run_ui_frame(
+            &ctx,
+            vec![key_event(eframe::egui::Key::Enter)],
+            eframe::egui::Modifiers::default(),
+            &mut app,
+            |app, ctx| app.command_palette_window(ctx),
+        );
+        let open_state = app.palette.as_ref().expect("禁用命令不应关闭面板");
+        assert!(
+            open_state.notice.contains("不可用") && open_state.notice.contains("没有可重做"),
+            "禁用项应显示原因：{}",
+            open_state.notice
+        );
+        assert_eq!(app.status, status_before, "禁用命令不应执行");
+        // Esc 关闭命令面板。
+        run_ui_frame(
+            &ctx,
+            vec![key_event(eframe::egui::Key::Escape)],
+            eframe::egui::Modifiers::default(),
+            &mut app,
+            |app, ctx| app.command_palette_window(ctx),
+        );
+        assert!(app.palette.is_none(), "Esc 应关闭命令面板");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t73_多语言命令面板首选项与语言切换不改写文档和快捷键() {
+        let ctx = Context::default();
+        let dir = t15_dir("t73-i18n-t61t62");
+        let prefs_path = dir.join("prefs.txt");
+        let mut app = test_app();
+        app.prefs.config_path_override = Some(prefs_path.clone());
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "Alpha 中文名称", None).unwrap();
+        if let Some(node) = app.map.find_mut(a) {
+            node.note = Some("备注原文 unchanged".into());
+        }
+        let xml_before = mm::to_xml(&app.map).unwrap();
+        let text_before = app.map.find(a).unwrap().text.clone();
+        let note_before = app.map.find(a).unwrap().note.clone();
+        let dirty_before = app.dirty;
+        let ctrl = eframe::egui::Modifiers {
+            command: true,
+            ..Default::default()
+        };
+        let ctrl_shift = eframe::egui::Modifiers {
+            command: true,
+            shift: true,
+            ..Default::default()
+        };
+
+        // 切换界面语言：命令名称/禁用原因/提示翻译为英文，中文原文仍可检索。
+        app.set_ui_language(Language::En);
+        assert_eq!(app.ui_lang(), UiLocale::En);
+        assert_eq!(commands::CommandId::Save.label_lang(app.ui_lang()), "Save");
+        app.select_only(root);
+        assert!(app
+            .command_disabled_reason(commands::CommandId::Undo)
+            .unwrap()
+            .contains("Nothing to undo"));
+        assert!(app
+            .command_disabled_reason(commands::CommandId::Delete)
+            .unwrap()
+            .contains("Root node cannot be deleted"));
+
+        // 英文界面下既有快捷键仍按 CommandId 工作：Enter 添加兄弟、输入框守卫不变。
+        app.select_only(a);
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::Enter)],
+            eframe::egui::Modifiers::default(),
+        );
+        assert!(app.editing.as_ref().map(|e| e.is_new).unwrap_or(false));
+        app.cancel_edit(&ctx);
+        run_shortcuts_with_input(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::Delete)],
+            eframe::egui::Modifiers::default(),
+            true,
+        );
+        assert!(app.map.find(a).is_some(), "输入框聚焦时画布删除不触发");
+        run_shortcuts_with_input(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::F)],
+            ctrl,
+            true,
+        );
+        assert!(app.search.open, "英文界面下全局查找仍可用");
+        app.close_search();
+        run_shortcuts_with_input(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::P)],
+            ctrl_shift,
+            true,
+        );
+        assert!(app.palette.is_some());
+        app.palette = None;
+        // 释放此前模拟的输入框焦点，后续测试画布快捷键路径。
+        ctx.memory_mut(|m| {
+            let id = eframe::egui::Id::new("t61-test-input");
+            if m.has_focus(id) {
+                m.surrender_focus(id);
+            }
+        });
+
+        // 英文命令面板：英文标签可执行，状态栏提示本地化。
+        app.palette = Some(PaletteState {
+            query: "outline panel".into(),
+            selected: 0,
+            focus_pending: false,
+            notice: String::new(),
+        });
+        assert!(!app.prefs.show_outline);
+        run_ui_frame(
+            &ctx,
+            vec![key_event(eframe::egui::Key::Enter)],
+            eframe::egui::Modifiers::default(),
+            &mut app,
+            |app, ctx| app.command_palette_window(ctx),
+        );
+        assert!(app.palette.is_none());
+        assert!(
+            app.prefs.show_outline,
+            "英文标签应执行同一 ToggleOutline 命令"
+        );
+        assert!(app.status.contains("Outline panel shown"));
+
+        // 禁用项的英文原因显示在面板提示中，且不执行命令。
+        app.palette = Some(PaletteState {
+            query: "redo".into(),
+            selected: 0,
+            focus_pending: false,
+            notice: String::new(),
+        });
+        let status_before = app.status.clone();
+        run_ui_frame(
+            &ctx,
+            vec![key_event(eframe::egui::Key::Enter)],
+            eframe::egui::Modifiers::default(),
+            &mut app,
+            |app, ctx| app.command_palette_window(ctx),
+        );
+        let open_state = app.palette.as_ref().expect("禁用命令不应关闭面板");
+        assert!(
+            open_state.notice.contains("unavailable")
+                && open_state.notice.contains("Nothing to redo"),
+            "英文禁用原因：{}",
+            open_state.notice
+        );
+        assert_eq!(app.status, status_before);
+        run_ui_frame(
+            &ctx,
+            vec![key_event(eframe::egui::Key::Escape)],
+            eframe::egui::Modifiers::default(),
+            &mut app,
+            |app, ctx| app.command_palette_window(ctx),
+        );
+        assert!(app.palette.is_none());
+
+        // 首选项窗口在英文下渲染与草稿隔离。
+        let prefs_before = app.prefs.to_text();
+        app.open_preferences();
+        run_ui_frame(
+            &ctx,
+            Vec::new(),
+            eframe::egui::Modifiers::default(),
+            &mut app,
+            |app, ctx| app.preferences_window(ctx),
+        );
+        assert!(app.show_preferences);
+        assert_eq!(app.prefs.to_text(), prefs_before);
+        app.show_preferences = false;
+        app.prefs_edit = None;
+        app.prefs_msg.clear();
+
+        // 应用英文偏好 + 自定义快捷键 + 备注面板开关：持久化语言，快捷键解析不变。
+        let mut draft = app.prefs.clone();
+        draft.language = Language::En;
+        draft.show_notes_panel = true;
+        draft.node_font_size = 15.0;
+        draft.key_bindings.insert(
+            commands::CommandId::AddSibling,
+            commands::Shortcut::parse("Ctrl+Shift+J").unwrap(),
+        );
+        app.open_preferences();
+        app.apply_prefs_draft(&ctx, draft);
+        assert_eq!(app.prefs.language, Language::En);
+        assert!(app.prefs.show_notes_panel);
+        assert_eq!(app.style.node_font, 15.0);
+        let saved = std::fs::read_to_string(&prefs_path).unwrap();
+        assert!(saved.contains("language=en"));
+        let (loaded, issues) = AppPrefs::from_text_report(&saved);
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(loaded.language, Language::En);
+        assert!(loaded.show_notes_panel);
+        assert_eq!(
+            loaded.key_bindings.get(&commands::CommandId::AddSibling),
+            Some(&commands::Shortcut::parse("Ctrl+Shift+J").unwrap())
+        );
+        // 自定义组合在英文界面仍按 ID 触发；Enter 旧绑定已被覆盖。
+        app.select_only(a);
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::Enter)],
+            eframe::egui::Modifiers::default(),
+        );
+        assert!(app.editing.is_none());
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::J)],
+            ctrl_shift,
+        );
+        assert!(app.editing.is_some(), "英文界面下自定义快捷键仍应触发");
+        app.cancel_edit(&ctx);
+
+        // 切回中文不改写文档内容/脏标记，禁用原因回到中文，快捷键仍有效。
+        app.set_ui_language(Language::ZhCn);
+        assert_eq!(app.ui_lang(), UiLocale::ZhCn);
+        assert!(app
+            .command_disabled_reason(commands::CommandId::Undo)
+            .unwrap()
+            .contains("没有可撤销"));
+        assert_eq!(mm::to_xml(&app.map).unwrap(), xml_before);
+        assert_eq!(app.map.find(a).unwrap().text, text_before);
+        assert_eq!(app.map.find(a).unwrap().note, note_before);
+        assert_eq!(app.dirty, dirty_before);
+        app.select_only(a);
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::J)],
+            ctrl_shift,
+        );
+        assert!(app.editing.is_some());
+        app.cancel_edit(&ctx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t61_新功能命令表覆盖主题模板格式刷图标与语言() {
+        let ctx = Context::default();
+        let dir = t15_dir("t61-new-commands");
+        let mut app = test_app();
+        app.prefs.config_path_override = Some(dir.join("prefs.txt"));
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        app.map.find_mut(a).unwrap().background = Some("#ffeeaa".into());
+        app.select_only(a);
+
+        // T33 格式刷：未复制前不可套用；复制后套用到另一个选中节点并一次撤销。
+        assert!(app
+            .command_disabled_reason(commands::CommandId::StyleBrushApply)
+            .unwrap()
+            .contains("尚未复制节点样式"));
+        assert!(app
+            .command_disabled_reason(commands::CommandId::StyleBrushCancel)
+            .unwrap()
+            .contains("没有活动的格式刷"));
+        app.execute_command(commands::CommandId::StyleBrushCopy, &ctx);
+        assert!(app.style_brush.is_some());
+        app.select_only(b);
+        assert!(app
+            .command_disabled_reason(commands::CommandId::StyleBrushApply)
+            .is_none());
+        app.execute_command(commands::CommandId::StyleBrushApply, &ctx);
+        assert!(!app.undo.is_empty(), "格式刷套用应可一次撤销");
+        assert_eq!(
+            app.map.find(b).unwrap().background.as_deref(),
+            Some("#ffeeaa")
+        );
+        app.execute_command(commands::CommandId::StyleBrushCancel, &ctx);
+        assert!(app.style_brush.is_none());
+
+        // T34 导图主题：命令切换主题并同步到布局样式（不改界面主题与文档内容）。
+        let xml_before = mm::to_xml(&app.map).unwrap();
+        app.execute_command(commands::CommandId::MapThemeBusiness, &ctx);
+        assert_eq!(app.prefs.map_theme, MapTheme::Business);
+        assert_eq!(app.style.map_theme, MapTheme::Business);
+        app.execute_command(commands::CommandId::MapThemeClassic, &ctx);
+        assert_eq!(app.prefs.map_theme, MapTheme::Classic);
+        assert_eq!(app.style.map_theme, MapTheme::Classic);
+        // 主题/模板/语言命令不翻译或改写用户内容。
+        assert_eq!(app.map.find(a).unwrap().text, "A");
+        assert_eq!(app.map.find(b).unwrap().text, "B");
+        assert_eq!(mm::to_xml(&app.map).unwrap(), xml_before);
+
+        // T47/T28：视图命令切换只读、备注面板与独占大纲；只读下编辑命令禁用。
+        app.execute_command(commands::CommandId::ToggleNotesPanel, &ctx);
+        assert!(app.prefs.show_notes_panel);
+        app.execute_command(commands::CommandId::ToggleNotesPanel, &ctx);
+        assert!(!app.prefs.show_notes_panel);
+        app.execute_command(commands::CommandId::ToggleReadOnly, &ctx);
+        assert!(app.prefs.read_only);
+        assert!(app
+            .command_disabled_reason(commands::CommandId::Delete)
+            .unwrap()
+            .contains("只读模式"));
+        app.execute_command(commands::CommandId::ToggleReadOnly, &ctx);
+        assert!(!app.prefs.read_only);
+        app.execute_command(commands::CommandId::ToggleOutlineMode, &ctx);
+        assert!(app.outline_mode);
+        app.execute_command(commands::CommandId::ToggleOutlineMode, &ctx);
+        assert!(!app.outline_mode);
+
+        // T73 语言切换命令：仅改偏好，不改写文档与快捷键解析。
+        app.execute_command(commands::CommandId::LanguageEn, &ctx);
+        assert_eq!(app.prefs.language, Language::En);
+        assert_eq!(app.ui_lang(), UiLocale::En);
+        assert_eq!(
+            commands::CommandId::MapThemeBusiness.label_lang(app.ui_lang()),
+            "Map Theme: Business"
+        );
+        assert!(
+            commands::search_commands("business", &app.prefs.bindings(), false, app.ui_lang())
+                .contains(&commands::CommandId::MapThemeBusiness)
+        );
+        assert_eq!(mm::to_xml(&app.map).unwrap(), xml_before);
+        app.execute_command(commands::CommandId::LanguageZhCn, &ctx);
+        assert_eq!(app.prefs.language, Language::ZhCn);
+        app.execute_command(commands::CommandId::LanguageSystem, &ctx);
+        assert_eq!(app.prefs.language, Language::System);
+
+        // T37 自定义图标导入入口命令存在且可在面板搜索到（不弹出真实文件对话框时只验证可用性）。
+        assert!(app
+            .command_disabled_reason(commands::CommandId::ImportCustomIcon)
+            .is_none());
+        assert!(commands::search_commands(
+            "custom icon",
+            &app.prefs.bindings(),
+            false,
+            UiLocale::En
+        )
+        .contains(&commands::CommandId::ImportCustomIcon));
+
+        // T34 模板命令：从内置模板新建副本（替换空白/新标签页，不改模板）。
+        let before_tab_count = app.tabs.entries.len();
+        app.execute_command(commands::CommandId::NewTemplateMeeting, &ctx);
+        assert_eq!(app.map.root.text, "会议纪要");
+        assert!(app.dirty);
+        assert!(
+            app.tabs.entries.len() >= before_tab_count,
+            "模板在新标签页或复用空白页"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t61_克隆链接箭头命令快捷键与只读禁用原因() {
+        let ctx = Context::default();
+        let dir = t15_dir("t61-clone-link-arrow");
+        let mut app = test_app();
+        app.prefs.config_path_override = Some(dir.join("prefs.txt"));
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let ctrl_shift = eframe::egui::Modifiers {
+            command: true,
+            shift: true,
+            ..Default::default()
+        };
+
+        // 命令表纳入 T38/T42 快捷键：克隆 Ctrl+Shift+D、链接后退/前进 Ctrl+Shift+←/→。
+        let bindings = app.prefs.bindings();
+        assert_eq!(
+            commands::resolve(
+                &bindings,
+                commands::Shortcut::parse("Ctrl+Shift+D").unwrap(),
+                CommandContext::Canvas
+            ),
+            Resolve::One(commands::CommandId::CloneBranch)
+        );
+        assert_eq!(
+            commands::resolve(
+                &bindings,
+                commands::Shortcut::parse("Ctrl+Shift+Left").unwrap(),
+                CommandContext::Canvas
+            ),
+            Resolve::One(commands::CommandId::LinkBack)
+        );
+        assert_eq!(
+            commands::resolve(
+                &bindings,
+                commands::Shortcut::parse("Ctrl+Shift+Right").unwrap(),
+                CommandContext::Canvas
+            ),
+            Resolve::One(commands::CommandId::LinkForward)
+        );
+        assert!(commands::conflicts(&bindings).is_empty());
+
+        // Ctrl+Shift+D 经命令表创建克隆，可解除克隆关系。
+        app.select_only(a);
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::D)],
+            ctrl_shift,
+        );
+        assert_eq!(app.map.clone_group_count(), 1);
+        let clone = app.selected.expect("克隆后应选中新节点");
+        assert!(app.map.is_clone_member(clone));
+        assert!(app
+            .command_disabled_reason(commands::CommandId::DetachClone)
+            .is_none());
+        app.execute_command(commands::CommandId::DetachClone, &ctx);
+        assert!(!app.map.is_clone_member(clone));
+        assert!(app
+            .command_disabled_reason(commands::CommandId::DetachClone)
+            .unwrap()
+            .contains("不是克隆成员"));
+
+        // 只读模式下克隆被禁用并提示只读原因。
+        app.prefs.read_only = true;
+        assert!(app
+            .command_disabled_reason(commands::CommandId::CloneBranch)
+            .unwrap()
+            .contains("只读模式"));
+        app.prefs.read_only = false;
+
+        // 空历史：前进/后退显示禁用原因，执行给出提示且不改文档。
+        assert!(app
+            .command_disabled_reason(commands::CommandId::LinkBack)
+            .unwrap()
+            .contains("没有可后退"));
+        assert!(app
+            .command_disabled_reason(commands::CommandId::LinkForward)
+            .unwrap()
+            .contains("没有可前进"));
+        let xml_before = mm::to_xml(&app.map).unwrap();
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::ArrowLeft)],
+            ctrl_shift,
+        );
+        assert!(app.status.contains("没有可后退"));
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::ArrowRight)],
+            ctrl_shift,
+        );
+        assert!(app.status.contains("没有可前进"));
+        assert_eq!(mm::to_xml(&app.map).unwrap(), xml_before);
+
+        // 链接管理窗口与链接复制命令（当前地图/跨地图）。
+        app.select_only(b);
+        app.execute_command(commands::CommandId::LinkManager, &ctx);
+        assert!(app.link_editor.is_some());
+        app.close_link_editor();
+        app.execute_command(commands::CommandId::CopyNodeLinkLocal, &ctx);
+        assert!(app
+            .clipboard_text
+            .as_deref()
+            .map(|s| s.starts_with('#'))
+            .unwrap_or(false));
+        // 未保存文档不能生成跨图相对链接；保存路径存在时可生成。
+        app.file_path = None;
+        assert!(app
+            .command_disabled_reason(commands::CommandId::CopyNodeLinkCrossMap)
+            .unwrap()
+            .contains("尚未保存"));
+        app.file_path = Some(dir.join("demo.mm"));
+        assert!(app
+            .command_disabled_reason(commands::CommandId::CopyNodeLinkCrossMap)
+            .is_none());
+        app.execute_command(commands::CommandId::CopyNodeLinkCrossMap, &ctx);
+        assert!(app
+            .clipboard_text
+            .as_deref()
+            .map(|s| s.starts_with("demo.mm#"))
+            .unwrap_or(false));
+
+        // 只读时目标节点未分配链接 ID：复制当前地图链接返回只读原因。
+        let d = app.map.add_child(root, "D", None).unwrap();
+        app.select_only(d);
+        app.prefs.read_only = true;
+        assert!(app
+            .command_disabled_reason(commands::CommandId::CopyNodeLinkLocal)
+            .unwrap()
+            .contains("只读模式"));
+        app.prefs.read_only = false;
+
+        // 箭头编辑命令：无箭头时禁用并说明；添加箭头后可打开编辑器。
+        assert!(app
+            .command_disabled_reason(commands::CommandId::ArrowEditor)
+            .unwrap()
+            .contains("没有可编辑的箭头"));
+        app.add_arrowlink(a, b, &ctx);
+        app.select_only(a);
+        assert!(app
+            .command_disabled_reason(commands::CommandId::ArrowEditor)
+            .is_none());
+        app.execute_command(commands::CommandId::ArrowEditor, &ctx);
+        let editor = app.arrow_editor.as_ref().expect("应打开箭头编辑窗口");
+        assert_eq!(editor.from, a);
+        assert_eq!(editor.index, 0);
+        app.close_arrow_editor();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -12,6 +12,7 @@
 
 mod app;
 mod canvas;
+mod commands;
 mod export;
 mod i18n;
 mod icons;

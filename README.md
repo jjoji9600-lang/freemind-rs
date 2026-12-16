@@ -226,4 +226,4 @@ cargo test --locked
 
 ## 许可证
 
-[MIT](LICENSE) © 2026 94zuocom
+[MIT](LICENSE) © 2026 jjoji9600-lang

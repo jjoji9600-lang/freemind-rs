@@ -226,4 +226,4 @@ Performance baseline (development only; not part of the default binary): T68 add
 
 ## License
 
-[MIT](LICENSE) © 2026 94zuocom
+[MIT](LICENSE) © 2026 jjoji9600-lang

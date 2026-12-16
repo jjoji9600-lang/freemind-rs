@@ -1175,7 +1175,7 @@ dependencies = [
 
 [[package]]
 name = "freemind-rs"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "android-activity",
  "anyhow",
@@ -1200,7 +1200,7 @@ dependencies = [
 
 [[package]]
 name = "freemind-rs-android"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "android-activity",
  "freemind-rs",

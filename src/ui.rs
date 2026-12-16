@@ -3705,6 +3705,8 @@ impl FreemindApp {
             .and_then(|p| p.parent())
             .map(|p| p.to_path_buf());
         let selected = self.selected;
+        // T47：全局只读模式仅允许查看/选择/导航，备注面板的编辑、保存与格式插入全部禁用。
+        let global_read_only = self.prefs.read_only;
 
         // 选区变化：仅清理上一节点“未修改”的空草稿；已修改草稿仍按原节点 ID 保留，
         // 这样切换选区不会把旧节点的编辑内容写进新节点。
@@ -3811,9 +3813,15 @@ impl FreemindApp {
                     );
                     return;
                 }
-                // T28：复杂表格（合并单元格/嵌套表格等）不支持在此编辑，只读显示预览。
-                read_only = crate::rich::html_has_complex_table(&markup);
-                if read_only {
+                // T28/T47：复杂表格或全局只读模式下仅只读显示预览。
+                let complex_table = crate::rich::html_has_complex_table(&markup);
+                read_only = global_read_only || complex_table;
+                if global_read_only {
+                    ui.colored_label(
+                        Color32::from_rgb(0xd9, 0x77, 0x06),
+                        "只读模式：备注仅可查看；编辑、保存与插入链接/列表/字体等格式均已禁用。",
+                    );
+                } else if complex_table {
                     ui.colored_label(
                         Color32::from_rgb(0xd9, 0x77, 0x06),
                         "此备注含复杂表格（合并单元格/嵌套表格等），仅只读显示；不支持在此编辑。",

@@ -1657,6 +1657,10 @@ impl FreemindApp {
             self.clear_import_dialogs(ctx);
             self.note_editor = None;
             self.rich_editor = None;
+            // T28/T47：只读期间禁止常驻备注面板编辑/保存，进入只读时一并丢弃未保存草稿。
+            self.note_panel.drafts.clear();
+            self.note_panel.status.clear();
+            self.note_panel.link_url.clear();
             self.pending_save = None;
             self.pending_merge = None;
             self.pending_keep_delete = None;
@@ -2398,6 +2402,8 @@ impl FreemindApp {
                 node.note = note;
                 node.note_html = html;
             }
+            // T28/T49：批量备注已写入该节点，作废常驻备注面板里的旧草稿，避免旧内容覆盖。
+            self.note_panel.drafts.remove(&id);
         }
         self.touch();
         self.set_status(ctx, format!("已为 {count} 个节点设置备注"));
@@ -7523,8 +7529,11 @@ impl FreemindApp {
         self.note_panel_source(id)
     }
 
-    /// 常驻备注面板：节点是否因复杂表格而只读（T28）。
+    /// 常驻备注面板：节点是否因复杂表格或全局只读模式而只读（T28/T47）。
     pub(crate) fn note_panel_read_only(&self, id: NodeId) -> bool {
+        if self.prefs.read_only {
+            return true;
+        }
         let markup = self.note_panel_markup(id).unwrap_or_default();
         crate::rich::html_has_complex_table(&markup)
             || self
@@ -7539,6 +7548,10 @@ impl FreemindApp {
     ///
     /// 草稿恢复为与已保存内容一致时移除草稿；含复杂表格的备注拒绝写入。
     pub(crate) fn set_note_panel_draft(&mut self, id: NodeId, markup: &str) -> bool {
+        // T47：只读模式禁止编辑富文本备注（含插入链接/列表/图片等标记编辑）。
+        if self.prefs.read_only {
+            return false;
+        }
         if self.map.find(id).is_none() {
             return false;
         }
@@ -7585,6 +7598,10 @@ impl FreemindApp {
         markup: &str,
         ctx: &Context,
     ) -> bool {
+        // T47：只读模式禁止保存备注写入。
+        if !self.ensure_writable(ctx, "保存富文本备注") {
+            return false;
+        }
         let Some(node) = self.map.find(id) else {
             self.note_panel.drafts.remove(&id);
             return false;
@@ -21251,5 +21268,246 @@ mod tests {
         assert!(app.image_viewer.is_none());
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t28_只读阻止备注与富文本编辑而查看导航可用() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        {
+            let node = app.map.find_mut(a).unwrap();
+            node.note = Some("A旧备注".into());
+            node.note_html = Some(
+                "<html><body><p>A旧备注</p><table><tr><td>格</td></tr></table></body></html>"
+                    .into(),
+            );
+            node.rich_html = Some("<html><body><p><b>A标题</b></p></body></html>".into());
+        }
+        app.select_only(a);
+        // 只读开启前有未保存草稿：toggle 进入只读时取消并丢弃草稿，原树不变。
+        assert!(app.set_note_panel_draft(a, "<p>只读前草稿</p>"));
+        assert!(app.note_panel.has_dirty_for(&app.map));
+        let before = mm::to_xml(&app.map).unwrap();
+        let undo_before = app.undo.len();
+        app.toggle_read_only(&ctx);
+        assert!(app.prefs.read_only);
+        assert!(app.note_panel.drafts.is_empty());
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+        assert_eq!(app.undo.len(), undo_before);
+
+        // 只读：备注/富文本的草稿、保存、弹窗、批量备注与图片暂存全部被阻止
+        assert!(app.note_panel_read_only(a));
+        assert_eq!(
+            app.note_panel_markup(a).as_deref(),
+            Some("<p>A旧备注</p><table><tr><td>格</td></tr></table>")
+        );
+        assert!(!app.set_note_panel_draft(a, "<p>只读修改</p>"));
+        assert!(!app.apply_note_panel_edit(a, "<p>只读修改</p>", &ctx));
+        assert!(app.status.contains("只读"));
+        assert!(!app.set_note_panel_draft(a, "<a href=\"https://example.com\">链接</a>"));
+        assert!(!app.set_note_panel_draft(a, "<ul><li>列表</li></ul>"));
+        app.open_note_editor(&ctx);
+        assert!(app.note_editor.is_none());
+        app.open_rich_editor(a, &ctx);
+        assert!(app.rich_editor.is_none());
+        app.edit_node(a, &ctx);
+        assert!(app.editing.is_none());
+        app.outline_begin_edit(a, &ctx);
+        assert!(app.editing.is_none());
+        app.apply_rich_edit(a, "<p><i>新标题</i></p>", &ctx);
+        assert!(!app.apply_batch_note(&[a, b], "批量备注", &ctx));
+        assert!(app
+            .stage_image_bytes("readonly.png", vec![1, 2, 3, 4])
+            .is_err());
+        assert!(app.rich_image_src(Path::new("readonly.png")).is_err());
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+        assert_eq!(app.undo.len(), undo_before);
+        assert!(app
+            .map
+            .find(a)
+            .unwrap()
+            .rich_html
+            .as_deref()
+            .unwrap()
+            .contains("A标题"));
+
+        // 只读下仍允许查看、选择、搜索、专注与切换大纲/过滤。
+        app.select_only(b);
+        app.toggle_select_node(a);
+        assert_eq!(app.selected_ids().len(), 2);
+        app.open_search();
+        app.search.query = "A旧备注".into();
+        app.refresh_search(false);
+        assert!(app.search.matches.contains(&a));
+        app.close_search();
+        app.select_only(a);
+        app.enter_focus(&ctx);
+        assert_eq!(app.focus_root, Some(a));
+        app.exit_focus(&ctx);
+        assert!(app.focus_root.is_none());
+        app.set_outline_mode(true, &ctx);
+        assert!(app.outline_mode);
+        app.set_outline_mode(false, &ctx);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+
+        // 关闭只读恢复写入能力。
+        app.toggle_read_only(&ctx);
+        assert!(!app.prefs.read_only);
+        assert!(!app.note_panel_read_only(a));
+        assert!(app.set_note_panel_draft(a, "<p>解锁后备注</p>"));
+        assert!(app.apply_note_panel_edit(a, "<p>解锁后备注</p>", &ctx));
+        assert_eq!(app.map.find(a).unwrap().note.as_deref(), Some("解锁后备注"));
+    }
+
+    #[test]
+    fn t28_大纲专注过滤切换保留草稿且不串写() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let a1 = app.map.add_child(a, "A1", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        {
+            let na = app.map.find_mut(a).unwrap();
+            na.note = Some("A旧备注".into());
+            na.note_html = Some("<html><body><p>A旧备注</p></body></html>".into());
+            let na1 = app.map.find_mut(a1).unwrap();
+            na1.note = Some("A1旧备注".into());
+            na1.note_html = Some("<html><body><p>A1旧备注</p></body></html>".into());
+            let nb = app.map.find_mut(b).unwrap();
+            nb.note = Some("B旧备注".into());
+            nb.note_html = Some("<html><body><p>B旧备注</p></body></html>".into());
+            nb.icons.push("idea".into());
+        }
+        // A1 上编辑草稿，随后进入 T48 独占大纲并切换到大纲行 B。
+        app.select_only(a1);
+        assert!(app.set_note_panel_draft(a1, "<p>A1 大纲草稿</p>"));
+        app.set_outline_mode(true, &ctx);
+        assert!(app.outline_mode);
+        assert_eq!(
+            app.note_panel_markup(a1).as_deref(),
+            Some("<p>A1 大纲草稿</p>")
+        );
+        app.select_only(b);
+        assert_eq!(app.note_panel_markup(b).as_deref(), Some("<p>B旧备注</p>"));
+        assert_eq!(
+            app.note_panel_markup(a1).as_deref(),
+            Some("<p>A1 大纲草稿</p>")
+        );
+        // 大纲行内改名 B 不应影响 A1 草稿或备注。
+        app.outline_begin_edit(b, &ctx);
+        assert!(app.editing.is_some());
+        app.editing.as_mut().unwrap().buf = "B改".into();
+        app.commit_edit(&ctx);
+        assert_eq!(app.map.find(b).unwrap().text, "B改");
+        assert_eq!(app.map.find(a1).unwrap().note.as_deref(), Some("A1旧备注"));
+        assert_eq!(
+            app.note_panel_markup(a1).as_deref(),
+            Some("<p>A1 大纲草稿</p>")
+        );
+        // 在 B 选区保存备注只写 B；A1 草稿仍绑定 A1。
+        assert!(app.apply_note_panel_edit(b, "<p>B 新备注</p>", &ctx));
+        assert_eq!(app.map.find(b).unwrap().note.as_deref(), Some("B 新备注"));
+        assert_eq!(app.map.find(a1).unwrap().note.as_deref(), Some("A1旧备注"));
+        assert_eq!(
+            app.note_panel_markup(a1).as_deref(),
+            Some("<p>A1 大纲草稿</p>")
+        );
+        // 退出独占大纲后草稿仍在并可正常保存。
+        app.set_outline_mode(false, &ctx);
+        assert!(!app.outline_mode);
+        app.select_only(a1);
+        assert_eq!(
+            app.note_panel_markup(a1).as_deref(),
+            Some("<p>A1 大纲草稿</p>")
+        );
+        assert!(app.apply_note_panel_edit(a1, "<p>A1 大纲草稿</p>", &ctx));
+        assert_eq!(
+            app.map.find(a1).unwrap().note.as_deref(),
+            Some("A1 大纲草稿")
+        );
+
+        // T46 仅显示路径：投影变化不丢草稿、不写隐藏节点。
+        assert!(app.set_note_panel_draft(b, "<p>B 路径草稿</p>"));
+        app.select_only(b);
+        app.show_only_path_cmd(&ctx);
+        assert_eq!(app.path_only, Some(b));
+        assert_eq!(
+            app.note_panel_markup(a1).as_deref(),
+            Some("<p>A1 大纲草稿</p>")
+        );
+        assert_eq!(
+            app.note_panel_markup(b).as_deref(),
+            Some("<p>B 路径草稿</p>")
+        );
+        assert_eq!(
+            app.map.find(a1).unwrap().note.as_deref(),
+            Some("A1 大纲草稿")
+        );
+        app.restore_fold_state_cmd(&ctx);
+        assert!(app.path_only.is_none());
+        assert!(app.note_panel.has_dirty_for(&app.map));
+        // T47 专注：同样保留草稿且不改备注。
+        app.select_only(a);
+        app.enter_focus(&ctx);
+        assert_eq!(app.focus_root, Some(a));
+        assert_eq!(
+            app.note_panel_markup(b).as_deref(),
+            Some("<p>B 路径草稿</p>")
+        );
+        assert_eq!(
+            app.note_panel_markup(a1).as_deref(),
+            Some("<p>A1 大纲草稿</p>")
+        );
+        app.exit_focus(&ctx);
+        assert!(app.focus_root.is_none());
+        // T23 过滤：A/A1 被隐藏、选区清空，但草稿保留；切到 B 保存不误写 A1。
+        app.filter.conditions = vec![FilterCondition::Icon {
+            icon: "idea".into(),
+        }];
+        assert_eq!(app.apply_filter(&ctx), 1);
+        assert_eq!(app.filter.matches, vec![b]);
+        assert!(app.map.find(a1).unwrap().filter_hidden);
+        assert_eq!(
+            app.note_panel_markup(a1).as_deref(),
+            Some("<p>A1 大纲草稿</p>")
+        );
+        assert_eq!(
+            app.map.find(a1).unwrap().note.as_deref(),
+            Some("A1 大纲草稿")
+        );
+        app.select_only(b);
+        assert!(app.apply_note_panel_edit(b, "<p>B 路径草稿</p>", &ctx));
+        assert_eq!(app.map.find(b).unwrap().note.as_deref(), Some("B 路径草稿"));
+        assert_eq!(
+            app.map.find(a1).unwrap().note.as_deref(),
+            Some("A1 大纲草稿")
+        );
+        assert_eq!(
+            app.note_panel_markup(a1).as_deref(),
+            Some("<p>A1 大纲草稿</p>")
+        );
+        // 清除过滤后草稿恢复并可在选区确认保存。
+        app.clear_filter(&ctx);
+        assert!(!app.map.find(a1).unwrap().filter_hidden);
+        app.select_only(a1);
+        assert_eq!(
+            app.note_panel_markup(a1).as_deref(),
+            Some("<p>A1 大纲草稿</p>")
+        );
+        assert!(app.apply_note_panel_edit(a1, "<p>A1 大纲草稿</p>", &ctx));
+        assert_eq!(
+            app.map.find(a1).unwrap().note.as_deref(),
+            Some("A1 大纲草稿")
+        );
+        // T49 批量备注写入节点时，作废该节点的旧备注草稿，避免旧草稿之后覆盖批量结果。
+        app.select_only(a);
+        assert!(app.set_note_panel_draft(a, "<p>批量前草稿</p>"));
+        assert!(app.apply_batch_note(&[a], "批量新备注", &ctx));
+        assert_eq!(app.map.find(a).unwrap().note.as_deref(), Some("批量新备注"));
+        assert!(!app.note_panel.drafts.contains_key(&a));
     }
 }

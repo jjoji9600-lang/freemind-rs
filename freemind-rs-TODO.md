@@ -131,13 +131,13 @@
 
 - [x] **T55 统一导出范围**：全图/选中分支、当前折叠/全部展开、是否含备注；支持分支另存 .mm 与导图插入（T01）；导出不改当前文档，插入只改目标图、可一步撤销。
 - [x] **T56 高清位图**（T55）：离屏整图 PNG、透明背景、自定像素/倍率、JPEG；不同窗口大小下结果一致，超限给出可行尺寸。
-- [?] **T57 矢量 PDF**（T55）：中文、连线、云框、图标不裁切；两种阅读器打开，文字可选且放大清晰，字体许可可用。
+- [x] **T57 矢量 PDF**（T55）：中文、连线、云框、图标不裁切；两种阅读器打开，文字可选且放大清晰，字体许可可用。（批次 20 完成：单页矢量 PDF；文字 Type0+CIDFontType2+Identity-H+ToUnicode 可选中/复制，边/云框/节点形状/内置图标/箭头/徽标/折叠标记/备注附录为矢量，富文本图片/自定义图标为位图 XObject；接入 T55/T56 范围/折叠/备注、主题、富文本/表格/图片/备注/箭头/图标、GUI「PDF 文档…」、CLI `--export pdf`、命令表 `export.pdf`（只读可用）与 T70 异步；默认文件名「思维导图.pdf」；随包 Noto Sans SC GB2312 子集字体运行时二次子集嵌入，系统回退仅允许嵌入的 TrueType(glyf)；过滤隐藏按完整文档导出。限制：PDF 导出仍为单页、无导出内部分页（打印分页由 T59 打印预览提供，已合入 main）；无 PDF 链接注解/标题元数据；自定义图标为位图（受 T37 限制）；富文本 font-family 统一 Noto Sans SC、粗/斜体合成；生僻字/emoji 无允许回退时跳过且无 UI 缺字提示；不支持 CFF 轮廓回退；`--scale`/`--width`/`--height`/`--transparent` 对 PDF 无效；页面单边上限 14400pt，超限整体等比缩小不裁切。验证见批次 20 交接与 CHANGELOG。）
 - [x] **T58 离线 HTML**（T55）：静态大纲和单文件交互导图，离线查找、缩放、折叠和备注；内容按数据展示，不运行导图内脚本。
 
 ## 19 打印 · P1 · export/ui · T57
 
-- [?] **T59 打印预览**：A4/A3、横竖、边距、单页适配及多页拼接；预览页数和输出一致，边缘节点不丢。
-- [?] **T60 系统打印**（T59）：选择设备、页码范围、取消、无打印机处理；虚拟打印测试和真实设备测试分开记录。
+- [x] **T59 打印预览**：A4/A3、横竖、边距、单页适配及多页拼接；预览页数和输出一致，边缘节点不丢。（已合入 main `5b8a9c5`（已推送；CI run 49870461025 三平台通过）：A4/A3、横竖、毫米边距、单页适配与多页拼接；同一 PrintPlan 驱动真实每页位图预览/多页 PDF 输出/页码校验；文件→打印预览 Ctrl+P、命令表、T70 异步、虚拟打印文件；默认“打印固定全图+全部展开”。限制：固定全图全部展开、跨页缝可能切开节点、每页 360px 缩略图连续重建、临时打印 PDF 留在 `%TEMP%\freemind-rs-print` 不自动清理、真实鼠标按钮未逐一点击手测（截图/离屏渲染验证）。）
+- [~] **T60 系统打印**（T59）：选择设备、页码范围、取消、无打印机处理；虚拟打印测试和真实设备测试分开记录。（已合入 main `5b8a9c5`（已推送；CI run 49870461025 三平台通过）；**仅部分完成，保持 `[~]`**：Windows 切片交付 winspool 枚举设备/默认、页码范围、取消（后台生成/写盘前；提交 OS 后无法取消）、无打印机/设备不存在/提交失败提示；虚拟打印=写多页 PDF 文件已验证；系统打印=ShellExecuteW "printto" 交默认 PDF 关联程序，未验证真实物理打印机（需系统 PDF 程序支持 printto；本机无物理打印机）；非 Windows 只支持打印到文件；真实设备未测、非 Windows 系统打印未实现。）
 
 ## 20 操作与设置 · P1 · app/ui · T00
 
@@ -168,7 +168,7 @@
 
 - [x] **T71 中文交互**：拼音组合、候选确认、中文路径、GBK、标点折行、中英混排、emoji、字体回退；125/150/200% 缩放下输入和命中准确。
 - [x] **T72 中文检索**（T22）：全拼、首字母、可选简繁匹配、自然排序；项目管理可由 xmgl 找到，匹配不改原文。
-- [x] **T73 多语言**：中英文资源、系统语言回退、可选离线拼写检查；缺翻译可读，切换界面不翻译用户内容。（已完成中英文资源 1769 条、系统语言检测与偏好持久化、缺翻译回退；可选离线拼写检查未实现，低层错误/图标具体名称/模板正文/离线 HTML 内嵌 UI 保持中文回退。）
+- [x] **T73 多语言**：中英文资源、系统语言回退、可选离线拼写检查；缺翻译可读，切换界面不翻译用户内容。（已完成中英文资源（T57 新增 9 条、T59/T60 新增 55 条后共 1833 条）、系统语言检测与偏好持久化、缺翻译回退；可选离线拼写检查未实现，低层错误/图标具体名称/模板正文/离线 HTML 内嵌 UI 保持中文回退。）
 
 ## 26 CLI · P2 · main/import/export · T00
 
@@ -187,8 +187,8 @@
 
 ## 29 打包与发布 · P1 · CI/main · T00
 
-- [~] **T80 打包验证**：核实当前 Windows x64、Linux x64、macOS ARM 包；干净环境运行、中文路径、示例和许可证、校验和，明确签名状态。
-- [?] **T81 安装和升级**（T80）：保留便携版，额外安装包可选关联 .mm；升级保留设置和文档，卸载不删用户数据。发布需 T79 和用户授权。
+- [~] **T80 打包验证**：核实当前 Windows x64、Linux x64、macOS ARM 包；干净环境运行、中文路径、示例和许可证、校验和，明确签名状态。（批次 20 已交付 Windows 可选按用户安装包、三平台便携包干净中文路径冒烟脚本、`SHA256SUMS` 生成/校验与本地验证证据；实际 GitHub Release 工作流尚未运行，Windows/Linux/macOS 资产与安装升级仍需 v0.5.0 发布后核验；Windows exe/安装包未签名、Android 仍为 debug 签名且 APK 未带字体 OFL 许可文件，保持 `[~]`。）
+- [?] **T81 安装和升级**（T80）：保留便携版，额外安装包可选关联 .mm；升级保留设置和文档，卸载不删用户数据。发布需 T79 和用户授权。（批次 20 已交付 Windows 按用户安装包与本地 6 步安装/关联/升级/取消关联/卸载验证及证据；Linux/macOS 安装包未做，实际发布后安装升级仍需核验，保持 `[?]`。）
 
 **2026-12-16 发布 v0.4.0**：GitHub Actions 构建并发布 [v0.4.0](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.4.0)，资产为 Windows x64、Linux x64、macOS Apple Silicon 压缩包与 Android debug APK（`freemind-rs-0.4.0-android-debug.apk`，versionCode 4 / versionName 0.4.0，arm64-v8a + x86_64，debug 签名；下载校验 SHA-256 `7A9CDD17DE4BE07485BAA17BCB4AC219D3E50D08BA4D8DB0F2C4977F28D587A4`）。CI 三平台通过；T79/T80/T81（T05 原版互操作、干净环境运行、安装升级等）仍未全部勾选，本次为用户明确要求下的阶段性发布。
 
@@ -246,3 +246,7 @@
 - **T70**：后台打开/保存/导出/分支另存 + 标签页 uid/`map_rev` 代际校验与取消；异步保存保留 T12/T14/T22/T29–T31/T37 语义；结构共享增量撤销 `UndoStack`；`--perf-t70`；100k 宽/深树 120 步撤销工作集约 8.2GiB→约 162MiB（旧模式在 110/120 步预算停止）；异步保存 UI 提交阻塞约 133ms→约 36ms；限制：保存副本/未命名首次保存/资源迁移/缺失图标/风险冲突确认仍同步、两处 UI 整图克隆约 36ms、撤销 pop 约 63–67ms、协作式取消/极小写序竞争、仅 Windows 性能实测（Linux/macOS 未测）。
 
 **远端 CI 与未完成项**：T05（`a59d91f`）run 49793894294 三平台通过；`537f912` run 49850174225 三平台 Test job 曾失败（Windows 日志 427 passed/12 failed/3 ignored；英文 locale 下部分断言中文状态文案失败，另有 Linux Clippy 新 lint），已在 `4033b85` 修复（测试默认语言固定为简体中文并适配 Rust 1.100 Clippy；本地中英文 locale 均 439 passed/3 ignored）；`4033b85` 的 CI run 49852573142 三平台通过（Linux：fmt + Clippy + test；Windows/macOS：test）。未完成：T57 矢量 PDF、T59/T60 打印（依赖 T57）、T79/T80/T81 发布验收；T43–T45、T50/T51、T63–T67、T74–T77 等未做项保持原状态。**验证**：本地 `cargo test --locked` 439 passed、3 ignored（中英文 locale 均通过）；fmt/clippy（Rust 1.100）/diff check 通过；T05 CI 通过；`4033b85` CI 三平台通过。**限制**：全部功能仅 Windows 桌面验证；真实鼠标/IME 未逐项手测处保持限制；T70 性能仅 Windows 实测。下一步：已获用户继续推进授权，按用户确认推进 T57/T59/T60 与 T79–T81 发布验收；发布另行记录；随后合并文档分支。
+
+**2026-12-17 批次 20（v0.5.0 发布准备）交接**：当前 `main`/`origin/main` 为 `5b8a9c5`（已推送；包含 T59/T60 合入）；版本号已升级为 `0.5.0`（`Cargo.toml`/`Cargo.lock`、`android/rust/Cargo.toml`/`Cargo.lock`；Android `versionCode 5`/`versionName 0.5.0`），但**尚未打 tag、尚未发布**；v0.4.0 仍是当前最新正式发布；已获用户继续推进授权，发布另行记录。T57 已完成并勾选 `[x]`（带限制）：基于 `95cf252` 修复后代码，单页矢量 PDF；边/云框/节点形状/内置图标/箭头/徽标/折叠标记/备注附录为矢量路径；文字为 Type0+CIDFontType2+Identity-H+ToUnicode（可选中/复制、放大清晰）；富文本图片与自定义图标为位图 XObject；接入 T55/T56 范围/折叠/备注、主题、富文本/表格/图片/备注/箭头/图标；GUI「PDF 文档…」默认文件名「思维导图.pdf」、CLI `--export pdf`、命令表 `export.pdf`（无默认快捷键、只读可用）、T70 异步；`filter hidden` 仍按完整文档导出；限制：PDF 导出仍为单页、无导出内部分页（打印分页由 T59 打印预览提供，已合入 main）；无 PDF 链接注解/标题元数据；自定义图标为位图来源（受 T37 限制）；富文本 `font-family` 统一使用嵌入 Noto Sans SC、粗/斜体为合成；生僻字/emoji 无允许回退字体时跳过且无 UI 缺字提示；不支持 CFF 轮廓系统回退；`--scale`/`--width`/`--height`/`--transparent` 对 PDF 无效；页面单边上限 14400pt，超限整体等比缩小不裁切。验证：Xpdf 4.05 / Poppler 23.13.0 / MuPDF(PyMuPDF) / pypdf(strict) 打开与中文提取通过；MuPDF 检查 6 份样例文本/图片/绘制越出页面为 0，600dpi 中文/图形清晰，`pdffonts` 显示嵌入子集 + ToUnicode；T57 新增 9 项测试与 i18n +9。T57 依赖与字体：新增纯 Rust 依赖 `pdf-writer 0.16.0`、`ttf-parser 0.25.1`、`subsetter 0.2.6`（关闭 `variable-fonts`，仅 TrueType glyf 路径），传递依赖 `ryu 1.0.23`；均 MIT OR Apache-2.0。随包字体 `assets/fonts/NotoSansSC-Regular-gb2312.ttf.gz`（Noto Sans SC Regular，GB2312 全部汉字 + Latin 常用区，1,512,149 字节；SIL OFL 1.1，`assets/fonts/OFL-NotoSansSC.txt`），运行时按用字二次子集嵌入；三平台便携包与 Windows 安装包在 v0.5.0 发布时附 `licenses/OFL-NotoSansSC.txt`，Android APK 内未改（仍缺该许可文件）；release 二进制约 +1.64MB。T80/T81：`a6e3977` 已交付 Windows 可选按用户安装包 `freemind-rs-<版本>-windows-x86_64-setup.exe`（Inno Setup 6.3+，优先复用或下载固定 6.7.3 并校验；安装到 `%LOCALAPPDATA%\Programs\freemind-rs`，仅 HKCU、无管理员权限；桌面快捷方式与 `.mm` 关联默认不勾选；仅当无默认 `.mm` 程序时设默认，否则只加“打开方式”，升级可取消；升级保留 AppId/目录/用户偏好与地图；卸载不删 `%APPDATA%\freemind-rs` 与用户地图；向导英文/任务说明中文）、三平台便携包干净中文路径冒烟、`SHA256SUMS` 生成/校验与本地 6 步安装/关联/升级到测试 99.0.0/取消关联/卸载验证（脚本/说明见 `packaging/README.md`）。本地 pkg-dev 在 `95cf252` 上 448/3、Clippy 1.100、release build、actionlint 通过；实际 GitHub Release 工作流尚未运行，Linux/macOS 安装包未做，Windows exe/安装包未签名（SmartScreen 提示）、Android 仍 debug 签名。**T80 保持 `[~]`、T81 保持 `[?]`、T79 保持 `[ ]`；T59 已完成 `[x]`（带限制）、T60 部分完成 `[~]`（未完整）；T73 可选离线拼写检查未实现。** 测试与 CI：`cargo test --locked` **461 passed、3 ignored**（共 464 项；T57 新增 9 项、T59/T60 新增 13 项；ignored 为 `t69_大纲面板帧耗时基准`/`t69_增量布局性能基准`/`t69_文字测量缓存性能基准`，不计通过）；Rust 1.100 英文 locale 本地 461/3；i18n 共 1833 条（T59/T60 +55）；fmt/clippy/diff check 通过。CI：T05 run 49793894294、`78fc9fb` run 49864295200、`5b8a9c5` run **49870461025** 三平台全部通过（Linux：fmt + Clippy + test；Windows/macOS：test）；`537f912` 的 run 49850174225 曾失败、`4033b85` 修复；T57 期间 `593162b` 的 run 49856942144 因字体许可测试跨平台假设失败（Linux 无系统回退字体、Windows 未用字体 Ref(0)）；`95cf252` 修复后 Ubuntu/Windows 通过、macOS 因排队 15 分钟无 runner 被取消（基础设施，不是断言失败）。下一步：发布前冻结/打 v0.5.0 tag 后更新 Release 记录、实际资产/校验和/安装升级核验，再完成 T79/T80/T81；T60 未完整项（真实物理打印机未验证、非 Windows 仅打印到文件、提交 OS 后不可取消）待后续；发布另行记录。
+
+**2026-12-17 打印预览与系统打印（T59/T60，已合入 `5b8a9c5`，已推送）**：T59 打印预览已完成并勾选 `[x]`（带限制）：A4/A3、横竖、毫米边距、单页适配与多页拼接；同一 PrintPlan 驱动真实每页位图预览/多页 PDF 输出/页码校验；文件→打印预览 Ctrl+P、命令表、T70 异步、虚拟打印文件；默认“打印固定全图+全部展开”。T60 系统打印仅部分完成、保持 `[~]`（未完整）：Windows 切片 winspool 枚举设备/默认、页码范围、取消（后台生成/写盘前；提交 OS 后无法取消）、无打印机/设备不存在/提交失败提示；虚拟打印=写多页 PDF 文件已验证；系统打印=ShellExecuteW "printto" 交默认 PDF 关联程序，未验证真实物理打印机（需系统 PDF 程序支持 printto；本机无物理打印机）；非 Windows 只支持打印到文件。T59/T60 已合入 `5b8a9c5`，当前 main 即包含打印功能；新增 13 项测试（当前 `cargo test --locked` 461 passed、3 ignored，共 464 项）与 i18n +55（共 1833 条，英文覆盖）；CI run 49870461025 三平台全部通过。限制：固定全图全部展开、跨页缝可能切开节点、每页 360px 缩略图连续重建、临时打印 PDF 留在 `%TEMP%\freemind-rs-print` 不自动清理、真实鼠标按钮未逐一点击手测（截图/离屏渲染验证）；T60 真实设备未测、非 Windows 系统打印未实现、提交 OS 后不可取消。

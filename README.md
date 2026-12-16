@@ -116,7 +116,7 @@
   - 限制：细粒度样式/图标/链接/模板内容操作仍走面板或窗口，未逐一建立命令 ID 与快捷键；macOS 物理修饰键未实机手测
 - **中文交互与多语言（T71/T73）**
   - 中文交互（T71）：IME 候选确认不误提交/取消，编辑焦点释放避免丢字；中文标点避头尾、中英混排与 emoji 字素簇不截断；中文字体首选与回退链并保留默认 emoji 字体；中文路径、GBK 打开与 UTF-8 保存；125/150/200% 缩放下输入/命中已有测试
-  - 多语言（T73）：「视图 → 界面语言」支持跟随系统/简体中文/English 并持久化；共 1769 条英文资源（含 T70 异步状态与 `--perf-t70` 提示），覆盖主要菜单、面板、弹窗、状态与错误；切换语言只改界面，不改文档、备注、搜索、撤销栈、缓存或快捷键；低层解析/导出错误、内置图标具体名称、模板正文与离线 HTML 内嵌 UI 等仍中文回退可读；可选离线拼写检查未实现
+  - 多语言（T73）：「视图 → 界面语言」支持跟随系统/简体中文/English 并持久化；共 1833 条英文资源（含 T70 异步状态/`--perf-t70` 提示、T57 PDF 与 T59/T60 打印提示），覆盖主要菜单、面板、弹窗、状态与错误；切换语言只改界面，不改文档、备注、搜索、撤销栈、缓存或快捷键；低层解析/导出错误、内置图标具体名称、模板正文与离线 HTML 内嵌 UI 等仍中文回退可读；可选离线拼写检查未实现
 - **分屏与跨图拖放（T26）**
   - 视图 → 左右分屏（或标签页右键）固定 50/50（中间 6px 缝，无拖动分隔条、无每窗格独立标签栏）；左右各显示一个标签页文档，点击窗格或 `F6` 切换焦点，焦点窗格决定菜单/快捷键/搜索/撤销/保存/关闭/导出作用对象；标签栏切换焦点窗格文档
   - 跨图拖放默认复制整棵子树（源图不变、目标一次撤销）：支持常规落点、多选顶层组与根级落点，源根节点拒绝；新运行期 ID，清除文件内 ID 与箭头链接；图片与自定义图标复制到目标 `images/`、`icons/` 且不覆盖同名，失败整体回滚；不迁移节点 `LINK` 的相对附件
@@ -139,16 +139,21 @@
   - **导入**：Markdown 大纲（`#` 标题、缩进列表、`>` 引用备注、链接）、OPML 2.0、JSON / CSV 节点数据（`id` / `parent_id` / `order` / `text` / `note` 字段；UTF-8/GBK 自动识别，重复 ID、缺父、成环、多根/无根按源行号报错）
   - **TXT / HTML / 目录树导入（T52）**：TXT 按行首缩进（空格 1 列、Tab 4 列；不剥离 Markdown 标记）；结构化 HTML 支持嵌套 `ul/ol/li`、`h1`–`h6`、`p`、`br` 与 `a href`（不保证复杂 HTML）；目录树先只读扫描并在预览窗口确认（默认最大深度 8、后端上限 64；UI 滑杆 0–16，可选是否包含文件，节点上限默认 20000；跳过符号链接与循环目录），编码失败可取消或选择按 UTF-8/GB18030 有损导入，取消/失败不改当前图
   - **XMind 只读导入（T54）**：支持 XMind 8/2013 的 `content.xml` 与 XMind Zen/2020–2024 的 `content.json`；映射画布、主题层级、标题、外部链接与纯文本备注；支持多画布选择、预览与未支持内容报告，确认后才替换当前导图；不映射主题样式、标签、标记、图片、任务、概要、边界、关系、内部链接等，**不承诺完整兼容**，原文件只读
-  - **导出**：统一导出设置窗口先选范围（全图 / 选中分支）、折叠处理（全部展开[默认] / 保持当前折叠）、是否包含备注（大纲备注、备注徽标与备注附录，默认开启）；随后按格式导出：PNG / JPEG（整图离屏渲染，与窗口大小无关；默认 2×，可按倍率 0.1–16 或指定宽/高像素；PNG 可选透明背景，JPEG 以白色合成；单边上限 16384 px、总计 3200 万像素，超限提示可行尺寸）、SVG（矢量，含富文本样式与内嵌图片、折行、连线、云框、箭头链接、徽标，可附备注附录）、OPML 2.0、Markdown 大纲、离线 HTML（单文件自包含：静态大纲 + 内联脚本交互导图，支持离线查找、缩放平移、折叠与备注；不引用外部资源，不执行导图内脚本）
+  - **导出**：统一导出设置窗口先选范围（全图 / 选中分支）、折叠处理（全部展开[默认] / 保持当前折叠）、是否包含备注（大纲备注、备注徽标与备注附录，默认开启）；随后按格式导出：PNG / JPEG（整图离屏渲染，与窗口大小无关；默认 2×，可按倍率 0.1–16 或指定宽/高像素；PNG 可选透明背景，JPEG 以白色合成；单边上限 16384 px、总计 3200 万像素，超限提示可行尺寸）、SVG（矢量，含富文本样式与内嵌图片、折行、连线、云框、箭头链接、徽标，可附备注附录）、PDF（T57，单页矢量；文字可选中/复制、放大清晰，边/连线、云框、节点形状、内置图标、箭头、徽标、折叠标记与备注附录为矢量，富文本图片与自定义图标为位图 XObject；随包 Noto Sans SC 子集字体，必要时按许可回退系统 TrueType(glyf) 字体；接入范围/折叠/备注/主题；GUI「PDF 文档…」，默认文件名「思维导图.pdf」；命令表 `export.pdf`，只读可用，T70 异步）、OPML 2.0、Markdown 大纲、离线 HTML（单文件自包含：静态大纲 + 内联脚本交互导图，支持离线查找、缩放平移、折叠与备注；不引用外部资源，不执行导图内脚本）
   - **分支与插入**：文件 → 导出还提供「分支另存为 .mm…」（保留分支后代、备注与分支内部箭头，不修改当前文档；非根分支不复制整图级未知 XML/属性）与「插入导图（.mm）…」（把另一个 `.mm` 作为子树插入当前选中节点下，仅修改活动标签页的当前文档，源文件只读，可一步撤销；插入会清除 `file_id` 与箭头链接，内部箭头不重映射）
-  - 命令行批量导出：`--export svg|opml|md|html|png|jpeg`（`jpg` 为 JPEG 别名）；旧三参数保持旧语义（SVG 不追加备注附录），新选项 `--branch <先序序号|文件内 ID|唯一标题>`、`--current-fold`、`--expanded`、`--no-notes`、`--notes-appendix`、`--scale <倍率>`、`--width <像素>`、`--height <像素>`、`--transparent`
-  - 导出限制：导出只读取当前活动文档，不改地图/撤销栈/脏标记；切换/关闭标签页、新建/打开/导入替换会重置导出设置。T57 矢量 PDF 尚未实现（缺少内置中文字体与 PDF/字体子集依赖，需后续决策）；旧画布截图 PNG 路径保留但常规导出不再触发
+  - 命令行批量导出：`--export svg|pdf|opml|md|html|png|jpeg`（`jpg` 为 JPEG 别名）；`pdf` 为单页矢量 PDF，`--scale`/`--width`/`--height`/`--transparent` 对 PDF 无效；`--notes-appendix` 对 svg/pdf/png/jpeg 生效。旧三参数保持旧语义（SVG 不追加备注附录），新选项 `--branch <先序序号|文件内 ID|唯一标题>`、`--current-fold`、`--expanded`、`--no-notes`、`--notes-appendix`、`--scale <倍率>`、`--width <像素>`、`--height <像素>`、`--transparent`
+  - 导出限制：导出只读取当前活动文档，不改地图/撤销栈/脏标记；切换/关闭标签页、新建/打开/导入替换会重置导出设置。PDF（T57）导出仍为单页输出，无导出内部分页（打印分页由 T59 打印预览提供，已合入 main）；无 PDF 链接注解或标题元数据；自定义图标为位图且来源受 T37 限制；富文本 `font-family` 统一使用嵌入的 Noto Sans SC，粗体/斜体为合成；生僻字或 emoji 无允许回退字体时会被跳过且无 UI 缺字提示；不支持 CFF 轮廓系统回退；`--scale`/`--width`/`--height`/`--transparent` 对 PDF 无效；过滤隐藏仍按完整文档导出。旧画布截图 PNG 路径保留但常规导出不再触发
+  - **打印预览与系统打印（T59/T60，已合入 `5b8a9c5`）**：文件→打印预览（`Ctrl+P`），支持 A4/A3、横竖、毫米边距、单页适配与多页拼接；同一 `PrintPlan` 驱动真实每页位图预览、多页 PDF 输出与页码校验；命令表、T70 异步、虚拟打印文件；默认“打印固定全图+全部展开”。T60 Windows 切片支持 winspool 枚举设备/默认设备、页码范围、取消（后台生成/写盘前；提交 OS 后无法取消）、无打印机/设备不存在/提交失败提示；系统打印通过 ShellExecuteW `"printto"` 交给默认 PDF 关联程序，非 Windows 仅支持打印到文件。
+  - **打印限制（T59/T60）**：固定全图全部展开；跨页缝可能切开节点；每页 360px 缩略图连续重建；临时打印 PDF 留在 `%TEMP%\freemind-rs-print` 不自动清理；真实鼠标按钮未逐一点击手测（截图/离屏渲染验证）；T60 仅部分完成（未完整）——真实物理打印机未验证（需系统 PDF 程序支持 printto；本机无物理打印机），非 Windows 系统打印未实现（仅打印到文件），提交 OS 后无法取消。
 
-> 当前已发布的 v0.4.0 不包含 T05 与 2026-12-16/17 合入的功能；本地 `main` 与 `origin/main` 当前均为 `4033b85`（2026-12-17 核对，已推送），尚无新版本发布。T57 矢量 PDF、T59/T60 打印与 T79/T80/T81 发布验收仍未完成。
 
 ## 下载
 
-从 [Releases](https://github.com/jjoji9600-lang/freemind-rs/releases/latest) 下载对应平台的压缩包，解压后直接运行：
+> **发布状态**：当前最新正式发布仍为 **v0.4.0**。`v0.5.0` 已升级版本号（`Cargo.toml`/`Cargo.lock`、`android/rust/Cargo.toml`/`Cargo.lock` 为 0.5.0；`android/app/build.gradle` 为 `versionCode 5` / `versionName 0.5.0`），但**尚未打 tag、尚未发布**；以下 v0.5.0 计划资产与校验和在发布前不可视为已可用，发布时再更新本节。T57 矢量 PDF 已完成并带限制；T59 打印预览已完成并带限制（已合入 main），T60 系统打印仅部分完成（Windows 切片已合入；真实设备未测、非 Windows 系统打印未实现，未标为完成）；T79 发布验收、T80/T81 打包安装尚待发布后验证，未标为完成。当前 `main`/`origin/main` 为 `5b8a9c5`（已推送；T59/T60 已合入）；`cargo test --locked` 为 461 passed、3 ignored（共 464 项）；`5b8a9c5` 的 CI run 49870461025 三平台全部通过（Linux：fmt + Clippy + test；Windows/macOS：test；历史 `78fc9fb` 的 run 49864295200 亦通过）。
+
+### 当前已发布：v0.4.0（历史）
+
+从 [Releases](https://github.com/jjoji9600-lang/freemind-rs/releases/latest) 下载 v0.4.0 对应平台的压缩包，解压后直接运行：
 
 | 平台 | 压缩包 | 说明 |
 | --- | --- | --- |
@@ -157,7 +162,24 @@
 | macOS (Apple Silicon) | `freemind-rs-macos-arm64.zip` | 未签名，首次运行前执行 `xattr -dr com.apple.quarantine freemind-rs` |
 | Android（调试 APK） | `freemind-rs-<版本>-android-debug.apk` | 实验性；debug 签名，可直接安装；适配触屏与软键盘；最低 Android 7.0 (API 24) |
 
-桌面压缩包内含程序、示例导图 `demo.mm`、README 和 LICENSE；Android 调试 APK 与桌面压缩包由同一个 Release workflow 构建并上传。
+桌面压缩包内含程序、示例导图 `demo.mm`、README 和 LICENSE；Android 调试 APK 与桌面压缩包由同一个 Release workflow 构建并上传。v0.4.0 不包含 T05 及之后功能，也不含 T57 PDF、Windows 安装包、SHA256SUMS 或字体许可文件。
+
+### v0.5.0 待发布内容（发布时更新）
+
+- 三平台便携包（`freemind-rs-windows-x86_64.zip`、`freemind-rs-linux-x86_64.tar.gz`、`freemind-rs-macos-arm64.zip`）与 Android debug APK（名称不变）；每个便携包新增 `licenses/OFL-NotoSansSC.txt`。
+- Windows 可选按用户安装包 `freemind-rs-<版本>-windows-x86_64-setup.exe`（**待发布，当前不可下载**）。
+- `SHA256SUMS`：release job 为当次全部资产生成并上传；发布后可用 `sha256sum -c SHA256SUMS` 或 `python packaging/generate_checksums.py <资产目录> --check` 校验。
+- 实际 GitHub Release 工作流尚未运行；上述资产、安装升级与校验和需 v0.5.0 发布后验证。
+
+### Windows 可选安装包（v0.5.0 起，待发布验证）
+
+安装包使用 Inno Setup 6.3+ 构建（脚本优先复用已安装版本，否则下载固定 6.7.3 并校验 SHA-256）。行为与限制：
+
+- 按当前用户安装到 `%LOCALAPPDATA%\Programs\freemind-rs`，仅写 HKCU，不请求管理员权限。
+- 桌面快捷方式与 `.mm` 关联默认都不勾选；勾选 `.mm` 关联时，仅在系统无默认 `.mm` 程序时设为默认，否则只登记“打开方式”，不覆盖既有默认程序；升级时可取消关联。
+- 升级保留 `AppId`、安装目录、用户偏好（`%APPDATA%\freemind-rs`）与用户地图；卸载只移除程序文件、自身快捷方式和关联登记，不删除用户偏好或地图。
+- 安装向导为英文、任务描述为中文。`freemind-rs.exe` 与安装包均**未签名**（可能出现 SmartScreen 提示）；Android APK 仍为 debug 签名。
+- 本地 Windows 已验证 6 步安装/关联/升级到测试版本 99.0.0/取消关联/卸载流程、便携包中文路径冒烟和校验和生成/检查；实际 GitHub Release 工作流尚未运行。Linux/macOS 安装包未做；Android APK 内未带字体许可文件。脚本与说明见 [packaging/README.md](packaging/README.md)。T80/T81 尚待发布后核验，未标为完成。
 
 ## 构建与运行
 
@@ -172,6 +194,14 @@ cargo build --release
 
 要求：Rust 1.80+，Windows / Linux / macOS（本仓库主要在 Windows 上验证）；Android 构建见下文。
 
+版本：当前 `Cargo.toml` / `Cargo.lock`、`android/rust/Cargo.toml` / `Cargo.lock` 已升级为 `0.5.0`，Android `android/app/build.gradle` 为 `versionCode 5` / `versionName 0.5.0`；尚未打 tag、尚未发布。
+
+### PDF 导出依赖与随包字体许可（0.5.0 新增）
+
+- T57 新增纯 Rust 依赖：`pdf-writer 0.16.0`、`ttf-parser 0.25.1`、`subsetter 0.2.6`（关闭 `variable-fonts`，仅 TrueType `glyf` 路径），传递依赖 `ryu 1.0.23`；均为 MIT OR Apache-2.0，无新增系统库；release 二进制约增加 1.64MB。
+- 随包字体：`assets/fonts/NotoSansSC-Regular-gb2312.ttf.gz`（Noto Sans SC Regular，GB2312 全部汉字 + Latin 常用区，gzip TTF，1,512,149 字节；SIL OFL 1.1），许可文本为 `assets/fonts/OFL-NotoSansSC.txt`；运行时按导出用字二次子集化后嵌入。
+- 三平台便携包与 Windows 安装包在 v0.5.0 发布时会附带 `licenses/OFL-NotoSansSC.txt`（待发布验证）；Android APK 内目前未带该许可文件，是已知限制。
+
 ### Android（实验性）
 
 仓库内提供最小 Android 工程壳（`android/`，使用 GameActivity）：Rust 动态库由 `android/rust` 包装层构建（`arm64-v8a` / `x86_64`），Gradle 生成 debug APK，并已在用户 Android 设备上启动。顶部菜单与底部状态栏已加入系统栏/挖孔安全区留白；系统软键盘中文输入与候选选词提交已通过 Android 真机截图确认可用（桌面端仍使用 crates.io winit 0.30.13，不受影响）。触屏画布已接入双指捏合缩放、双指平移，并在触屏状态栏提供 `+` / `-` / `适应` 按钮（桌面缩放交互不变；新触屏缩放尚待真机确认）。Android 文件选择器（SAF）、应用私有存储路径与剪贴板等适配仍在进行；构建步骤、环境要求与已知限制见 [android/README.md](android/README.md)。
@@ -183,11 +213,12 @@ freemind-rs --export svg  assets/demo.mm demo.svg
 freemind-rs --export opml assets/demo.mm demo.opml
 freemind-rs --export md   assets/demo.mm demo.md
 freemind-rs --export html assets/demo.mm demo.html
+freemind-rs --export pdf  assets/demo.mm demo.pdf --notes-appendix
 freemind-rs --export png  assets/demo.mm demo.png --scale 2 --transparent
 freemind-rs --export png  assets/demo.mm branch.png --branch 2 --current-fold --width 2000
 ```
 
-无窗口运行，内部用离屏 egui 上下文测量文字，SVG 布局与界面一致；`html` 生成单文件离线 HTML（内联 CSS/JS 与导图数据，无外部资源），`png`/`jpeg` 生成整图离屏位图（默认 2×、与窗口大小无关，`jpg` 为 JPEG 别名）。离线 HTML 的交互视图支持离线查找、上下跳转、缩放平移、适应窗口、折叠展开与节点详情，富文本标题/备注与图片按纯文本回退。
+无窗口运行，内部用离屏 egui 上下文测量文字，SVG 布局与界面一致；`html` 生成单文件离线 HTML（内联 CSS/JS 与导图数据，无外部资源），`png`/`jpeg` 生成整图离屏位图（默认 2×、与窗口大小无关，`jpg` 为 JPEG 别名）；`pdf` 生成单页矢量 PDF（文字可选中/复制，`--scale`/`--width`/`--height`/`--transparent` 无效，`--notes-appendix` 可追加备注附录）。离线 HTML 的交互视图支持离线查找、上下跳转、缩放平移、适应窗口、折叠展开与节点详情，富文本标题/备注与图片按纯文本回退。
 
 > Windows Release 版为 GUI 子系统（双击不弹黑框），命令行模式下会自动附着父终端输出；在 PowerShell 批处理脚本中若需同步等待导出完成，可附加管道（如 `.\freemind-rs.exe --export svg assets/demo.mm demo.svg | Out-Host`）或在 CMD 中使用 `start /wait`。
 
@@ -260,18 +291,22 @@ src/
 ├── commands.rs  统一命令表、快捷键解析/冲突检测与命令搜索
 ├── templates.rs 内置内容模板（会议/项目/学习/SWOT）
 ├── i18n.rs      界面语言、系统语言检测与缺翻译回退
-├── i18n_data.rs 中英文界面资源（1769 条，含 T70 异步/基准提示）
+├── i18n_data.rs 中英文界面资源（1833 条，含 T70 异步/基准、T57 PDF 与 T59/T60 打印提示）
 ├── zh.rs        中文检索辅助（拼音/首字母与简繁归一化）
-├── async_task.rs T70 后台任务（异步加载/保存/导出、取消与代际记录）
+├── async_task.rs T70 后台任务（异步加载/保存/导出/打印预览、取消与代际记录）
 ├── undo.rs      T70 结构共享增量撤销快照（120 步）
 ├── platform.rs  平台适配（文件对话框；Android 安全区留白，文件选择待 SAF）
-├── export.rs    SVG / OPML / Markdown / 离线 HTML / 离屏 PNG / JPEG 导出（统一范围/折叠/备注）
+├── export.rs    SVG / OPML / Markdown / 离线 HTML / 离屏 PNG / JPEG 导出（统一范围/折叠/备注；PDF 见 export_pdf.rs）
+├── export_pdf.rs 单页矢量 PDF 导出（ToUnicode 文字、OFL 字体子集、矢量图形与位图 XObject）
+├── print.rs     T59/T60 打印分页模型、每页位图预览、多页 PDF 与虚拟/系统打印
 ├── offline_html.rs 单文件离线 HTML（内联 CSS/JS、静态大纲与交互导图）
 └── perf.rs      T68 性能基线工具（--perf / --perf-gui，perf feature）
 assets/
 ├── demo.mm      示例导图
 ├── rich-demo.mm 富文本与图片示例
-└── rich-sample.png 示例图片
+├── rich-sample.png 示例图片
+└── fonts/      Noto Sans SC GB2312 子集字体与 OFL 许可（T57）
+packaging/       发布打包与验证脚本（Windows 安装包、便携包冒烟、SHA256SUMS；T80/T81，说明见 packaging/README.md）
 android/         Android Gradle 工程与包装层（GameActivity 壳、manifest；rust/ 为 cdylib 包装 crate，内含 vendored winit Android IME 补丁）
 ```
 
@@ -297,7 +332,7 @@ android/         Android Gradle 工程与包装层（GameActivity 壳、manifest
 cargo test --locked
 ```
 
-当前本地结果：`cargo test --locked` **439 项通过、3 项 ignored**（共 442 项；ignored 为 `t69_大纲面板帧耗时基准`、`t69_增量布局性能基准`、`t69_文字测量缓存性能基准` 3 项手动性能基准，不计入通过数）。构成：168 基线 + 批次 18 新增 40（T24/T25 10、T52 9、T54 5、T55/T56 16）+ 后续合入新增 234（含 T70 新增 25；其中 3 项 ignored）。`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`git diff --check` 通过。当前 `main` 与 `origin/main` 均为 `4033b85`（2026-12-17 核对，已推送）；v0.4.0 不包含 T05 及这些新功能，尚无新版本发布。远端 CI：T05 提交 `a59d91f` 的 CI run 49793894294 三平台通过；`537f912` 的 CI run 49850174225 三平台 Test job 曾失败（英文系统语言环境下部分断言中文提示/状态文案失败，另有 Linux Clippy 新 lint；Windows 日志 427 passed / 12 failed / 3 ignored），已在 `4033b85` 修复（测试默认语言固定为简体中文并适配 Rust 1.100 Clippy，本地中英文 locale 均 439 passed/3 ignored）；`4033b85` 的 CI run 49852573142 三平台通过（Linux：fmt + Clippy + test；Windows/macOS：test）。
+当前本地结果：`cargo test --locked` **461 项通过、3 项 ignored**（共 464 项；ignored 为 `t69_大纲面板帧耗时基准`、`t69_增量布局性能基准`、`t69_文字测量缓存性能基准` 3 项手动性能基准，不计入通过数；T57 新增 9 项、T59/T60 新增 13 项）。构成：168 基线 + 批次 18 新增 40（T24/T25 10、T52 9、T54 5、T55/T56 16）+ 后续合入新增 256（含 T70 新增 25、T57 新增 9、T59/T60 新增 13；其中 3 项 ignored）。Rust 1.100 英文 locale 本地 461 passed、3 ignored；`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`git diff --check` 通过。当前 `main` 与 `origin/main` 均为 `5b8a9c5`（2026-12-17 核对，已推送；含 T59/T60 合入）；`v0.5.0` 已升级版本号但尚未打 tag、尚未发布；`v0.4.0` 是当前最新正式发布且不包含 T05 及之后功能。远端 CI：当前 `5b8a9c5` 的 CI run 49870461025 三平台全部通过（Linux：fmt + Clippy + test；Windows/macOS：test）；此前 `78fc9fb` 的 run 49864295200 三平台全部通过（Linux：fmt + Clippy + test；Windows/macOS：test）；T57 期间 `593162b` 的 run 49856942144 曾失败（字体许可测试跨平台假设：Linux 无系统回退字体、Windows 未用字体 Ref(0)），`95cf252` 修复后 Ubuntu/Windows 通过、macOS 因排队 15 分钟无 runner 被取消（基础设施问题，不是断言失败）；更早 `537f912` 的失败与 `4033b85` 的修复记录保留；T05 的 run 49793894294 三平台通过。
 
 原版 FreeMind 1.0.1 交叉验证（T05）已通过，该提交的 GitHub Actions CI run 49793894294 在 ubuntu / windows / macos 三平台通过；样例来源与结果见 [T05_REAL_FREEMIND.md](freemind-rs-plan/T05_REAL_FREEMIND.md)。
 
@@ -307,8 +342,12 @@ cargo test --locked
 
 批次 19 功能整合另覆盖：属性、时间与条件过滤（T40/T41/T23：属性增删改/顺序/重名/批量赋值、CREATED/MODIFIED 只更新受影响节点、过滤条件 AND/OR、预设保存、过滤视图与投影/只读/导出联动）、富文本标题与常驻备注（T27/T28：局部字体/链接/列表/表格保存、未知片段保留、备注草稿隔离与只读守卫、简单表格预览与复杂表格只读）、媒体与附件（T29–T31：图片入口/暂存/显示缓存/放大/缺图回退、另存迁移、未引用清理预览、ZIP 打包与安全解包）、外观/连线云框/图标（T32/T35/T36/T37：外观字段、虚线/云框、94 个内置图标、自定义位图图标、导出对齐与只读守卫）、格式刷/导图主题/模板（T33/T34：复制套用/按层级/清除、主题分离与自定义、模板副本）、链接/箭头/克隆（T38/T39/T42：多链接往返与清理、链接跳转/历史、箭头形状与失效目标、克隆同步/解除/冲突保留/运行期关系）、层级折叠/专注只读/独占大纲（T46–T49）、命令表/快捷键/首选项/命令面板（T61/T62：冲突检测、上下文、坏配置回退、只读禁用原因）、中文交互/中文检索/多语言（T71–T73：IME 保护、字体回退、拼音/简繁/自然排序、英文资源与回退）、分屏与跨图拖放（T26：焦点隔离、复制子树与资源迁移/回滚、会话还原、标签页维护）、内存与异步（T70：后台打开/保存/导出、uid+map_rev 代际校验与取消、结构共享增量撤销、`--perf-t70`、媒体/图标/克隆/缓存/分屏/多语言集成）。
 
+T57、T59/T60 与发布准备另覆盖：T57 矢量 PDF（单页、文字 ToUnicode 可选中/复制、边/云框/节点形状/内置图标/箭头/徽标/折叠标记/备注附录为矢量、富文本图片/自定义图标为位图 XObject、范围/折叠/备注/主题、GUI/CLI/命令表 `export.pdf`/T70 异步、`--export pdf`、i18n 新增 9 条）由 `export_pdf::tests::t57_*`、`app::tests::t57_*`、`commands::tests::t57_*` 等 9 项测试覆盖；Xpdf 4.05 / Poppler 23.13.0 / MuPDF(PyMuPDF) / pypdf(strict) 打开与中文提取通过，MuPDF 检查 6 份样例文本/图片/绘制越出页面为 0，600dpi 中文/图形清晰，`pdffonts` 显示嵌入子集 + ToUnicode。T59/T60 打印（已合入 `5b8a9c5`）：A4/A3、横竖、毫米边距、单页适配/多页拼接；同一 `PrintPlan` 驱动每页位图预览、多页 PDF 输出与页码校验；文件→打印预览 `Ctrl+P`、命令表、T70 异步、虚拟打印文件；T60 Windows 切片 winspool 设备/默认、页码范围、取消、错误提示与 ShellExecuteW `"printto"` 交默认 PDF 关联程序；新增 13 项测试，i18n 新增 55 条（T57 与打印后共 1833 条）；T59 已完成带限制、T60 仅部分完成（真实物理打印机未验证、非 Windows 仅打印到文件、提交 OS 后无法取消、固定全图全部展开/跨页缝可能切开节点/每页 360px 缩略图连续重建/临时打印 PDF 留在 `%TEMP%\freemind-rs-print` 不自动清理/真实鼠标按钮未逐一点击手测）。T80/T81 打包准备（待发布、未标完成）：`packaging/` 交付 Windows 可选安装包、三平台便携包干净中文路径冒烟、`SHA256SUMS` 生成/校验与本地安装/关联/升级/取消关联/卸载 6 步验证；本地 pkg-dev 在 95cf252 上 448/3、Clippy 1.100、release build、actionlint 通过；实际 GitHub Release 工作流尚未运行，需 v0.5.0 发布后验证，Linux/macOS 安装包未做，Windows exe/安装包未签名，Android APK 仍为 debug 签名且未带字体 OFL 许可文件。
+
 性能基线（开发用，不进入默认二进制）：T68 通过 `perf` feature 提供 `--perf` / `--perf-gui` 子命令，并由 [perf-baseline.ps1](freemind-rs-plan/perf-baseline.ps1) 驱动 1k/10k/50k/100k 宽树/深树的启动、打开、搜索、拖拽帧与 120 步撤销内存测量；T70 追加 `--perf-t70`（`undo old|new <wide|deep> <节点数>`、`ops <wide|deep> <节点数>`），比较整图撤销与结构共享增量撤销的工作集/耗时。当前机器结果、失败点、限制与复现命令见 [PERF_BASELINE.md](freemind-rs-plan/PERF_BASELINE.md)。构建：`cargo build --release --locked --features perf`。该工具不改变默认构建。批次 17 视口裁剪、树边裁剪批量提交、缩略图网格去重与 T69 增量布局、文字/缩略图跨帧缓存、大纲虚拟化均已完成并通过正确性测试；T69 的 3 项 `#[ignore]` 性能基准在最新整合后未重跑（沿用分支此前同机数据）。T70 已实现结构共享增量撤销（100k 宽/深树 120 步工作集约 8.2GiB → 约 162MiB，旧模式在 110/120 步预算停止）与后台异步打开/保存/导出（异步保存 UI 提交阻塞约 133ms → 约 36ms，Windows 实测；部分保存路径仍同步、两处 UI 整图克隆约 36ms、撤销 pop 约 63–67ms、取消为协作式且存在极小写序竞争、Linux/macOS 性能未测）；未实现仅脏子树重排。完整前后数据、剩余项与限制见 [CHANGELOG.md](freemind-rs-plan/CHANGELOG.md) 与 TODO。
 
 ## 许可证
 
-[MIT](LICENSE) © 2026 jjoji9600-lang
+本项目代码采用 [MIT](LICENSE) © 2026 jjoji9600-lang。
+
+T57 随包字体 Noto Sans SC Regular GB2312 子集采用 **SIL OFL 1.1**（原文见 `assets/fonts/OFL-NotoSansSC.txt`）；三平台便携包与 Windows 安装包在 v0.5.0 发布时附带 `licenses/OFL-NotoSansSC.txt`，Android APK 内目前未带该许可文件。T57 新增的 `pdf-writer`、`ttf-parser`、`subsetter` 及传递依赖 `ryu` 均为 MIT OR Apache-2.0。字体与依赖详情见上文「PDF 导出依赖与随包字体许可」及 [assets/fonts/README.md](assets/fonts/README.md)。

@@ -2,6 +2,36 @@
 
 > 仓库随本次任务提供的配套文档只有 `AGENTS.md` 与 `../freemind-rs-TODO.md`；ROADMAP.md / COMPATIBILITY.md / TEST_PLAN.md / CHANGELOG.md 模板未随附。本文件从 2026-12-15 起按批次记录交接；`COMPATIBILITY.md` 为 T10 补建的兼容矩阵。任务状态以 `../freemind-rs-TODO.md` 为准。
 
+## 2026-12-17 · 版本 0.5.0 发布准备（待发布）：T57 矢量 PDF、T59/T60 打印、T80/T81 打包安装与发布校验和、版本升级至 0.5.0
+
+> 当前 `main`/`origin/main` 为 `5b8a9c5`（已推送；T57、T59/T60、T80/T81 打包切片与 0.5.0 版本号均已合入）。版本号已升级为 `0.5.0`（`Cargo.toml`/`Cargo.lock`、`android/rust/Cargo.toml`/`Cargo.lock`；`android/app/build.gradle` 为 `versionCode 5` / `versionName 0.5.0`），但**尚未打 tag、尚未发布**；当前最新正式发布仍为 v0.4.0，v0.5.0 资产尚不可用，发布时再更新发布记录、资产表与校验和。历史 v0.4.0 发布记录保留。已获用户继续推进授权，发布另行记录。T57 已完成并带限制；T59 打印预览已完成并带限制；T60 系统打印仅部分完成（Windows 切片已合入；真实设备未测、非 Windows 系统打印未实现，保持 `[~]`）；T79 发布验收与 T80/T81 打包安装尚待发布后验证，未标为完成。此前批次 19 段落中的“当前 main/CI”均为该批完成时记录，不代表本批状态。
+
+### 完成
+
+- **版本升级至 0.5.0（待发布）**：`Cargo.toml`/`Cargo.lock`、`android/rust/Cargo.toml`/`Cargo.lock` 升级为 0.5.0；Android `versionCode 5` / `versionName 0.5.0`。尚未打 tag、未发布；v0.4.0 仍是最新正式发布，历史记录与资产说明保留。
+- **T57 矢量 PDF（已勾选，带限制）**：基于 `95cf252` 修复后代码，单页矢量 PDF；边/连线、云框、节点形状、内置图标、箭头、徽标、折叠标记与备注附录为矢量路径；文字采用 Type0+CIDFontType2+Identity-H+ToUnicode，可选中/复制、放大清晰；富文本图片与自定义图标为位图 XObject。接入 T55/T56 范围/折叠/备注选项、主题、富文本/表格/图片/备注/箭头/图标；GUI 文件→导出「PDF 文档…」默认文件名「思维导图.pdf」，CLI `--export pdf`，命令表 `export.pdf`（无默认快捷键、只读可用），T70 异步导出；`filter hidden` 仍按完整文档导出；i18n 新增 9 条；新增 9 项测试（`export_pdf::tests::t57_*` 7 项、`app::tests::t57_*` 1 项、`commands::tests::t57_*` 1 项）。
+  - 验证：Xpdf 4.05 / Poppler 23.13.0 / MuPDF(PyMuPDF) / pypdf(strict) 打开与中文提取通过；MuPDF 检查 6 份样例的文本/图片/绘制越出页面为 0；600dpi 中文/图形清晰；`pdffonts` 显示嵌入子集 + ToUnicode；页面单边上限 14400pt，超限整体等比缩小不裁切。
+  - 限制：PDF 导出仍为单页、无导出内部分页（打印分页由 T59 打印预览提供，已合入 main）；无 PDF 链接注解或标题元数据；自定义图标为位图（受 T37 导入限制）；富文本 `font-family` 统一使用嵌入 Noto Sans SC，粗体/斜体为合成；生僻字/emoji 无允许回退字体时跳过且无 UI 缺字提示；不支持 CFF 轮廓系统回退；`--scale`/`--width`/`--height`/`--transparent` 对 PDF 无效。
+- **T59 打印预览（已勾选，带限制；已合入 `5b8a9c5`）**：A4/A3、横竖、毫米边距、单页适配与多页拼接；同一 `PrintPlan` 驱动真实每页位图预览、多页 PDF 输出与页码校验；文件→打印预览 `Ctrl+P`、命令表、T70 异步、虚拟打印文件；默认“打印固定全图+全部展开”。
+- **T60 系统打印（仅部分完成，保持 `[~]`，未完整；已合入 `5b8a9c5`）**：Windows 切片——winspool 枚举设备/默认、页码范围、取消（后台生成/写盘前；提交 OS 后无法取消）、无打印机/设备不存在/提交失败提示；虚拟打印=写多页 PDF 文件已验证；系统打印=ShellExecuteW `"printto"` 交默认 PDF 关联程序，未验证真实物理打印机（需系统 PDF 程序支持 printto；本机无物理打印机）；非 Windows 仅支持打印到文件。
+  - 打印限制：固定全图全部展开、跨页缝可能切开节点、每页 360px 缩略图连续重建、临时打印 PDF 留在 `%TEMP%\freemind-rs-print` 不自动清理、真实鼠标按钮未逐一点击手测（截图/离屏渲染验证）；T60 真实设备未测、非 Windows 系统打印未实现、提交 OS 后不可取消。
+  - 打印测试与资源：T59/T60 新增 13 项测试；i18n 新增 55 条（含 T57 后共 1833 条，英文覆盖）。
+- **T80/T81 打包与安装（Windows 切片已交付，待发布验证；T80 保持 `[~]`、T81 保持 `[?]`，未标完成）**：`a6e3977` 在 `release.yml` 保留原 `v*` tag / `workflow_dispatch` 与四类资产（Windows/Linux/macOS 便携包、Android debug APK），新增 Windows 可选按用户安装包 `freemind-rs-<版本>-windows-x86_64-setup.exe`、三平台便携包干净中文路径冒烟（`--help`/`--export html`）、Windows 安装生命周期验证、`SHA256SUMS` 生成/`--check`/`sha256sum -c` 后随资源上传；三平台便携包与 Windows 安装包新增 `licenses/OFL-NotoSansSC.txt`；脚本与说明在 `packaging/`（新增 `packaging/README.md`）。
+  - 安装器（Inno Setup 6.3+；脚本自动校验下载 6.7.3 或复用已装版本）：安装到 `%LOCALAPPDATA%\Programs\freemind-rs`，仅 HKCU，无管理员权限；桌面快捷方式与 `.mm` 关联默认不勾选；勾选关联时仅在系统无默认 `.mm` 程序时设默认，否则只加“打开方式”，不覆盖既有默认；升级保留 AppId/目录/用户偏好与地图；卸载只移除程序文件/自身快捷方式与关联登记，不删 `%APPDATA%\freemind-rs` 或用户地图；向导英文、任务说明中文。
+  - 本地验证：pkg-dev 在 `95cf252` 上 `cargo test` 448 passed / 3 ignored、Clippy 1.100、release build、actionlint 通过；便携包冒烟通过；安装/关联/升级到测试版本 99.0.0/取消关联/卸载 6 步全过且模拟用户偏好与地图哈希不变；校验和生成/检查通过；宿主状态已清理。**实际 GitHub Release 工作流尚未运行**，需 v0.5.0 发布后验证。
+  - 限制：Linux/macOS 安装包未做；Windows exe/安装包未签名（SmartScreen 提示）、Android 仍为 debug 签名；APK 未带 OFL 许可文件；T80/T81 发布后还需实际资产/干净环境/安装升级核验；T79 发布验收未完成。
+
+### 依赖与字体许可
+
+- T57 新增纯 Rust 依赖：`pdf-writer 0.16.0`、`ttf-parser 0.25.1`、`subsetter 0.2.6`（关闭 `variable-fonts`，仅 TrueType `glyf` 路径），传递依赖 `ryu 1.0.23`；均为 MIT OR Apache-2.0，无新增系统库；release 二进制约增加 1.64MB。T59/T60 未新增 Cargo 依赖。
+- 随包字体：`assets/fonts/NotoSansSC-Regular-gb2312.ttf.gz`（Noto Sans SC Regular，GB2312 全部汉字 + Latin 常用区，gzip 压缩 TTF，1,512,149 字节；SIL OFL 1.1，`assets/fonts/OFL-NotoSansSC.txt` 随包）；运行时按用字二次子集化嵌入；系统回退仅允许 `fsType` 许可嵌入的 TrueType(glyf) 字体。
+- 三平台便携包与 Windows 安装包在 v0.5.0 发布时附 `licenses/OFL-NotoSansSC.txt`；Android APK 内未改（仍缺该许可文件，限制）。
+
+### 验证与 CI
+
+- 本地：`cargo test --locked` **461 passed、3 ignored**（共 464 项；ignored 为 `t69_大纲面板帧耗时基准`、`t69_增量布局性能基准`、`t69_文字测量缓存性能基准`，不计入通过）；Rust 1.100 英文 locale 本地 461 passed / 3 ignored；fmt/clippy/diff check 通过。测试数：168 基线 + 批次 18 的 40（208）+ 后续新增 256（含 T70 的 25、T57 的 9、T59/T60 的 13；其中 3 项 ignored）= 464；i18n 共 1833 条（T57 +9、T59/T60 +55）。
+- CI 历史：T05 `a59d91f` 的 run 49793894294 三平台通过；`537f912` 的 run 49850174225 三平台 Test job 曾失败（英文 locale 下部分中文断言 + Linux Clippy 新 lint），`4033b85` 修复；T57 期间 `593162b` 的 run 49856942144 因「字体许可_子集嵌入与缺字回退」跨平台假设失败（Linux 无系统回退字体、Windows 未用字体 Ref(0)），`95cf252` 修复后 Ubuntu/Windows 通过、macOS 因排队 15 分钟无 runner 被取消（基础设施，不是断言失败）；`78fc9fb` 的 run 49864295200 三平台全部通过；`5b8a9c5` 的 run **49870461025** 三平台全部通过（Linux：fmt + Clippy + test；Windows/macOS：test）。
+- 待发布与未完成：尚未打 v0.5.0 tag/发布，v0.5.0 资产与校验和文件尚不可用；T79 发布验收、T80/T81 实际 GitHub Release 工作流/安装升级/干净环境核验未完成；T60 仅部分完成（真实物理打印机未验证、非 Windows 只支持打印到文件、提交 OS 后无法取消）；T73 可选离线拼写检查未实现。
 ## 2026-12-17 · 批次 19（功能整合）：T40/T41/T23、T26–T42、T46–T49、T61/T62、T69、T70、T71–T73
 
 > 本批在 `4d54a6f` 之后合入，当前 `main`/`origin/main` 为 `4033b85`（已推送）；已发布的 v0.4.0 不包含 T05 及本批，尚无新版本发布。T57 矢量 PDF、T59/T60 打印（依赖 T57）、T79/T80/T81 发布验收未完成；T73 可选离线拼写检查未实现；T43–T45、T50/T51、T63–T67、T74–T77 等未做项保持原状态。远端 CI：T05（`a59d91f`）run 49793894294 三平台通过；`537f912` 的 run 49850174225 三平台 Test job 曾失败（Windows 日志 427 passed / 12 failed / 3 ignored；英文系统语言 locale 下部分断言中文状态文案失败，另有 Linux Clippy 新 lint），已在 `4033b85` 修复（测试默认语言固定为简体中文并适配 Rust 1.100 Clippy，本地中英文 locale 均 439 passed/3 ignored）；`4033b85` 的 CI run 49852573142 三平台通过（Linux：fmt + Clippy + test；Windows/macOS：test）。已获用户继续推进授权，发布另行记录。

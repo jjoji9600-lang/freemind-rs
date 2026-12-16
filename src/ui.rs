@@ -16,6 +16,58 @@ use crate::templates::TemplateKind;
 use crate::theme::{self, MapTheme, ThemeMode};
 use eframe::egui::{self, Align2, Color32, Context, Key, Sense, Stroke, StrokeKind, Ui, Vec2};
 use std::path::Path;
+use std::sync::Arc;
+
+/// 大纲面板的一行（T69 大纲虚拟化）：按文档顺序预展开的可见节点。
+///
+/// 折叠节点自身出现但后代不展开，与旧递归绘制的可见集合一致；只保存渲染所需字段，
+/// 标签文本缓存于此，避免每帧重复查找节点与克隆。
+pub(crate) struct OutlineRow {
+    pub(crate) id: NodeId,
+    pub(crate) depth: u32,
+    pub(crate) has_children: bool,
+    pub(crate) folded: bool,
+    pub(crate) label: String,
+}
+
+/// 大纲行缓存（T69）：仅当 `map_rev`、视图投影（T46/T47 专注根/仅路径）或根节点变化时
+/// 重建展开结果；每帧由 `ScrollArea::show_rows` 只创建视口内的行控件，节点总数很大时
+/// 帧耗时与可见行数相关。投影身份显式入键，避免专注/仅路径切换后复用旧可见行。
+pub(crate) struct OutlineCache {
+    pub(crate) map_rev: u64,
+    /// 构建本缓存时的视图投影身份（专注临时根/仅路径目标；全图时为 None）
+    pub(crate) focus_root: Option<NodeId>,
+    pub(crate) path_only: Option<NodeId>,
+    pub(crate) root_id: NodeId,
+    pub(crate) rows: Arc<Vec<OutlineRow>>,
+    /// 估算的最大行宽（含缩进/按钮/标签），用于给虚拟滚动一个稳定的横向内容宽度。
+    pub(crate) max_row_width: f32,
+}
+
+// 测试计数：本帧实际渲染的大纲行数（验证虚拟滚动只创建可见行；仅测试构建存在）。
+// 使用线程局部计数：测试默认并行运行，避免其它线程渲染大纲时干扰当前测试的取值。
+#[cfg(test)]
+thread_local! {
+    static OUTLINE_RENDERED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// 取出并清零上一次 `outline_panel` 实际渲染的大纲行数（仅测试构建存在）。
+#[cfg(test)]
+pub(crate) fn take_outline_rendered_rows() -> usize {
+    OUTLINE_RENDERED_ROWS.with(|c| c.replace(0))
+}
+
+// 测试计数：本帧独占大纲编辑列表（T48/T49）实际渲染的行数（仅测试构建存在）。
+#[cfg(test)]
+thread_local! {
+    static OUTLINE_EDITOR_RENDERED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// 取出并清零上一次 `outline_editor_ui` 实际渲染的大纲编辑行数（仅测试构建存在）。
+#[cfg(test)]
+pub(crate) fn take_outline_editor_rendered_rows() -> usize {
+    OUTLINE_EDITOR_RENDERED_ROWS.with(|c| c.replace(0))
+}
 
 /// 导出设置窗口里的分支名称摘要：折叠空白并限长。
 fn export_short_title(text: &str, max_chars: usize) -> String {
@@ -2352,16 +2404,96 @@ impl FreemindApp {
     // 左侧大纲面板
     // -----------------------------------------------------------------------
 
+    /// 获取大纲展开行（必要时按 `map_rev`/投影身份/根节点重建缓存），返回行数组与稳定行宽估计。
+    ///
+    /// T46/T47：侧栏大纲展示当前显示图（专注临时根/仅路径投影；无投影时为完整地图），
+    /// 只展开可见节点：折叠节点自身保留、后代不展开，T23 过滤隐藏子树跳过。行数据跨帧复用，
+    /// 地图或投影变化时整表重建一次；每帧渲染交给 `ScrollArea::show_rows` 做视口虚拟化。
+    fn outline_rows(&mut self) -> (Arc<Vec<OutlineRow>>, f32) {
+        let root_id = self
+            .view_projection
+            .as_ref()
+            .map(|m| m.root.id)
+            .unwrap_or(self.map.root.id);
+        let stale = !matches!(
+            &self.outline_cache,
+            Some(cache)
+                if cache.map_rev == self.map_rev
+                    && cache.root_id == root_id
+                    && cache.focus_root == self.focus_root
+                    && cache.path_only == self.path_only
+        );
+        if stale {
+            let mut rows = if self.layout_rev == self.map_rev {
+                Vec::with_capacity(self.cached_visible_nodes)
+            } else {
+                Vec::new()
+            };
+            let display_root = self
+                .view_projection
+                .as_ref()
+                .map(|m| &m.root)
+                .unwrap_or(&self.map.root);
+            collect_outline_rows(display_root, 0, &mut rows);
+            // 估算最大行宽：缩进 + 折叠按钮/占位点 + 标签（与默认字号一致的宽松估计）。
+            // 仅用于稳定横向滚动范围，不参与命中测试或导出。
+            let max_row_width = outline_max_row_width(&rows);
+            self.outline_cache = Some(OutlineCache {
+                map_rev: self.map_rev,
+                focus_root: self.focus_root,
+                path_only: self.path_only,
+                root_id,
+                rows: Arc::new(rows),
+                max_row_width,
+            });
+        }
+        match &self.outline_cache {
+            Some(cache) => (Arc::clone(&cache.rows), cache.max_row_width),
+            None => (Arc::new(Vec::new()), 0.0),
+        }
+    }
+
+    /// 独占大纲编辑列表的可见行缓存（T48/T49）：始终基于完整地图（与 `outline_visible_ids`
+    /// 的全图语义一致；专注/仅路径投影只影响画布与侧栏大纲，不改变编辑列表范围）。
+    /// 复用 `outline_cache`，缓存键包含投影身份 None/None 与根节点，与投影态侧栏缓存互不覆盖。
+    fn outline_editor_rows(&mut self) -> Arc<Vec<OutlineRow>> {
+        let root_id = self.map.root.id;
+        let stale = !matches!(
+            &self.outline_cache,
+            Some(cache)
+                if cache.map_rev == self.map_rev
+                    && cache.root_id == root_id
+                    && cache.focus_root.is_none()
+                    && cache.path_only.is_none()
+        );
+        if stale {
+            let capacity = if self.layout_rev == self.map_rev {
+                self.cached_visible_nodes
+            } else {
+                0
+            };
+            let mut rows = Vec::with_capacity(capacity);
+            collect_outline_rows(&self.map.root, 0, &mut rows);
+            let max_row_width = outline_max_row_width(&rows);
+            self.outline_cache = Some(OutlineCache {
+                map_rev: self.map_rev,
+                focus_root: None,
+                path_only: None,
+                root_id,
+                rows: Arc::new(rows),
+                max_row_width,
+            });
+        }
+        Arc::clone(&self.outline_cache.as_ref().unwrap().rows)
+    }
+
     pub(crate) fn outline_panel(&mut self, ctx: &Context) {
         let mut outline_click: Option<(NodeId, bool, bool)> = None;
         let mut toggle_fold_id: Option<NodeId> = None;
         let selected_ids = self.selected_ids();
         let muted = self.prefs.theme.text_muted();
-        let display_root = self
-            .view_projection
-            .as_ref()
-            .map(|m| &m.root)
-            .unwrap_or(&self.map.root);
+        // T69：行列表按投影身份/地图版本/根节点缓存；每帧只渲染视口内的可见行。
+        let (rows, max_row_width) = self.outline_rows();
 
         egui::SidePanel::left("outline_panel")
             .resizable(true)
@@ -2379,17 +2511,53 @@ impl FreemindApp {
                     });
                 });
                 ui.separator();
-                egui::ScrollArea::both().show(ui, |ui| {
-                    draw_outline_tree(
-                        ui,
-                        display_root,
-                        0,
-                        &selected_ids,
-                        muted,
-                        &mut outline_click,
-                        &mut toggle_fold_id,
-                    );
-                });
+                if rows.is_empty() {
+                    return;
+                }
+                // 固定行高：折叠按钮/可点选标签/占位点的最大自然高度，所有行等高，
+                // 虚拟滚动按行号定位才与实际绘制位置一致。
+                let row_height = (ui.text_style_height(&egui::TextStyle::Button)
+                    + 2.0 * ui.spacing().button_padding.y)
+                    .max(ui.text_style_height(&egui::TextStyle::Body))
+                    .max(ui.spacing().interact_size.y);
+                let row_width = max_row_width.max(ui.available_width());
+                egui::ScrollArea::both().id_salt("outline_rows").show_rows(
+                    ui,
+                    row_height,
+                    rows.len(),
+                    |ui, row_range| {
+                        for i in row_range {
+                            let row = &rows[i];
+                            #[cfg(test)]
+                            OUTLINE_RENDERED_ROWS.with(|c| c.set(c.get() + 1));
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(row_width, row_height),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    // 标签不换行：超长内容横向扩展（保留 ScrollArea::both 的
+                                    // 横向滚动），避免多行文本撑高行导致虚拟滚动错位。
+                                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                                    // 交互高度与行高一致，使可点选标签的自然高度 = row_height。
+                                    ui.spacing_mut().interact_size.y = row_height;
+                                    ui.add_space(row.depth as f32 * 14.0);
+                                    if row.has_children {
+                                        let arrow = if row.folded { "▸" } else { "▾" };
+                                        if ui.small_button(arrow).clicked() {
+                                            toggle_fold_id = Some(row.id);
+                                        }
+                                    } else {
+                                        ui.label(egui::RichText::new("·").color(muted));
+                                    }
+                                    let is_sel = selected_ids.contains(&row.id);
+                                    if ui.selectable_label(is_sel, &row.label).clicked() {
+                                        let mods = ui.input(|i| i.modifiers);
+                                        outline_click = Some((row.id, mods.command, mods.shift));
+                                    }
+                                },
+                            );
+                        }
+                    },
+                );
             });
 
         if let Some(id) = toggle_fold_id {
@@ -2670,39 +2838,8 @@ impl FreemindApp {
         }
         ui.separator();
 
-        // --- 4) 行列表（与画布共用折叠状态与选区） ---
-        struct OutlineRowView {
-            id: NodeId,
-            depth: usize,
-            text: String,
-            folded: bool,
-            has_children: bool,
-            note_preview: Option<String>,
-        }
-        let rows: Vec<OutlineRowView> = self
-            .outline_visible_ids()
-            .into_iter()
-            .filter_map(|(id, depth)| {
-                self.map.find(id).map(|n| OutlineRowView {
-                    id,
-                    depth,
-                    text: n.text.clone(),
-                    folded: n.folded,
-                    // T23：过滤隐藏的子节点不显示，也不能据此提供折叠按钮。
-                    has_children: n.children.iter().any(|c| !c.filter_hidden),
-                    note_preview: n.note.as_ref().map(|s| {
-                        let first = s.lines().next().unwrap_or("").trim();
-                        if first.chars().count() > 80 {
-                            let mut p: String = first.chars().take(80).collect();
-                            p.push('…');
-                            p
-                        } else {
-                            first.to_string()
-                        }
-                    }),
-                })
-            })
-            .collect();
+        // --- 4) 行列表（与画布共用折叠状态与选区；T69：缓存可见行，只渲染视口内行） ---
+        let rows = self.outline_editor_rows();
         let editing_id = self.editing.as_ref().map(|e| e.id);
         let editing_just_opened = self
             .editing
@@ -2717,16 +2854,61 @@ impl FreemindApp {
         let mut lost_focus: Option<NodeId> = None;
         let mut requested_focus = false;
         let mut row_rects: Vec<(NodeId, egui::Rect)> = Vec::new();
-        egui::ScrollArea::vertical()
+        // 固定行高与侧栏一致：按钮/标签/单行编辑框/「备注」标记取最大自然高度，
+        // 使 show_rows 的按行虚拟滚动与实际控件位置一致，长文本不换行撑高。
+        let row_height = (ui.text_style_height(&egui::TextStyle::Button)
+            + 2.0 * ui.spacing().button_padding.y)
+            .max(ui.text_style_height(&egui::TextStyle::Body))
+            .max(ui.spacing().interact_size.y);
+        // 行内编辑开始（或 Enter/Tab 连续编辑）时目标行可能在视口外：显式滚动到该行，
+        // 保证 show_rows 渲染它并请求键盘焦点（虚拟滚动只创建可见行）。
+        let focus_scroll_offset =
+            if editing_id.is_some() && (pending_focus == editing_id || editing_just_opened) {
+                editing_id
+                    .and_then(|id| rows.iter().position(|r| r.id == id))
+                    .map(|idx| {
+                        let step = row_height + ui.spacing().item_spacing.y;
+                        (idx as f32 * step - row_height * 2.0).max(0.0)
+                    })
+            } else {
+                None
+            };
+        let mut scroll = egui::ScrollArea::vertical()
             .id_salt("outline_editor_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for row in &rows {
-                    let resp = ui.horizontal(|ui| {
+            .auto_shrink([false, false]);
+        if let Some(offset) = focus_scroll_offset {
+            scroll = scroll.vertical_scroll_offset(offset);
+        }
+        scroll.show_rows(ui, row_height, rows.len(), |ui, row_range| {
+            for i in row_range {
+                let row = &rows[i];
+                let Some(node) = self.map.find(row.id) else {
+                    continue;
+                };
+                #[cfg(test)]
+                OUTLINE_EDITOR_RENDERED_ROWS.with(|c| c.set(c.get() + 1));
+                let note_preview = node.note.as_ref().map(|s| {
+                    let first = s.lines().next().unwrap_or("").trim();
+                    if first.chars().count() > 80 {
+                        let mut p: String = first.chars().take(80).collect();
+                        p.push('…');
+                        p
+                    } else {
+                        first.to_string()
+                    }
+                });
+                let resp = ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), row_height),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        // 行内控件统一单行、固定交互高度，避免换行或高度漂移破坏虚拟滚动定位。
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                        ui.spacing_mut().interact_size.y = row_height;
                         ui.add_space(row.depth as f32 * 16.0);
-                        if row.has_children {
+                        let has_visible_children = node.children.iter().any(|c| !c.filter_hidden);
+                        if has_visible_children {
                             // 使用 +/- 文本而非撞字体缺字的三角符号，折叠状态与画布/侧栏同步。
-                            let arrow = if row.folded { "+" } else { "-" };
+                            let arrow = if node.folded { "+" } else { "-" };
                             if ui
                                 .small_button(arrow)
                                 .on_hover_text("折叠/展开（与画布同步）")
@@ -2761,12 +2943,12 @@ impl FreemindApp {
                                 lost_focus = Some(row.id);
                             }
                         } else {
-                            let label = if row.text.trim().is_empty() {
+                            let label = if node.text.trim().is_empty() {
                                 "（空节点）".to_string()
-                            } else if row.text.contains('\n') {
-                                format!("{}…", row.text.lines().next().unwrap_or(""))
+                            } else if node.text.contains('\n') {
+                                format!("{}…", node.text.lines().next().unwrap_or(""))
                             } else {
-                                row.text.clone()
+                                node.text.clone()
                             };
                             let is_sel = selected_ids.contains(&row.id);
                             let mods = ui.input(|i| i.modifiers);
@@ -2782,14 +2964,15 @@ impl FreemindApp {
                                 double_clicked = Some(row.id);
                             }
                         }
-                        if let Some(preview) = &row.note_preview {
+                        if let Some(preview) = &note_preview {
                             ui.label(egui::RichText::new("备注").small().color(muted))
                                 .on_hover_text(format!("备注：{preview}"));
                         }
-                    });
-                    row_rects.push((row.id, resp.response.rect));
-                }
-            });
+                    },
+                );
+                row_rects.push((row.id, resp.response.rect));
+            }
+        });
         if let Some(buf) = edit_buf {
             if let Some(e) = self.editing.as_mut() {
                 e.buf = buf;
@@ -7405,53 +7588,29 @@ fn apply_rich_toolbar_action(
     }
 }
 
-/// 递归绘制左侧大纲树。
-fn draw_outline_tree(
-    ui: &mut Ui,
-    node: &Node,
-    depth: usize,
-    selected: &[NodeId],
-    muted: Color32,
-    outline_click: &mut Option<(NodeId, bool, bool)>,
-    toggle_fold: &mut Option<NodeId>,
-) {
-    ui.horizontal(|ui| {
-        ui.add_space(depth as f32 * 14.0);
-        // T23：条件过滤隐藏的子树不显示在大纲中。
-        let has_visible_children = node.children.iter().any(|c| !c.filter_hidden);
-        if has_visible_children {
-            let arrow = if node.folded { "▸" } else { "▾" };
-            if ui.small_button(arrow).clicked() {
-                *toggle_fold = Some(node.id);
-            }
-        } else {
-            ui.label(egui::RichText::new("·").color(muted));
-        }
-        let label = if node.text.trim().is_empty() {
-            "（空节点）".to_string()
-        } else {
-            node.text.lines().next().unwrap_or("").to_string()
-        };
-        let is_sel = selected.contains(&node.id);
-        if ui.selectable_label(is_sel, label).clicked() {
-            let mods = ui.input(|i| i.modifiers);
-            *outline_click = Some((node.id, mods.command, mods.shift));
-        }
+/// 前序展开大纲可见行：折叠节点自身保留、后代不展开；T23 过滤隐藏节点不显示（与旧递归一致）。
+fn collect_outline_rows(node: &Node, depth: u32, rows: &mut Vec<OutlineRow>) {
+    let label = if node.text.trim().is_empty() {
+        "（空节点）".to_string()
+    } else {
+        node.text.lines().next().unwrap_or("").to_string()
+    };
+    // T23：只有存在未被过滤隐藏的子节点时才显示展开箭头（与旧递归 has_visible_children 一致）。
+    let has_visible_children = node.children.iter().any(|c| !c.filter_hidden);
+    rows.push(OutlineRow {
+        id: node.id,
+        depth,
+        has_children: has_visible_children,
+        folded: node.folded,
+        label,
     });
     if !node.folded {
         for c in &node.children {
+            // T23：条件过滤隐藏的子树不显示在大纲中。
             if c.filter_hidden {
                 continue;
             }
-            draw_outline_tree(
-                ui,
-                c,
-                depth + 1,
-                selected,
-                muted,
-                outline_click,
-                toggle_fold,
-            );
+            collect_outline_rows(c, depth.saturating_add(1), rows);
         }
     }
 }
@@ -7479,6 +7638,24 @@ fn icon_cell_ui(ui: &mut Ui, def: &icons::IconDef, selected: &[String], cell: f3
     icons::paint(ui.painter(), rect.center(), cell * 0.72, def.code);
     resp.on_hover_text(format!("{}（{}）", def.label, def.code))
         .clicked()
+}
+
+/// 估算单行标签横向宽度（宽松估计，只用于稳定横向滚动范围，不参与命中/导出）。
+fn estimate_outline_label_width(label: &str) -> f32 {
+    label
+        .chars()
+        .map(|c| if c.is_ascii() { 9.0 } else { 15.0 })
+        .sum()
+}
+
+/// 大纲虚拟滚动使用的稳定最大行宽估计（缩进 + 折叠按钮/占位点 + 标签）。
+fn outline_max_row_width(rows: &[OutlineRow]) -> f32 {
+    let mut max_row_width = 0.0_f32;
+    for row in rows {
+        let width = row.depth as f32 * 14.0 + 64.0 + estimate_outline_label_width(&row.label);
+        max_row_width = max_row_width.max(width);
+    }
+    max_row_width
 }
 
 /// 图标选择网格：支持关键词检索与按分组/标识/名称排序，返回被点击的图标代码（T36）。

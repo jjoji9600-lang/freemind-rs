@@ -11,6 +11,163 @@ use eframe::egui::{
     StrokeKind, Ui,
 };
 
+/// 缩略图节点色块的跨帧缓存键（T69）。
+///
+/// 覆盖决定色块形状/颜色的全部输入：布局版本与规模（布局被替换时变化）、地图版本与根节点 id、
+/// 视图投影身份（T46/T47 专注临时根/仅路径目标；投影切换后即使边界/节点数恰好相同也不能串用）、
+/// 布局外接矩形与缩略图内区矩形（按 f32 位模式比较）、根节点配色（随主题变化）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MinimapCacheKey {
+    layout_rev: u64,
+    layout_editing: Option<NodeId>,
+    map_rev: u64,
+    root_id: NodeId,
+    focus_root: Option<NodeId>,
+    path_only: Option<NodeId>,
+    node_count: usize,
+    bounds_bits: [u32; 4],
+    inner_bits: [u32; 4],
+    root_color: [u8; 4],
+    /// T34：调色板的八个主分支颜色（导图主题/自定义主题变化后缩略图必须重建配色）。
+    branch_colors: [[u8; 4]; 8],
+}
+
+/// 缩略图节点色块缓存（T69）：保存上一帧按布局构建的形状，命中时只克隆/提交形状，
+/// 不再遍历 `layout.boxes` 重算映射与去重。视口框每次按当前缩放/平移重画，不缓存。
+#[derive(Clone)]
+pub(crate) struct MinimapCache {
+    key: MinimapCacheKey,
+    shapes: Vec<egui::Shape>,
+    /// 缓存实例序号（仅测试用于区分“复用同一缓存”与“重建新缓存”，不受分配器地址复用影响）。
+    #[allow(dead_code)]
+    serial: usize,
+}
+
+fn next_minimap_serial() -> usize {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as usize
+}
+
+#[cfg(test)]
+impl MinimapCache {
+    /// 缓存的节点色块形状数量（仅测试断言）。
+    pub(crate) fn shape_count(&self) -> usize {
+        self.shapes.len()
+    }
+
+    /// 缓存键记录的（布局版本、地图版本、根节点、节点数）（仅测试断言）。
+    pub(crate) fn cached_versions(&self) -> (u64, u64, NodeId, usize) {
+        (
+            self.key.layout_rev,
+            self.key.map_rev,
+            self.key.root_id,
+            self.key.node_count,
+        )
+    }
+
+    /// 缓存实例标识（仅测试断言：复用/克隆同一缓存不变，重建新缓存必不同；避免指针地址复用）。
+    pub(crate) fn shape_ptr(&self) -> usize {
+        self.serial
+    }
+
+    /// 缓存键记录的布局边界位模式（仅测试断言：富文本图片尺寸/样式变化后应失效重建）。
+    pub(crate) fn cached_bounds_bits(&self) -> [u32; 4] {
+        self.key.bounds_bits
+    }
+
+    /// 缓存键记录的视图投影身份（T46/T47：专注临时根、仅路径目标；仅测试断言）。
+    pub(crate) fn cached_projection(&self) -> (Option<NodeId>, Option<NodeId>) {
+        (self.key.focus_root, self.key.path_only)
+    }
+}
+
+impl MinimapCacheKey {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        layout_rev: u64,
+        layout_editing: Option<NodeId>,
+        map_rev: u64,
+        root_id: NodeId,
+        focus_root: Option<NodeId>,
+        path_only: Option<NodeId>,
+        node_count: usize,
+        bounds: Rect,
+        inner: Rect,
+        root_color: Color32,
+        branch_colors: [[u8; 4]; 8],
+    ) -> Self {
+        Self {
+            layout_rev,
+            layout_editing,
+            map_rev,
+            root_id,
+            focus_root,
+            path_only,
+            node_count,
+            bounds_bits: rect_bits(bounds),
+            inner_bits: rect_bits(inner),
+            root_color: root_color.to_array(),
+            branch_colors,
+        }
+    }
+}
+
+/// 矩形四个分量的位模式（用于缓存键精确比较，不受 NaN/正负零相等语义影响）。
+fn rect_bits(r: Rect) -> [u32; 4] {
+    [
+        r.min.x.to_bits(),
+        r.min.y.to_bits(),
+        r.max.x.to_bits(),
+        r.max.y.to_bits(),
+    ]
+}
+
+/// 构建缩略图节点色块（2px 网格去重后的矩形形状），供缓存重建使用。
+///
+/// 行为与原位绘制一致：非根节点按 2px 网格去重（同一格只保留第一个），根节点始终绘制；
+/// 色块最小 3×2 像素。`root_color` 为根节点填充色（随主题），其余分支色取主题固定色板。
+fn build_minimap_node_shapes(
+    layout: &Layout,
+    root_id: NodeId,
+    palette: &theme::MapPalette,
+    inner: Rect,
+) -> Vec<egui::Shape> {
+    let b = layout.bounds;
+    let world_b = b.expand(40.0);
+    let scale = (inner.width() / world_b.width())
+        .min(inner.height() / world_b.height())
+        .max(1e-4);
+    let to_mini = |wp: Pos2| -> Pos2 { inner.center() + (wp - world_b.center()) * scale };
+
+    // 大图下成百上千的节点会映射到缩略图同一小块区域，逐个提交形状既慢又互相覆盖。
+    // 按 2px 网格去重：同一网格只画第一个非根节点，根节点始终绘制；形状数从节点数降到
+    // 网格数上限（176×116 的缩略图约为 4000 格），视觉上重叠色块本来就无法区分。
+    const MINIMAP_GRID: f32 = 2.0;
+    let grid_w = ((inner.width() / MINIMAP_GRID).ceil() as usize + 1).max(1);
+    let grid_h = ((inner.height() / MINIMAP_GRID).ceil() as usize + 1).max(1);
+    let mut seen = vec![false; grid_w * grid_h];
+    let mut shapes = Vec::new();
+    for (id, nb) in &layout.boxes {
+        let r = Rect::from_min_max(to_mini(nb.rect.min), to_mini(nb.rect.max));
+        let r = Rect::from_center_size(r.center(), r.size().max(vec2(3.0, 2.0)));
+        if *id != root_id {
+            if let Some(slot) = minimap_grid_slot(r.center(), inner, MINIMAP_GRID, grid_w, grid_h) {
+                if seen[slot] {
+                    continue;
+                }
+                seen[slot] = true;
+            }
+        }
+        let c = if *id == root_id {
+            palette.root_fill
+        } else {
+            palette.branch_color(nb.branch)
+        };
+        shapes.push(egui::Shape::rect_filled(r, 1.0, c));
+    }
+    shapes
+}
+
 impl FreemindApp {
     /// 处理触屏双指捏合缩放与双指平移。
     ///
@@ -70,38 +227,73 @@ impl FreemindApp {
             .as_ref()
             .map(|e| e.buf.split('\n').count().max(1))
             .unwrap_or(1);
-        if self.layout_rev != self.map_rev || self.layout_editing != editing_id {
+        // T69+T71：字体回退链/局部字体族/字体定义版本变化也触发重排并失效缩略图，
+        // 避免字体变化后继续复用旧节点尺寸缓存。
+        let font_epoch = text::font_epoch(ctx);
+        if self.layout_rev != self.map_rev
+            || self.layout_editing != editing_id
+            || self.layout_font_epoch != font_epoch
+        {
+            if self.layout_font_epoch != font_epoch {
+                self.minimap_cache = None;
+            }
             let base_dir = self
                 .file_path
                 .as_ref()
                 .and_then(|p| p.parent())
                 .map(|p| p.to_path_buf());
+            // T46/T47：专注/仅路径投影变化时布局对象换为只读投影副本（节点 id 保留）。
             let layout_map = self.view_projection.as_ref().unwrap_or(&self.map);
             let style_ref = &self.style;
-            // T32/T47：在专注/仅路径投影地图上布局，并按节点级折行宽度测量字体。
-            let l = layout::layout(layout_map, style_ref, |n, font| {
-                let wrap_w = style_ref.node_wrap_width(n);
-                if Some(n.id) == editing_id {
-                    let measured = text::measure_node_text(ctx, n, font, wrap_w);
-                    vec2(
-                        measured.x.max(140.0),
-                        measured.y.max(font * 1.25 * editing_lines as f32),
+            // T69 增量布局 + T32：在专注/仅路径投影地图上布局，按节点级折行宽度
+            // （MAX_WIDTH/FMR_WRAP/全局折行）与字体族测量字体；未变节点复用尺寸。
+            layout::layout_cached_into(
+                layout_map,
+                style_ref,
+                &mut self.layout_cache,
+                &mut self.layout,
+                |n, font| {
+                    let wrap_w = style_ref.node_wrap_width(n);
+                    layout::with_font_epoch(
+                        layout::node_measure_key(
+                            n,
+                            font,
+                            wrap_w,
+                            base_dir.as_deref(),
+                            if Some(n.id) == editing_id {
+                                Some(editing_lines)
+                            } else {
+                                None
+                            },
+                        ),
+                        font_epoch,
                     )
-                } else if n.rich_html.is_some() {
-                    // 富文本节点：按渲染结果测量（含图片），拿不到内容时回退纯文本
-                    let m = crate::rich::measure_node(ctx, n, font, wrap_w, base_dir.as_deref());
-                    if m.y > 0.0 {
-                        m
+                },
+                |n, font| {
+                    let wrap_w = style_ref.node_wrap_width(n);
+                    if Some(n.id) == editing_id {
+                        let measured = text::measure_node_text(ctx, n, font, wrap_w);
+                        vec2(
+                            measured.x.max(140.0),
+                            measured.y.max(font * 1.25 * editing_lines as f32),
+                        )
+                    } else if n.rich_html.is_some() {
+                        // 富文本节点：按渲染结果测量（含图片），拿不到内容时回退纯文本
+                        let m =
+                            crate::rich::measure_node(ctx, n, font, wrap_w, base_dir.as_deref());
+                        if m.y > 0.0 {
+                            m
+                        } else {
+                            text::measure_node_text(ctx, n, font, wrap_w)
+                        }
                     } else {
                         text::measure_node_text(ctx, n, font, wrap_w)
                     }
-                } else {
-                    text::measure_node_text(ctx, n, font, wrap_w)
-                }
-            });
-            self.layout = l;
+                },
+            );
             self.layout_rev = self.map_rev;
             self.layout_editing = editing_id;
+            self.layout_font_epoch = font_epoch;
             self.cached_total_nodes = self.map.total_nodes();
             self.cached_visible_nodes = self.map.visible_nodes();
         }
@@ -710,7 +902,7 @@ impl FreemindApp {
     /// 屏幕坐标 `pos` 是否落在任一布局节点内（用于判断 Shift 框选起点是否在空白处）。
     ///
     /// 与鼠标命中同理使用视口裁剪，避免每次框选起点都遍历全部节点。
-    fn node_at_screen(&self, canvas: Rect, pos: Pos2) -> bool {
+    pub(crate) fn node_at_screen(&self, canvas: Rect, pos: Pos2) -> bool {
         let vp = Viewport {
             view: self.view,
             canvas,
@@ -1651,34 +1843,35 @@ impl FreemindApp {
             inner.center() + offset
         };
 
-        // 画节点色块
-        // T69：大图下成百上千的节点会映射到缩略图同一小块区域，逐个提交形状既慢又互相覆盖。
-        // 按 2px 网格去重：同一网格只画第一个非根节点，根节点始终绘制；形状数从节点数降到
-        // 网格数上限（176×116 的缩略图约为 4000 格），视觉上重叠色块本来就无法区分。
-        const MINIMAP_GRID: f32 = 2.0;
-        let grid_w = ((inner.width() / MINIMAP_GRID).ceil() as usize + 1).max(1);
-        let grid_h = ((inner.height() / MINIMAP_GRID).ceil() as usize + 1).max(1);
-        let mut seen = vec![false; grid_w * grid_h];
+        // 画节点色块（T69：跨帧缓存；T46/T47 视图投影身份也纳入键，专注/仅路径切换时重建）
+        // 布局由投影图计算，根节点 id 取当前显示图（专注临时根或原根）。
         let root_id = self.display_map().root.id;
-        for (id, nb) in &self.layout.boxes {
-            let r = Rect::from_min_max(to_mini(nb.rect.min), to_mini(nb.rect.max));
-            let r = Rect::from_center_size(r.center(), r.size().max(vec2(3.0, 2.0)));
-            if *id != root_id {
-                if let Some(slot) =
-                    minimap_grid_slot(r.center(), inner, MINIMAP_GRID, grid_w, grid_h)
-                {
-                    if seen[slot] {
-                        continue;
-                    }
-                    seen[slot] = true;
-                }
-            }
-            let c = if *id == root_id {
-                pal.root_fill
-            } else {
-                pal.branch_color(nb.branch)
-            };
-            painter.rect_filled(r, 1.0, c);
+        let root_color = pal.root_fill;
+        let key = MinimapCacheKey::new(
+            self.layout_rev,
+            self.layout_editing,
+            self.map_rev,
+            root_id,
+            self.focus_root,
+            self.path_only,
+            self.layout.boxes.len(),
+            b,
+            inner,
+            root_color,
+            pal.branch_colors.map(|c| c.to_array()),
+        );
+        let needs_rebuild = !matches!(&self.minimap_cache, Some(cache) if cache.key == key);
+        if needs_rebuild {
+            let shapes = build_minimap_node_shapes(&self.layout, root_id, &pal, inner);
+            self.minimap_cache = Some(MinimapCache {
+                key,
+                shapes,
+                serial: next_minimap_serial(),
+            });
+        }
+        if let Some(cache) = &self.minimap_cache {
+            // 形状克隆开销很小（通常只有几十到数千个矩形），远低于重新遍历全部节点。
+            painter.extend(cache.shapes.iter().cloned());
         }
 
         // 画当前主画布视口框
@@ -2203,9 +2396,13 @@ mod tests {
             map,
             style: LayoutStyle::default(),
             layout,
+            layout_cache: crate::layout::LayoutCache::default(),
+            minimap_cache: None,
+            outline_cache: None,
             layout_rev: 0,
             map_rev: 1,
             layout_editing: None,
+            layout_font_epoch: 0,
             view: View {
                 pan: Vec2::ZERO,
                 zoom: 1.0,
@@ -2602,6 +2799,149 @@ mod tests {
         );
     }
 
+    #[test]
+    fn 缩略图跨帧缓存键覆盖布局区域与配色且形状去重稳定() {
+        use crate::theme::{MapPalette, MapTheme};
+
+        let (map, _) = sample_map();
+        let lay = layout::layout(&map, &LayoutStyle::default(), fake_measure);
+        let inner = Rect::from_min_max(pos2(10.0, 20.0), pos2(170.0, 120.0));
+        let root_id = map.root.id;
+        // T34：缩略图配色来自导图主题调色板（与界面深浅分离）；经典/打印调色板不同。
+        let light_pal = LayoutStyle::default().map_palette();
+        let dark_style = LayoutStyle {
+            map_theme: MapTheme::Print,
+            ..LayoutStyle::default()
+        };
+        let dark_pal = dark_style.map_palette();
+        let light = light_pal.root_fill;
+        let dark = dark_pal.root_fill;
+        assert_ne!(light, dark);
+        let key = |layout_rev: u64,
+                   map_rev: u64,
+                   node_count: usize,
+                   bounds: Rect,
+                   inner: Rect,
+                   palette: &MapPalette| {
+            MinimapCacheKey::new(
+                layout_rev,
+                None,
+                map_rev,
+                root_id,
+                None,
+                None,
+                node_count,
+                bounds,
+                inner,
+                palette.root_fill,
+                palette.branch_colors.map(|c| c.to_array()),
+            )
+        };
+        let base = key(1, 1, lay.boxes.len(), lay.bounds, inner, &light_pal);
+        // 相同输入键稳定；布局/地图版本、节点数、布局边界、缩略图区域、根节点/分支配色任一变化都失效。
+        assert_eq!(
+            base,
+            key(1, 1, lay.boxes.len(), lay.bounds, inner, &light_pal)
+        );
+        assert_ne!(
+            base,
+            key(2, 1, lay.boxes.len(), lay.bounds, inner, &light_pal)
+        );
+        assert_ne!(
+            base,
+            key(1, 2, lay.boxes.len(), lay.bounds, inner, &light_pal)
+        );
+        assert_ne!(
+            base,
+            key(1, 1, lay.boxes.len() + 1, lay.bounds, inner, &light_pal)
+        );
+        assert_ne!(
+            base,
+            key(
+                1,
+                1,
+                lay.boxes.len(),
+                lay.bounds.expand(1.0),
+                inner,
+                &light_pal
+            )
+        );
+        assert_ne!(
+            base,
+            key(
+                1,
+                1,
+                lay.boxes.len(),
+                lay.bounds,
+                inner.shrink(1.0),
+                &light_pal
+            )
+        );
+        assert_ne!(
+            base,
+            key(1, 1, lay.boxes.len(), lay.bounds, inner, &dark_pal)
+        );
+        // T34：仅某主分支颜色变化（根色/布局/区域相同）也必须使缩略图缓存失效。
+        let mut alt_pal = light_pal.clone();
+        alt_pal.branch_colors[0] = Color32::from_rgb(1, 2, 3);
+        assert_ne!(
+            base,
+            key(1, 1, lay.boxes.len(), lay.bounds, inner, &alt_pal)
+        );
+        // T46/T47：视图投影身份（专注根/仅路径）变化也必须失效，即使布局版本/节点数相同。
+        let projected = |focus: Option<NodeId>, path: Option<NodeId>| {
+            MinimapCacheKey::new(
+                1,
+                None,
+                1,
+                root_id,
+                focus,
+                path,
+                lay.boxes.len(),
+                lay.bounds,
+                inner,
+                light,
+                light_pal.branch_colors.map(|c| c.to_array()),
+            )
+        };
+        let base_projected = projected(Some(root_id), None);
+        assert_ne!(base, base_projected);
+        assert_ne!(base_projected, projected(Some(root_id), Some(root_id)));
+        assert_ne!(base_projected, projected(None, Some(root_id)));
+        // 同一布局/区域/配色重复构建的形状完全一致（重建结果与缓存内容相同）。
+        let shapes = build_minimap_node_shapes(&lay, root_id, &light_pal, inner);
+        let again = build_minimap_node_shapes(&lay, root_id, &light_pal, inner);
+        assert_eq!(shapes, again);
+        assert!(!shapes.is_empty());
+        assert!(
+            shapes
+                .iter()
+                .any(|s| matches!(s, egui::Shape::Rect(rs) if rs.fill == light)),
+            "根节点色块应使用导图主题根填充色"
+        );
+        // 切换导图主题只改变配色，形状数量不变。
+        let dark_shapes = build_minimap_node_shapes(&lay, root_id, &dark_pal, inner);
+        assert_eq!(shapes.len(), dark_shapes.len());
+        assert_ne!(shapes, dark_shapes);
+
+        // 宽树 2000 节点：网格去重后形状数受网格上限约束且远小于节点数。
+        let mut wide = MindMap::with_root_text("根");
+        for i in 0..2000 {
+            wide.add_child(1, format!("节点 {i}"), None).unwrap();
+        }
+        let wlay = layout::layout(&wide, &LayoutStyle::default(), fake_measure);
+        let grid_w = ((inner.width() / 2.0).ceil() as usize + 1).max(1);
+        let grid_h = ((inner.height() / 2.0).ceil() as usize + 1).max(1);
+        let wshapes = build_minimap_node_shapes(&wlay, wide.root.id, &light_pal, inner);
+        assert!(wshapes.len() <= grid_w * grid_h);
+        assert!(
+            wshapes.len() < wlay.boxes.len(),
+            "去重后形状数应远小于节点数：{} vs {}",
+            wshapes.len(),
+            wlay.boxes.len()
+        );
+    }
+
     /// 旧实现的全量落点扫描（逐节点 rect_to_screen + contains），用于对照。
     fn naive_drop_target(app: &FreemindApp, canvas: Rect, pos: Pos2) -> Option<DropTarget> {
         let drag_id = app.drag.as_ref()?.id;
@@ -2751,6 +3091,16 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| app.canvas_ui(ui, ctx));
         });
         assert!(!first.shapes.is_empty(), "首帧画布应产生绘制形状");
+        let minimap_ptr = app.minimap_cache.as_ref().map(|c| c.shapes.as_ptr());
+        assert!(
+            minimap_ptr.is_some(),
+            "首帧应建立缩略图节点色块缓存（默认显示缩略图）"
+        );
+        assert_eq!(
+            app.layout_cache.measure_stats(),
+            (0, app.map.visible_nodes() as u64),
+            "首帧布局应全部未命中并填满测量缓存"
+        );
         let second = ctx.run(input(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| app.canvas_ui(ui, ctx));
         });
@@ -2770,6 +3120,162 @@ mod tests {
             app.map.visible_nodes(),
             "布局应包含全部可见节点"
         );
+        // 第二帧：布局未重算（统计不变），缩略图缓存直接复用上一帧构建的形状。
+        assert_eq!(
+            app.layout_cache.measure_stats(),
+            (0, app.map.visible_nodes() as u64),
+            "地图版本未变不应重新布局或重新测量"
+        );
+        assert_eq!(
+            app.minimap_cache.as_ref().map(|c| c.shapes.as_ptr()),
+            minimap_ptr,
+            "布局/主题/区域未变时缩略图应复用缓存形状"
+        );
+    }
+
+    /// 逐节点比较两份布局结果（用于画布真实测量路径与旧全量布局对照）。
+    fn assert_layout_equal(expected: &Layout, got: &Layout, label: &str) {
+        assert_eq!(expected.boxes.len(), got.boxes.len(), "{label}: 节点数不同");
+        for (id, eb) in &expected.boxes {
+            let gb = got
+                .boxes
+                .get(id)
+                .unwrap_or_else(|| panic!("{label}: 缺少节点 {id}"));
+            assert_eq!(eb.rect, gb.rect, "{label}: 节点 {id} 矩形不同");
+            assert_eq!(eb.depth, gb.depth, "{label}: 节点 {id} depth 不同");
+            assert_eq!(eb.side, gb.side, "{label}: 节点 {id} side 不同");
+            assert_eq!(
+                eb.hidden_children, gb.hidden_children,
+                "{label}: 节点 {id} hidden_children 不同"
+            );
+            assert_eq!(eb.branch, gb.branch, "{label}: 节点 {id} branch 不同");
+            assert_eq!(
+                eb.subtree_bounds, gb.subtree_bounds,
+                "{label}: 节点 {id} subtree_bounds 不同"
+            );
+        }
+        assert_eq!(expected.bounds, got.bounds, "{label}: bounds 不同");
+    }
+
+    #[test]
+    fn t69_画布重排在编辑后只重测变化节点并与旧全量布局一致() {
+        use crate::app::Editing;
+
+        let (map, _) = sample_map();
+        let mut app = test_app(map);
+        let ctx = Context::default();
+        // T32：画布文字使用粗体/节点字体族，测试上下文需先安装字体定义。
+        crate::text::install_fonts(&ctx);
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 820.0))),
+            ..Default::default()
+        };
+        let frame = |app: &mut FreemindApp| {
+            let _ = ctx.run(input(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.canvas_ui(ui, ctx));
+            });
+        };
+        let visible = app.map.visible_nodes() as u64;
+        // 与 T32/T47 画布测量一致：节点级折行宽度 + measure_node_text（字体族/粗体），
+        // 编辑中按编辑行数应用画布编辑高度规则。
+        fn expected_layout(
+            ctx: &Context,
+            map: &MindMap,
+            style: &LayoutStyle,
+            editing: Option<(NodeId, usize)>,
+        ) -> Layout {
+            layout::layout(map, style, |n, font| {
+                let wrap_w = style.node_wrap_width(n);
+                let measured = text::measure_node_text(ctx, n, font, wrap_w);
+                if let Some((id, lines)) = editing {
+                    if id == n.id {
+                        return vec2(
+                            measured.x.max(140.0),
+                            measured.y.max(font * 1.25 * lines as f32),
+                        );
+                    }
+                }
+                measured
+            })
+        }
+
+        // 首帧：画布走真实 egui 字体测量布局，全部未命中；与旧全量布局逐位一致。
+        frame(&mut app);
+        assert_eq!(app.layout_cache.measure_stats(), (0, visible));
+        let old = expected_layout(&ctx, &app.map, &app.style, None);
+        assert_layout_equal(&old, &app.layout, "首帧");
+
+        // 第二帧未改地图：不重算布局，测量统计不变。
+        frame(&mut app);
+        assert_eq!(app.layout_cache.measure_stats(), (0, visible));
+
+        // 改一个节点文字并递增 map_rev（等价 touch）：只重测该节点，几何与旧实现一致。
+        let target = app.map.root.children[0].id;
+        app.map.find_mut(target).unwrap().text = "改过的节点文字".into();
+        app.map_rev += 1;
+        app.layout_cache.reset_measure_stats();
+        frame(&mut app);
+        assert_eq!(app.layout_cache.measure_stats(), (visible - 1, 1));
+        let old = expected_layout(&ctx, &app.map, &app.style, None);
+        assert_layout_equal(&old, &app.layout, "改文字后");
+
+        // 进入内联编辑（缓冲区两行）：只重测被编辑节点，并按编辑规则测量高度。
+        app.editing = Some(Editing {
+            id: target,
+            buf: "第一行\n第二行".into(),
+            is_new: false,
+            prev_dirty: false,
+            just_opened: true,
+        });
+        app.layout_cache.reset_measure_stats();
+        frame(&mut app);
+        assert_eq!(app.layout_cache.measure_stats(), (visible - 1, 1));
+        let old = expected_layout(&ctx, &app.map, &app.style, Some((target, 2)));
+        assert_layout_equal(&old, &app.layout, "进入内联编辑");
+
+        // 编辑缓冲区增为三行并触发重排（画布对编辑行数变化会递减 layout_rev）：只重测该节点。
+        app.editing.as_mut().unwrap().buf = "第一行\n第二行\n第三行".into();
+        app.layout_rev = app.layout_rev.wrapping_sub(1);
+        app.layout_cache.reset_measure_stats();
+        frame(&mut app);
+        assert_eq!(app.layout_cache.measure_stats(), (visible - 1, 1));
+        let old = expected_layout(&ctx, &app.map, &app.style, Some((target, 3)));
+        assert_layout_equal(&old, &app.layout, "编辑增行");
+
+        // T69+T71：字体定义/回退链版本变化（清空文字缓存或重装字体）必须触发重排、
+        // 重测全部可见节点，并重建缩略图缓存；随后无变更帧恢复全部命中。
+        app.editing = None;
+        app.map_rev += 1;
+        app.layout_cache.reset_measure_stats();
+        frame(&mut app);
+        assert_eq!(
+            app.layout_cache.measure_stats(),
+            (visible, 0),
+            "退出编辑应复用此前非编辑尺寸缓存"
+        );
+        let old = expected_layout(&ctx, &app.map, &app.style, None);
+        assert_layout_equal(&old, &app.layout, "退出编辑");
+        app.layout_cache.reset_measure_stats();
+        crate::text::clear_measure_cache(&ctx);
+        frame(&mut app);
+        assert_eq!(
+            app.layout_cache.measure_stats(),
+            (0, visible),
+            "字体版本变化后应重测全部可见节点尺寸"
+        );
+        let old = expected_layout(&ctx, &app.map, &app.style, None);
+        assert_layout_equal(&old, &app.layout, "字体版本变化后");
+        let mini = app
+            .minimap_cache
+            .as_ref()
+            .expect("字体版本变化后缩略图缓存应重建");
+        assert_eq!(mini.cached_versions().3, visible as usize);
+        assert_eq!(mini.cached_projection(), (None, None));
+        // 再次强制走布局（内容仍相同）：新字体版本下的尺寸缓存应全部命中。
+        app.layout_rev = app.layout_rev.wrapping_sub(1);
+        app.layout_cache.reset_measure_stats();
+        frame(&mut app);
+        assert_eq!(app.layout_cache.measure_stats(), (visible, 0));
     }
 
     /// T32/T35：气泡/叉形/自定义边框虚线/各类云框/虚线点线连线在画布上可正常绘制。

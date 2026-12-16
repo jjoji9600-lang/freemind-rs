@@ -4,7 +4,9 @@
 //! 并放到比例字体族首位（ASCII 也一起用同一字体，风格统一）。
 
 use crate::model::Node;
+use egui::Id;
 use egui::{Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Vec2};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// 候选中文字体（按操作系统与清晰度排序）
@@ -241,6 +243,9 @@ pub fn install_fonts(ctx: &Context) -> Option<String> {
             .insert(FontFamily::Name(Arc::from(family)), list);
     }
     ctx.set_fonts(fonts);
+    // 字体族/回退链/字号映射变化会让已缓存的文字测量尺寸失效（T69 跨帧测量缓存；
+    // 同时覆盖 T27/T32/T71 的局部族、粗体族与回退链注册）。
+    clear_measure_cache(ctx);
     loaded
 }
 /// 把候选中文字体装入字体定义并建立回退链（T71 字体回退）。
@@ -331,13 +336,140 @@ fn apply_cjk_fonts(
     (loaded_primary, bold_loaded)
 }
 
+/// T69：文字测量缓存的 egui 上下文数据键（每个 `Context` 各有一份，随上下文释放）。
+const MEASURE_CACHE_ID: &str = "freemind_text_measure_cache";
+
+/// T69+T71：当前上下文字体定义/回退链版本（每次安装字体或清空文字测量缓存递增）。
+const FONT_EPOCH_ID: &str = "freemind_text_font_epoch";
+
+/// 缓存条目上限：100k 节点基准图（每节点一段不同文字）恰好可完整缓存；超过后整体清空，
+/// 避免长时间编辑/打开多张大图后无限增长（当前约 16 字节键 + 8 字节值/条 + 哈希表开销）。
+const MEASURE_CACHE_MAX_ENTRIES: usize = 262_144;
+
+/// 128 位测量缓存键：由“文本 + 字体族/字号 + 折行宽度”计算出的两个独立 64 位哈希。
+/// 文本、字号、字体族、折行宽度任一不同都会得到不同键；方法之间用不同乘子避免退化。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct MeasureCacheKey {
+    h1: u64,
+    h2: u64,
+}
+
+/// 128 位快速内容哈希（FNV 风格；仅用于内存缓存键，非加密/持久化用途）。
+fn measure_cache_key(text: &str, font: &FontId, max_width: Option<f32>) -> MeasureCacheKey {
+    fn feed(mut h1: u64, mut h2: u64, bytes: &[u8]) -> (u64, u64) {
+        for &b in bytes {
+            h1 ^= u64::from(b);
+            h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+            h2 ^= u64::from(b);
+            h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        (h1, h2)
+    }
+    let len_bytes = (text.len() as u64).to_le_bytes();
+    let font_bytes = font.size.to_bits().to_le_bytes();
+    // None 用独立哨兵值，避免与某个具体的 f32 折行宽度混淆。
+    let wrap_bytes = max_width
+        .map(f32::to_bits)
+        .unwrap_or(u32::MAX)
+        .to_le_bytes();
+    let (mut h1, mut h2) = feed(
+        0xcbf2_9ce4_8422_2325,
+        0x8422_2325_cbf2_9ce4,
+        text.as_bytes(),
+    );
+    for chunk in [&len_bytes[..], &font_bytes[..]] {
+        (h1, h2) = feed(h1, h2, chunk);
+    }
+    // T32：字体族（比例/等宽/命名族如粗体族）也是测量输入，与字号一起进入缓存键。
+    match &font.family {
+        FontFamily::Proportional => {
+            (h1, h2) = feed(h1, h2, &[0]);
+        }
+        FontFamily::Monospace => {
+            (h1, h2) = feed(h1, h2, &[1]);
+        }
+        FontFamily::Name(name) => {
+            (h1, h2) = feed(h1, h2, &[2]);
+            (h1, h2) = feed(h1, h2, &(name.len() as u64).to_le_bytes());
+            (h1, h2) = feed(h1, h2, name.as_bytes());
+        }
+    }
+    (h1, h2) = feed(h1, h2, &wrap_bytes);
+    MeasureCacheKey { h1, h2 }
+}
+
+/// 每个 egui 上下文一份的文字测量缓存（T69）。
+///
+/// 只缓存实际排版结果（颜色/主题等与尺寸无关）；键包含文本全文、字体族与字号、折行宽度，
+/// 字体族/字号/折行不同不会串值；字体变化时由 [`clear_measure_cache`]（`install_fonts`
+/// 内部也会调用）清空。
+#[derive(Clone, Default)]
+struct TextMeasureCache {
+    entries: HashMap<MeasureCacheKey, Vec2>,
+}
+
+/// 清空当前上下文中的文字测量缓存；字体等排版条件变化后必须调用。
+pub fn clear_measure_cache(ctx: &Context) {
+    let _ = ctx.data_mut(|d| d.remove_temp::<TextMeasureCache>(Id::new(MEASURE_CACHE_ID)));
+    // T71：字体回退链/局部字体族或字体文件变化后递增版本，供布局尺寸缓存与缩略图失效。
+    ctx.data_mut(|d| {
+        let epoch = d.get_temp_mut_or_default::<u64>(Id::new(FONT_EPOCH_ID));
+        *epoch = epoch.wrapping_add(1);
+    });
+}
+
+/// 当前上下文字体定义/回退链版本（T69+T71）。
+///
+/// `install_fonts`/`clear_measure_cache` 每调用一次递增；画布把该版本与测量键混合并作为
+/// 重排触发条件，字体回退链或局部字体族变化后即使地图/样式未变也会重新测量节点尺寸。
+pub fn font_epoch(ctx: &Context) -> u64 {
+    ctx.data_mut(|d| *d.get_temp_mut_or_default::<u64>(Id::new(FONT_EPOCH_ID)))
+}
+
 /// 按指定字体族/字号测量文本（`max_width` 为 `Some` 时按最大宽度折行）。
+///
+/// T69：结果按（文本、字体族与字号、折行宽度）缓存在当前 egui 上下文；T32 的字体族
+/// （比例/等宽/粗体命名族）与字号都进入缓存键，样式/字体族变化不会串用旧尺寸。
 pub fn measure_text_with_font(
     ctx: &Context,
     text: &str,
     font: FontId,
     max_width: Option<f32>,
 ) -> Vec2 {
+    let key = measure_cache_key(text, &font, max_width);
+    let cached = ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<TextMeasureCache>(Id::new(MEASURE_CACHE_ID))
+            .entries
+            .get(&key)
+            .copied()
+    });
+    if let Some(size) = cached {
+        return size;
+    }
+    let size = measure_text_uncached(ctx, text, font, max_width);
+    ctx.data_mut(|d| {
+        let cache = d.get_temp_mut_or_default::<TextMeasureCache>(Id::new(MEASURE_CACHE_ID));
+        if cache.entries.len() >= MEASURE_CACHE_MAX_ENTRIES {
+            cache.entries.clear();
+        }
+        cache.entries.insert(key, size);
+    });
+    size
+}
+
+/// 测量文本显示尺寸（支持 `\n` 换行；`max_width` 为 `Some` 时按最大宽度自动折行）。
+///
+/// T69：等价于对 `FontId::proportional(font_size)` 调用 [`measure_text_with_font`]；
+/// 纯文本既有调用保持原签名与结果（仅多一层跨帧缓存）。
+/// （画布/导出统一走会解析节点字体族与折行的 [`measure_node_text`]；本接口供测试/外部通用
+/// 文本测量使用，库内无生产调用时保留兼容签名。）
+#[allow(dead_code)]
+pub fn measure_text(ctx: &Context, text: &str, font_size: f32, max_width: Option<f32>) -> Vec2 {
+    measure_text_with_font(ctx, text, FontId::proportional(font_size), max_width)
+}
+
+/// 未走缓存的文字测量（旧路径，供缓存未命中时计算与基准/回归对照）。
+fn measure_text_uncached(ctx: &Context, text: &str, font: FontId, max_width: Option<f32>) -> Vec2 {
     let font_size = font.size;
     if text.is_empty() {
         // 空节点保留一个字符的宽度，便于双击选中
@@ -350,6 +482,15 @@ pub fn measure_text_with_font(
     Vec2::new(sz.x, sz.y.max(font_size * 1.2))
 }
 
+/// 当前上下文测量缓存的条目数（仅测试与性能基准使用）。
+#[cfg(test)]
+pub(crate) fn measure_cache_entry_count(ctx: &Context) -> usize {
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<TextMeasureCache>(Id::new(MEASURE_CACHE_ID))
+            .entries
+            .len()
+    })
+}
 /// 根据 `<font NAME>` 选择界面可用的字体族（T32）。
 ///
 /// egui 只加载了比例/等宽两个系统字体族，因此等宽类名称映射到 `Monospace`，
@@ -598,6 +739,15 @@ pub fn wrap_text_approx(text: &str, font_size: f32, max_width: Option<f32>) -> V
 mod tests {
     use super::*;
 
+    /// 创建可用的 egui 上下文：`Context::default()` 在首次 `run` 之前没有字体数据。
+    fn ready_ctx() -> Context {
+        let ctx = Context::default();
+        // T32：注册粗体命名族（freemind-bold）及其回退，使字体族缓存键测试可用真实字体族。
+        let _ = install_fonts(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        ctx
+    }
+
     #[test]
     fn 长文本按最大宽度折行() {
         let lines = wrap_text_approx(
@@ -787,5 +937,250 @@ mod tests {
             empty.families[&FontFamily::Name(Arc::from(BOLD_FAMILY))],
             before[&FontFamily::Proportional]
         );
+    }
+
+    #[test]
+    fn 测量缓存跨调用命中且区分文本字号折行与字体族() {
+        let ctx = ready_ctx();
+        assert_eq!(measure_cache_entry_count(&ctx), 0);
+        let bold_name = FontFamily::Name(std::sync::Arc::from(BOLD_FAMILY));
+
+        let a1 = measure_text_with_font(
+            &ctx,
+            "缓存测试文本",
+            FontId::proportional(14.0),
+            Some(100.0),
+        );
+        assert_eq!(measure_cache_entry_count(&ctx), 1);
+        let a2 = measure_text_with_font(
+            &ctx,
+            "缓存测试文本",
+            FontId::proportional(14.0),
+            Some(100.0),
+        );
+        assert_eq!(a1, a2);
+        assert_eq!(measure_cache_entry_count(&ctx), 1, "相同输入应命中缓存");
+
+        // 字号、折行宽度、文本、字体族（T32 等宽/粗体命名族）任一不同都必须分别计算，
+        // 且与未缓存路径结果一致。
+        let font = measure_text_with_font(
+            &ctx,
+            "缓存测试文本",
+            FontId::proportional(16.0),
+            Some(100.0),
+        );
+        let nowrap = measure_text_with_font(&ctx, "缓存测试文本", FontId::proportional(14.0), None);
+        let other =
+            measure_text_with_font(&ctx, "另一段文字", FontId::proportional(14.0), Some(100.0));
+        let empty = measure_text_with_font(&ctx, "", FontId::proportional(14.0), Some(100.0));
+        let mono =
+            measure_text_with_font(&ctx, "缓存测试文本", FontId::monospace(14.0), Some(100.0));
+        let bold = measure_text_with_font(
+            &ctx,
+            "缓存测试文本",
+            FontId::new(14.0, bold_name.clone()),
+            Some(100.0),
+        );
+        assert_eq!(
+            font,
+            measure_text_uncached(
+                &ctx,
+                "缓存测试文本",
+                FontId::proportional(16.0),
+                Some(100.0)
+            )
+        );
+        assert_eq!(
+            nowrap,
+            measure_text_uncached(&ctx, "缓存测试文本", FontId::proportional(14.0), None)
+        );
+        assert_eq!(
+            other,
+            measure_text_uncached(&ctx, "另一段文字", FontId::proportional(14.0), Some(100.0))
+        );
+        assert_eq!(
+            empty,
+            measure_text_uncached(&ctx, "", FontId::proportional(14.0), Some(100.0))
+        );
+        assert_eq!(
+            mono,
+            measure_text_uncached(&ctx, "缓存测试文本", FontId::monospace(14.0), Some(100.0))
+        );
+        assert_eq!(
+            bold,
+            measure_text_uncached(
+                &ctx,
+                "缓存测试文本",
+                FontId::new(14.0, bold_name.clone()),
+                Some(100.0)
+            )
+        );
+        assert_eq!(measure_cache_entry_count(&ctx), 7);
+        assert_eq!(
+            measure_text(&ctx, "缓存测试文本", 14.0, Some(100.0)),
+            a1,
+            "旧签名 measure_text 应等价于比例字体族的缓存入口"
+        );
+        assert_eq!(measure_cache_entry_count(&ctx), 7);
+
+        // 清空缓存后重新测量仍与原结果一致。
+        clear_measure_cache(&ctx);
+        assert_eq!(measure_cache_entry_count(&ctx), 0);
+        assert_eq!(
+            measure_text_with_font(
+                &ctx,
+                "缓存测试文本",
+                FontId::proportional(14.0),
+                Some(100.0)
+            ),
+            a1
+        );
+        assert_eq!(measure_cache_entry_count(&ctx), 1);
+
+        // 缓存按 egui 上下文隔离：另一个上下文不会读到本上下文的结果。
+        let other_ctx = ready_ctx();
+        assert_eq!(measure_cache_entry_count(&other_ctx), 0);
+        assert_eq!(
+            measure_text(&other_ctx, "缓存测试文本", 14.0, Some(100.0)),
+            measure_text_uncached(
+                &other_ctx,
+                "缓存测试文本",
+                FontId::proportional(14.0),
+                Some(100.0)
+            )
+        );
+    }
+
+    #[test]
+    fn 测量缓存键区分等长但与参数不同的输入() {
+        // 两段等长文本、不同字号、不同折行宽度、不同字体族都必须得到不同键。
+        let prop = FontId::proportional(14.0);
+        let mono = FontId::monospace(14.0);
+        let bold = FontId::new(14.0, FontFamily::Name(std::sync::Arc::from(BOLD_FAMILY)));
+        let base = measure_cache_key("abcd", &FontId::proportional(14.0), Some(100.0));
+        assert_ne!(base, measure_cache_key("abce", &prop, Some(100.0)));
+        assert_ne!(
+            base,
+            measure_cache_key("abcd", &FontId::proportional(15.0), Some(100.0))
+        );
+        assert_ne!(
+            base,
+            measure_cache_key("abcd", &FontId::proportional(14.0), Some(101.0))
+        );
+        assert_ne!(
+            base,
+            measure_cache_key("abcd", &FontId::proportional(14.0), None)
+        );
+        assert_ne!(base, measure_cache_key("abc", &prop, Some(100.0)));
+        assert_ne!(base, measure_cache_key("abcd", &mono, Some(100.0)));
+        assert_ne!(base, measure_cache_key("abcd", &bold, Some(100.0)));
+        assert_ne!(
+            measure_cache_key("abcd", &mono, Some(100.0)),
+            measure_cache_key("abcd", &bold, Some(100.0))
+        );
+        // 相同输入键稳定。
+        assert_eq!(
+            base,
+            measure_cache_key("abcd", &FontId::proportional(14.0), Some(100.0))
+        );
+    }
+
+    /// T69 + T27/T71：字体版本随安装/清空递增、按上下文隔离；富文本局部字体族、粗体族与
+    /// 比例/等宽族各自占缓存键；emoji 字素簇文本与不同折行宽度不串用缓存。
+    #[test]
+    fn t69_字体版本与局部字体族进入缓存键() {
+        let ctx = ready_ctx();
+        let epoch = font_epoch(&ctx);
+        assert!(epoch >= 1, "安装字体后应建立字体版本");
+        let other = ready_ctx();
+        assert!(font_epoch(&other) >= 1);
+        let other_epoch = font_epoch(&other);
+        clear_measure_cache(&ctx);
+        assert_eq!(font_epoch(&ctx), epoch.wrapping_add(1));
+        assert_eq!(
+            font_epoch(&other),
+            other_epoch,
+            "字体版本按 egui 上下文隔离"
+        );
+        let before_install = font_epoch(&ctx);
+        let _ = install_fonts(&ctx);
+        assert_eq!(font_epoch(&ctx), before_install.wrapping_add(1));
+        assert_eq!(measure_cache_entry_count(&ctx), 0);
+
+        // T27/T71 局部字体族：宋体/楷体/雅黑/粗体命名族与比例/等宽族同字号同文本下分别缓存。
+        clear_measure_cache(&ctx);
+        let families = [
+            FontId::proportional(16.0),
+            FontId::monospace(16.0),
+            FontId::new(16.0, rich_font_family(Some("SimSun"))),
+            FontId::new(16.0, rich_font_family(Some("楷体"))),
+            FontId::new(16.0, rich_font_family(Some("Microsoft YaHei"))),
+            FontId::new(16.0, FontFamily::Name(Arc::from(BOLD_FAMILY))),
+        ];
+        for font in &families {
+            let _ = measure_text_with_font(&ctx, "标题表格备注", font.clone(), Some(160.0));
+        }
+        assert_eq!(measure_cache_entry_count(&ctx), families.len());
+        for font in &families {
+            let _ = measure_text_with_font(&ctx, "标题表格备注", font.clone(), Some(160.0));
+        }
+        assert_eq!(
+            measure_cache_entry_count(&ctx),
+            families.len(),
+            "重复测量同一字体族应命中缓存"
+        );
+
+        // T71 emoji/组合字符：完整文本内容进入键；折行宽度不同不得复用。
+        let emoji = "👨‍👩‍👧‍👦👍🏽中文";
+        let first = measure_text_with_font(&ctx, emoji, FontId::proportional(16.0), Some(60.0));
+        let second = measure_text_with_font(&ctx, emoji, FontId::proportional(16.0), Some(60.0));
+        assert_eq!(first, second);
+        let before = measure_cache_entry_count(&ctx);
+        let _ = measure_text_with_font(&ctx, emoji, FontId::proportional(16.0), Some(61.0));
+        assert_eq!(measure_cache_entry_count(&ctx), before + 1);
+    }
+
+    /// T69 性能基准（手动运行）：`cargo test --release -- --ignored --nocapture text_measure_cache`
+    #[test]
+    #[ignore = "性能基准，手动使用 release 运行"]
+    fn t69_文字测量缓存性能基准() {
+        let ctx = ready_ctx();
+        let texts: Vec<String> = (0..100_000).map(|i| format!("节点 {i}")).collect();
+        let font = 13.0_f32;
+        let wrap = Some(280.0_f32);
+        // 预热：加载字体/排版数据。
+        for t in texts.iter().take(2000) {
+            let _ = measure_text_uncached(&ctx, t, FontId::proportional(font), wrap);
+        }
+        clear_measure_cache(&ctx);
+        let t0 = std::time::Instant::now();
+        for t in &texts {
+            let _ = measure_text(&ctx, t, font, wrap);
+        }
+        let cold_fill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = std::time::Instant::now();
+        for _ in 0..5 {
+            for t in &texts {
+                let _ = measure_text(&ctx, t, font, wrap);
+            }
+        }
+        let cached_hit_ms = t1.elapsed().as_secs_f64() * 1000.0 / 5.0;
+        let t2 = std::time::Instant::now();
+        for _ in 0..5 {
+            for t in &texts {
+                let _ = measure_text_uncached(&ctx, t, FontId::proportional(font), wrap);
+            }
+        }
+        let uncached_ms = t2.elapsed().as_secs_f64() * 1000.0 / 5.0;
+        println!(
+            "text_measure_cache nodes=100000 cold_fill_ms={cold_fill_ms:.2} cached_hit_ms={cached_hit_ms:.2} uncached_ms={uncached_ms:.2}"
+        );
+        // 基准结束前抽样核对缓存结果与未缓存一致。
+        for t in texts.iter().step_by(9_973) {
+            assert_eq!(
+                measure_text(&ctx, t, font, wrap),
+                measure_text_uncached(&ctx, t, FontId::proportional(font), wrap)
+            );
+        }
     }
 }

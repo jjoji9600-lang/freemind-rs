@@ -1,4 +1,5 @@
-//! 外部大纲格式导入：OPML 2.0、Markdown、剪贴板缩进文本，以及 JSON / CSV 节点数据（T53）。
+//! 外部大纲格式导入：OPML 2.0、Markdown、剪贴板缩进文本、JSON / CSV 节点数据（T53）、
+//! TXT 缩进文本 / 结构化 HTML / 目录树（T52）以及 XMind 文件（T54）。
 
 use crate::model::{MindMap, Node, NodeId};
 use anyhow::{anyhow, bail, Context, Result};
@@ -6,6 +7,7 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------------------
 // OPML 导入
@@ -1355,6 +1357,1350 @@ fn decode_text_bytes(bytes: &[u8]) -> Result<String> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// T52 文本、结构化 HTML 与目录树导入
+// ---------------------------------------------------------------------------
+//
+// T52 范围说明（与 UI 的取消/预览流程对应）：
+// 1) 编码：TXT/HTML 使用 `decode_text_import` 严格识别（UTF-8 含 BOM 优先，无 BOM
+//    时尝试 GB18030，只有无非法字节才接受）。失败时返回带原因的 Err，由 UI 弹出
+//    对话框让用户选择“取消”或“有损强制导入”（`decode_text_lossy`）。取消时不会
+//    调用任何 `apply_imported_map`，当前导图与撤销栈保持不变。
+// 2) TXT：按行首缩进（空格计 1 列，Tab 对齐到 4 列）建立层级；空行忽略；行内容
+//    去除首尾空白后作为节点文字；缩进更深即成为上一节点的子节点，否则按缩进回退。
+//    顶层节点恰好 1 个时它就是根；多个顶层节点时用 `fallback_title` 作为根标题。
+//    层级超过 `MAX_IMPORT_DEPTH`（1024）报错；空文本报错；不解析 Markdown 标记。
+// 3) 结构化 HTML：支持嵌套 `<ul>/<ol>/<li>`、`<h1>`–`<h6>` 标题层级与 `<p>` 段落；
+//    内联标签只取文字（空白折叠），`<br>` 转成换行；`<a href>` 映射为节点链接；
+//    `<title>` 作为多顶层节点时的根标题兜底；`<script>/<style>/<svg>` 等跳过。
+//    不含任何列表/标题/段落的 HTML 报错。不映射富文本样式/图片/表格，未支持内容
+//    不会静默写入（被忽略，且 T54 的 XMind 报告机制不适用于普通 HTML）。
+// 4) 目录树：只读扫描（`read_dir` + `metadata`，不写源目录），可选最大深度
+//    （默认 8，上限 64；0 表示只保留根目录）、是否包含文件（默认包含）与节点上限
+//    （默认 20000）。不跟随符号链接/重解析点目录；并用规范化路径的祖先集合检测
+//    循环目录，命中后跳过并记录在预览报告中。目录先于文件、按名称不区分大小写
+//    排序，保证预览与导入稳定。`DirectoryPlan` 先用于预览，用户确认后再转换为
+//    `MindMap`（源目录在此期间保持只读）。
+
+/// 宽松解码时可选的源编码。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextEncoding {
+    Utf8,
+    Gb18030,
+}
+
+impl TextEncoding {
+    /// 对话框显示名。
+    pub fn label(self) -> &'static str {
+        match self {
+            TextEncoding::Utf8 => "UTF-8",
+            TextEncoding::Gb18030 => "GB18030 / GBK",
+        }
+    }
+}
+
+/// 去掉文本开头的 BOM。
+fn strip_text_bom(s: &str) -> &str {
+    s.strip_prefix('\u{feff}').unwrap_or(s)
+}
+
+/// 严格解码 TXT/HTML 导入文本。
+///
+/// - UTF-8（可带 BOM）直接接受；
+/// - 无 BOM 且不是合法 UTF-8 时尝试 GB18030，且必须完全没有非法字节；
+/// - UTF-16 BOM、带 UTF-8 BOM 却非 UTF-8、GB18030 也有非法字节时返回 Err。
+///
+/// 调用方可以在 Err 时让用户取消（当前图不变），或改用 [`decode_text_lossy`]。
+pub fn decode_text_import(bytes: &[u8]) -> Result<String> {
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        bail!("检测到 UTF-16 BOM，暂不支持该编码（请另存为 UTF-8 或 GB18030/GBK）");
+    }
+    let (body, has_bom) = match bytes.strip_prefix(b"\xEF\xBB\xBF") {
+        Some(rest) => (rest, true),
+        None => (bytes, false),
+    };
+    match std::str::from_utf8(body) {
+        Ok(s) => Ok(strip_text_bom(s).to_string()),
+        Err(_) if has_bom => bail!("文件带 UTF-8 BOM，但内容不是有效的 UTF-8"),
+        Err(_) => {
+            let (decoded, _, had_errors) = encoding_rs::GB18030.decode(body);
+            if had_errors {
+                bail!("无法识别文本编码：既不是有效的 UTF-8，也不是有效的 GB18030/GBK");
+            }
+            Ok(strip_text_bom(&decoded).to_string())
+        }
+    }
+}
+
+/// 有损解码：无法映射的字节替换为 U+FFFD。仅在用户明确确认后使用。
+pub fn decode_text_lossy(bytes: &[u8], encoding: TextEncoding) -> String {
+    let body = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let text = match encoding {
+        TextEncoding::Utf8 => String::from_utf8_lossy(body).into_owned(),
+        TextEncoding::Gb18030 => encoding_rs::GB18030.decode(body).0.into_owned(),
+    };
+    strip_text_bom(&text).to_string()
+}
+
+/// TXT 缩进导入：Tab 的对齐列宽。
+pub const TXT_TAB_COLUMNS: usize = 4;
+
+/// 从 TXT 文本导入：按行首缩进建立层级（不是 Markdown 解析）。
+pub fn from_txt(raw: &str, fallback_title: &str) -> Result<MindMap> {
+    let raw = strip_text_bom(raw);
+    let mut roots: Vec<Node> = Vec::new();
+    // 栈中保存仍未闭合（可能还有更深缩进子节点）的节点及其缩进列数。
+    let mut stack: Vec<(usize, Node)> = Vec::new();
+    for (index, line) in raw.lines().enumerate() {
+        let line_no = index + 1;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let indent = txt_indent_columns(line);
+        let text = line.trim();
+        if let Some(c) = invalid_xml_char(text) {
+            bail!(
+                "文本第 {line_no} 行含有 XML 1.0 不允许的控制字符 U+{:04X}，无法保存为 .mm",
+                c as u32
+            );
+        }
+        // 当前缩进不大于栈顶时，栈顶节点结束并挂到它的父节点或顶层。
+        while let Some((top_indent, _)) = stack.last() {
+            if *top_indent >= indent {
+                let (_, finished) = stack.pop().unwrap();
+                push_finished_node(finished, &mut stack, &mut roots);
+            } else {
+                break;
+            }
+        }
+        if stack.len() + 1 > MAX_IMPORT_DEPTH {
+            bail!("文本第 {line_no} 行的缩进层级超过上限 {MAX_IMPORT_DEPTH} 层");
+        }
+        stack.push((indent, Node::new(0, text)));
+    }
+    while let Some((_, finished)) = stack.pop() {
+        push_finished_node(finished, &mut stack, &mut roots);
+    }
+    if roots.is_empty() {
+        bail!("文本为空：没有可导入的非空行");
+    }
+    let map = forest_to_map(roots, fallback_title);
+    if let Some(c) = invalid_xml_char(&map.root.text) {
+        bail!(
+            "根节点标题含有 XML 1.0 不允许的控制字符 U+{:04X}，无法保存为 .mm",
+            c as u32
+        );
+    }
+    Ok(map)
+}
+
+/// 从 TXT 文件字节导入（严格编码识别，失败返回 Err 供 UI 询问取消/强制）。
+pub fn from_txt_bytes(bytes: &[u8], fallback_title: &str) -> Result<MindMap> {
+    let text = decode_text_import(bytes)?;
+    from_txt(&text, fallback_title)
+}
+
+/// 计算 TXT 行首缩进列数：空格 1 列，Tab 前进到下一个 4 列制表位。
+fn txt_indent_columns(line: &str) -> usize {
+    let mut cols = 0usize;
+    for ch in line.chars() {
+        match ch {
+            ' ' => cols += 1,
+            '\t' => cols = (cols / TXT_TAB_COLUMNS + 1) * TXT_TAB_COLUMNS,
+            _ => break,
+        }
+    }
+    cols
+}
+
+/// 把结束的节点挂到当前栈顶父节点或顶层列表。
+fn push_finished_node(
+    node: Node,
+    stack: &mut Vec<(usize, Node)>,
+    roots: &mut Vec<Node>,
+) {
+    if let Some((_, parent)) = stack.last_mut() {
+        parent.children.push(node);
+    } else {
+        roots.push(node);
+    }
+}
+
+/// 把顶层森林包装为 MindMap：单顶层直接作根，多顶层时用标题创建根。
+fn forest_to_map(mut roots: Vec<Node>, fallback_title: &str) -> MindMap {
+    let root = if roots.len() == 1 {
+        roots.remove(0)
+    } else {
+        let title = if fallback_title.trim().is_empty() {
+            "导入的大纲"
+        } else {
+            fallback_title
+        };
+        let mut r = Node::new(0, title);
+        r.children = roots;
+        r
+    };
+    let mut map = MindMap::from_root(root, crate::mm::DEFAULT_VERSION);
+    reassign_sequential_ids(&mut map);
+    map
+}
+
+// ---- 结构化 HTML ----------------------------------------------------------
+
+/// HTML 解析用的临时节点（用下标组成森林，避免在解析过程中移动 Node）。
+#[derive(Debug, Default)]
+struct HtmlArenaNode {
+    text: String,
+    link: Option<String>,
+    children: Vec<usize>,
+    /// 该节点在树中的层级（顶层为 1），用于深度上限检查。
+    depth: usize,
+}
+
+#[derive(Debug, Default)]
+struct HtmlArena {
+    nodes: Vec<HtmlArenaNode>,
+    roots: Vec<usize>,
+}
+
+/// 流式结构化 HTML 解析状态。
+struct HtmlState {
+    arena: HtmlArena,
+    document_title: String,
+    title_buf: String,
+    /// 打开中的标题层级栈：(hN 的 N, 节点下标)。仅追踪列表项之外的标题。
+    headings: Vec<(u8, usize)>,
+    /// 打开中的 li 节点栈。
+    li_stack: Vec<usize>,
+    /// 打开中的列表帧：记录列表打开时的 li 栈深度，用于自动闭合未写 `</li>`。
+    list_stack: Vec<usize>,
+    /// 当前段落节点（仅列表项之外）。
+    paragraph: Option<usize>,
+    in_head: bool,
+    in_title: bool,
+    /// 正在跳过内容的标签（script/style/svg 等），处理嵌套同名标签。
+    skip_stack: Vec<String>,
+}
+
+impl HtmlState {
+    fn new() -> Self {
+        Self {
+            arena: HtmlArena::default(),
+            document_title: String::new(),
+            title_buf: String::new(),
+            headings: Vec::new(),
+            li_stack: Vec::new(),
+            list_stack: Vec::new(),
+            paragraph: None,
+            in_head: false,
+            in_title: false,
+            skip_stack: Vec::new(),
+        }
+    }
+
+    /// 新建节点：parent 为 None 时加入顶层森林，并检查深度上限。
+    fn new_node(&mut self, parent: Option<usize>) -> Result<usize> {
+        let depth = match parent {
+            Some(p) => self.arena.nodes[p].depth + 1,
+            None => 1,
+        };
+        if depth > MAX_IMPORT_DEPTH {
+            bail!("HTML 的嵌套层级超过上限 {MAX_IMPORT_DEPTH} 层，无法导入");
+        }
+        let idx = self.arena.nodes.len();
+        self.arena.nodes.push(HtmlArenaNode {
+            text: String::new(),
+            link: None,
+            children: Vec::new(),
+            depth,
+        });
+        if let Some(p) = parent {
+            self.arena.nodes[p].children.push(idx);
+        } else {
+            self.arena.roots.push(idx);
+        }
+        Ok(idx)
+    }
+
+    /// 当前最内层列表里是否有一个未闭合的 li。
+    fn inside_open_li(&self) -> bool {
+        self.list_stack
+            .last()
+            .is_some_and(|&depth| self.li_stack.len() > depth)
+    }
+
+    /// 新块级节点的父节点：优先当前 li，否则当前标题，否则顶层。
+    fn block_parent(&self) -> Option<usize> {
+        if let Some(&li) = self.li_stack.last() {
+            Some(li)
+        } else {
+            self.headings.last().map(|&(_, h)| h)
+        }
+    }
+
+    /// 当前文字应写入的节点：段落 > 打开中的 li > 标题；不在可写结构中返回 None。
+    fn text_target(&self) -> Option<usize> {
+        if let Some(p) = self.paragraph {
+            return Some(p);
+        }
+        if let Some(&depth) = self.list_stack.last() {
+            if self.li_stack.len() > depth {
+                return self.li_stack.last().copied();
+            }
+            // 列表内但不在 li 中（例如 <ul> 与 <li> 之间的空白）不写文字。
+            return None;
+        }
+        self.headings.last().map(|&(_, h)| h)
+    }
+
+    /// 处理文本 token 的已解码内容。
+    fn handle_text(&mut self, decoded: &str) {
+        if self.in_title {
+            self.title_buf.push_str(decoded);
+            return;
+        }
+        if self.in_head {
+            return;
+        }
+        let Some(target) = self.text_target() else {
+            return;
+        };
+        let collapsed = collapse_html_ws(decoded);
+        if collapsed.is_empty() {
+            return;
+        }
+        append_html_segment(&mut self.arena.nodes[target].text, &collapsed);
+    }
+
+    /// 在文字目标末尾追加换行（`<br>` 或列表项内 `<p>`）。
+    fn append_break(&mut self) {
+        if let Some(target) = self.text_target() {
+            let text = &mut self.arena.nodes[target].text;
+            while text.ends_with(' ') {
+                text.pop();
+            }
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+        }
+    }
+
+    /// 记录 `<a href>` 到当前文字目标（每个节点只保留第一个链接）。
+    fn handle_link(&mut self, href: &str) {
+        let href = decode_html_entities(href);
+        let href = href.trim();
+        if href.is_empty() {
+            return;
+        }
+        if let Some(target) = self.text_target() {
+            let node = &mut self.arena.nodes[target];
+            if node.link.is_none() {
+                node.link = Some(href.to_string());
+            }
+        }
+    }
+
+    fn start_heading(&mut self, level: u8) -> Result<()> {
+        self.paragraph = None;
+        if !self.list_stack.is_empty() {
+            if self.inside_open_li() {
+                // 列表项内部的标题按该 li 的一行文字处理，不改变外层标题层级。
+                self.append_break();
+                return Ok(());
+            }
+            // 容忍未闭合的列表：标题开始前结束它。
+            self.list_stack.clear();
+            self.li_stack.clear();
+        }
+        while let Some(&(lvl, _)) = self.headings.last() {
+            if lvl >= level {
+                self.headings.pop();
+            } else {
+                break;
+            }
+        }
+        let parent = self.headings.last().map(|&(_, h)| h);
+        let idx = self.new_node(parent)?;
+        self.headings.push((level, idx));
+        Ok(())
+    }
+
+    fn start_list(&mut self) {
+        self.paragraph = None;
+        self.list_stack.push(self.li_stack.len());
+    }
+
+    fn end_list(&mut self) {
+        if let Some(base) = self.list_stack.pop() {
+            while self.li_stack.len() > base {
+                self.li_stack.pop();
+            }
+        }
+        self.paragraph = None;
+    }
+
+    fn start_li(&mut self) -> Result<()> {
+        if self.list_stack.is_empty() {
+            // 容忍孤立的 <li>
+            self.list_stack.push(self.li_stack.len());
+        }
+        let base = *self.list_stack.last().unwrap();
+        while self.li_stack.len() > base {
+            self.li_stack.pop();
+        }
+        self.paragraph = None;
+        let parent = self.block_parent();
+        let idx = self.new_node(parent)?;
+        self.li_stack.push(idx);
+        Ok(())
+    }
+
+    fn end_li(&mut self) {
+        if let Some(&base) = self.list_stack.last() {
+            if self.li_stack.len() > base {
+                self.li_stack.pop();
+            }
+        }
+    }
+
+    fn start_paragraph(&mut self) -> Result<()> {
+        if !self.list_stack.is_empty() {
+            if self.inside_open_li() {
+                // 列表项内的 <p> 不新建节点，仅按行分隔。
+                self.append_break();
+                return Ok(());
+            }
+            // 未闭合的列表已经结束，段落回到标题/顶层。
+            self.list_stack.clear();
+            self.li_stack.clear();
+        }
+        let parent = self.headings.last().map(|&(_, h)| h);
+        self.paragraph = Some(self.new_node(parent)?);
+        Ok(())
+    }
+
+    fn end_paragraph(&mut self) {
+        if self.paragraph.is_some() {
+            self.paragraph = None;
+        } else if self.inside_open_li() {
+            self.append_break();
+        }
+    }
+
+    fn finish_title(&mut self) {
+        if !self.in_title {
+            return;
+        }
+        self.in_title = false;
+        let title = collapse_ws_trim(&self.title_buf);
+        self.title_buf.clear();
+        if !title.is_empty() {
+            self.document_title = title;
+        }
+    }
+
+    /// 位于 script/style/svg 等跳过标签内时，只等待对应结束标签。
+    fn skip_token(&mut self, token: HtmlToken) {
+        let Some(top) = self.skip_stack.last().cloned() else {
+            return;
+        };
+        match token {
+            HtmlToken::Start {
+                name,
+                self_closing,
+                ..
+            } => {
+                if name == top && !self_closing {
+                    self.skip_stack.push(name);
+                }
+            }
+            HtmlToken::End { name } => {
+                if name == top {
+                    self.skip_stack.pop();
+                }
+            }
+            HtmlToken::Text(_) => {}
+        }
+    }
+}
+
+/// HTML token（标签名和属性保持原始字符串切片，属性按需解析）。
+enum HtmlToken<'a> {
+    Text(&'a str),
+    Start {
+        name: String,
+        attrs: &'a str,
+        self_closing: bool,
+    },
+    End {
+        name: String,
+    },
+}
+
+/// 需要整段跳过内容的标签。
+const HTML_SKIP_TAGS: &[&str] = &[
+    "script", "style", "template", "noscript", "svg", "iframe", "object", "canvas",
+];
+
+/// 结构化 HTML 导入。
+///
+/// 支持嵌套列表、h1–h6 标题与 p 段落；单顶层节点直接作根，多顶层时用
+/// `<title>` 或 `fallback_title` 作根标题。空结构或只有被忽略内容时报错。
+pub fn from_html(raw: &str, fallback_title: &str) -> Result<MindMap> {
+    let mut state = HtmlState::new();
+    let mut pos = 0usize;
+    let source = raw;
+    while let Some(token) = next_html_token(source, &mut pos) {
+        if !state.skip_stack.is_empty() {
+            state.skip_token(token);
+            continue;
+        }
+        match token {
+            HtmlToken::Text(raw_text) => {
+                let decoded = decode_html_entities(raw_text);
+                state.handle_text(&decoded);
+            }
+            HtmlToken::Start {
+                name,
+                attrs,
+                self_closing,
+            } => {
+                if name == "title" {
+                    if !state.in_title {
+                        state.in_title = true;
+                        state.title_buf.clear();
+                    }
+                    continue;
+                }
+                if state.in_title {
+                    continue;
+                }
+                if name == "head" {
+                    if !self_closing {
+                        state.in_head = true;
+                    }
+                    continue;
+                }
+                if name == "body" {
+                    state.in_head = false;
+                    continue;
+                }
+                if state.in_head {
+                    continue;
+                }
+                if HTML_SKIP_TAGS.contains(&name.as_str()) {
+                    if !self_closing {
+                        state.skip_stack.push(name);
+                    }
+                    continue;
+                }
+                match name.as_str() {
+                    "br" => state.append_break(),
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                        if !self_closing {
+                            let level = name.as_bytes()[1] - b'0';
+                            state.start_heading(level)?;
+                        }
+                    }
+                    "ul" | "ol" => {
+                        if !self_closing {
+                            state.start_list();
+                        }
+                    }
+                    "li" => {
+                        if !self_closing {
+                            state.start_li()?;
+                        }
+                    }
+                    "p" => {
+                        if !self_closing {
+                            state.start_paragraph()?;
+                        }
+                    }
+                    "a" => {
+                        if let Some(href) = html_attr(attrs, "href") {
+                            state.handle_link(&href);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            HtmlToken::End { name } => {
+                if name == "title" {
+                    state.finish_title();
+                    continue;
+                }
+                if state.in_title {
+                    continue;
+                }
+                if name == "head" {
+                    state.in_head = false;
+                    continue;
+                }
+                if state.in_head {
+                    continue;
+                }
+                match name.as_str() {
+                    "ul" | "ol" => state.end_list(),
+                    "li" => state.end_li(),
+                    "p" => state.end_paragraph(),
+                    "div" => {
+                        if state.inside_open_li() {
+                            state.append_break();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    state.finish_title();
+    if let Some(c) = invalid_xml_char(&state.document_title) {
+        bail!(
+            "HTML 的 <title> 含有 XML 1.0 不允许的控制字符 U+{:04X}，无法保存为 .mm",
+            c as u32
+        );
+    }
+    let mut top: Vec<Node> = Vec::new();
+    for &root_idx in &state.arena.roots {
+        top.extend(html_arena_to_nodes(&state.arena, root_idx)?);
+    }
+    if top.is_empty() {
+        bail!("HTML 中没有可导入的结构化内容（支持嵌套 ul/ol/li、h1–h6 与 p）");
+    }
+    let title = if state.document_title.trim().is_empty() {
+        fallback_title
+    } else {
+        state.document_title.trim()
+    };
+    let map = forest_to_map(top, title);
+    if let Some(c) = invalid_xml_char(&map.root.text) {
+        bail!(
+            "根节点标题含有 XML 1.0 不允许的控制字符 U+{:04X}，无法保存为 .mm",
+            c as u32
+        );
+    }
+    Ok(map)
+}
+
+/// 从 HTML 文件字节导入（严格编码识别，失败返回 Err 供 UI 询问取消/强制）。
+pub fn from_html_bytes(bytes: &[u8], fallback_title: &str) -> Result<MindMap> {
+    let text = decode_text_import(bytes)?;
+    from_html(&text, fallback_title)
+}
+
+/// 递归把 HTML 森林节点转为 Node；空文字且无链接的节点被裁剪并提升其子节点。
+fn html_arena_to_nodes(arena: &HtmlArena, idx: usize) -> Result<Vec<Node>> {
+    let item = &arena.nodes[idx];
+    let text = finalize_html_text(&item.text);
+    if let Some(c) = invalid_xml_char(&text) {
+        bail!(
+            "HTML 节点文字含有 XML 1.0 不允许的控制字符 U+{:04X}，无法保存为 .mm",
+            c as u32
+        );
+    }
+    if let Some(link) = &item.link {
+        if let Some(c) = invalid_xml_char(link) {
+            bail!(
+                "HTML 链接含有 XML 1.0 不允许的控制字符 U+{:04X}，无法保存为 .mm",
+                c as u32
+            );
+        }
+    }
+    let mut children: Vec<Node> = Vec::new();
+    for &child in &item.children {
+        children.extend(html_arena_to_nodes(arena, child)?);
+    }
+    if text.is_empty() && item.link.is_none() {
+        // 空的 <li>/<p> 不生成节点；有子节点则提升到父级。
+        return Ok(children);
+    }
+    let mut node = Node::new(0, text);
+    node.link = item.link.clone();
+    node.children = children;
+    Ok(vec![node])
+}
+
+/// 去掉每行首尾空白并删除首尾空行，保留由 `<br>` 产生的内部换行。
+fn finalize_html_text(raw: &str) -> String {
+    let mut lines: Vec<&str> = raw.split('\n').map(|l| l.trim()).collect();
+    while lines.first().is_some_and(|l| l.is_empty()) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+/// HTML 空白折叠：任意连续空白（含换行、Tab）变为一个空格；保留首尾是否带空白。
+fn collapse_html_ws(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut pending_space = false;
+    for ch in input.chars() {
+        if ch.is_whitespace() {
+            pending_space = true;
+        } else {
+            // 开头若就是空白，也要保留一个前导空格（由 append_html_segment 决定是否拼接）。
+            if pending_space {
+                out.push(' ');
+            }
+            pending_space = false;
+            out.push(ch);
+        }
+    }
+    if pending_space {
+        out.push(' ');
+    }
+    out
+}
+
+/// 把已折叠的一个文本片段追加到节点文字；处理片段之间的空格。
+fn append_html_segment(text: &mut String, segment: &str) {
+    let leading = segment.starts_with(' ');
+    let trailing = segment.ends_with(' ');
+    let seg = segment.trim();
+    if seg.is_empty() {
+        if !text.is_empty() && !text.ends_with(' ') && !text.ends_with('\n') {
+            text.push(' ');
+        }
+        return;
+    }
+    if leading && !text.is_empty() && !text.ends_with(' ') && !text.ends_with('\n') {
+        text.push(' ');
+    }
+    text.push_str(seg);
+    if trailing {
+        text.push(' ');
+    }
+}
+
+/// 用于 `<title>` 的空白折叠并去首尾空白。
+fn collapse_ws_trim(input: &str) -> String {
+    input.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 解码常见 HTML 实体与十进制/十六进制数字实体；未知实体按字面量保留。
+fn decode_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    const NAMED: &[(&str, char)] = &[
+        ("amp", '&'),
+        ("lt", '<'),
+        ("gt", '>'),
+        ("quot", '"'),
+        ("apos", '\''),
+        ("nbsp", ' '),
+        ("copy", '©'),
+        ("reg", '®'),
+        ("trade", '™'),
+        ("hellip", '…'),
+        ("mdash", '—'),
+        ("ndash", '–'),
+        ("laquo", '«'),
+        ("raquo", '»'),
+        ("ldquo", '“'),
+        ("rdquo", '”'),
+        ("lsquo", '‘'),
+        ("rsquo", '’'),
+        ("bull", '•'),
+        ("middot", '·'),
+        ("times", '×'),
+        ("divide", '÷'),
+        ("deg", '°'),
+        ("euro", '€'),
+        ("yen", '¥'),
+        ("pound", '£'),
+        ("sect", '§'),
+        ("para", '¶'),
+        ("plusmn", '±'),
+    ];
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let Some(semi) = after.find(';').filter(|&p| p <= 32) else {
+            out.push('&');
+            rest = after;
+            continue;
+        };
+        let entity = &after[..semi];
+        let decoded = if let Some(hex) = entity
+            .strip_prefix("#x")
+            .or_else(|| entity.strip_prefix("#X"))
+        {
+            u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+        } else if let Some(dec) = entity.strip_prefix('#') {
+            dec.parse::<u32>().ok().and_then(char::from_u32)
+        } else {
+            let lower = entity.to_ascii_lowercase();
+            NAMED
+                .iter()
+                .find(|(name, _)| *name == lower)
+                .map(|&(_, ch)| ch)
+        };
+        match decoded {
+            Some(ch) => {
+                out.push(ch);
+                rest = &after[semi + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 从标签内部文本读取某个属性（只按需读取 href；支持单/双引号与无引号值）。
+fn html_attr(inner: &str, wanted: &str) -> Option<String> {
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    // 跳过标签名
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+        i += 1;
+    }
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'/' {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let name = &inner[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let value = if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let value_start = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                let value = &inner[value_start..i];
+                if i < bytes.len() {
+                    i += 1;
+                }
+                value
+            } else {
+                let value_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+                    i += 1;
+                }
+                &inner[value_start..i]
+            };
+            if name.eq_ignore_ascii_case(wanted) {
+                return Some(value.to_string());
+            }
+        } else if name.eq_ignore_ascii_case(wanted) {
+            return Some(String::new());
+        }
+    }
+    None
+}
+
+/// 解析开始标签内部文本：返回小写标签名与是否自闭合。
+fn parse_html_tag_name(inner: &str) -> (String, bool) {
+    let trimmed = inner.trim_start();
+    let self_closing = trimmed.trim_end().ends_with('/');
+    let mut end = 0usize;
+    for (idx, ch) in trimmed.char_indices() {
+        if ch.is_whitespace() || ch == '/' {
+            end = idx;
+            break;
+        }
+        end = idx + ch.len_utf8();
+    }
+    let name = trimmed[..end].to_ascii_lowercase();
+    (name, self_closing)
+}
+
+/// 宽容 HTML 分词：跳过注释/声明，识别开始/结束标签与文本，普通文本中的 `<` 不当作标签。
+fn next_html_token<'a>(src: &'a str, pos: &mut usize) -> Option<HtmlToken<'a>> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    loop {
+        let start = *pos;
+        if start >= len {
+            return None;
+        }
+        // 找到下一个像标签开头的 '<'；不像标签的 '<' 留在文本中。
+        let mut search = start;
+        let mut tag_at = None;
+        while let Some(rel) = src[search..].find('<') {
+            let lt = search + rel;
+            let next = bytes.get(lt + 1).copied();
+            if matches!(
+                next,
+                Some(b'/') | Some(b'!') | Some(b'?') | Some(b'a'..=b'z') | Some(b'A'..=b'Z')
+            ) {
+                tag_at = Some(lt);
+                break;
+            }
+            search = lt + 1;
+        }
+        let Some(lt) = tag_at else {
+            *pos = len;
+            return if start < len {
+                Some(HtmlToken::Text(&src[start..]))
+            } else {
+                None
+            };
+        };
+        if lt > start {
+            *pos = lt;
+            return Some(HtmlToken::Text(&src[start..lt]));
+        }
+        // 注释
+        if src[lt..].starts_with("<!--") {
+            if let Some(end_rel) = src[lt + 4..].find("-->") {
+                *pos = lt + 4 + end_rel + 3;
+                continue;
+            }
+            *pos = len;
+            return None;
+        }
+        // <!DOCTYPE ...> / <?xml ...?>
+        if src[lt..].starts_with("<!") || src[lt..].starts_with("<?") {
+            if let Some(end_rel) = src[lt..].find('>') {
+                *pos = lt + end_rel + 1;
+                continue;
+            }
+            *pos = len;
+            return None;
+        }
+        // 结束标签
+        if src[lt..].starts_with("</") {
+            if let Some(end_rel) = src[lt..].find('>') {
+                let inner = &src[lt + 2..lt + end_rel];
+                *pos = lt + end_rel + 1;
+                let name = inner
+                    .trim()
+                    .split(|c: char| c.is_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if name.is_empty() {
+                    continue;
+                }
+                return Some(HtmlToken::End { name });
+            }
+            *pos = len;
+            return None;
+        }
+        // 开始标签：找 '>'，跳过引号内的 '>'
+        let mut i = lt + 1;
+        let mut quote: Option<u8> = None;
+        while i < len {
+            let b = bytes[i];
+            match quote {
+                Some(q) => {
+                    if b == q {
+                        quote = None;
+                    }
+                }
+                None => {
+                    if b == b'"' || b == b'\'' {
+                        quote = Some(b);
+                    } else if b == b'>' {
+                        break;
+                    }
+                }
+            }
+            i += 1;
+        }
+        if i >= len {
+            *pos = len;
+            return None;
+        }
+        let inner = &src[lt + 1..i];
+        *pos = i + 1;
+        let (name, self_closing) = parse_html_tag_name(inner);
+        if name.is_empty() {
+            continue;
+        }
+        return Some(HtmlToken::Start {
+            name,
+            attrs: inner,
+            self_closing,
+        });
+    }
+}
+
+// ---- 目录树扫描与预览 ------------------------------------------------------
+
+/// 目录树导入选项。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirImportOptions {
+    /// 最大展开深度：所选目录为 0 层；默认 8，上限 64；0 表示只保留根目录。
+    pub max_depth: usize,
+    /// 是否把普通文件作为叶子节点（默认包含）。
+    pub include_files: bool,
+    /// 节点（目录 + 文件）上限，默认 20000，防止一次导入过大目录。
+    pub max_nodes: usize,
+}
+
+impl Default for DirImportOptions {
+    fn default() -> Self {
+        Self {
+            max_depth: 8,
+            include_files: true,
+            max_nodes: 20_000,
+        }
+    }
+}
+
+/// 目录树最大深度硬上限（UI 可调范围更小）。
+pub const DIR_MAX_DEPTH_LIMIT: usize = 64;
+/// 目录树节点数量硬上限。
+pub const DIR_MAX_NODES_LIMIT: usize = 200_000;
+
+/// 目录树预览/导入计划（只读扫描结果）。
+#[derive(Clone, Debug)]
+pub struct DirectoryPlan {
+    root: DirTreeNode,
+    total_directories: usize,
+    total_files: usize,
+    skipped: Vec<String>,
+    truncated: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct DirTreeNode {
+    name: String,
+    is_dir: bool,
+    children: Vec<DirTreeNode>,
+}
+
+#[derive(Clone, Debug)]
+struct DirEntryInfo {
+    name: String,
+    is_dir: bool,
+    is_symlink: bool,
+}
+
+/// 目录读取抽象：正式实现读取文件系统，测试可注入伪造目录（用于循环/权限场景）。
+trait DirLister {
+    fn list_dir(&self, path: &Path) -> std::io::Result<Vec<DirEntryInfo>>;
+    fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf>;
+}
+
+struct FsDirLister;
+
+impl DirLister for FsDirLister {
+    fn list_dir(&self, path: &Path) -> std::io::Result<Vec<DirEntryInfo>> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            let file_type = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(_) => continue,
+            };
+            out.push(DirEntryInfo {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                is_dir: file_type.is_dir(),
+                is_symlink: file_type.is_symlink(),
+            });
+        }
+        Ok(out)
+    }
+
+    fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
+        std::fs::canonicalize(path)
+    }
+}
+
+/// 扫描目录，生成只读预览计划（不修改源目录，也不修改当前导图）。
+///
+/// 不跟随符号链接/重解析点目录，并用规范化路径祖先集合跳过循环目录；
+/// 无法读取的子目录保留节点并记入 `skipped`；深度/节点上限触发时记入 `truncated`。
+pub fn preview_directory(path: &Path, options: &DirImportOptions) -> Result<DirectoryPlan> {
+    let meta = std::fs::metadata(path)
+        .with_context(|| format!("无法读取目录信息：{}", path.display()))?;
+    if !meta.is_dir() {
+        bail!("不是目录：{}", path.display());
+    }
+    preview_directory_with(&FsDirLister, path, options)
+}
+
+fn preview_directory_with<L: DirLister>(
+    lister: &L,
+    path: &Path,
+    options: &DirImportOptions,
+) -> Result<DirectoryPlan> {
+    if options.max_depth > DIR_MAX_DEPTH_LIMIT {
+        bail!(
+            "目录深度上限 {} 超过允许的最大值 {DIR_MAX_DEPTH_LIMIT}",
+            options.max_depth
+        );
+    }
+    if options.max_nodes == 0 {
+        bail!("节点上限 max_nodes 必须大于 0");
+    }
+    if options.max_nodes > DIR_MAX_NODES_LIMIT {
+        bail!(
+            "节点上限 {} 超过允许的最大值 {DIR_MAX_NODES_LIMIT}",
+            options.max_nodes
+        );
+    }
+    let root_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let root_canon = lister
+        .canonicalize(path)
+        .with_context(|| format!("无法解析目录路径：{}", path.display()))?;
+    let mut scan = DirScan {
+        lister,
+        options,
+        root_path: path.to_path_buf(),
+        skipped: Vec::new(),
+        depth_truncated: 0,
+        node_limit_hit: false,
+        total_directories: 1,
+        total_files: 0,
+    };
+    let mut ancestors = vec![root_canon];
+    let children = scan.scan_dir(path, 0, &mut ancestors);
+    let mut truncated = Vec::new();
+    if scan.depth_truncated > 0 {
+        truncated.push(format!(
+            "有 {} 个目录达到深度上限（{} 层），其内容未展开",
+            scan.depth_truncated, options.max_depth
+        ));
+    }
+    if scan.node_limit_hit {
+        truncated.push(format!(
+            "达到节点上限 {}，其余目录/文件未导入",
+            options.max_nodes
+        ));
+    }
+    Ok(DirectoryPlan {
+        root: DirTreeNode {
+            name: root_name,
+            is_dir: true,
+            children,
+        },
+        total_directories: scan.total_directories,
+        total_files: scan.total_files,
+        skipped: scan.skipped,
+        truncated,
+    })
+}
+
+struct DirScan<'a, L: DirLister> {
+    lister: &'a L,
+    options: &'a DirImportOptions,
+    root_path: PathBuf,
+    skipped: Vec<String>,
+    depth_truncated: usize,
+    node_limit_hit: bool,
+    total_directories: usize,
+    total_files: usize,
+}
+
+impl<L: DirLister> DirScan<'_, L> {
+    fn total_nodes(&self) -> usize {
+        self.total_directories + self.total_files
+    }
+
+    fn relative_display(&self, path: &Path) -> String {
+        path.strip_prefix(&self.root_path)
+            .unwrap_or(path)
+            .display()
+            .to_string()
+    }
+
+    /// 递归扫描一个目录（depth 为它在树中的层级，根为 0），返回其子节点。
+    fn scan_dir(&mut self, path: &Path, depth: usize, ancestors: &mut Vec<PathBuf>) -> Vec<DirTreeNode> {
+        if depth >= self.options.max_depth {
+            self.depth_truncated += 1;
+            return Vec::new();
+        }
+        let mut entries = match self.lister.list_dir(path) {
+            Ok(entries) => entries,
+            Err(e) => {
+                self.skipped.push(format!(
+                    "无法读取目录 {}：{e}",
+                    self.relative_display(path)
+                ));
+                return Vec::new();
+            }
+        };
+        // 目录在前、文件在后；各自按名称不区分大小写排序，保证预览稳定。
+        entries.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        let mut children = Vec::new();
+        for entry in entries {
+            if self.total_nodes() >= self.options.max_nodes {
+                self.node_limit_hit = true;
+                break;
+            }
+            let child_path = path.join(&entry.name);
+            let rel = self.relative_display(&child_path);
+            if let Some(c) = invalid_xml_char(&entry.name) {
+                self.skipped.push(format!(
+                    "文件名含有无法保存的控制字符 U+{:04X}，已跳过：{}",
+                    c as u32, rel
+                ));
+                continue;
+            }
+            if entry.is_symlink {
+                self.skipped
+                    .push(format!("跳过符号链接/重解析点（不跟随）：{rel}"));
+                continue;
+            }
+            if entry.is_dir {
+                // 循环目录检测：规范化路径若已在祖先链中则跳过。
+                let canon = match self.lister.canonicalize(&child_path) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        self.skipped
+                            .push(format!("无法解析目录路径 {rel}：{e}"));
+                        continue;
+                    }
+                };
+                if ancestors.contains(&canon) {
+                    self.skipped
+                        .push(format!("检测到循环目录，已跳过：{rel}"));
+                    continue;
+                }
+                self.total_directories += 1;
+                ancestors.push(canon);
+                let grandchildren = self.scan_dir(&child_path, depth + 1, ancestors);
+                ancestors.pop();
+                children.push(DirTreeNode {
+                    name: entry.name,
+                    is_dir: true,
+                    children: grandchildren,
+                });
+            } else {
+                if !self.options.include_files {
+                    continue;
+                }
+                self.total_files += 1;
+                children.push(DirTreeNode {
+                    name: entry.name,
+                    is_dir: false,
+                    children: Vec::new(),
+                });
+            }
+        }
+        children
+    }
+}
+
+impl DirectoryPlan {
+    /// 根目录显示名。
+    pub fn root_name(&self) -> &str {
+        &self.root.name
+    }
+
+    /// 目录数量（含根目录）。
+    pub fn total_directories(&self) -> usize {
+        self.total_directories
+    }
+
+    /// 文件数量。
+    pub fn total_files(&self) -> usize {
+        self.total_files
+    }
+
+    /// 节点总数（目录 + 文件，等于导入后导图节点数）。
+    pub fn total_nodes(&self) -> usize {
+        self.total_directories + self.total_files
+    }
+
+    /// 被跳过的项（符号链接、循环目录、不可读目录、非法文件名等）。
+    pub fn skipped(&self) -> &[String] {
+        &self.skipped
+    }
+
+    /// 截断说明（超过深度或节点上限）。
+    pub fn truncated(&self) -> &[String] {
+        &self.truncated
+    }
+
+    /// 生成用于对话框预览的文本行（最多 `max_lines` 行）。
+    pub fn preview_lines(&self, max_lines: usize) -> Vec<String> {
+        let mut lines = Vec::new();
+        fn rec(node: &DirTreeNode, depth: usize, max_lines: usize, out: &mut Vec<String>) {
+            if out.len() >= max_lines {
+                return;
+            }
+            let mut line = "  ".repeat(depth);
+            line.push_str(&node.name);
+            if node.is_dir {
+                line.push('/');
+            }
+            out.push(line);
+            for child in &node.children {
+                rec(child, depth + 1, max_lines, out);
+            }
+        }
+        if max_lines > 0 {
+            rec(&self.root, 0, max_lines, &mut lines);
+        }
+        lines
+    }
+
+    /// 把已确认的目录树计划转为 MindMap（只读计划，不访问磁盘）。
+    pub fn to_mind_map(&self, fallback_title: &str) -> Result<MindMap> {
+        let root_text = if self.root.name.trim().is_empty() || invalid_xml_char(&self.root.name).is_some() {
+            if fallback_title.trim().is_empty() || invalid_xml_char(fallback_title).is_some() {
+                "目录树"
+            } else {
+                fallback_title
+            }
+        } else {
+            &self.root.name
+        };
+        let root = build_dir_node(&self.root, root_text, true)?;
+        let mut map = MindMap::from_root(root, crate::mm::DEFAULT_VERSION);
+        reassign_sequential_ids(&mut map);
+        Ok(map)
+    }
+}
+
+/// 递归把目录树计划转为 Node；只应包含扫描器已验证过的名称。
+fn build_dir_node(item: &DirTreeNode, text: &str, is_root: bool) -> Result<Node> {
+    let label = if is_root { text.to_string() } else { item.name.clone() };
+    if let Some(c) = invalid_xml_char(&label) {
+        bail!(
+            "目录/文件名含有 XML 1.0 不允许的控制字符 U+{:04X}，无法保存为 .mm",
+            c as u32
+        );
+    }
+    let mut node = Node::new(0, label);
+    for child in &item.children {
+        node.children.push(build_dir_node(child, "", false)?);
+    }
+    Ok(node)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1934,5 +3280,395 @@ root,root,2,重,\n";
             Some("备注第一行\n\n第三行（含“中文引号”与‘单引号’）")
         );
         assert_eq!(reopened2.root.children[0].children[0].text, "子项");
+    }
+
+    // -----------------------------------------------------------------------
+    // T52 TXT / 结构化 HTML / 目录树导入测试
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn t52_txt_按缩进建立层级且顶层多节点时用标题兜底() {
+        let raw = "项目计划\n\t需求\n\t\t调研\n\t\t原型\n\t开发\n  测试\n  部署\n    上线\n\n";
+        let map = from_txt(raw, "兜底").unwrap();
+        assert_eq!(map.root.text, "项目计划");
+        let top: Vec<&str> = map
+            .root
+            .children
+            .iter()
+            .map(|n| n.text.as_str())
+            .collect();
+        assert_eq!(top, vec!["需求", "开发", "测试", "部署"]);
+        let need = &map.root.children[0];
+        assert_eq!(
+            need.children.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(),
+            vec!["调研", "原型"]
+        );
+        assert_eq!(map.root.children[3].children[0].text, "上线");
+        assert_eq!(map.total_nodes(), 8);
+
+        // 多个顶层节点：创建标题根。
+        let map = from_txt("第一项\n  子项\n第二项\n", "根标题").unwrap();
+        assert_eq!(map.root.text, "根标题");
+        assert_eq!(map.root.children.len(), 2);
+        assert_eq!(map.root.children[0].text, "第一项");
+        assert_eq!(map.root.children[0].children[0].text, "子项");
+        assert_eq!(map.root.children[1].text, "第二项");
+
+        // 空文本、控制字符（报行号）与层级上限。
+        assert!(from_txt(" \n\t\n", "x").unwrap_err().to_string().contains("文本为空"));
+        let e = from_txt("第一行\n第二\u{0001}行\n", "x")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("第 2 行") && e.contains("控制字符"), "{e}");
+        let mut deep = String::new();
+        for i in 0..=MAX_IMPORT_DEPTH {
+            deep.push_str(&"\t".repeat(i));
+            deep.push_str("n\n");
+        }
+        let e = from_txt(&deep, "x").unwrap_err().to_string();
+        assert!(e.contains("缩进层级超过上限"), "{e}");
+    }
+
+    #[test]
+    fn t52_文本编码识别与有损解码() {
+        // UTF-8 BOM
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice("根\n  子\n".as_bytes());
+        let text = decode_text_import(&bom).unwrap();
+        assert!(text.starts_with("根"));
+        let map = from_txt_bytes(&bom, "兜底").unwrap();
+        assert_eq!(map.root.text, "根");
+
+        // GBK/GB18030 字节
+        let (gbk, _, had_errors) = encoding_rs::GBK.encode("中文根\n  子项\n");
+        assert!(!had_errors);
+        let map = from_txt_bytes(&gbk, "兜底").unwrap();
+        assert_eq!(map.root.text, "中文根");
+        assert_eq!(map.root.children[0].text, "子项");
+
+        // 无效字节：严格解码失败；有损解码替换为 U+FFFD；调用方可以选择取消。
+        let bad = [b'a', 0xFF, b'\n'];
+        let e = decode_text_import(&bad).unwrap_err().to_string();
+        assert!(e.contains("无法识别文本编码"), "{e}");
+        let lossy = decode_text_lossy(&bad, TextEncoding::Utf8);
+        assert!(lossy.contains('\u{FFFD}'), "{lossy:?}");
+        assert!(from_txt_bytes(&bad, "兜底").is_err());
+
+        // UTF-16 BOM 与“带 UTF-8 BOM 但内容非法”明确报错。
+        let e = decode_text_import(&[0xFF, 0xFE, b'a', 0])
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("UTF-16"), "{e}");
+        let e = decode_text_import(&[0xEF, 0xBB, 0xBF, 0xFF, 0xFE])
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("BOM") && e.contains("UTF-8"), "{e}");
+    }
+
+    #[test]
+    fn t52_html_嵌套列表链接与实体() {
+        let html = r#"<html><head><title>文档标题</title><style>li{color:red}</style></head><body>
+<ul>
+  <li>项目 A
+    <ul>
+      <li>子项 A1</li>
+      <li><a href="https://example.com/x?a=1&amp;b=2">链接项</a></li>
+    </ul>
+  </li>
+  <li>项目 B<br>第二行</li>
+</ul>
+</body></html>"#;
+        let map = from_html(html, "兜底").unwrap();
+        // 顶层有两个 li，根使用 <title>。
+        assert_eq!(map.root.text, "文档标题");
+        assert_eq!(map.root.children.len(), 2);
+        assert_eq!(map.root.children[0].text, "项目 A");
+        let sub: Vec<&str> = map.root.children[0]
+            .children
+            .iter()
+            .map(|n| n.text.as_str())
+            .collect();
+        assert_eq!(sub, vec!["子项 A1", "链接项"]);
+        assert_eq!(
+            map.root.children[0].children[1].link.as_deref(),
+            Some("https://example.com/x?a=1&b=2")
+        );
+        assert_eq!(map.root.children[1].text, "项目 B\n第二行");
+        map.for_each(|n| {
+            assert!(n.note.is_none());
+            assert!(n.rich_html.is_none());
+        });
+
+        // 单顶层 li 直接作根；内联标签/实体折叠为文字。
+        let html = "<ul><li>Hello <b>世界</b> &amp; &lt;标签&gt;</li></ul>";
+        let map = from_html(html, "兜底").unwrap();
+        assert_eq!(map.root.text, "Hello 世界 & <标签>");
+
+        // 注释、脚本、样式被跳过；脚本里的假标签不会成为节点。
+        let html = r#"<!-- <ul><li>隐藏</li></ul> --><ul><li>安全<script>var s="<ul><li>bad</li></ul>";</script><style>li{}</style>文字</li></ul>"#;
+        let map = from_html(html, "兜底").unwrap();
+        assert_eq!(map.root.text, "安全文字");
+        assert_eq!(map.total_nodes(), 1);
+    }
+
+    #[test]
+    fn t52_html_标题层级段落与空内容() {
+        let html = "<h1>第一章</h1>\n<p>说明一</p>\n<h2>1.1 小节</h2>\n<p>说明二</p>\n<ul><li>要点</li></ul>\n<h1>第二章</h1>\n<p>说明三</p>";
+        let map = from_html(html, "兜底").unwrap();
+        assert_eq!(map.root.text, "兜底");
+        assert_eq!(map.root.children.len(), 2);
+        let ch1 = &map.root.children[0];
+        assert_eq!(ch1.text, "第一章");
+        assert_eq!(ch1.children[0].text, "说明一");
+        let sec = &ch1.children[1];
+        assert_eq!(sec.text, "1.1 小节");
+        assert_eq!(sec.children[0].text, "说明二");
+        assert_eq!(sec.children[1].text, "要点");
+        let ch2 = &map.root.children[1];
+        assert_eq!(ch2.text, "第二章");
+        assert_eq!(ch2.children[0].text, "说明三");
+
+        // 没有任何列表/标题/段落：报错。
+        let e = from_html("<html><body><script>var x=1;</script>纯文本</body></html>", "x")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("没有可导入的结构化内容"), "{e}");
+        let e = from_html("<p> </p>", "x").unwrap_err().to_string();
+        assert!(e.contains("没有可导入的结构化内容"), "{e}");
+
+        // 深度上限：1025 层嵌套 li 报错。
+        let deep = "<ul><li>".repeat(MAX_IMPORT_DEPTH + 1);
+        let e = from_html(&deep, "x").unwrap_err().to_string();
+        assert!(e.contains("嵌套层级超过上限"), "{e}");
+
+        // 控制字符（HTML 数字实体）拒绝并说明无法保存。
+        let e = from_html("<ul><li>&#1;坏</li></ul>", "x")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("控制字符") && e.contains("U+0001"), "{e}");
+    }
+
+    #[derive(Default)]
+    struct FakeDirLister {
+        entries: HashMap<PathBuf, Vec<DirEntryInfo>>,
+        canon: HashMap<PathBuf, PathBuf>,
+    }
+
+    impl FakeDirLister {
+        fn add_dir(&mut self, path: &str, entries: Vec<DirEntryInfo>) {
+            self.entries.insert(PathBuf::from(path), entries);
+        }
+
+        fn canon_to(&mut self, path: &str, target: &str) {
+            self.canon
+                .insert(PathBuf::from(path), PathBuf::from(target));
+        }
+    }
+
+    impl DirLister for FakeDirLister {
+        fn list_dir(&self, path: &Path) -> std::io::Result<Vec<DirEntryInfo>> {
+            self.entries.get(path).cloned().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "fake missing dir")
+            })
+        }
+
+        fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
+            Ok(self.canon.get(path).cloned().unwrap_or_else(|| path.to_path_buf()))
+        }
+    }
+
+    fn f_dir(name: &str) -> DirEntryInfo {
+        DirEntryInfo {
+            name: name.to_string(),
+            is_dir: true,
+            is_symlink: false,
+        }
+    }
+
+    fn f_file(name: &str) -> DirEntryInfo {
+        DirEntryInfo {
+            name: name.to_string(),
+            is_dir: false,
+            is_symlink: false,
+        }
+    }
+
+    fn f_link(name: &str, is_dir: bool) -> DirEntryInfo {
+        DirEntryInfo {
+            name: name.to_string(),
+            is_dir,
+            is_symlink: true,
+        }
+    }
+
+    #[test]
+    fn t52_目录预览_排序深度与截断() {
+        let mut lister = FakeDirLister::default();
+        lister.add_dir(
+            "root",
+            vec![f_file("b.txt"), f_dir("b"), f_file("A.txt"), f_dir("a")],
+        );
+        lister.add_dir("root/a", vec![f_dir("a1"), f_file("note.md")]);
+        lister.add_dir("root/a/a1", vec![f_file("deep.txt")]);
+        lister.add_dir("root/b", vec![]);
+
+        let options = DirImportOptions {
+            max_depth: 2,
+            include_files: true,
+            max_nodes: 100,
+        };
+        let plan = preview_directory_with(&lister, Path::new("root"), &options).unwrap();
+        assert_eq!(plan.root_name(), "root");
+        assert_eq!(plan.total_directories(), 4); // root、a、a1、b
+        assert_eq!(plan.total_files(), 3); // A.txt、b.txt、note.md
+        assert_eq!(plan.total_nodes(), 7);
+        assert_eq!(
+            plan.preview_lines(100),
+            vec![
+                "root/",
+                "  a/",
+                "    a1/",
+                "    note.md",
+                "  b/",
+                "  A.txt",
+                "  b.txt"
+            ]
+        );
+        assert_eq!(plan.preview_lines(3).len(), 3);
+        let truncated = plan.truncated().join("\n");
+        assert!(truncated.contains("1 个目录达到深度上限（2 层）"), "{truncated}");
+
+        // 不包含文件。
+        let only_dirs = DirImportOptions {
+            max_depth: 8,
+            include_files: false,
+            max_nodes: 100,
+        };
+        let plan = preview_directory_with(&lister, Path::new("root"), &only_dirs).unwrap();
+        assert_eq!(plan.total_files(), 0);
+        assert_eq!(plan.total_directories(), 4);
+        assert_eq!(plan.total_nodes(), 4);
+        assert!(plan.preview_lines(100).iter().all(|l| !l.contains(".txt") && !l.contains(".md")));
+
+        // max_depth = 0：只保留根节点。
+        let root_only = DirImportOptions {
+            max_depth: 0,
+            include_files: true,
+            max_nodes: 100,
+        };
+        let plan = preview_directory_with(&lister, Path::new("root"), &root_only).unwrap();
+        assert_eq!(plan.total_nodes(), 1);
+        assert_eq!(plan.preview_lines(100), vec!["root/"]);
+        assert!(plan.truncated().join("\n").contains("深度上限（0 层）"));
+
+        // 节点上限：root + a 后停止。
+        let small = DirImportOptions {
+            max_depth: 8,
+            include_files: true,
+            max_nodes: 2,
+        };
+        let plan = preview_directory_with(&lister, Path::new("root"), &small).unwrap();
+        assert_eq!(plan.total_nodes(), 2);
+        assert!(plan.truncated().join("\n").contains("达到节点上限 2"));
+
+        // 深度与节点上限参数校验。
+        let bad_depth = DirImportOptions {
+            max_depth: DIR_MAX_DEPTH_LIMIT + 1,
+            ..DirImportOptions::default()
+        };
+        assert!(preview_directory_with(&lister, Path::new("root"), &bad_depth).is_err());
+        let zero_nodes = DirImportOptions {
+            max_nodes: 0,
+            ..DirImportOptions::default()
+        };
+        assert!(preview_directory_with(&lister, Path::new("root"), &zero_nodes).is_err());
+    }
+
+    #[test]
+    fn t52_目录预览_跳过循环目录与符号链接() {
+        let mut lister = FakeDirLister::default();
+        lister.add_dir(
+            "root",
+            vec![
+                f_dir("a"),
+                f_dir("loop"),
+                f_link("sym", true),
+                f_link("filelink", false),
+                f_dir("secret"),
+                f_file("ok.txt"),
+            ],
+        );
+        lister.add_dir("root/a", vec![]);
+        lister.add_dir("root/loop", vec![f_file("x.txt")]);
+        // loop 的规范化路径指回 root：检测成循环目录。
+        lister.canon_to("root/loop", "root");
+        // secret 未注册目录内容：模拟无法读取的子目录。
+        let options = DirImportOptions {
+            max_depth: 4,
+            include_files: true,
+            max_nodes: 100,
+        };
+        let plan = preview_directory_with(&lister, Path::new("root"), &options).unwrap();
+        assert_eq!(plan.total_directories(), 3); // root、a、secret（loop 被跳过）
+        assert_eq!(plan.total_files(), 1); // ok.txt（filelink 被跳过）
+        let skipped = plan.skipped().join("\n");
+        assert!(skipped.contains("循环目录") && skipped.contains("loop"), "{skipped}");
+        assert!(skipped.contains("符号链接") && skipped.contains("sym"), "{skipped}");
+        assert!(skipped.contains("符号链接") && skipped.contains("filelink"), "{skipped}");
+        assert!(skipped.contains("无法读取目录") && skipped.contains("secret"), "{skipped}");
+        let lines = plan.preview_lines(100);
+        assert!(lines.contains(&"  secret/".to_string()), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("loop") || l.contains("sym")));
+
+        // 确认后的计划转导图：只读计划本身即可构建。
+        let map = plan.to_mind_map("兜底").unwrap();
+        assert_eq!(map.root.text, "root");
+        assert_eq!(
+            map.root.children.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(),
+            vec!["a", "secret", "ok.txt"]
+        );
+    }
+
+    #[test]
+    fn t52_目录预览_真实文件系统只读() {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("t52-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("docs").join("a.txt"), "A").unwrap();
+        std::fs::write(root.join("src").join("main.rs"), "fn main() {}").unwrap();
+        std::fs::write(root.join("README.md"), "readme").unwrap();
+        let before_docs = std::fs::read_dir(root.join("docs")).unwrap().count();
+
+        let plan = preview_directory(&root, &DirImportOptions::default()).unwrap();
+        assert_eq!(plan.total_directories(), 3);
+        assert_eq!(plan.total_files(), 3);
+        let map = plan.to_mind_map("兜底").unwrap();
+        assert_eq!(map.root.text, "root");
+        assert_eq!(
+            map.root.children.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(),
+            vec!["docs", "src", "README.md"]
+        );
+        assert_eq!(map.root.children[0].children[0].text, "a.txt");
+        // 源目录未被修改或新增文件。
+        assert_eq!(
+            std::fs::read_dir(root.join("docs")).unwrap().count(),
+            before_docs
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("README.md")).unwrap(),
+            "readme"
+        );
+
+        let e = preview_directory(&root.join("README.md"), &DirImportOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("不是目录"), "{e}");
+        let missing = base.join("不存在");
+        assert!(preview_directory(&missing, &DirImportOptions::default()).is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

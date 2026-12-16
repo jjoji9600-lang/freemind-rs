@@ -87,6 +87,7 @@ pub(crate) enum CommandId {
     NextTab,
     PrevTab,
     ExportSvg,
+    ExportPdf,
     ExportPng,
     ExportJpeg,
     ExportOpml,
@@ -272,6 +273,14 @@ static COMMANDS: &[CommandSpec] = &[
         id: CommandId::ExportSvg,
         key: "export.svg",
         label: "导出为 SVG 矢量图…",
+        category: Category::File,
+        context: CommandContext::Canvas,
+        defaults: &[],
+    },
+    CommandSpec {
+        id: CommandId::ExportPdf,
+        key: "export.pdf",
+        label: "导出为 PDF 文档…",
         category: Category::File,
         context: CommandContext::Canvas,
         defaults: &[],
@@ -1893,5 +1902,40 @@ mod tests {
             ),
             Resolve::None
         );
+    }
+
+    /// T57：PDF 导出接入命令表（无默认快捷键、只读可用、中英文名称可检索）。
+    #[test]
+    fn t57_pdf导出命令接入命令表与只读可用() {
+        let bindings = default_bindings();
+        let spec = CommandId::ExportPdf.spec();
+        assert_eq!(spec.key, "export.pdf");
+        assert_eq!(spec.label, "导出为 PDF 文档…");
+        assert_eq!(spec.category, Category::File);
+        assert!(spec.defaults.is_empty(), "PDF 导出不占用默认快捷键");
+        // 只读模式只是禁止写文档；导出属于只读操作
+        assert!(!is_mutating(CommandId::ExportPdf));
+        assert!(!is_mutating(CommandId::ExportSvg));
+        // 中文名、英文名与搜索均可命中
+        assert_eq!(
+            CommandId::ExportPdf.label_lang(UiLocale::En),
+            "Export as PDF…"
+        );
+        assert_eq!(
+            CommandId::ExportPdf.label_lang(UiLocale::ZhCn),
+            "导出为 PDF 文档…"
+        );
+        assert!(search_commands("PDF", &bindings, false, UiLocale::ZhCn)
+            .contains(&CommandId::ExportPdf));
+        assert!(
+            search_commands("pdf", &bindings, false, UiLocale::En).contains(&CommandId::ExportPdf)
+        );
+        // 新菜单/对话框/默认文件名资源已登记（英文界面不显示中文）
+        assert_eq!(tr(UiLocale::En, "PDF 文档…"), "PDF Document…");
+        assert_eq!(
+            tr(UiLocale::En, "PDF 文档（矢量）"),
+            "PDF Document (Vector)"
+        );
+        assert_eq!(tr(UiLocale::En, "思维导图.pdf"), "mindmap.pdf");
     }
 }

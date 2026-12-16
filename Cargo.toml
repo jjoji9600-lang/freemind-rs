@@ -33,6 +33,13 @@ flate2 = "1"
 # 只启用所需最小特性（关闭带声调/多音字表与 ahash 可选依赖）。
 pinyin = { version = "0.11", default-features = false, features = ["plain"] }
 hanconv = { version = "0.6", default-features = false }
+# T57：矢量 PDF 导出。均为纯 Rust、MIT OR Apache-2.0 双许可：
+# - pdf-writer：写出 PDF 对象/流/字体字典（内容流由本仓库直接生成）；
+# - ttf-parser：读取随包 OFL 字体与系统回退字体的字形度量（egui 依赖图中已存在 0.25.1）；
+# - subsetter：按导出实际用到的字形子集化 TrueType 字体（关闭 variable-fonts 特性，仅用 glyf 路径）。
+pdf-writer = "0.16"
+ttf-parser = "0.25"
+subsetter = { version = "0.2", default-features = false }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 # rfd 没有 Android 后端；桌面对话框由 platform 模块封装，Android 后续接入 SAF

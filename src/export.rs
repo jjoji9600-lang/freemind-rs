@@ -363,6 +363,28 @@ pub fn export_svg_with_options(
     ))
 }
 
+/// T57：按统一导出选项生成矢量 PDF 字节（不修改原地图）。
+///
+/// 与 SVG 一样在离屏上下文中测量并布局，不依赖窗口大小或当前视图；范围/折叠/备注
+/// 语义与 `export_svg_with_options` 相同（`notes_appendix` 控制是否追加备注附录）。
+pub fn export_pdf_with_options(
+    map: &MindMap,
+    style: &LayoutStyle,
+    base_dir: Option<&Path>,
+    options: &ExportOptions,
+) -> Result<Vec<u8>> {
+    let derived = derive_export_map(map, options)?;
+    let ctx = export_measure_ctx();
+    let lay = layout_for_export(&ctx, &derived, style, base_dir);
+    crate::export_pdf::export_pdf_bytes(
+        &derived,
+        &lay,
+        style,
+        base_dir,
+        options.include_notes && options.notes_appendix,
+    )
+}
+
 fn to_svg_document(
     map: &MindMap,
     layout: &Layout,
@@ -429,23 +451,23 @@ fn to_svg_document(
 }
 
 // 备注附录的排版常量与行模型：SVG 与离屏位图共用同一套折行与高度，保证两种导出观感一致。
-const NOTES_PAD: f32 = 18.0;
-const NOTES_TITLE_H: f32 = 28.0;
-const NOTES_PATH_FS: f32 = 12.0;
-const NOTES_NOTE_FS: f32 = 12.5;
-const NOTES_PATH_LH: f32 = 17.0;
-const NOTES_NOTE_LH: f32 = 18.0;
-const NOTES_GAP: f32 = 8.0;
+pub(crate) const NOTES_PAD: f32 = 18.0;
+pub(crate) const NOTES_TITLE_H: f32 = 28.0;
+pub(crate) const NOTES_PATH_FS: f32 = 12.0;
+pub(crate) const NOTES_NOTE_FS: f32 = 12.5;
+pub(crate) const NOTES_PATH_LH: f32 = 17.0;
+pub(crate) const NOTES_NOTE_LH: f32 = 18.0;
+pub(crate) const NOTES_GAP: f32 = 8.0;
 
 /// 备注附录的一行：节点路径（灰色小字）、备注正文或条目间空行。
-enum NoteRow {
+pub(crate) enum NoteRow {
     Path(String),
     Note(String),
     Blank,
 }
 
 /// 按近似字宽把备注条目折成行（与 SVG 行文本导出共用）。
-fn build_note_rows(entries: &[(String, String)], wrap_w: f32) -> Vec<NoteRow> {
+pub(crate) fn build_note_rows(entries: &[(String, String)], wrap_w: f32) -> Vec<NoteRow> {
     let mut rows = Vec::new();
     for (path, note) in entries {
         for line in crate::text::wrap_text_approx(path, NOTES_PATH_FS, Some(wrap_w)) {
@@ -464,7 +486,7 @@ fn build_note_rows(entries: &[(String, String)], wrap_w: f32) -> Vec<NoteRow> {
 }
 
 /// 备注附录占用的总高度（含标题与底部留白）。
-fn note_rows_added_height(rows: &[NoteRow]) -> f32 {
+pub(crate) fn note_rows_added_height(rows: &[NoteRow]) -> f32 {
     let mut content_h = NOTES_TITLE_H;
     for row in rows {
         content_h += match row {
@@ -2063,7 +2085,7 @@ fn layout_for_export(
 
 /// 按导出选项与位图选项，把已解析的地图导出到文件（CLI 与测试使用）。
 ///
-/// `kind` 支持 svg / opml / md / markdown / html / png / jpeg / jpg；
+/// `kind` 支持 svg / pdf / opml / md / markdown / html / png / jpeg / jpg；
 /// `base_dir` 用于解析富文本中的相对图片路径。只读取 `map`，不修改它。
 pub fn export_map_to_file(
     map: &MindMap,
@@ -2082,6 +2104,13 @@ pub fn export_map_to_file(
             let content = export_svg_with_options(map, &style, base_dir, options)?;
             write_text_file(output, &content)
         }
+        "pdf" => {
+            let style = LayoutStyle::default();
+            let bytes = export_pdf_with_options(map, &style, base_dir, options)?;
+            std::fs::write(output, bytes)
+                .map_err(|e| anyhow!("写入 {} 失败：{e}", output.display()))?;
+            Ok(())
+        }
         "png" | "jpeg" | "jpg" => {
             let style = LayoutStyle::default();
             let format = if kind == "png" {
@@ -2095,7 +2124,9 @@ pub fn export_map_to_file(
             Ok(())
         }
         other => {
-            anyhow::bail!("不支持的导出格式：{other}（可选 svg / opml / md / html / png / jpeg）")
+            anyhow::bail!(
+                "不支持的导出格式：{other}（可选 svg / pdf / opml / md / html / png / jpeg）"
+            )
         }
     }
 }
@@ -2665,12 +2696,16 @@ mod tests {
             .unwrap()
             .starts_with("<?xml"));
 
-        // 不支持格式：报错、列出 html、不写输出
-        let bad = dir.join("bad.html");
-        let err = export_headless(&input, "pdf", &bad).unwrap_err();
+        // 不支持格式：报错、列出可选格式（含 html/pdf）、不写输出
+        // T57 起 pdf 已是受支持格式，这里改用未支持的 docx 验证错误路径。
+        let bad = dir.join("bad.docx");
+        let err = export_headless(&input, "docx", &bad).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("不支持的导出格式"), "{msg}");
-        assert!(msg.contains("html"), "错误提示应列出可选格式 html：{msg}");
+        assert!(
+            msg.contains("html") && msg.contains("pdf"),
+            "错误提示应列出可选格式（含 html/pdf）：{msg}"
+        );
         assert!(!bad.exists());
 
         // 输入缺失与输出不可写

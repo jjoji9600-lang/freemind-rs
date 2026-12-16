@@ -1037,6 +1037,18 @@ impl FreemindApp {
                 self.open_export_dialog(ExportKind::Svg);
                 ui.close_menu();
             }
+            // T57：矢量 PDF 导出；文字可选中复制、放大清晰，边/云框/图标为矢量。
+            if ui
+                .button(tr(lang, "PDF 文档…"))
+                .on_hover_text(tr(
+                    lang,
+                    "单页矢量 PDF：边/云框/图标为矢量，文字可选中复制；嵌入随包 OFL 中文字体子集",
+                ))
+                .clicked()
+            {
+                self.open_export_dialog(ExportKind::Pdf);
+                ui.close_menu();
+            }
             if ui.button(tr(lang, "OPML 大纲…")).clicked() {
                 self.open_export_dialog(ExportKind::Opml);
                 ui.close_menu();
@@ -5397,6 +5409,7 @@ impl FreemindApp {
                 };
                 let kind_label = match state.kind {
                     ExportKind::Svg => crate::i18n::trc("SVG 矢量图"),
+                    ExportKind::Pdf => crate::i18n::trc("PDF 文档（矢量）"),
                     ExportKind::Opml => crate::i18n::trc("OPML 大纲"),
                     ExportKind::Markdown => crate::i18n::trc("Markdown 文档"),
                     ExportKind::Html => crate::i18n::trc("离线 HTML 网页"),
@@ -5438,6 +5451,12 @@ impl FreemindApp {
                     &mut state.include_notes,
                     crate::i18n::trc("包含备注（大纲备注、备注徽标与备注附录）"),
                 );
+                if state.kind == ExportKind::Pdf {
+                    // T57：PDF 固定为单页矢量输出，页面随内容自适应；打印分页由 T59 负责。
+                    ui.label(crate::i18n::trc(
+                        "PDF 为单页矢量输出：边、云框、图标保持矢量，文字可选中复制；页面尺寸随内容自适应。",
+                    ));
+                }
 
                 if matches!(state.kind, ExportKind::Png | ExportKind::Jpeg) {
                     ui.separator();

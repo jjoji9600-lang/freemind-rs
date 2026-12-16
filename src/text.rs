@@ -168,6 +168,28 @@ const YAHEI_CANDIDATES: &[&str] = &[
     "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
 ];
 
+/// T57：PDF 导出缺字时的系统字体回退候选（按优先级去重，跨平台）。
+///
+/// 返回的是文件路径；导出模块读取后会检查 `OS/2.fsType` 嵌入许可与 TrueType 轮廓，
+/// 只有允许子集嵌入的字体面才进入 PDF（见 `export_pdf::PdfFontFace::embeddable`）。
+pub(crate) fn pdf_fallback_font_paths() -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for candidates in [
+        CJK_CANDIDATES,
+        BOLD_CANDIDATES,
+        SERIF_CANDIDATES,
+        KAI_CANDIDATES,
+        YAHEI_CANDIDATES,
+    ] {
+        for path in candidates {
+            if !out.contains(path) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
 /// 把富文本 `font-family`/`font face` 名称映射到 egui 字体族（T27）。
 ///
 /// - 等宽类名称（Consolas、Courier、monospace、Menlo 等）使用等宽字体族；

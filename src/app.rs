@@ -610,6 +610,7 @@ pub(crate) enum ExportKind {
     Png,
     Jpeg,
     Svg,
+    Pdf,
     Opml,
     Markdown,
     Html,
@@ -622,6 +623,11 @@ fn export_kind_meta(kind: ExportKind) -> (&'static str, &'static str, &'static s
             crate::i18n::trc("SVG 矢量图"),
             "svg",
             crate::i18n::trc("思维导图.svg"),
+        ),
+        ExportKind::Pdf => (
+            crate::i18n::trc("PDF 文档（矢量）"),
+            "pdf",
+            crate::i18n::trc("思维导图.pdf"),
         ),
         ExportKind::Opml => (
             crate::i18n::trc("OPML 大纲"),
@@ -12480,6 +12486,7 @@ impl FreemindApp {
             CommandId::NextTab => self.cycle_tab(true, ctx),
             CommandId::PrevTab => self.cycle_tab(false, ctx),
             CommandId::ExportSvg => self.open_export_dialog(ExportKind::Svg),
+            CommandId::ExportPdf => self.open_export_dialog(ExportKind::Pdf),
             CommandId::ExportPng => self.open_export_dialog(ExportKind::Png),
             CommandId::ExportJpeg => self.open_export_dialog(ExportKind::Jpeg),
             CommandId::ExportOpml => self.open_export_dialog(ExportKind::Opml),
@@ -15547,6 +15554,9 @@ fn export_bytes_for(
         ExportKind::Svg => {
             export::export_svg_with_options(map, style, base_dir, &options).map(String::into_bytes)
         }
+        // T57：矢量 PDF。与其它格式共用 T70 后台导出任务、取消检查与标签页代际校验；
+        // 只读取传入的地图/样式快照，导出期间/取消后不会把旧结果写入其它文档。
+        ExportKind::Pdf => export::export_pdf_with_options(map, style, base_dir, &options),
         ExportKind::Opml => export::to_opml_with_options(map, &options).map(String::into_bytes),
         ExportKind::Markdown => {
             export::to_markdown_with_options(map, &options).map(String::into_bytes)
@@ -22704,6 +22714,33 @@ mod tests {
         .unwrap();
         assert!(svg.contains("<svg"));
         assert!(svg.contains("notes-appendix"), "SVG 默认包含备注附录");
+        // T57：矢量 PDF（结构、ToUnicode 可选文字与默认备注附录）
+        let pdf = app
+            .export_dialog_bytes(&ExportDialogState::new(ExportKind::Pdf), None)
+            .unwrap();
+        assert!(pdf.starts_with(b"%PDF-1.7"));
+        let pdf_text = String::from_utf8_lossy(&pdf);
+        assert!(pdf_text.contains("/Subtype /Type0"));
+        assert!(pdf_text.contains("/CIDFontType2"));
+        assert!(pdf_text.contains("/ToUnicode"));
+        let extracted = crate::export_pdf::debug_extract_text(&pdf);
+        for needle in ["目标根", "目标分支", "目标子节点", "目标备注"] {
+            assert!(
+                extracted.contains(needle),
+                "导出 PDF 缺少：{needle}\n{extracted}"
+            );
+        }
+        // PDF 同样遵循范围/折叠/备注选项：选中分支 + 当前折叠 + 不含备注
+        let mut pdf_state = ExportDialogState::new(ExportKind::Pdf);
+        pdf_state.branch_only = true;
+        pdf_state.current_fold = true;
+        pdf_state.include_notes = false;
+        let pdf = app.export_dialog_bytes(&pdf_state, None).unwrap();
+        let extracted = crate::export_pdf::debug_extract_text(&pdf);
+        assert!(extracted.contains("目标分支"));
+        assert!(!extracted.contains("目标根"), "分支导出不应包含根节点");
+        assert!(!extracted.contains("目标子节点"), "当前折叠应排除折叠后代");
+        assert!(!extracted.contains("目标备注"), "不含备注时不应出现备注");
 
         // PNG：透明背景 + 指定宽度
         let mut png = ExportDialogState::new(ExportKind::Png);
@@ -22746,6 +22783,7 @@ mod tests {
             ExportKind::Png,
             ExportKind::Jpeg,
             ExportKind::Svg,
+            ExportKind::Pdf,
             ExportKind::Opml,
             ExportKind::Markdown,
             ExportKind::Html,
@@ -22828,6 +22866,13 @@ mod tests {
         assert!(out.contains("text=\"B分支\""));
         assert!(out.contains("B备注"));
         assert!(!out.contains("A根") && !out.contains("A分支"));
+        // T57：PDF 导出同样只作用于活动标签页（B），不串入另一标签页内容
+        let pdf = app
+            .export_dialog_bytes(&ExportDialogState::new(ExportKind::Pdf), None)
+            .unwrap();
+        let extracted = crate::export_pdf::debug_extract_text(&pdf);
+        assert!(extracted.contains("B根") && extracted.contains("B分支"));
+        assert!(!extracted.contains("A根") && !extracted.contains("A分支"));
 
         // 打开导出设置窗口后切换标签页：设置窗口被重置，不会带着旧文档范围继续导出
         app.open_export_dialog(ExportKind::Png);
@@ -22870,6 +22915,11 @@ mod tests {
         let out = String::from_utf8(app.export_dialog_bytes(&branch, None).unwrap()).unwrap();
         assert!(out.contains("text=\"B分支\""));
         assert!(!out.contains("A分支"));
+        let pdf = app
+            .export_dialog_bytes(&ExportDialogState::new(ExportKind::Pdf), None)
+            .unwrap();
+        let extracted = crate::export_pdf::debug_extract_text(&pdf);
+        assert!(extracted.contains("B根") && !extracted.contains("A根"));
 
         // 关闭非活动标签页（A）时收起导出设置窗口；仅剩 B
         app.open_export_dialog(ExportKind::Markdown);
@@ -37459,6 +37509,74 @@ mod tests {
         t70_wait_async(&mut app, &ctx);
         assert!(!cancelled.exists(), "已取消的导出不得写出文件");
         assert_eq!(app.map.root.text, "中心主题", "旧导出任务不得写入新文档");
+        assert!(!app.dirty);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T57 × T70/T55：PDF 导出接入现有后台导出任务契约。
+    ///
+    /// - 同步入口（`export_dialog_bytes`）与异步入口生成完全相同的字节；
+    /// - 只读模式下仍可导出，且不修改文档/撤销/脏标记/修订号；
+    /// - 关闭发起导出的标签页会取消任务，写盘前检查取消标记，不产生输出文件，也不污染新文档。
+    #[test]
+    fn t57_异步导出pdf_只读可导出_取消不写文件且不改文档() {
+        let ctx = Context::default();
+        let dir = t15_dir("t57-export-async");
+        let mut app = t70_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.prefs.read_only = true; // 只读允许导出
+        let before_dirty = app.dirty;
+        let before_rev = app.map_rev;
+        let before_selected = app.selected;
+        let before_root = app.map.root.text.clone();
+        let before_undo = app.undo.len();
+
+        // 同步入口
+        let sync = app
+            .export_dialog_bytes(&ExportDialogState::new(ExportKind::Pdf), None)
+            .expect("只读模式下 PDF 导出应成功");
+        assert!(sync.starts_with(b"%PDF-1.7"));
+        assert!(String::from_utf8_lossy(&sync).contains("/ToUnicode"));
+        let extracted = crate::export_pdf::debug_extract_text(&sync);
+        assert!(
+            extracted.contains(&before_root),
+            "PDF 应包含当前文档文字：{extracted}"
+        );
+
+        // 异步入口：后台线程生成并写盘，完成后提示；文档状态完全不变
+        let out = dir.join("out.pdf");
+        app.start_export_job(
+            ExportDialogState::new(ExportKind::Pdf),
+            out.clone(),
+            None,
+            &ctx,
+        );
+        assert!(app.status.contains("正在导出"), "{}", app.status);
+        t70_wait_async(&mut app, &ctx);
+        let bytes = std::fs::read(&out).expect("异步导出的 PDF 应写出");
+        assert_eq!(bytes, sync, "同步/异步入口生成的 PDF 字节应一致");
+        assert!(app.status.contains("已导出"), "{}", app.status);
+        assert_eq!(app.dirty, before_dirty);
+        assert_eq!(app.map_rev, before_rev);
+        assert_eq!(app.selected, before_selected);
+        assert_eq!(app.undo.len(), before_undo);
+        assert_eq!(app.map.root.text, before_root);
+
+        // 关闭标签页取消导出：门闩阻塞后台线程，写盘前取消检查应阻止写出
+        let gate = app.async_tasks.set_test_gate();
+        let cancelled = dir.join("cancelled.pdf");
+        app.start_export_job(
+            ExportDialogState::new(ExportKind::Pdf),
+            cancelled.clone(),
+            Some(dir.clone()),
+            &ctx,
+        );
+        app.close_tab_now(0);
+        gate.release();
+        t70_wait_async(&mut app, &ctx);
+        assert!(!cancelled.exists(), "已取消的 PDF 导出不得写出文件");
+        // 关闭唯一标签页后应用回退到新的空白文档；被取消的旧导出任务不得改动它
+        assert_eq!(app.map.root.text, "中心主题", "旧导出任务不得污染新文档");
         assert!(!app.dirty);
         let _ = std::fs::remove_dir_all(&dir);
     }

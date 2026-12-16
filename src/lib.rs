@@ -8,13 +8,15 @@
 //! 命令行用法：
 //! - `freemind-rs [文件.mm]`           打开图形界面（可带一个 .mm 文件）
 //! - `freemind-rs --export <格式> <输入.mm> <输出文件>`  无窗口批量导出
-//!   格式支持：svg / opml / md / html（html 为单文件离线 HTML，含静态大纲与交互导图）
+//!   格式支持：svg / pdf / opml / md / html / png / jpeg（html 为单文件离线 HTML；
+//!   pdf 为单页矢量 PDF，文字可选中复制）
 
 mod app;
 mod async_task;
 mod canvas;
 mod commands;
 mod export;
+mod export_pdf;
 mod i18n;
 mod i18n_data;
 mod icons;
@@ -125,7 +127,7 @@ pub fn set_android_safe_area(left: i32, top: i32, right: i32, bottom: i32) {
 fn run_export(args: &[String]) {
     if args.len() < 3 {
         eprintln!(
-            "用法：freemind-rs --export <svg|opml|md|html|png|jpeg> <输入.mm> <输出文件> [选项]"
+            "用法：freemind-rs --export <svg|pdf|opml|md|html|png|jpeg> <输入.mm> <输出文件> [选项]"
         );
         std::process::exit(2);
     }
@@ -249,16 +251,17 @@ fn print_help() {
         "freemind-rs - FreeMind 兼容的思维导图编辑器\n\n\
          用法：\n  \
          freemind-rs [文件.mm]                          打开图形界面\n  \
-         freemind-rs --export <svg|opml|md|html|png|jpeg> <输入.mm> <输出文件> [选项]  批量导出\n  \
-         （html：单文件离线 HTML；png/jpeg：离屏整图位图）\n  \
+         freemind-rs --export <svg|pdf|opml|md|html|png|jpeg> <输入.mm> <输出文件> [选项]  批量导出\n  \
+         （html：单文件离线 HTML；png/jpeg：离屏整图位图；pdf：单页矢量 PDF，文字可选中复制）\n  \
          默认：保持文档折叠原样、含备注但不追加备注附录（与旧版 svg/opml/md/html 输出一致）\n  \
          选项：--branch <标识> 只导出分支（先序序号/文件内 ID/唯一标题）\n    \
          --current-fold 折叠分支的后代不导出  --expanded 全部展开  --no-notes 不含备注\n    \
-         --notes-appendix 为 svg/png/jpeg 追加备注附录（默认关闭，保持旧 SVG 输出）\n    \
+         --notes-appendix 为 svg/pdf/png/jpeg 追加备注附录（默认关闭，保持旧 SVG 输出）\n    \
          --scale <倍率> 位图倍率（默认 2）  --width <像素>  --height <像素>  --transparent 透明背景（PNG）\n\n\
          示例：\n  \
          freemind-rs assets/demo.mm\n  \
          freemind-rs --export svg assets/demo.mm demo.svg\n  \
+         freemind-rs --export pdf assets/demo.mm demo.pdf --notes-appendix\n  \
          freemind-rs --export html assets/demo.mm demo.html\n  \
          freemind-rs --export png assets/demo.mm demo.png --scale 2 --transparent\n  \
          freemind-rs --export png assets/demo.mm branch.png --branch 2 --current-fold --width 2000\n"

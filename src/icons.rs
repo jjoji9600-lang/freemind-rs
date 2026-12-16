@@ -223,7 +223,8 @@ const WHITE: Color32 = Color32::WHITE;
 // 图元与绘制
 // ---------------------------------------------------------------------------
 
-enum Prim {
+/// 图标图元（坐标约定见模块文档）。
+pub(crate) enum Prim {
     Circle {
         cx: f32,
         cy: f32,
@@ -263,9 +264,10 @@ enum Prim {
     },
 }
 
-struct Piece {
-    prim: Prim,
-    color: Color32,
+/// 带颜色的图元（T57：PDF 导出复用同一套矢量图元）。
+pub(crate) struct Piece {
+    pub(crate) prim: Prim,
+    pub(crate) color: Color32,
 }
 
 fn circle(cx: f32, cy: f32, r: f32, color: Color32) -> Piece {
@@ -460,7 +462,7 @@ pub fn filter_sorted(query: &str, sort: IconSort) -> Vec<&'static IconDef> {
 }
 
 /// 生成一个图标的全部图元（图形均为项目自绘，坐标范围约 `[-1, 1]`）。
-fn pieces(code: &str) -> Vec<Piece> {
+pub(crate) fn pieces(code: &str) -> Vec<Piece> {
     match resolve(code) {
         "idea" => vec![
             circle(0.0, -0.2, 0.52, YELLOW),
@@ -1619,6 +1621,19 @@ pub fn svg_node_icon(code: &str, cx: f32, cy: f32, size: f32, base_dir: Option<&
         }
     }
     svg("generic", cx, cy, size)
+}
+
+/// T57：PDF 导出读取自定义图标原始字节与 MIME；缺失/损坏返回 None。
+///
+/// 自定义图标导入只接受 PNG/JPG/GIF/WebP/BMP 位图（拒绝 SVG/脚本），所以只能以位图
+/// XObject 嵌入；这里返回原始文件字节，由导出模块按原分辨率解码（含透明软蒙版）并嵌入，
+/// 避免使用画布纹理的 256px 缩略图而损失放大清晰度。
+pub(crate) fn pdf_custom_icon(
+    code: &str,
+    base_dir: Option<&Path>,
+) -> Option<(Vec<u8>, &'static str)> {
+    let img = load_custom_icon(base_dir, code)?;
+    Some((img.bytes.clone(), img.mime))
 }
 
 /// 暂存一个自定义图标到内存，返回 `pending-icon://…` 引用。

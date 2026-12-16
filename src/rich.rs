@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// 图片在自动折行关闭时的最大显示宽度
 const MAX_IMAGE_WIDTH: f32 = 320.0;
 /// 相邻富文本块之间的间距
-const BLOCK_GAP: f32 = 2.0;
+pub(crate) const BLOCK_GAP: f32 = 2.0;
 
 // ---------------------------------------------------------------------------
 // 富文本数据模型
@@ -1807,6 +1807,12 @@ pub fn image_data_uri(src: &str, base_dir: Option<&Path>) -> Option<String> {
     ))
 }
 
+/// T57：PDF 导出读取图片原始字节与 MIME；远程图片不联网加载，缺失/解码失败返回 None。
+pub(crate) fn pdf_image_source(src: &str, base_dir: Option<&Path>) -> Option<(Vec<u8>, String)> {
+    let (_, img) = load_image(src, base_dir).ok()?;
+    Some((img.original.clone(), img.mime.clone()))
+}
+
 /// T30 缩略图：按显示所需像素分档缩放，避免大图每次都整张上传为纹理。
 pub struct ThumbImage {
     pub width: u32,
@@ -2486,18 +2492,21 @@ fn tokenize_svg(text: &str, style: &RichStyle, size: f32, out: &mut Vec<(String,
     }
 }
 
-struct SvgSeg {
-    text: String,
-    style: RichStyle,
-    size: f32,
+/// T57：SVG/PDF 导出共用的富文本行模型（PDF 导出复用同一折行结果）。
+pub(crate) struct SvgSeg {
+    pub(crate) text: String,
+    pub(crate) style: RichStyle,
+    pub(crate) size: f32,
 }
 
-struct SvgLine {
-    segs: Vec<SvgSeg>,
-    height: f32,
+/// 一行已折行文字（`height` 为行高）。
+pub(crate) struct SvgLine {
+    pub(crate) segs: Vec<SvgSeg>,
+    pub(crate) height: f32,
 }
 
-enum SvgBlock {
+/// 导出用的富文本块（文字行、图片或表格）。
+pub(crate) enum SvgBlock {
     Text(Vec<SvgLine>),
     Image {
         src: String,
@@ -2511,7 +2520,7 @@ enum SvgBlock {
     },
 }
 
-fn svg_text_blocks(
+pub(crate) fn svg_text_blocks(
     runs: &[RichRun],
     bullet: bool,
     number: Option<usize>,
@@ -2639,7 +2648,7 @@ fn svg_runs_width(runs: &[RichRun], base_font: f32) -> f32 {
 }
 
 /// 生成表格在 SVG 中的单元格折行、列宽与行高（T28）。
-fn svg_table_layout(
+pub(crate) fn svg_table_layout(
     rows: &[Vec<Vec<RichRun>>],
     base_font: f32,
     max_width: Option<f32>,

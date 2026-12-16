@@ -32,15 +32,60 @@ const KNOWN_NODE_ATTRS: &[&str] = &[
     "STYLE",
     "CREATED",
     "MODIFIED",
+    // T32 外观与宽度（Freeplane 兼容属性 + 本项目的折行开关）
+    "MAX_WIDTH",
+    "MAX_WIDTH_QUANTITY",
+    "FMR_WRAP",
+    "SHAPE_HORIZONTAL_MARGIN",
+    "SHAPE_HORIZONTAL_MARGIN_QUANTITY",
+    "SHAPE_VERTICAL_MARGIN",
+    "SHAPE_VERTICAL_MARGIN_QUANTITY",
+    "BORDER_COLOR",
+    "BORDER_WIDTH",
+    "BORDER_DASH",
 ];
 
 /// 已知子元素上已映射到模型字段的属性；其余属性会记入保存风险。
 const KNOWN_FONT_ATTRS: &[&str] = &["NAME", "SIZE", "BOLD", "ITALIC"];
 const KNOWN_ICON_ATTRS: &[&str] = &["BUILTIN"];
-const KNOWN_CLOUD_ATTRS: &[&str] = &["COLOR"];
-const KNOWN_EDGE_ATTRS: &[&str] = &["COLOR", "STYLE", "WIDTH"];
+const KNOWN_CLOUD_ATTRS: &[&str] = &["COLOR", "SHAPE"];
+const KNOWN_EDGE_ATTRS: &[&str] = &["COLOR", "STYLE", "WIDTH", "DASH"];
 const KNOWN_ATTRIBUTE_ATTRS: &[&str] = &["NAME", "VALUE"];
 const KNOWN_RICHCONTENT_ATTRS: &[&str] = &["TYPE"];
+
+/// 解析 Freeplane Quantity 文本（如 `600.0 px`、`2.0 pt`）或旧式纯数字（如 `2`）。
+fn parse_quantity(s: &str) -> Option<f32> {
+    let mut parts = s.split_whitespace();
+    let first = parts.next()?;
+    let value: f32 = first.parse().ok()?;
+    if !value.is_finite() {
+        return None;
+    }
+    match parts.next() {
+        None => Some(value),
+        Some(unit)
+            if matches!(
+                unit.to_ascii_lowercase().as_str(),
+                "px" | "pt" | "mm" | "cm" | "in"
+            ) =>
+        {
+            Some(value)
+        }
+        _ => None,
+    }
+}
+
+/// 解析布尔属性：仅接受 `true` / `false`（大小写不敏感）。
+fn parse_bool(s: &str) -> Option<bool> {
+    let t = s.trim();
+    if t.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if t.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
 
 /// 转义 XML 属性值（T05）。
 ///
@@ -530,9 +575,42 @@ fn node_from_attrs(raw: &[(String, String)], id: NodeId) -> Node {
     // T41：创建/修改时间单独保存原始字符串，兼容旧文件中的秒级或其它数值。
     node.created = upper.get("CREATED").cloned();
     node.modified = upper.get("MODIFIED").cloned();
+    node.max_width = upper
+        .get("MAX_WIDTH")
+        .or_else(|| upper.get("MAX_WIDTH_QUANTITY"))
+        .and_then(|v| parse_quantity(v));
+    node.wrap = upper.get("FMR_WRAP").and_then(|v| parse_bool(v));
+    node.padding_x = upper
+        .get("SHAPE_HORIZONTAL_MARGIN")
+        .or_else(|| upper.get("SHAPE_HORIZONTAL_MARGIN_QUANTITY"))
+        .and_then(|v| parse_quantity(v));
+    node.padding_y = upper
+        .get("SHAPE_VERTICAL_MARGIN")
+        .or_else(|| upper.get("SHAPE_VERTICAL_MARGIN_QUANTITY"))
+        .and_then(|v| parse_quantity(v));
+    node.border_color = upper.get("BORDER_COLOR").cloned();
+    node.border_width = upper.get("BORDER_WIDTH").and_then(|v| parse_quantity(v));
+    node.border_dash = upper.get("BORDER_DASH").cloned();
     for (k, v) in raw {
         let ku = k.to_uppercase();
-        if !KNOWN_NODE_ATTRS.contains(&ku.as_str()) {
+        // 已知数值/布尔属性若取值非法，则按未知属性原样保留，避免保存时静默丢弃。
+        let keep_extra = if matches!(
+            ku.as_str(),
+            "MAX_WIDTH"
+                | "MAX_WIDTH_QUANTITY"
+                | "SHAPE_HORIZONTAL_MARGIN"
+                | "SHAPE_HORIZONTAL_MARGIN_QUANTITY"
+                | "SHAPE_VERTICAL_MARGIN"
+                | "SHAPE_VERTICAL_MARGIN_QUANTITY"
+                | "BORDER_WIDTH"
+        ) {
+            parse_quantity(v).is_none()
+        } else if ku == "FMR_WRAP" {
+            parse_bool(v).is_none()
+        } else {
+            !KNOWN_NODE_ATTRS.contains(&ku.as_str())
+        };
+        if keep_extra {
             node.extra_attrs.push((k.clone(), v.clone()));
         }
     }
@@ -596,6 +674,7 @@ fn parse_node_inner(
                         }
                         // 无 COLOR 属性的 <cloud/> 也需保留（空字符串代表默认云框颜色）
                         node.cloud = Some(attr_of(&e, "COLOR").unwrap_or_default());
+                        node.cloud_shape = attr_of(&e, "SHAPE").filter(|s| !s.trim().is_empty());
                         skip_element(reader)?;
                     }
                     "edge" => {
@@ -716,6 +795,7 @@ fn parse_node_inner(
                             node.add_save_risk("重复的 cloud 元素（仅保留最后一个）", 1);
                         }
                         node.cloud = Some(attr_of(&e, "COLOR").unwrap_or_default());
+                        node.cloud_shape = attr_of(&e, "SHAPE").filter(|s| !s.trim().is_empty());
                     }
                     "edge" => {
                         let attrs = raw_attrs(&e);
@@ -800,6 +880,7 @@ fn parse_edge(a: &HashMap<String, String>) -> EdgeStyle {
         color: a.get("COLOR").cloned(),
         style: a.get("STYLE").cloned(),
         width: a.get("WIDTH").and_then(|v| v.parse::<f32>().ok()),
+        dash: a.get("DASH").cloned(),
     }
 }
 
@@ -1004,6 +1085,29 @@ fn write_node(
     if let Some(modified) = &n.modified {
         attrs.push_str(&format!(" MODIFIED=\"{}\"", esc_xml_attr(modified)));
     }
+    if let Some(w) = n.max_width {
+        attrs.push_str(&format!(" MAX_WIDTH=\"{}\"", num(w)));
+    }
+    match n.wrap {
+        Some(true) => attrs.push_str(" FMR_WRAP=\"true\""),
+        Some(false) => attrs.push_str(" FMR_WRAP=\"false\""),
+        None => {}
+    }
+    if let Some(v) = n.padding_x {
+        attrs.push_str(&format!(" SHAPE_HORIZONTAL_MARGIN=\"{}\"", num(v)));
+    }
+    if let Some(v) = n.padding_y {
+        attrs.push_str(&format!(" SHAPE_VERTICAL_MARGIN=\"{}\"", num(v)));
+    }
+    if let Some(c) = &n.border_color {
+        attrs.push_str(&format!(" BORDER_COLOR=\"{}\"", esc_xml_attr(c)));
+    }
+    if let Some(w) = n.border_width {
+        attrs.push_str(&format!(" BORDER_WIDTH=\"{}\"", num(w)));
+    }
+    if let Some(d) = &n.border_dash {
+        attrs.push_str(&format!(" BORDER_DASH=\"{}\"", esc_xml_attr(d)));
+    }
     for (k, v) in &n.extra_attrs {
         if is_valid_xml_name(k) {
             attrs.push_str(&format!(" {}=\"{}\"", k, esc_xml_attr(v)));
@@ -1046,14 +1150,24 @@ fn write_node(
 
     // 云框
     if let Some(c) = &n.cloud {
-        if c.trim().is_empty() {
+        let shape = n
+            .cloud_shape
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if c.trim().is_empty() && shape.is_none() {
             out.push_str(&format!("{}  <cloud/>\n", indent));
         } else {
-            out.push_str(&format!(
-                "{}  <cloud COLOR=\"{}\"/>\n",
-                indent,
-                esc_xml_attr(c)
-            ));
+            let mut s = String::from(&indent);
+            s.push_str("  <cloud");
+            if !c.trim().is_empty() {
+                s.push_str(&format!(" COLOR=\"{}\"", esc_xml_attr(c)));
+            }
+            if let Some(shape) = shape {
+                s.push_str(&format!(" SHAPE=\"{}\"", esc_xml_attr(shape)));
+            }
+            s.push_str("/>\n");
+            out.push_str(&s);
         }
     }
 
@@ -1069,6 +1183,9 @@ fn write_node(
         }
         if let Some(w) = e.width {
             s.push_str(&format!(" WIDTH=\"{}\"", num(w)));
+        }
+        if let Some(d) = &e.dash {
+            s.push_str(&format!(" DASH=\"{}\"", esc_xml_attr(d)));
         }
         s.push_str("/>\n");
         out.push_str(&s);
@@ -1839,5 +1956,264 @@ mod tests {
         let clean = to_xml(&MindMap::with_root_text("干净")).unwrap();
         assert!(!clean.contains("CREATED="));
         assert!(!clean.contains("MODIFIED="));
+    }
+
+    /// T32/T35/T36：外观、连线、云框与图标属性完整往返；未知样式/图标保留原值。
+    #[test]
+    fn t32_t35_t36_外观连线云框与图标往返保留未知() {
+        let xml = r##"<map version="1.0.1">
+  <node TEXT="根" ID="ID_root" STYLE="bubble" COLOR="#112233" BACKGROUND_COLOR="#eef2ff" MAX_WIDTH="600.0 px" FMR_WRAP="false" SHAPE_HORIZONTAL_MARGIN="18.0 px" SHAPE_VERTICAL_MARGIN="9.0 px" BORDER_COLOR="#ff0000" BORDER_WIDTH="2.5" BORDER_DASH="DASHES">
+    <font NAME="Microsoft YaHei" SIZE="16" BOLD="true" ITALIC="true"/>
+    <icon BUILTIN="idea"/>
+    <icon BUILTIN="unknown-icon-x"/>
+    <icon BUILTIN="Mail"/>
+    <cloud COLOR="#60a5fa" SHAPE="STAR"/>
+    <edge COLOR="#00aa00" STYLE="horizontal" WIDTH="3" DASH="DOTS_AND_DASHES"/>
+    <node TEXT="未知样式子节点" STYLE="flower" BORDER_COLOR="#112233" BORDER_DASH="some_unknown_dash" MAX_WIDTH="not-a-number" FMR_WRAP="maybe">
+      <cloud COLOR="#ff0000" SHAPE="HEXAGON"/>
+      <edge STYLE="weird_style" DASH="zigzag"/>
+    </node>
+  </node>
+</map>"##;
+        let map = parse(xml.as_bytes()).unwrap();
+        let root = &map.root;
+        assert_eq!(root.style.as_deref(), Some("bubble"));
+        assert_eq!(root.max_width, Some(600.0));
+        assert_eq!(root.wrap, Some(false));
+        assert_eq!(root.padding_x, Some(18.0));
+        assert_eq!(root.padding_y, Some(9.0));
+        assert_eq!(root.border_color.as_deref(), Some("#ff0000"));
+        assert_eq!(root.border_width, Some(2.5));
+        assert_eq!(root.border_dash.as_deref(), Some("DASHES"));
+        let font = root.font.as_ref().unwrap();
+        assert_eq!(font.name.as_deref(), Some("Microsoft YaHei"));
+        assert_eq!(font.size, Some(16.0));
+        assert!(font.bold && font.italic);
+        assert_eq!(
+            root.icons,
+            vec![
+                "idea".to_string(),
+                "unknown-icon-x".to_string(),
+                "Mail".to_string()
+            ]
+        );
+        assert_eq!(root.cloud.as_deref(), Some("#60a5fa"));
+        assert_eq!(root.cloud_shape.as_deref(), Some("STAR"));
+        let edge = root.edge.as_ref().unwrap();
+        assert_eq!(edge.color.as_deref(), Some("#00aa00"));
+        assert_eq!(edge.style.as_deref(), Some("horizontal"));
+        assert_eq!(edge.width, Some(3.0));
+        assert_eq!(edge.dash.as_deref(), Some("DOTS_AND_DASHES"));
+
+        let child = &root.children[0];
+        assert_eq!(
+            child.style.as_deref(),
+            Some("flower"),
+            "未知 STYLE 保留原值"
+        );
+        assert_eq!(child.border_color.as_deref(), Some("#112233"));
+        assert_eq!(child.border_dash.as_deref(), Some("some_unknown_dash"));
+        assert_eq!(child.cloud_shape.as_deref(), Some("HEXAGON"));
+        assert_eq!(
+            child.edge.as_ref().and_then(|e| e.style.as_deref()),
+            Some("weird_style")
+        );
+        assert_eq!(
+            child.edge.as_ref().and_then(|e| e.dash.as_deref()),
+            Some("zigzag")
+        );
+        // 无法解析的已知数值/布尔属性不丢弃，进入扩展属性原样写回
+        assert_eq!(child.max_width, None);
+        assert_eq!(child.wrap, None);
+
+        let out = to_xml(&map).unwrap();
+        assert!(out.contains("MAX_WIDTH=\"600\""));
+        assert!(out.contains("FMR_WRAP=\"false\""));
+        assert!(out.contains("SHAPE_HORIZONTAL_MARGIN=\"18\""));
+        assert!(out.contains("SHAPE_VERTICAL_MARGIN=\"9\""));
+        assert!(out.contains("BORDER_COLOR=\"#ff0000\""));
+        assert!(out.contains("BORDER_WIDTH=\"2.5\""));
+        assert!(out.contains("BORDER_DASH=\"DASHES\""));
+        assert!(out.contains(
+            "<font NAME=\"Microsoft YaHei\" SIZE=\"16\" BOLD=\"true\" ITALIC=\"true\"/>"
+        ));
+        assert!(out.contains("<cloud COLOR=\"#60a5fa\" SHAPE=\"STAR\"/>"));
+        assert!(out.contains("STYLE=\"horizontal\" WIDTH=\"3\" DASH=\"DOTS_AND_DASHES\""));
+        assert!(out.contains("STYLE=\"flower\""));
+        assert!(out.contains("<cloud COLOR=\"#ff0000\" SHAPE=\"HEXAGON\"/>"));
+        assert!(out.contains("STYLE=\"weird_style\" DASH=\"zigzag\""));
+        assert!(out.contains("MAX_WIDTH=\"not-a-number\""));
+        assert!(out.contains("FMR_WRAP=\"maybe\""));
+        // 未知图标名称与相对顺序原样保留
+        let icon_pos = |name: &str| out.find(&format!("<icon BUILTIN=\"{name}\"/>")).unwrap();
+        assert!(icon_pos("idea") < icon_pos("unknown-icon-x"));
+        assert!(icon_pos("unknown-icon-x") < icon_pos("Mail"));
+
+        // 二次解析与再次写回幂等（重开可复现）
+        let again = parse(out.as_bytes()).unwrap();
+        assert_eq!(to_xml(&again).unwrap(), out);
+        assert!(
+            again.save_risks().is_empty(),
+            "合法外观属性不应产生保存风险"
+        );
+        assert_eq!(again.root.max_width, Some(600.0));
+        assert_eq!(again.root.wrap, Some(false));
+        assert_eq!(again.root.icons, root.icons);
+        assert_eq!(again.root.children[0].style.as_deref(), Some("flower"));
+        assert_eq!(
+            again.root.children[0].cloud_shape.as_deref(),
+            Some("HEXAGON")
+        );
+    }
+
+    #[test]
+    fn t32_兼容freeplane数量后缀与未知节点属性() {
+        let xml = r##"<map version="freeplane 1.9.0"><node TEXT="量" ID="ID_1" MAX_WIDTH_QUANTITY="300.0 px" SHAPE_HORIZONTAL_MARGIN_QUANTITY="5 px" SHAPE_VERTICAL_MARGIN_QUANTITY="3 pt" BORDER_WIDTH="4.0 px" FUTURE_ATTR="keep-me"/></map>"##;
+        let map = parse(xml.as_bytes()).unwrap();
+        assert_eq!(map.root.max_width, Some(300.0));
+        assert_eq!(map.root.padding_x, Some(5.0));
+        assert_eq!(map.root.padding_y, Some(3.0));
+        assert_eq!(map.root.border_width, Some(4.0));
+        assert!(map
+            .root
+            .extra_attrs
+            .iter()
+            .any(|(k, v)| k == "FUTURE_ATTR" && v == "keep-me"));
+        let out = to_xml(&map).unwrap();
+        assert!(out.contains("MAX_WIDTH=\"300\""));
+        assert!(out.contains("SHAPE_HORIZONTAL_MARGIN=\"5\""));
+        assert!(out.contains("SHAPE_VERTICAL_MARGIN=\"3\""));
+        assert!(out.contains("BORDER_WIDTH=\"4\""));
+        assert!(out.contains("FUTURE_ATTR=\"keep-me\""));
+        // 旧式纯数字与带空格单位均可解析；非法数量按未知属性保留
+        let map2 = parse(b"<map version=\"1.0.1\"><node TEXT=\"x\" MAX_WIDTH=\"abc px\" BORDER_WIDTH=\"2 px\"/></map>").unwrap();
+        assert_eq!(map2.root.max_width, None);
+        assert_eq!(map2.root.border_width, Some(2.0));
+        assert!(to_xml(&map2).unwrap().contains("MAX_WIDTH=\"abc px\""));
+    }
+
+    /// 集成（T05/T40/T41 + T32/T35/T36）：时间、重复自定义属性、未知箭头扩展属性
+    /// 与新外观/云框/连线/图标字段在同一节点上共同往返，顺序与未知值不丢失。
+    #[test]
+    fn t05_t40_t41_t32_外观与属性时间箭头扩展属性共存往返() {
+        let xml = r##"<map version="1.0.1">
+  <node TEXT="根" ID="ID_root" CREATED="1700000000000" MODIFIED="1700000001000" STYLE="bubble" BACKGROUND_COLOR="#eef2ff" MAX_WIDTH="320.0 px" FMR_WRAP="true" SHAPE_HORIZONTAL_MARGIN="14" SHAPE_VERTICAL_MARGIN="6" BORDER_COLOR="#ff0000" BORDER_WIDTH="2.5" BORDER_DASH="DASHES">
+    <font NAME="Microsoft YaHei" SIZE="16" BOLD="true"/>
+    <icon BUILTIN="idea"/>
+    <icon BUILTIN="custom-unknown"/>
+    <icon BUILTIN="Mail"/>
+    <cloud COLOR="#60a5fa" SHAPE="STAR"/>
+    <attribute NAME="优先级" VALUE="高"/>
+    <attribute NAME="标签" VALUE="x"/>
+    <attribute NAME="优先级" VALUE="低"/>
+    <arrowlink DESTINATION="ID_root" STARTARROW="None" ENDARROW="Default" COLOR="#00aa00" ID="ID_arrow_1" STARTINCLINATION="10;20;" ENDINCLINATION="30;40;"/>
+    <node TEXT="子" ID="ID_child" POSITION="right" STYLE="fork" CREATED="1700000000000" MODIFIED="1700000002000" BORDER_COLOR="#16a34a" BORDER_DASH="DISTANT_DOTS" MAX_WIDTH="120">
+      <cloud COLOR="#fbbf24" SHAPE="ROUND_RECT"/>
+      <edge COLOR="#ff0000" STYLE="horizontal" WIDTH="3" DASH="DOTS_AND_DASHES"/>
+      <arrowlink DESTINATION="ID_root" ID="ID_arrow_2" STARTINCLINATION="a;b;"/>
+    </node>
+  </node>
+</map>"##;
+        let map = parse(xml.as_bytes()).unwrap();
+        let root = &map.root;
+        assert_eq!(root.created.as_deref(), Some("1700000000000"));
+        assert_eq!(root.modified.as_deref(), Some("1700000001000"));
+        assert_eq!(
+            root.attributes,
+            vec![
+                ("优先级".to_string(), "高".to_string()),
+                ("标签".to_string(), "x".to_string()),
+                ("优先级".to_string(), "低".to_string()),
+            ],
+            "T40 重复属性键与顺序应保留"
+        );
+        assert_eq!(root.arrowlinks.len(), 1);
+        assert_eq!(root.arrowlinks[0].color.as_deref(), Some("#00aa00"));
+        assert_eq!(
+            root.arrowlinks[0].extra_attrs,
+            vec![
+                ("ID".to_string(), "ID_arrow_1".to_string()),
+                ("STARTINCLINATION".to_string(), "10;20;".to_string()),
+                ("ENDINCLINATION".to_string(), "30;40;".to_string()),
+            ],
+            "T05 未知 arrowlink 属性应保留"
+        );
+        assert_eq!(root.max_width, Some(320.0));
+        assert_eq!(root.wrap, Some(true));
+        assert_eq!(root.padding_x, Some(14.0));
+        assert_eq!(root.padding_y, Some(6.0));
+        assert_eq!(root.border_color.as_deref(), Some("#ff0000"));
+        assert_eq!(root.border_width, Some(2.5));
+        assert_eq!(root.border_dash.as_deref(), Some("DASHES"));
+        assert_eq!(root.cloud_shape.as_deref(), Some("STAR"));
+        assert_eq!(
+            root.icons,
+            vec![
+                "idea".to_string(),
+                "custom-unknown".to_string(),
+                "Mail".to_string()
+            ]
+        );
+        let child = &root.children[0];
+        assert_eq!(child.created.as_deref(), Some("1700000000000"));
+        assert_eq!(child.modified.as_deref(), Some("1700000002000"));
+        assert_eq!(child.style.as_deref(), Some("fork"));
+        let edge = child.edge.as_ref().unwrap();
+        assert_eq!(edge.style.as_deref(), Some("horizontal"));
+        assert_eq!(edge.dash.as_deref(), Some("DOTS_AND_DASHES"));
+        assert_eq!(edge.width, Some(3.0));
+        assert_eq!(child.cloud_shape.as_deref(), Some("ROUND_RECT"));
+        assert_eq!(
+            child.arrowlinks[0].extra_attrs,
+            vec![
+                ("ID".to_string(), "ID_arrow_2".to_string()),
+                ("STARTINCLINATION".to_string(), "a;b;".to_string()),
+            ]
+        );
+
+        // 写回：属性/重复键顺序、图标顺序、箭头扩展属性、时间与新外观字段都在
+        let out = to_xml(&map).unwrap();
+        for needle in [
+            "CREATED=\"1700000000000\"",
+            "MODIFIED=\"1700000001000\"",
+            "MODIFIED=\"1700000002000\"",
+            "ID=\"ID_arrow_1\" STARTINCLINATION=\"10;20;\" ENDINCLINATION=\"30;40;\"",
+            "ID=\"ID_arrow_2\" STARTINCLINATION=\"a;b;\"",
+            "MAX_WIDTH=\"320\"",
+            "FMR_WRAP=\"true\"",
+            "BORDER_COLOR=\"#ff0000\"",
+            "BORDER_WIDTH=\"2.5\"",
+            "BORDER_DASH=\"DASHES\"",
+            "<cloud COLOR=\"#60a5fa\" SHAPE=\"STAR\"/>",
+            "STYLE=\"horizontal\" WIDTH=\"3\" DASH=\"DOTS_AND_DASHES\"",
+        ] {
+            assert!(out.contains(needle), "写回缺少：{needle}\n{out}");
+        }
+        let p1 = out
+            .find("<attribute NAME=\"优先级\" VALUE=\"高\"/>")
+            .unwrap();
+        let p2 = out.find("<attribute NAME=\"标签\" VALUE=\"x\"/>").unwrap();
+        let p3 = out
+            .find("<attribute NAME=\"优先级\" VALUE=\"低\"/>")
+            .unwrap();
+        assert!(p1 < p2 && p2 < p3, "重复属性顺序应保持");
+        let i1 = out.find("<icon BUILTIN=\"idea\"/>").unwrap();
+        let i2 = out.find("<icon BUILTIN=\"custom-unknown\"/>").unwrap();
+        let i3 = out.find("<icon BUILTIN=\"Mail\"/>").unwrap();
+        assert!(i1 < i2 && i2 < i3, "图标名称与顺序应保持");
+
+        // 二次解析：字段等价且再次写回幂等
+        let again = parse(out.as_bytes()).unwrap();
+        assert_eq!(to_xml(&again).unwrap(), out);
+        assert!(again.save_risks().is_empty());
+        assert_eq!(again.root.attributes, root.attributes);
+        assert_eq!(
+            again.root.arrowlinks[0].extra_attrs,
+            root.arrowlinks[0].extra_attrs
+        );
+        assert_eq!(again.root.created, root.created);
+        assert_eq!(again.root.modified, root.modified);
+        assert_eq!(again.root.icons, root.icons);
+        assert_eq!(again.root.children[0].edge, child.edge);
     }
 }

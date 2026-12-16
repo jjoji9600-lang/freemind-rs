@@ -5,7 +5,7 @@ use crate::icons;
 use crate::layout::LayoutMode;
 use crate::model::{
     node_title_plain, AttributeDuplicatePolicy, ChildSort, FilterColorField, FilterCondition,
-    FilterLogic, FilterTimeField, FilterTimeOp, Node, NodeId, SearchRange, SearchScope,
+    FilterLogic, FilterTimeField, FilterTimeOp, Node, NodeFont, NodeId, SearchRange, SearchScope,
 };
 use crate::theme::{self, ThemeMode};
 use eframe::egui::{self, Align2, Color32, Context, Key, Sense, Stroke, StrokeKind, Ui, Vec2};
@@ -72,6 +72,104 @@ enum FilterPanelAction {
     SavePreset(String),
     LoadPreset(String),
     DeletePreset(String),
+}
+
+/// 样式面板字体预设（T32）。`None` 表示跟随系统默认字体。
+const FONT_PRESETS: &[(&str, Option<&str>)] = &[
+    ("默认（系统字体）", None),
+    ("SansSerif", Some("SansSerif")),
+    ("Serif", Some("Serif")),
+    ("Monospaced", Some("Monospaced")),
+    ("Microsoft YaHei", Some("Microsoft YaHei")),
+    ("SimSun", Some("SimSun")),
+    ("SimHei", Some("SimHei")),
+    ("KaiTi", Some("KaiTi")),
+    ("DengXian", Some("DengXian")),
+    ("Arial", Some("Arial")),
+    ("Times New Roman", Some("Times New Roman")),
+    ("Courier New", Some("Courier New")),
+];
+
+/// 颜色输入框本帧的提交结果。
+enum ColorSubmit {
+    /// 合法提交：`Some(#rrggbb)` 表示应用颜色，`None` 表示清空/恢复默认。
+    Apply(Option<String>),
+    /// 输入无法解析（已置错误标记，不改节点）。
+    Invalid,
+}
+
+/// 样式面板收集的外观修改闭包（同一帧合并为一次 `update_node_look`）。
+type NodeLookChange = Box<dyn FnOnce(&mut Node)>;
+
+/// HEX/RGB 取色输入框（T32）：支持 `#RGB`、`#RRGGBB`、`rgb(r,g,b)`、`rgba(...)`、
+/// `r,g,b` 与 `r g b`。仅在回车或点击“应用”时提交，非法输入不修改节点。
+fn color_input_row(
+    ui: &mut Ui,
+    buf: &mut String,
+    err: &mut bool,
+    placeholder: &str,
+) -> Option<ColorSubmit> {
+    let mut submitted = false;
+    ui.horizontal(|ui| {
+        let resp = ui.add(
+            egui::TextEdit::singleline(buf)
+                .hint_text(placeholder)
+                .desired_width(92.0)
+                .text_color(if *err {
+                    Color32::from_rgb(0xDC, 0x26, 0x26)
+                } else {
+                    ui.visuals().text_color()
+                }),
+        );
+        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            submitted = true;
+        }
+        if ui
+            .small_button("应用")
+            .on_hover_text("支持 #RRGGBB、#RGB、rgb(r,g,b)、r,g,b；留空恢复默认")
+            .clicked()
+        {
+            submitted = true;
+        }
+    });
+    if !submitted {
+        return None;
+    }
+    let text = buf.trim();
+    if text.is_empty() {
+        *err = false;
+        buf.clear();
+        return Some(ColorSubmit::Apply(None));
+    }
+    match theme::normalize_color_input(text) {
+        Some(hex) => {
+            *err = false;
+            *buf = hex.clone();
+            Some(ColorSubmit::Apply(Some(hex)))
+        }
+        None => {
+            *err = true;
+            Some(ColorSubmit::Invalid)
+        }
+    }
+}
+
+/// 清理所有字段都为空的 `<font/>`，避免保存无意义的空元素。
+fn normalize_font(n: &mut Node) {
+    if let Some(f) = &n.font {
+        if f.name.is_none() && f.size.is_none() && !f.bold && !f.italic {
+            n.font = None;
+        }
+    }
+}
+
+/// 清理所有字段都为空的 `<edge/>`，避免保存无意义的空元素。
+fn normalize_edge(n: &mut Node) {
+    if let Some(e) = &n.edge {
+        if e.color.is_none() && e.style.is_none() && e.width.is_none() && e.dash.is_none() {
+            n.edge = None;
+        }
+    }
 }
 
 impl FreemindApp {
@@ -2422,6 +2520,12 @@ impl FreemindApp {
             .map(|depth| self.style.font_size(depth))
             .unwrap_or(self.style.node_font);
         let snap = sel.and_then(|id| self.map.find(id).cloned());
+        // 颜色输入缓冲随选中节点同步（节点未变时保留用户正在编辑的文本）
+        if let Some(node) = &snap {
+            self.color_inputs.sync(node);
+        } else if sel.is_none() {
+            self.color_inputs.node = None;
+        }
         let arrow_labels: Vec<(usize, String)> = snap
             .as_ref()
             .map(|n| {
@@ -2441,24 +2545,6 @@ impl FreemindApp {
             .unwrap_or_default();
 
         // 暂存本帧面板动作，避免借用冲突
-        let mut act_icon: Option<&'static str> = None;
-        let mut act_clear_icons = false;
-        let mut act_bg: Option<Option<&'static str>> = None;
-        let mut act_fg: Option<Option<&'static str>> = None;
-        let mut act_cloud: Option<Option<String>> = None;
-        let mut act_font_size: Option<f32> = None;
-        let mut act_font_bold: Option<bool> = None;
-        let mut act_font_italic: Option<bool> = None;
-        let mut act_font_clear = false;
-        let mut act_edge_linear: Option<bool> = None;
-        let mut act_edge_width: Option<f32> = None;
-        let mut act_edge_color: Option<&'static str> = None;
-        let mut act_edge_clear = false;
-        let mut act_side: Option<&'static str> = None;
-        let mut act_start_link = false;
-        let mut act_del_arrow: Option<usize> = None;
-        let mut act_edit_note = false;
-        let mut act_open_link = false;
         // T40：属性编辑器动作先收集，面板绘制结束后再修改地图，避免借用冲突。
         let mut attr_action: Option<AttrPanelAction> = None;
         // 切换选区时清理行内编辑草稿，避免把别的节点的行号套到当前节点。
@@ -2469,10 +2555,21 @@ impl FreemindApp {
             self.attr_editor.edit_value.clear();
         }
         let selected_count = self.selected_ids().len();
+        let mut side_action: Option<&'static str> = None;
+        let mut icon_click: Option<&'static str> = None;
+        let mut icon_clear = false;
+        let mut icon_list_action: Option<(u8, usize)> = None;
+        // 节点外观修改闭包：同一帧多次点击合并为一条撤销记录
+        let mut look_changes: Vec<NodeLookChange> = Vec::new();
+        let mut reset_appearance = false;
+        let mut start_link = false;
+        let mut del_arrow: Option<usize> = None;
+        let mut edit_note = false;
+        let mut open_link = false;
 
         egui::SidePanel::right("inspector_panel")
             .resizable(true)
-            .default_width(248.0)
+            .default_width(264.0)
             .min_width(210.0)
             .max_width(360.0)
             .show(ctx, |ui| {
@@ -2492,13 +2589,34 @@ impl FreemindApp {
                     return;
                 };
 
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                #[allow(unused_mut)]
+                let mut inspector_scroll = egui::ScrollArea::vertical();
+                // 截图验证辅助（仅 screenshot 构建）：把样式面板滚动到指定偏移，
+                // 便于无交互核对云框/连线/图标等下半部分控件。
+                #[cfg(feature = "screenshot")]
+                if let Some(offset) = std::env::var("FREEMIND_SCREENSHOT_PANEL_SCROLL")
+                    .ok()
+                    .and_then(|s| s.parse::<f32>().ok())
+                {
+                    inspector_scroll = inspector_scroll.vertical_scroll_offset(offset);
+                }
+                inspector_scroll.show(ui, |ui| {
                     let preview = if node.text.trim().is_empty() {
                         "（空节点）".to_string()
                     } else {
                         node.text.lines().next().unwrap_or("").to_string()
                     };
                     ui.label(egui::RichText::new(preview).strong());
+                    // T47：只读模式在面板内明确提示（写入拦截由领域方法 ensure_writable 负责）
+                    if self.prefs.read_only {
+                        ui.label(
+                            egui::RichText::new(
+                                "只读模式：外观/图标/属性修改会被告知并拒绝；仍可查看与导出",
+                            )
+                            .small()
+                            .color(Color32::from_rgb(0xd9, 0x77, 0x06)),
+                        );
+                    }
                     // T41：显示创建/修改时间（未记录则显示“未记录”，兼容旧时间戳）。
                     ui.label(
                         egui::RichText::new(format!(
@@ -2524,24 +2642,38 @@ impl FreemindApp {
                         ui.horizontal(|ui| {
                             let is_left = node.position.as_deref() == Some("left");
                             if ui.selectable_label(is_left, "左侧").clicked() {
-                                act_side = Some("left");
+                                side_action = Some("left");
                             }
                             if ui.selectable_label(!is_left, "右侧").clicked() {
-                                act_side = Some("right");
+                                side_action = Some("right");
                             }
                         });
                         ui.add_space(6.0);
                     }
 
-                    // 图标（分类展示，可多选；再点一次取消）
+                    // 图标：已选列表（排序/移除，未知图标原样保留）+ 可检索/排序的图标网格
                     ui.label(egui::RichText::new("FreeMind 图标").small().color(muted));
-                    if let Some(code) = icon_palette_ui(ui, &node.icons, 26.0) {
-                        act_icon = Some(code);
+                    if let Some(action) = selected_icons_ui(ui, &node.icons) {
+                        icon_list_action = Some(action);
                     }
+                    #[allow(unused_mut)]
+                    let mut picker_header = egui::CollapsingHeader::new("图标选择器（检索 / 排序）")
+                        .id_salt("fm_icon_palette_header")
+                        .default_open(false);
+                    // 截图验证辅助：默认展开图标选择器（仅 screenshot 构建）
+                    #[cfg(feature = "screenshot")]
+                    if std::env::var_os("FREEMIND_SCREENSHOT_ICON_PALETTE").is_some() {
+                        picker_header = picker_header.default_open(true);
+                    }
+                    picker_header.show(ui, |ui| {
+                        if let Some(code) = icon_palette_ui(ui, &node.icons, 26.0) {
+                            icon_click = Some(code);
+                        }
+                    });
                     ui.horizontal(|ui| {
                         if !node.icons.is_empty() && ui.small_button("清除全部图标").clicked()
                         {
-                            act_clear_icons = true;
+                            icon_clear = true;
                         }
                         if !node.icons.is_empty() {
                             ui.label(
@@ -2553,26 +2685,294 @@ impl FreemindApp {
                     });
                     ui.add_space(6.0);
 
-                    // 背景色
-                    ui.label(egui::RichText::new("背景色").small().color(muted));
+                    // ------------------- 节点外观（T32） -------------------
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("节点外观").small().color(muted));
+                        if ui
+                            .small_button("一键重置外观")
+                            .on_hover_text(
+                                "清除字体、文字色、背景、形状、边框、宽度/折行、内边距、云框与连线样式；\n保留文字、链接、备注、属性、图标与箭头",
+                            )
+                            .clicked()
+                        {
+                            reset_appearance = true;
+                        }
+                    });
+
+                    // 形状：默认 / 气泡 / 叉形；未知 STYLE 原样保留
+                    ui.label(egui::RichText::new("形状 (STYLE)").small().color(muted));
+                    let shape = theme::node_shape(node);
                     ui.horizontal_wrapped(|ui| {
-                        for (label, hex) in theme::PRESET_COLORS {
-                            let c = theme::parse_hex(hex).unwrap_or(Color32::GRAY);
-                            let btn = egui::Button::new(" ")
-                                .fill(c)
-                                .min_size(Vec2::new(22.0, 20.0));
-                            if ui.add(btn).on_hover_text(*label).clicked() {
-                                act_bg = Some(Some(*hex));
+                        for (label, raw) in [
+                            ("默认", None),
+                            ("气泡", Some("bubble")),
+                            ("叉形", Some("fork")),
+                        ] {
+                            let active = match raw {
+                                None => shape == theme::NodeShape::Default,
+                                Some("bubble") => shape == theme::NodeShape::Bubble,
+                                _ => shape == theme::NodeShape::Fork,
+                            };
+                            if ui.selectable_label(active, label).clicked() {
+                                look_changes.push(Box::new(move |n: &mut Node| {
+                                    n.style = raw.map(str::to_string);
+                                }));
                             }
                         }
-                        if ui.small_button("默认").clicked() {
-                            act_bg = Some(None);
+                    });
+                    if shape == theme::NodeShape::Unknown {
+                        let raw = node.style.clone().unwrap_or_default();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "未知样式“{raw}”已保留；界面与 SVG 按默认形状显示"
+                            ))
+                            .small()
+                            .color(theme::SEARCH_MATCH),
+                        );
+                    }
+
+                    // 边框：颜色（色板 + HEX/RGB）、宽度、线型
+                    ui.label(
+                        egui::RichText::new("边框 (BORDER_COLOR / BORDER_WIDTH / BORDER_DASH)")
+                            .small()
+                            .color(muted),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, hex) in [
+                            ("深灰", "#334155"),
+                            ("蓝", "#2563eb"),
+                            ("红", "#dc2626"),
+                            ("绿", "#16a34a"),
+                            ("橙", "#ea580c"),
+                            ("紫", "#7c3aed"),
+                        ] {
+                            let c = theme::parse_hex(hex).unwrap_or(Color32::GRAY);
+                            if ui
+                                .add(
+                                    egui::Button::new(" ")
+                                        .fill(c)
+                                        .min_size(Vec2::new(20.0, 18.0)),
+                                )
+                                .on_hover_text(format!("{label} {hex}"))
+                                .clicked()
+                            {
+                                let hex = hex.to_string();
+                                look_changes.push(Box::new(move |n: &mut Node| {
+                                    n.border_color = Some(hex.clone());
+                                }));
+                            }
+                        }
+                        if ui.small_button("默认边框").clicked() {
+                            look_changes.push(Box::new(|n: &mut Node| {
+                                n.border_color = None;
+                                n.border_width = None;
+                                n.border_dash = None;
+                            }));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("颜色");
+                        match color_input_row(
+                            ui,
+                            &mut self.color_inputs.border,
+                            &mut self.color_inputs.border_err,
+                            "#RRGGBB / rgb(r,g,b)",
+                        ) {
+                            Some(ColorSubmit::Apply(Some(hex))) => {
+                                look_changes.push(Box::new(move |n: &mut Node| {
+                                    n.border_color = Some(hex.clone());
+                                }));
+                            }
+                            Some(ColorSubmit::Apply(None)) => {
+                                look_changes.push(Box::new(|n: &mut Node| {
+                                    n.border_color = None;
+                                }));
+                            }
+                            Some(ColorSubmit::Invalid) | None => {}
+                        }
+                    });
+                    if self.color_inputs.border_err {
+                        ui.label(
+                            egui::RichText::new("颜色格式无效：请输入 #RRGGBB 或 rgb(r,g,b)")
+                                .small()
+                                .color(Color32::from_rgb(0xDC, 0x26, 0x26)),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        let mut width = node.border_width.unwrap_or(1.0);
+                        ui.label("宽度");
+                        if ui
+                            .add(egui::Slider::new(&mut width, 0.5..=6.0).step_by(0.5))
+                            .changed()
+                        {
+                            look_changes.push(Box::new(move |n: &mut Node| {
+                                n.border_width = Some(width);
+                            }));
+                        }
+                        if node.border_width.is_some() && ui.small_button("默认").clicked() {
+                            look_changes.push(Box::new(|n: &mut Node| {
+                                n.border_width = None;
+                            }));
+                        }
+                    });
+                    let border_dash = theme::border_dash(node);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new("线型").small().color(muted));
+                        for kind in theme::DASH_OPTIONS {
+                            if ui.selectable_label(border_dash == kind, kind.label()).clicked()
+                            {
+                                let name = kind.freeplane_name().unwrap_or("SOLID").to_string();
+                                look_changes.push(Box::new(move |n: &mut Node| {
+                                    n.border_dash = Some(name.clone());
+                                }));
+                            }
+                        }
+                    });
+                    if border_dash == theme::DashKind::Unknown {
+                        let raw = node.border_dash.clone().unwrap_or_default();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "未知边框线型“{raw}”已保留；按实线显示/导出"
+                            ))
+                            .small()
+                            .color(theme::SEARCH_MATCH),
+                        );
+                    }
+
+                    // 宽度、折行与内边距
+                    ui.label(
+                        egui::RichText::new("宽度/折行/内边距 (MAX_WIDTH / FMR_WRAP / SHAPE_*_MARGIN)")
+                            .small()
+                            .color(muted),
+                    );
+                    let wrap_effective = node.wrap.unwrap_or(self.style.max_text_w.is_some());
+                    ui.horizontal_wrapped(|ui| {
+                        let mut wrap_on = wrap_effective;
+                        if ui.checkbox(&mut wrap_on, "自动折行").changed() {
+                            look_changes.push(Box::new(move |n: &mut Node| {
+                                n.wrap = Some(wrap_on);
+                            }));
+                        }
+                        if node.wrap.is_some() && ui.small_button("跟随全局").clicked() {
+                            look_changes.push(Box::new(|n: &mut Node| {
+                                n.wrap = None;
+                            }));
+                        }
+                        if node.wrap.is_some() {
+                            ui.label(egui::RichText::new("节点显式设置").small().color(muted));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let mut max_w = node.max_width.or(self.style.max_text_w).unwrap_or(280.0);
+                        ui.label("最大宽度");
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut max_w, 60.0..=800.0)
+                                    .step_by(10.0)
+                                    .suffix(" px"),
+                            )
+                            .changed()
+                        {
+                            look_changes.push(Box::new(move |n: &mut Node| {
+                                n.max_width = Some(max_w);
+                            }));
+                        }
+                        if node.max_width.is_some() && ui.small_button("跟随全局").clicked() {
+                            look_changes.push(Box::new(|n: &mut Node| {
+                                n.max_width = None;
+                            }));
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        let (mut pad_x, mut pad_y) = self.style.node_pad(node);
+                        ui.label("内边距 水平");
+                        if ui
+                            .add(egui::Slider::new(&mut pad_x, 0.0..=40.0).step_by(1.0))
+                            .changed()
+                        {
+                            look_changes.push(Box::new(move |n: &mut Node| {
+                                n.padding_x = Some(pad_x);
+                            }));
+                        }
+                        ui.label("垂直");
+                        if ui
+                            .add(egui::Slider::new(&mut pad_y, 0.0..=24.0).step_by(1.0))
+                            .changed()
+                        {
+                            look_changes.push(Box::new(move |n: &mut Node| {
+                                n.padding_y = Some(pad_y);
+                            }));
+                        }
+                        if (node.padding_x.is_some() || node.padding_y.is_some())
+                            && ui.small_button("默认").clicked()
+                        {
+                            look_changes.push(Box::new(|n: &mut Node| {
+                                n.padding_x = None;
+                                n.padding_y = None;
+                            }));
                         }
                     });
                     ui.add_space(4.0);
 
-                    // 文字色
-                    ui.label(egui::RichText::new("文字色").small().color(muted));
+                    // 背景色（色板 + HEX/RGB）
+                    ui.label(egui::RichText::new("背景色 (BACKGROUND_COLOR)").small().color(muted));
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, hex) in theme::PRESET_COLORS {
+                            let c = theme::parse_hex(hex).unwrap_or(Color32::GRAY);
+                            if ui
+                                .add(
+                                    egui::Button::new(" ")
+                                        .fill(c)
+                                        .min_size(Vec2::new(22.0, 20.0)),
+                                )
+                                .on_hover_text(*label)
+                                .clicked()
+                            {
+                                let hex = hex.to_string();
+                                look_changes.push(Box::new(move |n: &mut Node| {
+                                    n.background = Some(hex.clone());
+                                }));
+                            }
+                        }
+                        if ui.small_button("默认").clicked() {
+                            look_changes.push(Box::new(|n: &mut Node| {
+                                n.background = None;
+                            }));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("HEX/RGB");
+                        match color_input_row(
+                            ui,
+                            &mut self.color_inputs.bg,
+                            &mut self.color_inputs.bg_err,
+                            "#RRGGBB / rgb(r,g,b)",
+                        ) {
+                            Some(ColorSubmit::Apply(Some(hex))) => {
+                                look_changes.push(Box::new(move |n: &mut Node| {
+                                    n.background = Some(hex.clone());
+                                }));
+                            }
+                            Some(ColorSubmit::Apply(None)) => {
+                                look_changes.push(Box::new(|n: &mut Node| {
+                                    n.background = None;
+                                }));
+                            }
+                            Some(ColorSubmit::Invalid) | None => {}
+                        }
+                    });
+                    if self.color_inputs.bg_err {
+                        ui.label(
+                            egui::RichText::new("颜色格式无效：请输入 #RRGGBB 或 rgb(r,g,b)")
+                                .small()
+                                .color(Color32::from_rgb(0xDC, 0x26, 0x26)),
+                        );
+                    }
+                    ui.add_space(4.0);
+
+                    // 文字色（色板 + HEX/RGB）
+                    ui.label(egui::RichText::new("文字色 (COLOR)").small().color(muted));
                     ui.horizontal_wrapped(|ui| {
                         for (label, hex) in [
                             ("深黑", "#1f2937"),
@@ -2583,21 +2983,79 @@ impl FreemindApp {
                             ("紫", "#7c3aed"),
                         ] {
                             let c = theme::parse_hex(hex).unwrap_or(Color32::BLACK);
-                            let btn = egui::Button::new(" ")
-                                .fill(c)
-                                .min_size(Vec2::new(22.0, 20.0));
-                            if ui.add(btn).on_hover_text(label).clicked() {
-                                act_fg = Some(Some(hex));
+                            if ui
+                                .add(
+                                    egui::Button::new(" ")
+                                        .fill(c)
+                                        .min_size(Vec2::new(22.0, 20.0)),
+                                )
+                                .on_hover_text(label)
+                                .clicked()
+                            {
+                                let hex = hex.to_string();
+                                look_changes.push(Box::new(move |n: &mut Node| {
+                                    n.color = Some(hex.clone());
+                                }));
                             }
                         }
                         if ui.small_button("自动").clicked() {
-                            act_fg = Some(None);
+                            look_changes.push(Box::new(|n: &mut Node| {
+                                n.color = None;
+                            }));
                         }
                     });
+                    ui.horizontal(|ui| {
+                        ui.label("HEX/RGB");
+                        match color_input_row(
+                            ui,
+                            &mut self.color_inputs.fg,
+                            &mut self.color_inputs.fg_err,
+                            "#RRGGBB / rgb(r,g,b)",
+                        ) {
+                            Some(ColorSubmit::Apply(Some(hex))) => {
+                                look_changes.push(Box::new(move |n: &mut Node| {
+                                    n.color = Some(hex.clone());
+                                }));
+                            }
+                            Some(ColorSubmit::Apply(None)) => {
+                                look_changes.push(Box::new(|n: &mut Node| {
+                                    n.color = None;
+                                }));
+                            }
+                            Some(ColorSubmit::Invalid) | None => {}
+                        }
+                    });
+                    if self.color_inputs.fg_err {
+                        ui.label(
+                            egui::RichText::new("颜色格式无效：请输入 #RRGGBB 或 rgb(r,g,b)")
+                                .small()
+                                .color(Color32::from_rgb(0xDC, 0x26, 0x26)),
+                        );
+                    }
                     ui.add_space(6.0);
 
-                    // 字体
-                    ui.label(egui::RichText::new("字体").small().color(muted));
+                    // 字体：字体名选择、字号、粗体/斜体、重置
+                    ui.label(egui::RichText::new("字体 (<font>)").small().color(muted));
+                    let current_name = node.font.as_ref().and_then(|f| f.name.clone());
+                    ui.horizontal(|ui| {
+                        ui.label("字体");
+                        egui::ComboBox::from_id_salt("node_font_name")
+                            .selected_text(current_name.as_deref().unwrap_or("默认（系统字体）"))
+                            .width(150.0)
+                            .show_ui(ui, |ui| {
+                                for (label, value) in FONT_PRESETS {
+                                    let selected = current_name.as_deref() == *value;
+                                    if ui.selectable_label(selected, *label).clicked() {
+                                        let chosen = value.map(str::to_string);
+                                        look_changes.push(Box::new(move |n: &mut Node| {
+                                            let f = n.font.get_or_insert_with(NodeFont::default);
+                                            f.name = chosen.clone();
+                                            normalize_font(n);
+                                        }));
+                                    }
+                                }
+                            });
+                    });
                     let mut size = node
                         .font
                         .as_ref()
@@ -2609,33 +3067,56 @@ impl FreemindApp {
                             .add(egui::Slider::new(&mut size, 9.0..=32.0).step_by(1.0))
                             .changed()
                         {
-                            act_font_size = Some(size);
+                            look_changes.push(Box::new(move |n: &mut Node| {
+                                let f = n.font.get_or_insert_with(NodeFont::default);
+                                f.size = Some(size);
+                                normalize_font(n);
+                            }));
                         }
                     });
                     ui.horizontal(|ui| {
                         let bold = node.font.as_ref().map(|f| f.bold).unwrap_or(false);
                         let italic = node.font.as_ref().map(|f| f.italic).unwrap_or(false);
                         if ui.selectable_label(bold, "粗体").clicked() {
-                            act_font_bold = Some(!bold);
+                            look_changes.push(Box::new(move |n: &mut Node| {
+                                let f = n.font.get_or_insert_with(NodeFont::default);
+                                f.bold = !bold;
+                                normalize_font(n);
+                            }));
                         }
                         if ui.selectable_label(italic, "斜体").clicked() {
-                            act_font_italic = Some(!italic);
+                            look_changes.push(Box::new(move |n: &mut Node| {
+                                let f = n.font.get_or_insert_with(NodeFont::default);
+                                f.italic = !italic;
+                                normalize_font(n);
+                            }));
                         }
                         if ui.small_button("重置").clicked() {
-                            act_font_clear = true;
+                            look_changes.push(Box::new(|n: &mut Node| {
+                                n.font = None;
+                            }));
                         }
                     });
                     ui.add_space(6.0);
 
-                    // 云框
+                    // 云框：开关、填色（色板 + HEX/RGB）、形状
                     ui.label(egui::RichText::new("云框 (<cloud>)").small().color(muted));
+                    let has_cloud = node.cloud.is_some();
                     ui.horizontal_wrapped(|ui| {
-                        let has_cloud = node.cloud.is_some();
                         if ui
                             .selectable_label(has_cloud, if has_cloud { "已开启" } else { "关闭" })
                             .clicked()
                         {
-                            act_cloud = Some(if has_cloud { None } else { Some(String::new()) });
+                            if has_cloud {
+                                look_changes.push(Box::new(|n: &mut Node| {
+                                    n.cloud = None;
+                                    n.cloud_shape = None;
+                                }));
+                            } else {
+                                look_changes.push(Box::new(|n: &mut Node| {
+                                    n.cloud = Some(String::new());
+                                }));
+                            }
                         }
                         for (label, hex) in [
                             ("灰蓝", "#94a3b8"),
@@ -2651,30 +3132,162 @@ impl FreemindApp {
                                         .fill(c)
                                         .min_size(Vec2::new(20.0, 18.0)),
                                 )
-                                .on_hover_text(label)
+                                .on_hover_text(format!("云框填色：{label} {hex}"))
                                 .clicked()
                             {
-                                act_cloud = Some(Some(hex.to_string()));
+                                let hex = hex.to_string();
+                                look_changes.push(Box::new(move |n: &mut Node| {
+                                    n.cloud = Some(hex.clone());
+                                }));
+                            }
+                        }
+                        if ui.small_button("默认色").clicked() {
+                            look_changes.push(Box::new(|n: &mut Node| {
+                                n.cloud = Some(String::new());
+                            }));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("填色");
+                        match color_input_row(
+                            ui,
+                            &mut self.color_inputs.cloud,
+                            &mut self.color_inputs.cloud_err,
+                            "#RRGGBB / rgb(r,g,b)",
+                        ) {
+                            Some(ColorSubmit::Apply(Some(hex))) => {
+                                look_changes.push(Box::new(move |n: &mut Node| {
+                                    n.cloud = Some(hex.clone());
+                                }));
+                            }
+                            Some(ColorSubmit::Apply(None)) => {
+                                // 清空颜色输入表示恢复默认云框色，而不是关闭云框
+                                look_changes.push(Box::new(|n: &mut Node| {
+                                    if n.cloud.is_some() {
+                                        n.cloud = Some(String::new());
+                                    }
+                                }));
+                            }
+                            Some(ColorSubmit::Invalid) | None => {}
+                        }
+                    });
+                    if self.color_inputs.cloud_err {
+                        ui.label(
+                            egui::RichText::new("颜色格式无效：请输入 #RRGGBB 或 rgb(r,g,b)")
+                                .small()
+                                .color(Color32::from_rgb(0xDC, 0x26, 0x26)),
+                        );
+                    }
+                    let cshape = theme::cloud_shape(node);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new("形状").small().color(muted));
+                        for (label, raw) in [
+                            ("云弧", "ARC"),
+                            ("星形", "STAR"),
+                            ("矩形", "RECT"),
+                            ("圆角矩形", "ROUND_RECT"),
+                        ] {
+                            let active = cshape == theme::cloud_shape_from(Some(raw));
+                            if ui.selectable_label(active, label).clicked() {
+                                let raw = raw.to_string();
+                                look_changes.push(Box::new(move |n: &mut Node| {
+                                    if n.cloud.is_none() {
+                                        n.cloud = Some(String::new());
+                                    }
+                                    n.cloud_shape = Some(raw.clone());
+                                }));
                             }
                         }
                     });
+                    if cshape == theme::CloudShape::Unknown {
+                        let raw = node.cloud_shape.clone().unwrap_or_default();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "未知云框形状“{raw}”已保留；按云弧显示/导出"
+                            ))
+                            .small()
+                            .color(theme::SEARCH_MATCH),
+                        );
+                    }
                     ui.add_space(6.0);
 
-                    // 连线样式
+                    // 连线样式（T35：形状、线型、线宽、颜色；未知样式保留）
                     if sel != Some(self.map.root.id) {
-                        ui.label(egui::RichText::new("连线 (<edge>)").small().color(muted));
-                        let linear = theme::edge_is_linear(node);
-                        ui.horizontal(|ui| {
-                            if ui.selectable_label(!linear, "曲线").clicked() {
-                                act_edge_linear = Some(false);
-                            }
-                            if ui.selectable_label(linear, "直线").clicked() {
-                                act_edge_linear = Some(true);
+                        ui.label(
+                            egui::RichText::new("连线 (<edge>)").small().color(muted),
+                        );
+                        let edge_shape = theme::edge_shape(node);
+                        ui.horizontal_wrapped(|ui| {
+                            for (label, raw) in [
+                                ("曲线", "bezier"),
+                                ("直线", "linear"),
+                                ("折线", "horizontal"),
+                                ("隐藏", "hide_edge"),
+                            ] {
+                                let active = matches!(
+                                    (edge_shape, raw),
+                                    (theme::EdgeShape::Bezier, "bezier")
+                                        | (theme::EdgeShape::Straight, "linear")
+                                        | (theme::EdgeShape::Elbow, "horizontal")
+                                        | (theme::EdgeShape::Hidden, "hide_edge")
+                                );
+                                if ui.selectable_label(active, label).clicked() {
+                                    let raw = raw.to_string();
+                                    look_changes.push(Box::new(move |n: &mut Node| {
+                                        let e = n.edge.get_or_insert_with(Default::default);
+                                        e.style = Some(raw.clone());
+                                    }));
+                                }
                             }
                             if ui.small_button("默认").clicked() {
-                                act_edge_clear = true;
+                                look_changes.push(Box::new(|n: &mut Node| {
+                                    n.edge = None;
+                                }));
                             }
                         });
+                        if edge_shape == theme::EdgeShape::Unknown {
+                            let raw = node
+                                .edge
+                                .as_ref()
+                                .and_then(|e| e.style.clone())
+                                .unwrap_or_default();
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "未知连线样式“{raw}”已保留；按曲线显示/导出"
+                                ))
+                                .small()
+                                .color(theme::SEARCH_MATCH),
+                            );
+                        }
+                        let edge_dash = theme::edge_dash(node);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new("线型").small().color(muted));
+                            for kind in theme::DASH_OPTIONS {
+                                if ui.selectable_label(edge_dash == kind, kind.label()).clicked()
+                                {
+                                    let name =
+                                        kind.freeplane_name().unwrap_or("SOLID").to_string();
+                                    look_changes.push(Box::new(move |n: &mut Node| {
+                                        let e = n.edge.get_or_insert_with(Default::default);
+                                        e.dash = Some(name.clone());
+                                    }));
+                                }
+                            }
+                        });
+                        if edge_dash == theme::DashKind::Unknown {
+                            let raw = node
+                                .edge
+                                .as_ref()
+                                .and_then(|e| e.dash.clone())
+                                .unwrap_or_default();
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "未知连线线型“{raw}”已保留；按实线显示/导出"
+                                ))
+                                .small()
+                                .color(theme::SEARCH_MATCH),
+                            );
+                        }
                         let mut width = theme::edge_width_for(node);
                         ui.horizontal(|ui| {
                             ui.label("线宽");
@@ -2682,7 +3295,10 @@ impl FreemindApp {
                                 .add(egui::Slider::new(&mut width, 1.0..=6.0).step_by(0.5))
                                 .changed()
                             {
-                                act_edge_width = Some(width);
+                                look_changes.push(Box::new(move |n: &mut Node| {
+                                    let e = n.edge.get_or_insert_with(Default::default);
+                                    e.width = Some(width);
+                                }));
                             }
                         });
                         ui.horizontal_wrapped(|ui| {
@@ -2701,13 +3317,51 @@ impl FreemindApp {
                                             .fill(c)
                                             .min_size(Vec2::new(20.0, 18.0)),
                                     )
-                                    .on_hover_text(label)
+                                    .on_hover_text(format!("连线颜色：{label} {hex}"))
                                     .clicked()
                                 {
-                                    act_edge_color = Some(hex);
+                                    let hex = hex.to_string();
+                                    look_changes.push(Box::new(move |n: &mut Node| {
+                                        let e = n.edge.get_or_insert_with(Default::default);
+                                        e.color = Some(hex.clone());
+                                        normalize_edge(n);
+                                    }));
                                 }
                             }
                         });
+                        ui.horizontal(|ui| {
+                            ui.label("颜色");
+                            match color_input_row(
+                                ui,
+                                &mut self.color_inputs.edge,
+                                &mut self.color_inputs.edge_err,
+                                "#RRGGBB / rgb(r,g,b)",
+                            ) {
+                                Some(ColorSubmit::Apply(Some(hex))) => {
+                                    look_changes.push(Box::new(move |n: &mut Node| {
+                                        let e = n.edge.get_or_insert_with(Default::default);
+                                        e.color = Some(hex.clone());
+                                        normalize_edge(n);
+                                    }));
+                                }
+                                Some(ColorSubmit::Apply(None)) => {
+                                    look_changes.push(Box::new(|n: &mut Node| {
+                                        if let Some(e) = n.edge.as_mut() {
+                                            e.color = None;
+                                            normalize_edge(n);
+                                        }
+                                    }));
+                                }
+                                Some(ColorSubmit::Invalid) | None => {}
+                            }
+                        });
+                        if self.color_inputs.edge_err {
+                            ui.label(
+                                egui::RichText::new("颜色格式无效：请输入 #RRGGBB 或 rgb(r,g,b)")
+                                    .small()
+                                    .color(Color32::from_rgb(0xDC, 0x26, 0x26)),
+                            );
+                        }
                         ui.add_space(6.0);
                     }
 
@@ -2718,13 +3372,13 @@ impl FreemindApp {
                             .color(muted),
                     );
                     if ui.button("＋ 连接到画布节点…").clicked() {
-                        act_start_link = true;
+                        start_link = true;
                     }
                     for (idx, target_text) in &arrow_labels {
                         ui.horizontal(|ui| {
                             ui.label(format!("→ {target_text}"));
                             if ui.small_button("删").clicked() {
-                                act_del_arrow = Some(*idx);
+                                del_arrow = Some(*idx);
                             }
                         });
                     }
@@ -2946,10 +3600,10 @@ impl FreemindApp {
                     ui.separator();
                     ui.horizontal(|ui| {
                         if ui.button("编辑备注 / 链接").clicked() {
-                            act_edit_note = true;
+                            edit_note = true;
                         }
                         if node.link.is_some() && ui.button("打开链接").clicked() {
-                            act_open_link = true;
+                            open_link = true;
                         }
                     });
                 });
@@ -2958,51 +3612,31 @@ impl FreemindApp {
         let Some(id) = sel else {
             return;
         };
-        if let Some(side) = act_side {
+        if let Some(side) = side_action {
             self.set_branch_side(id, side, ctx);
         }
-        if let Some(code) = act_icon {
+        if let Some((kind, idx)) = icon_list_action {
+            match kind {
+                0 => self.move_node_icon(id, idx, -1, ctx),
+                1 => self.move_node_icon(id, idx, 1, ctx),
+                _ => self.remove_node_icon_at(id, idx, ctx),
+            }
+        }
+        if let Some(code) = icon_click {
             self.toggle_node_icon(id, code, ctx);
         }
-        if act_clear_icons {
+        if icon_clear {
             self.clear_node_icons(id, ctx);
         }
-        if let Some(bg) = act_bg {
-            self.set_node_background(id, bg, ctx);
+        if !look_changes.is_empty() {
+            self.update_node_look(id, "已更新节点外观", ctx, |n| {
+                for f in look_changes {
+                    f(n);
+                }
+            });
         }
-        if let Some(fg) = act_fg {
-            self.set_node_color(id, fg, ctx);
-        }
-        if let Some(cloud) = act_cloud {
-            self.set_node_cloud(id, cloud, ctx);
-        }
-        if let Some(sz) = act_font_size {
-            self.update_node_font(id, |f| f.size = Some(sz), ctx);
-        }
-        if let Some(b) = act_font_bold {
-            self.update_node_font(id, |f| f.bold = b, ctx);
-        }
-        if let Some(it) = act_font_italic {
-            self.update_node_font(id, |f| f.italic = it, ctx);
-        }
-        if act_font_clear {
-            self.clear_node_font(id, ctx);
-        }
-        if let Some(lin) = act_edge_linear {
-            self.update_node_edge(
-                id,
-                |e| e.style = Some(if lin { "linear" } else { "bezier" }.to_string()),
-                ctx,
-            );
-        }
-        if let Some(w) = act_edge_width {
-            self.update_node_edge(id, |e| e.width = Some(w), ctx);
-        }
-        if let Some(c) = act_edge_color {
-            self.update_node_edge(id, |e| e.color = Some(c.to_string()), ctx);
-        }
-        if act_edge_clear {
-            self.clear_node_edge(id, ctx);
+        if reset_appearance {
+            self.reset_node_appearance(id, ctx);
         }
         // T40：应用属性编辑器动作（一次动作一次撤销；与其它样式修改共用撤销栈）。
         if let Some(action) = attr_action {
@@ -3025,17 +3659,17 @@ impl FreemindApp {
                 }
             }
         }
-        if act_start_link {
+        if start_link {
             self.linking_from = Some(id);
             self.set_status(ctx, "请点击目标节点创建箭头链接（Esc 取消）");
         }
-        if let Some(idx) = act_del_arrow {
+        if let Some(idx) = del_arrow {
             self.remove_arrowlink(id, idx, ctx);
         }
-        if act_edit_note {
+        if edit_note {
             self.open_note_editor(ctx);
         }
-        if act_open_link {
+        if open_link {
             self.open_link(ctx);
         }
     }
@@ -5228,53 +5862,194 @@ fn draw_outline_tree(
     }
 }
 
-/// 图标选择网格：按分组绘制全部内置图标，返回被点击的图标代码。
+/// 图标网格里的单个图标单元：高亮已选（按别名归一化判断），点击返回 true。
+fn icon_cell_ui(ui: &mut Ui, def: &icons::IconDef, selected: &[String], cell: f32) -> bool {
+    let active = selected.iter().any(|s| icons::same_icon(s, def.code));
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(cell), Sense::click());
+    let bg = if active {
+        theme::with_alpha(theme::SELECTION, 45)
+    } else if resp.hovered() {
+        ui.visuals().widgets.hovered.bg_fill
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect.shrink(1.0), 4.0, bg);
+    if active {
+        ui.painter().rect_stroke(
+            rect.shrink(1.0),
+            4.0,
+            Stroke::new(1.2_f32, theme::SELECTION),
+            StrokeKind::Inside,
+        );
+    }
+    icons::paint(ui.painter(), rect.center(), cell * 0.72, def.code);
+    resp.on_hover_text(format!("{}（{}）", def.label, def.code))
+        .clicked()
+}
+
+/// 图标选择网格：支持关键词检索与按分组/标识/名称排序，返回被点击的图标代码（T36）。
 pub(crate) fn icon_palette_ui(ui: &mut Ui, selected: &[String], cell: f32) -> Option<&'static str> {
-    let mut clicked = None;
-    for group in icons::IconGroup::ALL {
-        let defs: Vec<&icons::IconDef> =
-            icons::CATALOG.iter().filter(|d| d.group == group).collect();
-        if defs.is_empty() {
-            continue;
+    let search_id = egui::Id::new("fm_icon_search");
+    let sort_id = egui::Id::new("fm_icon_sort");
+    let mut query = ui.data_mut(|d| d.get_temp_mut_or_default::<String>(search_id).clone());
+    let mut sort_idx = ui.data_mut(|d| *d.get_temp_mut_or_default::<u8>(sort_id));
+    if sort_idx as usize >= icons::IconSort::ALL.len() {
+        sort_idx = 0;
+    }
+    let mut sort = icons::IconSort::ALL[sort_idx as usize];
+    ui.horizontal_wrapped(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut query)
+                .hint_text("检索图标（标识/名称）")
+                .desired_width(100.0),
+        );
+        if !query.is_empty() && ui.small_button("×").on_hover_text("清空检索").clicked() {
+            query.clear();
         }
         ui.label(
-            egui::RichText::new(group.label())
+            egui::RichText::new("ⓘ")
+                .small()
+                .color(ui.visuals().weak_text_color()),
+        )
+        .on_hover_text(icons::CATALOG_LICENSE);
+        egui::ComboBox::from_id_salt("fm_icon_sort")
+            .selected_text(sort.label())
+            .width(68.0)
+            .show_ui(ui, |ui| {
+                for (i, s) in icons::IconSort::ALL.iter().enumerate() {
+                    if ui.selectable_label(sort == *s, s.label()).clicked() {
+                        sort = *s;
+                        sort_idx = i as u8;
+                    }
+                }
+            });
+    });
+    ui.data_mut(|d| {
+        d.insert_temp(search_id, query.clone());
+        d.insert_temp(sort_id, sort_idx);
+    });
+    let defs = icons::filter_sorted(&query, sort);
+    if defs.is_empty() {
+        ui.label(
+            egui::RichText::new("没有匹配的图标")
                 .small()
                 .color(ui.visuals().weak_text_color()),
         );
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::splat(3.0);
-            for def in defs {
-                let active = selected.iter().any(|s| s == def.code);
-                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(cell), Sense::click());
-                let bg = if active {
-                    theme::with_alpha(theme::SELECTION, 45)
-                } else if resp.hovered() {
-                    ui.visuals().widgets.hovered.bg_fill
-                } else {
-                    Color32::TRANSPARENT
-                };
-                ui.painter().rect_filled(rect.shrink(1.0), 4.0, bg);
-                if active {
-                    ui.painter().rect_stroke(
-                        rect.shrink(1.0),
-                        4.0,
-                        Stroke::new(1.2_f32, theme::SELECTION),
-                        StrokeKind::Inside,
+        return None;
+    }
+    let mut clicked = None;
+    // 目录覆盖 FreeMind 1.0.1 全部 75 个内置图标；在面板与菜单中统一限制高度并可滚动，
+    // 避免选择器把样式面板/上下文菜单撑出屏幕（T36）。
+    egui::ScrollArea::vertical()
+        .id_salt("fm_icon_palette_scroll")
+        .max_height(240.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            if sort == icons::IconSort::Group {
+                for group in icons::IconGroup::ALL {
+                    let group_defs: Vec<&icons::IconDef> =
+                        defs.iter().copied().filter(|d| d.group == group).collect();
+                    if group_defs.is_empty() {
+                        continue;
+                    }
+                    ui.label(
+                        egui::RichText::new(group.label())
+                            .small()
+                            .color(ui.visuals().weak_text_color()),
                     );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::splat(3.0);
+                        for def in group_defs {
+                            if icon_cell_ui(ui, def, selected, cell) {
+                                clicked = Some(def.code);
+                            }
+                        }
+                    });
+                    ui.add_space(2.0);
                 }
-                icons::paint(ui.painter(), rect.center(), cell * 0.72, def.code);
-                if resp
-                    .on_hover_text(format!("{}（{}）", def.label, def.code))
-                    .clicked()
-                {
-                    clicked = Some(def.code);
-                }
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::splat(3.0);
+                    for def in defs {
+                        if icon_cell_ui(ui, def, selected, cell) {
+                            clicked = Some(def.code);
+                        }
+                    }
+                });
             }
         });
-        ui.add_space(2.0);
-    }
     clicked
+}
+
+/// 已选图标列表：按节点上的原始顺序展示并支持左移/右移/单个移除。
+///
+/// 返回 `(动作, 下标)`：动作 0=左移、1=右移、2=移除。未知图标保留原名，
+/// 仅显示“未知图标”并沿用通用紫色图形，不会被自动改写或丢弃。
+pub(crate) fn selected_icons_ui(ui: &mut Ui, codes: &[String]) -> Option<(u8, usize)> {
+    let mut action = None;
+    if codes.is_empty() {
+        ui.label(
+            egui::RichText::new("未添加图标")
+                .small()
+                .color(ui.visuals().weak_text_color()),
+        );
+        return None;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(3.0);
+        for (i, code) in codes.iter().enumerate() {
+            let known = icons::is_known(code);
+            let label = icons::label_of(code);
+            let frame = egui::Frame::group(ui.style())
+                .inner_margin(egui::Margin::symmetric(4, 2))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                        icons::paint(ui.painter(), rect.center(), 15.0, code);
+                        if known {
+                            ui.label(egui::RichText::new(label).small());
+                        } else {
+                            ui.label(
+                                egui::RichText::new("未知图标")
+                                    .small()
+                                    .color(egui::Color32::from_rgb(0x7C, 0x3A, 0xED)),
+                            );
+                        }
+                        if ui
+                            .add_enabled(i > 0, egui::Button::new("◀").small())
+                            .on_hover_text("左移（调整节点上的图标顺序）")
+                            .clicked()
+                        {
+                            action = Some((0, i));
+                        }
+                        if ui
+                            .add_enabled(i + 1 < codes.len(), egui::Button::new("▶").small())
+                            .on_hover_text("右移（调整节点上的图标顺序）")
+                            .clicked()
+                        {
+                            action = Some((1, i));
+                        }
+                        if ui
+                            .small_button("×")
+                            .on_hover_text(format!("移除图标（{}）", code))
+                            .clicked()
+                        {
+                            action = Some((2, i));
+                        }
+                    });
+                });
+            let tip = if known {
+                format!("{}（{}）", label, code)
+            } else {
+                format!(
+                    "未知图标：{}（通用图形显示，保存时原名与顺序原样保留）",
+                    code
+                )
+            };
+            frame.response.on_hover_text(tip);
+        }
+    });
+    action
 }
 
 /// 一行常用图标快捷按钮（右键菜单/工具栏用）。
@@ -5288,7 +6063,7 @@ pub(crate) fn icon_row_ui(
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::splat(3.0);
         for code in codes {
-            let active = selected.iter().any(|s| s == *code);
+            let active = selected.iter().any(|s| icons::same_icon(s, code));
             let (rect, resp) = ui.allocate_exact_size(Vec2::splat(cell), Sense::click());
             let bg = if active {
                 theme::with_alpha(theme::SELECTION, 45)

@@ -230,6 +230,9 @@ pub struct EdgeStyle {
     pub style: Option<String>,
     /// 线宽
     pub width: Option<f32>,
+    /// 虚线/点线样式（Freeplane `DASH`：`SOLID` / `DASHES` / `DISTANT_DOTS` 等）；
+    /// 未知取值原样保留
+    pub dash: Option<String>,
 }
 
 /// 箭头链接（对应 `<arrowlink>`，Freeplane/FreeMind 1.0 支持）。
@@ -293,12 +296,29 @@ pub struct Node {
     pub link: Option<String>,
     /// 节点样式 `STYLE`，如 `bubble`
     pub style: Option<String>,
+    /// 节点最大宽度（Freeplane `MAX_WIDTH`，None 表示使用全局折行宽度；T32）
+    pub max_width: Option<f32>,
+    /// 节点折行开关（`FMR_WRAP`，None 跟随全局“长文本自动折行”；T32）
+    pub wrap: Option<bool>,
+    /// 节点水平内边距（Freeplane `SHAPE_HORIZONTAL_MARGIN`；T32）
+    pub padding_x: Option<f32>,
+    /// 节点垂直内边距（Freeplane `SHAPE_VERTICAL_MARGIN`；T32）
+    pub padding_y: Option<f32>,
+    /// 节点边框颜色（Freeplane `BORDER_COLOR`；T32）
+    pub border_color: Option<String>,
+    /// 节点边框宽度（Freeplane `BORDER_WIDTH`；T32）
+    pub border_width: Option<f32>,
+    /// 节点边框线型（Freeplane `BORDER_DASH`，如 `SOLID` / `DASHES`；T32/T35）
+    pub border_dash: Option<String>,
     /// 字体设置
     pub font: Option<NodeFont>,
     /// 内置图标（`<icon BUILTIN="...">`），可多个
     pub icons: Vec<String>,
     /// 云框颜色（`<cloud COLOR="...">`）
     pub cloud: Option<String>,
+    /// 云框形状（`<cloud SHAPE="...">`，Freeplane `ARC` / `STAR` / `RECT` /
+    /// `ROUND_RECT`）；未知取值原样保留
+    pub cloud_shape: Option<String>,
     /// 分支连线样式
     pub edge: Option<EdgeStyle>,
     /// 备注（`<richcontent TYPE="NOTE">` 中的纯文本）
@@ -336,9 +356,17 @@ impl Node {
             background: None,
             link: None,
             style: None,
+            max_width: None,
+            wrap: None,
+            padding_x: None,
+            padding_y: None,
+            border_color: None,
+            border_width: None,
+            border_dash: None,
             font: None,
             icons: Vec::new(),
             cloud: None,
+            cloud_shape: None,
             edge: None,
             note: None,
             note_html: None,
@@ -567,9 +595,17 @@ impl Node {
             && self.background == other.background
             && self.link == other.link
             && self.style == other.style
+            && self.max_width == other.max_width
+            && self.wrap == other.wrap
+            && self.padding_x == other.padding_x
+            && self.padding_y == other.padding_y
+            && self.border_color == other.border_color
+            && self.border_width == other.border_width
+            && self.border_dash == other.border_dash
             && self.font == other.font
             && self.icons == other.icons
             && self.cloud == other.cloud
+            && self.cloud_shape == other.cloud_shape
             && self.edge == other.edge
             && self.note == other.note
             && self.note_html == other.note_html

@@ -139,14 +139,39 @@ impl LayoutStyle {
             .unwrap_or_else(|| self.font_size(depth))
     }
 
-    /// 节点尺寸（含内边距、图标与备注/链接徽标占位）。
-    pub fn node_size(
-        &self,
-        text_size: Vec2,
-        _depth: usize,
-        icon_count: usize,
-        badge_count: usize,
-    ) -> Vec2 {
+    /// 节点实际内边距（T32）：`SHAPE_HORIZONTAL_MARGIN` / `SHAPE_VERTICAL_MARGIN`
+    /// 优先，否则使用全局布局内边距。
+    pub fn node_pad(&self, node: &Node) -> (f32, f32) {
+        (
+            node.padding_x
+                .map(|v| v.clamp(0.0, 60.0))
+                .unwrap_or(self.pad_x),
+            node.padding_y
+                .map(|v| v.clamp(0.0, 60.0))
+                .unwrap_or(self.pad_y),
+        )
+    }
+
+    /// 节点文字折行宽度（T32）：`FMR_WRAP=false` 不折行；`MAX_WIDTH` 覆盖全局
+    /// 折行宽度；`FMR_WRAP=true` 在全局关闭折行时仍启用（默认 280）。
+    pub fn node_wrap_width(&self, node: &Node) -> Option<f32> {
+        if node.wrap == Some(false) {
+            return None;
+        }
+        if let Some(m) = node.max_width {
+            return Some(m.clamp(40.0, 2000.0));
+        }
+        if node.wrap == Some(true) {
+            return Some(self.max_text_w.unwrap_or(280.0));
+        }
+        self.max_text_w
+    }
+
+    /// 节点尺寸（含节点内边距、图标与备注/链接徽标占位；T32）。
+    pub fn node_size_for(&self, node: &Node, text_size: Vec2) -> Vec2 {
+        let icon_count = node.icons.len();
+        let badge_count = Self::badge_count(node);
+        let (pad_x, pad_y) = self.node_pad(node);
         let icon_w = icon_count as f32 * self.icon_w;
         // 图标与文字之间留一点空隙，避免贴在一起
         let gap = if icon_count > 0 { 3.0 } else { 0.0 };
@@ -155,8 +180,8 @@ impl LayoutStyle {
         } else {
             0.0
         };
-        let w = (text_size.x + icon_w + gap + badge_w + 2.0 * self.pad_x).max(self.min_w);
-        let h = (text_size.y + 2.0 * self.pad_y).max(self.min_h);
+        let w = (text_size.x + icon_w + gap + badge_w + 2.0 * pad_x).max(self.min_w);
+        let h = (text_size.y + 2.0 * pad_y).max(self.min_h);
         vec2(w, h)
     }
 
@@ -226,10 +251,7 @@ impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
         }
         let font = self.style.node_font_size(n, depth);
         let text_size = (self.measure)(n, font);
-        let badges = LayoutStyle::badge_count(n);
-        let size = self
-            .style
-            .node_size(text_size, depth, n.icons.len(), badges);
+        let size = self.style.node_size_for(n, text_size);
         self.sizes.insert(n.id, size);
         if n.folded {
             return;
@@ -633,5 +655,133 @@ mod tests {
         let restored = layout(&map, &LayoutStyle::default(), fake_measure);
         assert_eq!(restored.boxes.len(), all.boxes.len());
         assert_eq!(restored.bounds, all.bounds);
+    }
+
+    #[test]
+    fn 节点内边距与折行宽度覆盖全局设置() {
+        let style = LayoutStyle::default();
+        let mut n = Node::new(1, "节点");
+        // 默认跟随全局
+        assert_eq!(style.node_pad(&n), (style.pad_x, style.pad_y));
+        assert_eq!(style.node_wrap_width(&n), Some(280.0));
+        // 显式内边距（越界值被限制）
+        n.padding_x = Some(20.0);
+        n.padding_y = Some(100.0);
+        assert_eq!(style.node_pad(&n), (20.0, 60.0));
+        // MAX_WIDTH 覆盖全局折行宽度；FMR_WRAP=false 关闭折行
+        n.max_width = Some(120.0);
+        assert_eq!(style.node_wrap_width(&n), Some(120.0));
+        n.wrap = Some(false);
+        assert_eq!(style.node_wrap_width(&n), None);
+        // 全局关闭折行时，节点显式开启仍按 MAX_WIDTH/280 折行
+        let global_off = LayoutStyle {
+            max_text_w: None,
+            ..Default::default()
+        };
+        n.wrap = Some(true);
+        n.max_width = None;
+        assert_eq!(global_off.node_wrap_width(&n), Some(280.0));
+        n.max_width = Some(10.0);
+        assert_eq!(
+            global_off.node_wrap_width(&n),
+            Some(40.0),
+            "最小折行宽度为 40"
+        );
+        // 尺寸计算使用节点内边距
+        n.padding_x = Some(20.0);
+        n.padding_y = Some(2.0);
+        let size = style.node_size_for(&n, vec2(100.0, 20.0));
+        assert_eq!(size, vec2(140.0, 28.0).max(vec2(style.min_w, style.min_h)));
+        assert_eq!(size.x, 140.0);
+        assert_eq!(size.y, 28.0);
+    }
+
+    #[test]
+    fn 最大宽度折行后节点变窄变高() {
+        let mut map = MindMap::with_root_text("根");
+        let long = "这是一段很长很长的中文节点文字用于验证最大宽度折行";
+        let a = map.add_child(1, long, None).unwrap();
+        let b = map.add_child(1, long, None).unwrap();
+        map.find_mut(b).unwrap().max_width = Some(80.0);
+        let style = LayoutStyle::default();
+        // 测量闭包按节点折行宽度模拟真实排版（行高 = 字号 * 1.2）
+        let lay = layout(&map, &style, |n, font| {
+            let wrap = style.node_wrap_width(n);
+            let lines = crate::text::wrap_text_approx(&n.text, font, wrap);
+            let max_w = lines
+                .iter()
+                .map(|line| {
+                    line.chars()
+                        .map(|c| if c.is_ascii() { font * 0.55 } else { font })
+                        .sum::<f32>()
+                })
+                .fold(0.0f32, f32::max);
+            vec2(max_w, font * 1.2 * lines.len() as f32)
+        });
+        let ra = lay.rect_of(a).unwrap();
+        let rb = lay.rect_of(b).unwrap();
+        assert!(rb.width() < ra.width(), "限制最大宽度后节点应更窄");
+        assert!(rb.height() > ra.height(), "折行后节点应更高");
+        assert!(rb.width() <= 80.0 + 2.0 * style.pad_x);
+    }
+
+    #[test]
+    fn 叉形与气泡不改变节点尺寸规则() {
+        let mut map = MindMap::with_root_text("根");
+        let a = map.add_child(1, "形状测试", None).unwrap();
+        let b = map.add_child(1, "形状测试", None).unwrap();
+        map.find_mut(a).unwrap().style = Some("bubble".into());
+        map.find_mut(b).unwrap().style = Some("fork".into());
+        let lay = layout(&map, &LayoutStyle::default(), fake_measure);
+        assert_eq!(
+            lay.rect_of(a).unwrap().size(),
+            lay.rect_of(b).unwrap().size()
+        );
+    }
+
+    /// 集成（T23 + T32）：过滤隐藏节点仍被布局跳过、不占位；可见节点套用
+    /// 节点级内边距/折行尺寸，清除过滤后恢复完整布局。
+    #[test]
+    fn t23_t32_过滤隐藏跳过且节点内边距折行尺寸生效() {
+        let mut map = MindMap::with_root_text("根");
+        let a = map.add_child(1, "可见节点", None).unwrap();
+        let h = map.add_child(1, "被过滤隐藏节点", None).unwrap();
+        for (id, pad_x, pad_y, max_w) in [(a, 20.0, 10.0, 60.0), (h, 30.0, 20.0, 60.0)] {
+            let n = map.find_mut(id).unwrap();
+            n.padding_x = Some(pad_x);
+            n.padding_y = Some(pad_y);
+            n.max_width = Some(max_w);
+        }
+        let style = LayoutStyle::default();
+        let full = layout(&map, &style, fake_measure);
+        assert!(full.boxes.contains_key(&a) && full.boxes.contains_key(&h));
+
+        // 仅 a 匹配：h 不参与布局、不占位；a 使用自己的内边距与折行宽度
+        map.apply_filter_visibility(&[a]);
+        let filtered = layout(&map, &style, fake_measure);
+        assert!(
+            !filtered.boxes.contains_key(&h),
+            "过滤隐藏节点不应出现在布局中"
+        );
+        assert!(filtered.boxes.contains_key(&a));
+        let na = map.find(a).unwrap();
+        let font_a = style.node_font_size(na, 1);
+        let expected_a = style.node_size_for(na, fake_measure(na, font_a));
+        let ra = filtered.rect_of(a).unwrap();
+        assert_eq!(ra.size(), expected_a, "可见节点应使用节点级内边距/尺寸");
+        assert!(ra.width() >= 20.0 * 2.0);
+        let root_rect = filtered.rect_of(1).unwrap();
+        assert!(ra.left() > root_rect.right());
+        // 隐藏节点不参与根节点子树高度：根节点只围绕 a 居中
+        assert!((root_rect.center().y - ra.center().y).abs() < 0.01);
+
+        // 清除过滤后隐藏节点回来，套用自己的内边距
+        assert!(map.clear_filter_visibility());
+        let restored = layout(&map, &style, fake_measure);
+        let nh = map.find(h).unwrap();
+        let font_h = style.node_font_size(nh, 1);
+        let expected_h = style.node_size_for(nh, fake_measure(nh, font_h));
+        assert_eq!(restored.rect_of(h).unwrap().size(), expected_h);
+        assert!(expected_h.x >= 30.0 * 2.0);
     }
 }

@@ -71,30 +71,32 @@ impl FreemindApp {
             .map(|e| e.buf.split('\n').count().max(1))
             .unwrap_or(1);
         if self.layout_rev != self.map_rev || self.layout_editing != editing_id {
-            let max_w = self.style.max_text_w;
             let base_dir = self
                 .file_path
                 .as_ref()
                 .and_then(|p| p.parent())
                 .map(|p| p.to_path_buf());
             let layout_map = self.view_projection.as_ref().unwrap_or(&self.map);
-            let l = layout::layout(layout_map, &self.style, |n, font| {
+            let style_ref = &self.style;
+            // T32/T47：在专注/仅路径投影地图上布局，并按节点级折行宽度测量字体。
+            let l = layout::layout(layout_map, style_ref, |n, font| {
+                let wrap_w = style_ref.node_wrap_width(n);
                 if Some(n.id) == editing_id {
-                    let measured = text::measure_text(ctx, &n.text, font, max_w);
+                    let measured = text::measure_node_text(ctx, n, font, wrap_w);
                     vec2(
                         measured.x.max(140.0),
                         measured.y.max(font * 1.25 * editing_lines as f32),
                     )
                 } else if n.rich_html.is_some() {
                     // 富文本节点：按渲染结果测量（含图片），拿不到内容时回退纯文本
-                    let m = crate::rich::measure_node(ctx, n, font, max_w, base_dir.as_deref());
+                    let m = crate::rich::measure_node(ctx, n, font, wrap_w, base_dir.as_deref());
                     if m.y > 0.0 {
                         m
                     } else {
-                        text::measure_text(ctx, &n.text, font, max_w)
+                        text::measure_node_text(ctx, n, font, wrap_w)
                     }
                 } else {
-                    text::measure_text(ctx, &n.text, font, max_w)
+                    text::measure_node_text(ctx, n, font, wrap_w)
                 }
             });
             self.layout = l;
@@ -724,9 +726,10 @@ impl FreemindApp {
         }
         let z = self.view.zoom;
         let font_size = quantize(self.style.node_font_size(node, nb.depth) * z);
+        // 与 paint_node / 导出共用节点级折行宽度与内边距（T32），保证图片点击区域与绘制一致。
         let wrap_w = self
             .style
-            .max_text_w
+            .node_wrap_width(node)
             .map(|w| (w * z).max(24.0))
             .unwrap_or(f32::INFINITY);
         let wrap_opt = if wrap_w.is_finite() {
@@ -736,7 +739,8 @@ impl FreemindApp {
         };
         let icon_gap = if node.icons.is_empty() { 0.0 } else { 3.0 * z };
         let icons_w = self.style.icons_width(node.icons.len()) * z + icon_gap;
-        let left = scr.left() + self.style.pad_x * z + icons_w;
+        let (pad_x, _pad_y) = self.style.node_pad(node);
+        let left = scr.left() + pad_x * z + icons_w;
         let base_dir = self.file_path.as_ref().and_then(|p| p.parent());
         let doc = crate::rich::parse_html(html);
         let h = crate::rich::measure_doc(ctx, &doc, font_size, wrap_opt, base_dir, z).y;
@@ -1007,24 +1011,54 @@ impl FreemindApp {
             let c_rect = vp.screen(cb.rect);
             let (p1, p2) = edge_endpoints(p_rect, c_rect, cb.side);
             let width = (theme::edge_width_for(c) * zoom).max(1.0);
-            if segment_visible(p1, p2, width.max(2.0), canvas) {
+            let shape = theme::edge_shape(c);
+            if shape != theme::EdgeShape::Hidden && segment_visible(p1, p2, width.max(2.0), canvas)
+            {
                 let stroke = Stroke::new(width, theme::edge_color_for(c, cb.branch));
-                if theme::edge_is_linear(c) {
-                    shapes.push(egui::Shape::line_segment([p1, p2], stroke));
+                let mid = (p2.x - p1.x).abs() * 0.5;
+                let s = if cb.side == Side::Left { -1.0 } else { 1.0 };
+                let c1 = pos2(p1.x + s * mid, p1.y);
+                let c2 = pos2(p2.x - s * mid, p2.y);
+                // T35：虚线/点线节拍按缩放换算；实线与未知线型走原折线/曲线绘制。
+                let pattern: Vec<f32> = theme::edge_dash(c)
+                    .pattern()
+                    .iter()
+                    .map(|v| (v * zoom).max(1.0))
+                    .collect();
+                if pattern.is_empty() {
+                    match shape {
+                        theme::EdgeShape::Straight => {
+                            shapes.push(egui::Shape::line_segment([p1, p2], stroke));
+                        }
+                        theme::EdgeShape::Elbow => {
+                            let mx = (p1.x + p2.x) / 2.0;
+                            shapes.push(egui::Shape::line(
+                                vec![p1, pos2(mx, p1.y), pos2(mx, p2.y), p2],
+                                stroke,
+                            ));
+                        }
+                        _ => shapes.push(bezier_shape_culled(
+                            p1,
+                            c1,
+                            c2,
+                            p2,
+                            stroke,
+                            canvas,
+                            width.max(2.0),
+                        )),
+                    }
                 } else {
-                    let mid = (p2.x - p1.x).abs() * 0.5;
-                    let s = if cb.side == Side::Left { -1.0 } else { 1.0 };
-                    let c1 = pos2(p1.x + s * mid, p1.y);
-                    let c2 = pos2(p2.x - s * mid, p2.y);
-                    shapes.push(bezier_shape_culled(
-                        p1,
-                        c1,
-                        c2,
-                        p2,
-                        stroke,
-                        canvas,
-                        width.max(2.0),
-                    ));
+                    let pts: Vec<Pos2> = match shape {
+                        theme::EdgeShape::Straight => vec![p1, p2],
+                        theme::EdgeShape::Elbow => {
+                            let mx = (p1.x + p2.x) / 2.0;
+                            vec![p1, pos2(mx, p1.y), pos2(mx, p2.y), p2]
+                        }
+                        _ => bezier_points_culled_n(p1, c1, c2, p2, canvas, width.max(2.0), 48),
+                    };
+                    for seg in theme::dash_segments(&pts, &pattern) {
+                        shapes.push(egui::Shape::line_segment(seg, stroke));
+                    }
                 }
             }
             if !c.folded && vp.intersects(cb.subtree_bounds) {
@@ -1184,16 +1218,14 @@ impl FreemindApp {
         let z = self.view.zoom;
         let vis = theme::node_visual_themed(node, nb.branch, nb.depth, self.prefs.theme);
 
-        // 云框（在节点下层，兼容无 COLOR 属性的 <cloud/>）
+        // 云框（在节点下层，兼容无 COLOR 属性的 <cloud/>；T35：形状与填色）
         if let Some(cloud_raw) = node.cloud.as_deref() {
-            let cloud = theme::cloud_color(cloud_raw);
-            let r = rect.expand(6.0 * z);
-            painter.rect_filled(r, (14.0 * z).max(4.0), theme::with_alpha(cloud, 36));
-            painter.rect_stroke(
-                r,
-                (14.0 * z).max(4.0),
-                Stroke::new((1.5 * z).max(1.0), theme::with_alpha(cloud, 170)),
-                StrokeKind::Inside,
+            paint_cloud(
+                painter,
+                rect.expand(6.0 * z),
+                theme::cloud_color(cloud_raw),
+                theme::cloud_shape(node),
+                z,
             );
         }
 
@@ -1223,19 +1255,50 @@ impl FreemindApp {
             );
         }
 
-        // 节点主体
-        painter.rect_filled(rect, (6.0 * z).max(2.0), vis.fill);
-        painter.rect_stroke(
-            rect,
-            (6.0 * z).max(2.0),
-            Stroke::new((vis.border.width * z).max(1.0), vis.border.color),
-            StrokeKind::Inside,
-        );
+        // 节点主体（T32：默认圆角 / 气泡胶囊 / 叉形下划线；T35：边框虚线）
+        let border_stroke = Stroke::new((vis.border.width * z).max(1.0), vis.border.color);
+        let border_pat: Vec<f32> = vis
+            .border_dash
+            .pattern()
+            .iter()
+            .map(|v| (v * z).max(1.0))
+            .collect();
+        match vis.shape {
+            theme::NodeShape::Fork => {
+                // 叉形：不填充节点矩形，只画底部下划线
+                let by = rect.bottom() - 0.5 * z;
+                let p1 = pos2(rect.left() + 2.0 * z, by);
+                let p2 = pos2(rect.right() - 2.0 * z, by);
+                if border_pat.is_empty() {
+                    painter.line_segment([p1, p2], border_stroke);
+                } else {
+                    for seg in theme::dash_segments(&[p1, p2], &border_pat) {
+                        painter.line_segment(seg, border_stroke);
+                    }
+                }
+            }
+            _ => {
+                let radius = match vis.shape {
+                    theme::NodeShape::Bubble => (rect.height() * 0.5).max(2.0),
+                    _ => (6.0 * z).max(2.0),
+                };
+                painter.rect_filled(rect, radius, vis.fill);
+                if border_pat.is_empty() {
+                    painter.rect_stroke(rect, radius, border_stroke, StrokeKind::Inside);
+                } else {
+                    let pts = theme::rounded_rect_points(rect, radius, 4);
+                    for seg in theme::dash_segments(&pts, &border_pat) {
+                        painter.line_segment(seg, border_stroke);
+                    }
+                }
+            }
+        }
 
         // 图标
+        let (pad_x, _pad_y) = self.style.node_pad(node);
         let icon_r = (7.0 * z).max(2.0);
         for (i, icon) in node.icons.iter().enumerate() {
-            let cx = rect.left() + (self.style.pad_x + i as f32 * self.style.icon_w + 7.0) * z;
+            let cx = rect.left() + (pad_x + i as f32 * self.style.icon_w + 7.0) * z;
             icons::paint(painter, pos2(cx, rect.center().y), icon_r * 2.0, icon);
         }
 
@@ -1272,12 +1335,12 @@ impl FreemindApp {
             let font_size = quantize(self.style.node_font_size(node, nb.depth) * z);
             let wrap_w = self
                 .style
-                .max_text_w
+                .node_wrap_width(node)
                 .map(|w| (w * z).max(24.0))
                 .unwrap_or(f32::INFINITY);
             let icon_gap = if node.icons.is_empty() { 0.0 } else { 3.0 * z };
             let icons_w = self.style.icons_width(node.icons.len()) * z + icon_gap;
-            let pad = self.style.pad_x * z;
+            let pad = pad_x * z;
             let left = rect.left() + pad + icons_w;
             if let Some(html) = node.rich_html.as_deref() {
                 if !html.trim().is_empty() {
@@ -1305,7 +1368,8 @@ impl FreemindApp {
                     );
                 }
             } else {
-                let font = FontId::proportional(font_size);
+                // 节点文字使用所选字体族；粗体规则与 SVG 导出保持一致
+                let font = text::node_font_id(font_size, node, text::node_is_bold(node, nb.depth));
                 let galley = painter.layout(node.text.clone(), font, vis.text, wrap_w);
                 let pos = pos2(left, rect.center().y - galley.size().y / 2.0);
                 painter.galley(pos, galley, vis.text);
@@ -1324,7 +1388,7 @@ impl FreemindApp {
                 .as_deref()
                 .map(|s| !s.trim().is_empty())
                 .unwrap_or(false);
-            let mut bx = rect.right() - (self.style.pad_x + 5.0) * z;
+            let mut bx = rect.right() - (pad_x + 5.0) * z;
             let br = (5.0 * z).max(2.5);
             if has_link {
                 paint_badge(
@@ -1367,6 +1431,9 @@ impl FreemindApp {
         let text_color = node_ref
             .map(|n| theme::node_visual_themed(n, nb.branch, nb.depth, self.prefs.theme).text)
             .unwrap_or(theme::TEXT_DARK);
+        let editor_font = node_ref
+            .map(|n| text::node_font_id(font_size, n, text::node_is_bold(n, nb.depth)))
+            .unwrap_or_else(|| FontId::proportional(font_size));
 
         let enter_without_shift =
             !just_opened && ctx.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
@@ -1389,7 +1456,7 @@ impl FreemindApp {
                 .frame(false)
                 .desired_width(edit_rect.width())
                 .desired_rows(lines)
-                .font(FontId::proportional(font_size))
+                .font(editor_font)
                 .text_color(text_color)
                 .margin(egui::Margin::same(2)),
         );
@@ -1457,23 +1524,25 @@ impl FreemindApp {
         let size = nb.rect.size() * self.view.zoom;
         let r = Rect::from_center_size(d.pointer, size);
         let vis = theme::node_visual_themed(node, nb.branch, nb.depth, self.prefs.theme);
-        painter.rect_filled(
-            r,
-            (6.0 * self.view.zoom).max(2.0),
-            theme::with_alpha(vis.fill, 180),
-        );
+        let radius = match vis.shape {
+            theme::NodeShape::Bubble => (r.height() * 0.5).max(2.0),
+            _ => (6.0 * self.view.zoom).max(2.0),
+        };
+        painter.rect_filled(r, radius, theme::with_alpha(vis.fill, 180));
         painter.rect_stroke(
             r,
-            (6.0 * self.view.zoom).max(2.0),
+            radius,
             Stroke::new(2.0_f32, theme::DROP_TARGET),
             StrokeKind::Outside,
         );
-        let font = FontId::proportional(
+        let font = text::node_font_id(
             quantize(self.style.node_font_size(node, nb.depth) * self.view.zoom).max(8.0),
+            node,
+            text::node_is_bold(node, nb.depth),
         );
         let wrap_w = self
             .style
-            .max_text_w
+            .node_wrap_width(node)
             .map(|w| (w * self.view.zoom).max(24.0))
             .unwrap_or(f32::INFINITY);
         let galley = painter.layout(node.text.clone(), font, vis.text, wrap_w);
@@ -1743,14 +1812,27 @@ fn bezier_points_culled(
     canvas: Rect,
     pad: f32,
 ) -> Vec<Pos2> {
-    const N: usize = 24;
+    bezier_points_culled_n(p0, c1, c2, p3, canvas, pad, 24)
+}
+
+/// 与 `bezier_points_culled` 相同，但可指定采样段数（虚线段需要更密的采样点）。
+fn bezier_points_culled_n(
+    p0: Pos2,
+    c1: Pos2,
+    c2: Pos2,
+    p3: Pos2,
+    canvas: Rect,
+    pad: f32,
+    n: usize,
+) -> Vec<Pos2> {
+    let n = n.max(1);
     let bounds = canvas.expand(pad);
     let dx = p3.x - p0.x;
     let dy = p3.y - p0.y;
-    let mut pts = Vec::with_capacity(N + 1);
+    let mut pts = Vec::with_capacity(n + 1);
     pts.push(p0);
-    for i in 1..=N {
-        let t = i as f32 / N as f32;
+    for i in 1..=n {
+        let t = i as f32 / n as f32;
         let u = 1.0 - t;
         let x =
             u * u * u * p0.x + 3.0 * u * u * t * c1.x + 3.0 * u * t * t * c2.x + t * t * t * p3.x;
@@ -1764,6 +1846,48 @@ fn bezier_points_culled(
         }
     }
     pts
+}
+
+/// 绘制节点云框（T35）：填充/描边颜色与 SVG 导出一致；未知形状按 ARC 显示。
+fn paint_cloud(
+    painter: &egui::Painter,
+    rect: Rect,
+    color: Color32,
+    shape: theme::CloudShape,
+    z: f32,
+) {
+    let fill = theme::cloud_fill_color(color);
+    let stroke = Stroke::new(
+        (theme::CLOUD_STROKE_WIDTH * z).max(1.0),
+        theme::cloud_stroke_color(color),
+    );
+    match shape {
+        theme::CloudShape::Star => {
+            let pts =
+                theme::star_points(rect.center(), rect.width() / 2.0, rect.height() / 2.0, 10);
+            // 星形是非凸多边形：填充拆成以中心为顶点的凸三角形，描边单独闭合绘制
+            for i in 0..pts.len() {
+                let a = pts[i];
+                let b = pts[(i + 1) % pts.len()];
+                painter.add(egui::Shape::convex_polygon(
+                    vec![rect.center(), a, b],
+                    fill,
+                    Stroke::NONE,
+                ));
+            }
+            painter.add(egui::Shape::closed_line(pts, stroke));
+        }
+        other => {
+            let radius = match other {
+                theme::CloudShape::RoundRect => 8.0,
+                theme::CloudShape::Rect => 2.0,
+                _ => 14.0,
+            };
+            let r = (radius * z).max(1.0);
+            painter.rect_filled(rect, r, fill);
+            painter.rect_stroke(rect, r, stroke, StrokeKind::Inside);
+        }
+    }
 }
 
 /// 生成树边的贝塞尔折线形状；只有两个点（多数屏幕外长边在首段就离开画布）时用
@@ -1964,6 +2088,7 @@ mod tests {
             search: SearchState::default(),
             filter: crate::app::FilterState::default(),
             prefs: AppPrefs::default(),
+            color_inputs: crate::app::StyleColorInputs::default(),
             canvas: Rect::NOTHING,
             fit_pending: false,
             ensure_visible_pending: None,
@@ -2442,6 +2567,8 @@ mod tests {
         // 首帧会真实走一次带 egui 字体测量的布局；第二帧走缓存布局与全部绘制路径
         // （树边批量提交、节点视口裁剪、箭头链接、缩略图去重、节点交互遍历）。
         let ctx = egui::Context::default();
+        // 画布使用粗体字体族与节点字体族，测试上下文需要先安装字体定义。
+        crate::text::install_fonts(&ctx);
         let input = || egui::RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0))),
             ..Default::default()
@@ -2471,11 +2598,105 @@ mod tests {
         );
     }
 
+    /// T32/T35：气泡/叉形/自定义边框虚线/各类云框/虚线点线连线在画布上可正常绘制。
+    #[test]
+    fn t32_t35_画布新样式渲染冒烟() {
+        let (mut map, _) = sample_map();
+        let root = map.root.id;
+        {
+            let n = map.find_mut(root).unwrap();
+            n.style = Some("bubble".into());
+            n.background = Some("#eef2ff".into());
+            n.border_color = Some("#ff0000".into());
+            n.border_width = Some(2.5);
+            n.border_dash = Some("DASHES".into());
+            n.padding_x = Some(18.0);
+            n.padding_y = Some(8.0);
+            n.max_width = Some(160.0);
+            n.cloud = Some("#60a5fa".into());
+            n.cloud_shape = Some("STAR".into());
+        }
+        let fork = map.add_child(root, "叉形节点", None).unwrap();
+        {
+            let n = map.find_mut(fork).unwrap();
+            n.style = Some("fork".into());
+            n.font = Some(crate::model::NodeFont {
+                name: Some("Microsoft YaHei".into()),
+                size: Some(16.0),
+                bold: false,
+                italic: true,
+            });
+            n.border_color = Some("#16a34a".into());
+            n.border_width = Some(2.0);
+            n.border_dash = Some("DISTANT_DOTS".into());
+            n.cloud = Some("#fbbf24".into());
+            n.cloud_shape = Some("ROUND_RECT".into());
+        }
+        let dashed = map.add_child(root, "虚线直线节点", None).unwrap();
+        map.find_mut(dashed).unwrap().edge = Some(crate::model::EdgeStyle {
+            color: Some("#ff0000".into()),
+            style: Some("linear".into()),
+            width: Some(3.0),
+            dash: Some("DASHES".into()),
+        });
+        let elbow = map.add_child(root, "点线折线节点", None).unwrap();
+        map.find_mut(elbow).unwrap().edge = Some(crate::model::EdgeStyle {
+            color: Some("#2e86ab".into()),
+            style: Some("horizontal".into()),
+            width: Some(2.0),
+            dash: Some("DISTANT_DOTS".into()),
+        });
+        let hidden = map.add_child(root, "隐藏连线节点", None).unwrap();
+        map.find_mut(hidden).unwrap().edge = Some(crate::model::EdgeStyle {
+            color: Some("#123456".into()),
+            style: Some("hide_edge".into()),
+            width: None,
+            dash: None,
+        });
+        let unknown = map.add_child(root, "未知样式节点", None).unwrap();
+        {
+            let n = map.find_mut(unknown).unwrap();
+            n.style = Some("flower".into());
+            n.cloud = Some("#a78bfa".into());
+            n.cloud_shape = Some("HEXAGON".into());
+            n.edge = Some(crate::model::EdgeStyle {
+                color: Some("#abcdef".into()),
+                style: Some("weird_style".into()),
+                width: Some(2.0),
+                dash: Some("zigzag".into()),
+            });
+            n.icons = vec!["Mail".into(), "unknown-icon-x".into(), "full-1".into()];
+        }
+        let mut app = test_app(map);
+        let ctx = egui::Context::default();
+        crate::text::install_fonts(&ctx);
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 800.0))),
+            ..Default::default()
+        };
+        let first = ctx.run(input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.canvas_ui(ui, ctx));
+        });
+        assert!(!first.shapes.is_empty(), "含新样式的首帧画布应产生绘制形状");
+        let second = ctx.run(input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.canvas_ui(ui, ctx));
+        });
+        assert!(!second.shapes.is_empty(), "缓存布局帧应继续绘制");
+        // 布局已考虑节点内边距：根节点宽度大于纯文字宽度 + 2*18
+        let nb = app.layout.boxes.get(&root).unwrap();
+        assert!(nb.rect.width() >= 18.0 * 2.0 + 1.0);
+        assert_eq!(
+            app.map.find(unknown).unwrap().style.as_deref(),
+            Some("flower")
+        );
+    }
+
     #[test]
     fn 双指捏合缩放平移并抑制单指交互() {
         let (map, _) = sample_map();
         let mut app = test_app(map);
         let ctx = egui::Context::default();
+        crate::text::install_fonts(&ctx);
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0));
         let raw = |time: f64, events: Vec<egui::Event>| egui::RawInput {
             screen_rect: Some(screen),

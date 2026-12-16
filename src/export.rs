@@ -9,7 +9,7 @@ use crate::layout::{Layout, LayoutStyle, Side};
 use crate::model::{MindMap, Node, NodeId};
 use crate::theme;
 use anyhow::{anyhow, Result};
-use egui::ColorImage;
+use egui::{pos2, vec2, Color32, ColorImage, Rect};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -512,6 +512,47 @@ fn notes_appendix_svg(entries: &[(String, String)], width: f32, top: f32) -> (St
     (out, added_h)
 }
 
+/// SVG 线型属性片段（T35）：实线或未知线型返回空串，虚线/点线输出 `stroke-dasharray`。
+fn svg_dash_attr(kind: theme::DashKind) -> String {
+    let pattern = kind.pattern();
+    if pattern.is_empty() {
+        return String::new();
+    }
+    let values: Vec<String> = pattern.iter().map(|v| format!("{v}")).collect();
+    format!(" stroke-dasharray=\"{}\"", values.join(" "))
+}
+
+/// 云框 SVG 片段（T35）：与画布使用同一颜色透明度、描边宽度与星形顶点算法。
+fn cloud_svg(r: Rect, color: Color32, shape: theme::CloudShape) -> String {
+    let hex = theme::to_hex(color);
+    let opacity = theme::CLOUD_FILL_OPACITY;
+    let sw = theme::CLOUD_STROKE_WIDTH;
+    if shape == theme::CloudShape::Star {
+        let pts = theme::star_points(r.center(), r.width() / 2.0, r.height() / 2.0, 10);
+        let points: Vec<String> = pts
+            .iter()
+            .map(|p| format!("{:.1},{:.1}", p.x, p.y))
+            .collect();
+        return format!(
+            "<polygon points=\"{}\" fill=\"{hex}\" fill-opacity=\"{opacity}\" stroke=\"{hex}\" stroke-width=\"{sw:.1}\"/>\n",
+            points.join(" ")
+        );
+    }
+    let rx = match shape {
+        theme::CloudShape::Arc | theme::CloudShape::Unknown => 14.0,
+        theme::CloudShape::RoundRect => 8.0,
+        theme::CloudShape::Rect => 2.0,
+        theme::CloudShape::Star => unreachable!(),
+    };
+    format!(
+        "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"{rx:.1}\" fill=\"{hex}\" fill-opacity=\"{opacity}\" stroke=\"{hex}\" stroke-width=\"{sw:.1}\"/>\n",
+        r.left(),
+        r.top(),
+        r.width(),
+        r.height()
+    )
+}
+
 fn draw_edges(map: &MindMap, layout: &Layout, node: &Node, ox: f32, oy: f32, out: &mut String) {
     let _ = map;
     let nb = match layout.boxes.get(&node.id) {
@@ -538,19 +579,32 @@ fn draw_edges(map: &MindMap, layout: &Layout, node: &Node, ox: f32, oy: f32, out
                 cb.rect.center().y + oy,
             )
         };
-        let color = theme::edge_color_for(c, cb.branch);
-        let width = theme::edge_width_for(c);
-        if theme::edge_is_linear(c) {
-            out.push_str(&format!(
-                "<line x1=\"{x1:.1}\" y1=\"{y1:.1}\" x2=\"{x2:.1}\" y2=\"{y2:.1}\" stroke=\"{}\" stroke-width=\"{width:.1}\" stroke-linecap=\"round\"/>\n",
-                theme::to_hex(color)
-            ));
-        } else {
-            let cx = (x1 + x2) / 2.0;
-            out.push_str(&format!(
-                "<path d=\"M {x1:.1},{y1:.1} C {cx:.1},{y1:.1} {cx:.1},{y2:.1} {x2:.1},{y2:.1}\" fill=\"none\" stroke=\"{}\" stroke-width=\"{width:.1}\" stroke-linecap=\"round\"/>\n",
-                theme::to_hex(color)
-            ));
+        let shape = theme::edge_shape(c);
+        if shape != theme::EdgeShape::Hidden {
+            let color = theme::to_hex(theme::edge_color_for(c, cb.branch));
+            let width = theme::edge_width_for(c);
+            let dash = svg_dash_attr(theme::edge_dash(c));
+            match shape {
+                theme::EdgeShape::Straight => {
+                    out.push_str(&format!(
+                        "<line x1=\"{x1:.1}\" y1=\"{y1:.1}\" x2=\"{x2:.1}\" y2=\"{y2:.1}\" stroke=\"{color}\" stroke-width=\"{width:.1}\" stroke-linecap=\"round\"{dash}/>\n"
+                    ));
+                }
+                theme::EdgeShape::Elbow => {
+                    // 折线：父节点先水平伸出，再垂直转折，最后水平连到子节点
+                    let mx = (x1 + x2) / 2.0;
+                    out.push_str(&format!(
+                        "<path d=\"M {x1:.1},{y1:.1} L {mx:.1},{y1:.1} L {mx:.1},{y2:.1} L {x2:.1},{y2:.1}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"{width:.1}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"{dash}/>\n"
+                    ));
+                }
+                _ => {
+                    // 曲线、未知样式（保留原值并按曲线显示/导出）与 summary 均按贝塞尔曲线
+                    let cx = (x1 + x2) / 2.0;
+                    out.push_str(&format!(
+                        "<path d=\"M {x1:.1},{y1:.1} C {cx:.1},{y1:.1} {cx:.1},{y2:.1} {x2:.1},{y2:.1}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"{width:.1}\" stroke-linecap=\"round\"{dash}/>\n"
+                    ));
+                }
+            }
         }
     }
     for c in &node.children {
@@ -622,37 +676,52 @@ fn draw_svg_node(
     let r = nb.rect;
     let (x, y, w, h) = (r.left() + ox, r.top() + oy, r.width(), r.height());
 
-    // 云框画在节点主体之下，避免半透明遮盖节点背景色
+    // 云框画在节点主体之下，避免半透明遮盖节点背景色（T35：填充色与形状）
     if let Some(cloud) = &node.cloud {
         let c = theme::cloud_color(cloud);
-        out.push_str(&format!(
-            "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"14\" fill=\"{}\" fill-opacity=\"0.18\" stroke=\"{}\" stroke-width=\"1.5\"/>\n",
-            x - 6.0,
-            y - 6.0,
-            w + 12.0,
-            h + 12.0,
-            theme::to_hex(c),
-            theme::to_hex(c)
-        ));
+        let shape = theme::cloud_shape(node);
+        let cloud_rect = Rect::from_min_size(pos2(x - 6.0, y - 6.0), vec2(w + 12.0, h + 12.0));
+        out.push_str(&cloud_svg(cloud_rect, c, shape));
     }
 
-    out.push_str(&format!(
-        "<rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" rx=\"6\" fill=\"{}\" stroke=\"{}\" stroke-width=\"1\"/>\n",
-        theme::to_hex(vis.fill),
-        theme::to_hex(vis.border.color)
-    ));
+    // 节点主体（T32：默认圆角 / 气泡胶囊 / 叉形下划线；边框颜色、宽度与线型）
+    let radius = theme::node_corner_radius(vis.shape, h);
+    let border_dash = svg_dash_attr(vis.border_dash);
+    match vis.shape {
+        theme::NodeShape::Fork => {
+            // 叉形：不填充节点矩形，只画底部下划线
+            let by = y + h - 0.5;
+            out.push_str(&format!(
+                "<line x1=\"{:.1}\" y1=\"{by:.1}\" x2=\"{:.1}\" y2=\"{by:.1}\" stroke=\"{}\" stroke-width=\"{:.1}\" stroke-linecap=\"round\"{border_dash}/>\n",
+                x + 2.0,
+                x + w - 2.0,
+                theme::to_hex(vis.border.color),
+                vis.border.width
+            ));
+        }
+        _ => {
+            out.push_str(&format!(
+                "<rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" rx=\"{radius:.1}\" fill=\"{}\" stroke=\"{}\" stroke-width=\"{:.1}\"{border_dash}/>\n",
+                theme::to_hex(vis.fill),
+                theme::to_hex(vis.border.color),
+                vis.border.width
+            ));
+        }
+    }
 
     let font_size = style.node_font_size(node, nb.depth);
+    let (pad_x, _pad_y) = style.node_pad(node);
+    let wrap_w = style.node_wrap_width(node);
     let icon_gap = if node.icons.is_empty() { 0.0 } else { 3.0 };
     let icons_w = style.icons_width(node.icons.len()) + icon_gap;
     // 图标统一位于节点左侧
     for (i, icon) in node.icons.iter().enumerate() {
-        let cx = r.left() + ox + style.pad_x + i as f32 * style.icon_w + 7.0;
+        let cx = r.left() + ox + pad_x + i as f32 * style.icon_w + 7.0;
         let cy = r.center().y + oy;
         out.push_str(&crate::icons::svg(icon, cx, cy, 14.0));
     }
     // 统一在图标右侧起始绘制文字，避免左侧分支出现图标与文字重叠
-    let tx = r.left() + ox + style.pad_x + icons_w;
+    let tx = r.left() + ox + pad_x + icons_w;
     if let Some(html) = node.rich_html.as_deref() {
         // 富文本：混合样式 / 图片由 rich 模块生成 SVG 片段
         let doc = crate::rich::parse_html(html);
@@ -661,16 +730,16 @@ fn draw_svg_node(
             tx,
             r.center().y + oy,
             font_size,
-            style.max_text_w,
+            wrap_w,
             vis.text,
             base_dir,
         ));
     } else {
-        let lines = crate::text::wrap_text_approx(&node.text, font_size, style.max_text_w);
+        let lines = crate::text::wrap_text_approx(&node.text, font_size, wrap_w);
         let line_h = font_size * 1.25;
         let total_h = line_h * lines.len() as f32;
         let mut ty = r.center().y + oy - total_h / 2.0 + line_h / 2.0 + font_size * 0.35;
-        let weight = if node.font.as_ref().map(|f| f.bold).unwrap_or(false) || nb.depth <= 1 {
+        let weight = if crate::text::node_is_bold(node, nb.depth) {
             "bold"
         } else {
             "normal"
@@ -680,9 +749,14 @@ fn draw_svg_node(
         } else {
             "normal"
         };
+        // 字体族（T32）：界面按字体名选用比例/等宽族，SVG 写入原名称 + 通用族回退
+        let font_family =
+            crate::text::css_font_family(node.font.as_ref().and_then(|f| f.name.as_deref()))
+                .map(|f| format!(" font-family=\"{}\"", esc_xml(&f)))
+                .unwrap_or_default();
         for line in &lines {
             out.push_str(&format!(
-                "<text x=\"{tx:.1}\" y=\"{ty:.1}\" font-size=\"{font_size:.1}\" font-weight=\"{weight}\" font-style=\"{font_style}\" fill=\"{}\" text-anchor=\"start\">{}</text>\n",
+                "<text x=\"{tx:.1}\" y=\"{ty:.1}\" font-size=\"{font_size:.1}\" font-weight=\"{weight}\" font-style=\"{font_style}\" fill=\"{}\"{font_family} text-anchor=\"start\">{}</text>\n",
                 theme::to_hex(vis.text),
                 esc_xml(line)
             ));
@@ -701,7 +775,7 @@ fn draw_svg_node(
         .as_deref()
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
-    let mut badge_right = r.right() + ox - style.pad_x - 5.0;
+    let mut badge_right = r.right() + ox - pad_x - 5.0;
     let cy = r.center().y + oy;
     if has_link {
         out.push_str(&format!(
@@ -1179,7 +1253,78 @@ fn paint_export_badge(
     );
 }
 
-/// 画树边（与 SVG 导出相同的端点/贝塞尔规则，浅色主题）。
+/// 采样三次贝塞尔曲线为折线（T35 虚线切段用；逻辑坐标）。
+fn export_cubic_points(
+    p0: egui::Pos2,
+    c1: egui::Pos2,
+    c2: egui::Pos2,
+    p3: egui::Pos2,
+    n: usize,
+) -> Vec<egui::Pos2> {
+    let n = n.max(1);
+    let mut pts = Vec::with_capacity(n + 1);
+    pts.push(p0);
+    for i in 1..=n {
+        let t = i as f32 / n as f32;
+        let u = 1.0 - t;
+        pts.push(egui::pos2(
+            u * u * u * p0.x + 3.0 * u * u * t * c1.x + 3.0 * u * t * t * c2.x + t * t * t * p3.x,
+            u * u * u * p0.y + 3.0 * u * u * t * c1.y + 3.0 * u * t * t * c2.y + t * t * t * p3.y,
+        ));
+    }
+    pts
+}
+
+/// 按虚线/点线节拍绘制折线（T35；与画布 `dashed_polyline` 同一节拍算法）。
+fn paint_export_dashed(
+    painter: &egui::Painter,
+    points: &[egui::Pos2],
+    pattern: &[f32],
+    stroke: egui::Stroke,
+) {
+    for seg in theme::dash_segments(points, pattern) {
+        painter.line_segment(seg, stroke);
+    }
+}
+
+/// 离屏位图云框（T35）：形状/填色/描边与 SVG 导出、画布一致。
+fn paint_export_cloud(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    color: Color32,
+    shape: theme::CloudShape,
+) {
+    let fill = theme::cloud_fill_color(color);
+    let stroke = egui::Stroke::new(theme::CLOUD_STROKE_WIDTH, theme::cloud_stroke_color(color));
+    match shape {
+        theme::CloudShape::Star => {
+            let pts =
+                theme::star_points(rect.center(), rect.width() / 2.0, rect.height() / 2.0, 10);
+            // 星形为非凸多边形：填充拆成以中心为顶点的凸三角形，描边单独闭合绘制
+            for i in 0..pts.len() {
+                let a = pts[i];
+                let b = pts[(i + 1) % pts.len()];
+                painter.add(egui::Shape::convex_polygon(
+                    vec![rect.center(), a, b],
+                    fill,
+                    egui::Stroke::NONE,
+                ));
+            }
+            painter.add(egui::Shape::closed_line(pts, stroke));
+        }
+        other => {
+            let radius = match other {
+                theme::CloudShape::RoundRect => 8.0,
+                theme::CloudShape::Rect => 2.0,
+                _ => 14.0,
+            };
+            painter.rect_filled(rect, radius, fill);
+            painter.rect_stroke(rect, radius, stroke, egui::StrokeKind::Inside);
+        }
+    }
+}
+
+/// 画树边（T35：与 SVG 导出/画布相同的端点、形状、虚线、线宽与隐藏规则，浅色主题）。
 fn paint_export_edges(painter: &egui::Painter, map: &MindMap, layout: &Layout, ox: f32, oy: f32) {
     fn walk(painter: &egui::Painter, node: &Node, layout: &Layout, ox: f32, oy: f32) {
         let Some(nb) = layout.boxes.get(&node.id) else {
@@ -1189,6 +1334,10 @@ fn paint_export_edges(painter: &egui::Painter, map: &MindMap, layout: &Layout, o
             let Some(cb) = layout.boxes.get(&c.id) else {
                 continue;
             };
+            let shape = theme::edge_shape(c);
+            if shape == theme::EdgeShape::Hidden {
+                continue;
+            }
             let (p1, p2) = if cb.side == Side::Left {
                 (
                     egui::pos2(nb.rect.left() + ox, nb.rect.center().y + oy),
@@ -1202,21 +1351,44 @@ fn paint_export_edges(painter: &egui::Painter, map: &MindMap, layout: &Layout, o
             };
             let width = theme::edge_width_for(c);
             let stroke = egui::Stroke::new(width, theme::edge_color_for(c, cb.branch));
-            if theme::edge_is_linear(c) {
-                painter.line_segment([p1, p2], stroke);
+            let pattern = theme::edge_dash(c).pattern();
+            let mid = (p2.x - p1.x).abs() * 0.5;
+            let s = if cb.side == Side::Left { -1.0 } else { 1.0 };
+            let c1 = egui::pos2(p1.x + s * mid, p1.y);
+            let c2 = egui::pos2(p2.x - s * mid, p2.y);
+            if pattern.is_empty() {
+                match shape {
+                    theme::EdgeShape::Straight => {
+                        painter.line_segment([p1, p2], stroke);
+                    }
+                    theme::EdgeShape::Elbow => {
+                        let mx = (p1.x + p2.x) / 2.0;
+                        painter.add(egui::Shape::line(
+                            vec![p1, egui::pos2(mx, p1.y), egui::pos2(mx, p2.y), p2],
+                            stroke,
+                        ));
+                    }
+                    _ => {
+                        painter.add(egui::Shape::CubicBezier(
+                            egui::epaint::CubicBezierShape::from_points_stroke(
+                                [p1, c1, c2, p2],
+                                false,
+                                egui::Color32::TRANSPARENT,
+                                stroke,
+                            ),
+                        ));
+                    }
+                }
             } else {
-                let mid = (p2.x - p1.x).abs() * 0.5;
-                let s = if cb.side == Side::Left { -1.0 } else { 1.0 };
-                let c1 = egui::pos2(p1.x + s * mid, p1.y);
-                let c2 = egui::pos2(p2.x - s * mid, p2.y);
-                painter.add(egui::Shape::CubicBezier(
-                    egui::epaint::CubicBezierShape::from_points_stroke(
-                        [p1, c1, c2, p2],
-                        false,
-                        egui::Color32::TRANSPARENT,
-                        stroke,
-                    ),
-                ));
+                let pts: Vec<egui::Pos2> = match shape {
+                    theme::EdgeShape::Straight => vec![p1, p2],
+                    theme::EdgeShape::Elbow => {
+                        let mx = (p1.x + p2.x) / 2.0;
+                        vec![p1, egui::pos2(mx, p1.y), egui::pos2(mx, p2.y), p2]
+                    }
+                    _ => export_cubic_points(p1, c1, c2, p2, 48),
+                };
+                paint_export_dashed(painter, &pts, pattern, stroke);
             }
         }
         for c in &node.children {
@@ -1296,44 +1468,63 @@ fn paint_export_node(
         egui::pos2(r.right() + ox, r.bottom() + oy),
     );
     let vis = theme::node_visual(node, nb.branch, nb.depth);
+    let (pad_x, _pad_y) = style.node_pad(node);
+    let wrap_w = style.node_wrap_width(node);
 
-    // 云框（在节点下层，兼容无 COLOR 属性的 <cloud/>）
+    // 云框（T35：形状/填色/描边与 SVG、画布一致，在节点下层）
     if let Some(cloud_raw) = node.cloud.as_deref() {
-        let cloud = theme::cloud_color(cloud_raw);
-        let cr = rect.expand(6.0);
-        painter.rect_filled(cr, 14.0, theme::with_alpha(cloud, 36));
-        painter.rect_stroke(
-            cr,
-            14.0,
-            egui::Stroke::new(1.5, theme::with_alpha(cloud, 170)),
-            egui::StrokeKind::Inside,
+        paint_export_cloud(
+            painter,
+            rect.expand(6.0),
+            theme::cloud_color(cloud_raw),
+            theme::cloud_shape(node),
         );
     }
 
-    // 节点主体
-    painter.rect_filled(rect, 6.0, vis.fill);
-    painter.rect_stroke(
-        rect,
-        6.0,
-        egui::Stroke::new(vis.border.width.max(1.0), vis.border.color),
-        egui::StrokeKind::Inside,
-    );
+    // 节点主体（T32：默认圆角 / 气泡胶囊 / 叉形下划线；T35：边框颜色、宽度、线型）
+    let border_stroke = egui::Stroke::new(vis.border.width, vis.border.color);
+    let border_pattern = vis.border_dash.pattern();
+    match vis.shape {
+        theme::NodeShape::Fork => {
+            let by = rect.bottom() - 0.5;
+            let p1 = egui::pos2(rect.left() + 2.0, by);
+            let p2 = egui::pos2(rect.right() - 2.0, by);
+            if border_pattern.is_empty() {
+                painter.line_segment([p1, p2], border_stroke);
+            } else {
+                paint_export_dashed(painter, &[p1, p2], border_pattern, border_stroke);
+            }
+        }
+        _ => {
+            let radius = match vis.shape {
+                theme::NodeShape::Bubble => (rect.height() * 0.5).max(2.0),
+                _ => 6.0,
+            };
+            painter.rect_filled(rect, radius, vis.fill);
+            if border_pattern.is_empty() {
+                painter.rect_stroke(rect, radius, border_stroke, egui::StrokeKind::Inside);
+            } else {
+                let pts = theme::rounded_rect_points(rect, radius, 4);
+                paint_export_dashed(painter, &pts, border_pattern, border_stroke);
+            }
+        }
+    }
 
-    // 图标（统一位于节点左侧）
+    // 图标（统一位于节点左侧，使用节点内边距）
     for (i, icon) in node.icons.iter().enumerate() {
-        let cx = rect.left() + style.pad_x + i as f32 * style.icon_w + 7.0;
+        let cx = rect.left() + pad_x + i as f32 * style.icon_w + 7.0;
         crate::icons::paint(painter, egui::pos2(cx, rect.center().y), 14.0, icon);
     }
 
-    // 文字：支持折行与富文本；统一位于图标右侧
+    // 文字：按节点折行宽度与字体族/粗体规则绘制；统一位于图标右侧
     let font_size = style.node_font_size(node, nb.depth);
     let icon_gap = if node.icons.is_empty() { 0.0 } else { 3.0 };
     let icons_w = style.icons_width(node.icons.len()) + icon_gap;
-    let left = rect.left() + style.pad_x + icons_w;
+    let left = rect.left() + pad_x + icons_w;
     if let Some(html) = node.rich_html.as_deref() {
         if !html.trim().is_empty() {
             let doc = crate::rich::parse_html(html);
-            let wrap_width = style.max_text_w;
+            let wrap_width = wrap_w;
             let h = crate::rich::measure_doc(ctx, &doc, font_size, wrap_width, base_dir, 1.0).y;
             let top = rect.center().y - h / 2.0;
             crate::rich::paint_doc(
@@ -1349,9 +1540,10 @@ fn paint_export_node(
             );
         }
     } else {
-        let font = egui::FontId::proportional(font_size);
-        let wrap_w = style.max_text_w.unwrap_or(f32::INFINITY);
-        let galley = painter.layout(node.text.clone(), font, vis.text, wrap_w);
+        let font =
+            crate::text::node_font_id(font_size, node, crate::text::node_is_bold(node, nb.depth));
+        let wrap = wrap_w.unwrap_or(f32::INFINITY);
+        let galley = painter.layout(node.text.clone(), font, vis.text, wrap);
         let pos = egui::pos2(left, rect.center().y - galley.size().y / 2.0);
         painter.galley(pos, galley, vis.text);
     }
@@ -1367,7 +1559,7 @@ fn paint_export_node(
         .as_deref()
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
-    let mut bx = rect.right() - (style.pad_x + 5.0);
+    let mut bx = rect.right() - (pad_x + 5.0);
     if has_link {
         paint_export_badge(
             painter,
@@ -1719,15 +1911,17 @@ fn layout_for_export(
     base_dir: Option<&Path>,
 ) -> Layout {
     crate::layout::layout(map, style, |n, font| {
+        // T32/T35：节点级折行宽度与字体族/粗体需与界面、SVG 导出保持一致。
+        let wrap_w = style.node_wrap_width(n);
         if n.rich_html.is_some() {
-            let m = crate::rich::measure_node(ctx, n, font, style.max_text_w, base_dir);
+            let m = crate::rich::measure_node(ctx, n, font, wrap_w, base_dir);
             if m.y > 0.0 {
                 m
             } else {
-                crate::text::measure_text(ctx, &n.text, font, style.max_text_w)
+                crate::text::measure_node_text(ctx, n, font, wrap_w)
             }
         } else {
-            crate::text::measure_text(ctx, &n.text, font, style.max_text_w)
+            crate::text::measure_node_text(ctx, n, font, wrap_w)
         }
     })
 }
@@ -1935,6 +2129,7 @@ mod tests {
                 color: Some("#ff0000".into()),
                 style: Some("linear".into()),
                 width: Some(3.0),
+                ..Default::default()
             });
             n.arrowlinks.push(crate::model::ArrowLink {
                 destination: "ID_root".into(),
@@ -3122,5 +3317,417 @@ mod tests {
             &BitmapOptions::default(),
         )
         .is_err());
+    }
+
+    /// 用固定近似测量生成 SVG，便于断言样式与尺寸。
+    fn svg_for_style_test(map: &MindMap) -> String {
+        let style = LayoutStyle::default();
+        let lay = crate::layout::layout(map, &style, |n, f| {
+            egui::vec2(n.text.chars().count() as f32 * f * 0.6, f * 1.2)
+        });
+        to_svg_with_base(map, &lay, &style, None)
+    }
+
+    #[test]
+    fn t32_t35_svg输出气泡叉形边框云框与连线样式() {
+        use crate::model::{EdgeStyle, NodeFont};
+        let mut m = MindMap::with_root_text("根");
+        {
+            let n = &mut m.root;
+            n.style = Some("bubble".into());
+            n.background = Some("#eef2ff".into());
+            n.color = Some("#112233".into());
+            n.max_width = Some(120.0);
+            n.padding_x = Some(20.0);
+            n.padding_y = Some(8.0);
+            n.border_color = Some("#ff0000".into());
+            n.border_width = Some(2.5);
+            n.border_dash = Some("DASHES".into());
+            n.cloud = Some("#60a5fa".into());
+            n.cloud_shape = Some("ROUND_RECT".into());
+        }
+        let fork = m.add_child(1, "叉形子节点", None).unwrap();
+        {
+            let n = m.find_mut(fork).unwrap();
+            n.style = Some("fork".into());
+            n.font = Some(NodeFont {
+                name: Some("Microsoft YaHei".into()),
+                size: Some(16.0),
+                bold: false,
+                italic: true,
+            });
+            n.border_color = Some("#16a34a".into());
+            n.border_width = Some(2.0);
+            n.border_dash = Some("DISTANT_DOTS".into());
+        }
+        let dashed = m.add_child(1, "直线虚线", None).unwrap();
+        m.find_mut(dashed).unwrap().edge = Some(EdgeStyle {
+            color: Some("#ff0000".into()),
+            style: Some("linear".into()),
+            width: Some(3.0),
+            dash: Some("DASHES".into()),
+        });
+        let elbow = m.add_child(1, "折线点线", None).unwrap();
+        m.find_mut(elbow).unwrap().edge = Some(EdgeStyle {
+            color: Some("#2e86ab".into()),
+            style: Some("horizontal".into()),
+            width: Some(2.0),
+            dash: Some("DISTANT_DOTS".into()),
+        });
+        let hidden = m.add_child(1, "隐藏连线", None).unwrap();
+        m.find_mut(hidden).unwrap().edge = Some(EdgeStyle {
+            color: Some("#123456".into()),
+            style: Some("hide_edge".into()),
+            width: None,
+            dash: None,
+        });
+        let star_cloud = m.add_child(1, "星形云框", None).unwrap();
+        {
+            let n = m.find_mut(star_cloud).unwrap();
+            n.cloud = Some("#fbbf24".into());
+            n.cloud_shape = Some("STAR".into());
+        }
+        let unknown = m.add_child(1, "未知样式", None).unwrap();
+        {
+            let n = m.find_mut(unknown).unwrap();
+            n.style = Some("flower".into());
+            n.edge = Some(EdgeStyle {
+                color: Some("#abcdef".into()),
+                style: Some("weird_style".into()),
+                width: Some(2.0),
+                dash: Some("zigzag".into()),
+            });
+            n.cloud = Some("#a78bfa".into());
+            n.cloud_shape = Some("HEXAGON".into());
+        }
+        let svg = svg_for_style_test(&m);
+
+        // 气泡（半高圆角胶囊）+ 自定义背景/边框颜色/宽度/虚线
+        assert!(svg.contains("rx=\"18.8\""), "气泡应为胶囊圆角");
+        assert!(svg.contains(
+            "fill=\"#eef2ff\" stroke=\"#ff0000\" stroke-width=\"2.5\" stroke-dasharray=\"7 7\"/>"
+        ));
+        assert!(svg.contains("fill=\"#112233\""), "文字色应输出到 SVG");
+        // 自定义内边距参与尺寸：根节点宽 = 10.8 + 2*20 = 50.8，高 = 21.6 + 2*8 = 37.6
+        assert!(svg.contains("width=\"50.8\""), "水平内边距应参与节点宽度");
+        assert!(svg.contains("height=\"37.6\""), "垂直内边距应参与节点高度");
+        // 圆角矩形云框（与画布统一的填充透明度和描边）
+        assert!(svg.contains(
+            "rx=\"8.0\" fill=\"#60a5fa\" fill-opacity=\"0.18\" stroke=\"#60a5fa\" stroke-width=\"1.5\"/>"
+        ));
+        // 叉形：底部下划线 + 点线 + 字体族/斜体
+        assert!(svg.contains(
+            "stroke=\"#16a34a\" stroke-width=\"2.0\" stroke-linecap=\"round\" stroke-dasharray=\"2 7\"/>"
+        ));
+        assert!(svg.contains("font-family=\"&quot;Microsoft YaHei&quot;, sans-serif\""));
+        assert!(svg.contains("font-style=\"italic\""));
+        // 直线虚线
+        assert!(svg.contains(
+            "stroke=\"#ff0000\" stroke-width=\"3.0\" stroke-linecap=\"round\" stroke-dasharray=\"7 7\"/>"
+        ));
+        // 折线 + 点线
+        assert!(svg.contains(" L "), "折线应输出多段直线路径");
+        assert!(svg.contains(
+            "stroke=\"#2e86ab\" stroke-width=\"2.0\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-dasharray=\"2 7\"/>"
+        ));
+        // 隐藏连线：颜色不出现
+        assert!(!svg.contains("#123456"), "hide_edge 不应绘制连线");
+        // 星形云框
+        assert!(svg.contains(
+            "fill=\"#fbbf24\" fill-opacity=\"0.18\" stroke=\"#fbbf24\" stroke-width=\"1.5\"/>"
+        ));
+        // 未知节点样式/云框/连线/线型：保留原值不报错，按默认形状/云弧/曲线/实线输出
+        assert!(svg.contains("stroke=\"#abcdef\" stroke-width=\"2.0\" stroke-linecap=\"round\"/>"));
+        assert!(svg.contains("rx=\"14.0\" fill=\"#a78bfa\" fill-opacity=\"0.18\""));
+    }
+
+    #[test]
+    fn t32_t35_重开文件后svg导出保持一致() {
+        let xml = r##"<map version="1.0.1">
+  <node TEXT="根" STYLE="bubble" BACKGROUND_COLOR="#eef2ff" MAX_WIDTH="140" SHAPE_HORIZONTAL_MARGIN="16" SHAPE_VERTICAL_MARGIN="9" BORDER_COLOR="#ff0000" BORDER_WIDTH="2" BORDER_DASH="DASHES">
+    <font NAME="SimSun" SIZE="16" BOLD="true"/>
+    <cloud COLOR="#60a5fa" SHAPE="RECT"/>
+    <node TEXT="叉形分支" STYLE="fork">
+      <font NAME="Monospaced" SIZE="12" ITALIC="true"/>
+      <edge COLOR="#00aa00" STYLE="horizontal" WIDTH="3" DASH="DOTS_AND_DASHES"/>
+      <cloud COLOR="#fbbf24" SHAPE="STAR"/>
+    </node>
+    <node TEXT="普通分支">
+      <edge COLOR="#2e86ab" STYLE="weird_style" WIDTH="2" DASH="zigzag"/>
+    </node>
+    <node TEXT="直线点线分支">
+      <edge STYLE="linear" WIDTH="2" DASH="DISTANT_DOTS"/>
+    </node>
+  </node>
+</map>"##;
+        let first = crate::mm::parse(xml.as_bytes()).unwrap();
+        let svg_first = svg_for_style_test(&first);
+        let written = crate::mm::to_xml(&first).unwrap();
+        let reopened = crate::mm::parse(written.as_bytes()).unwrap();
+        let svg_reopened = svg_for_style_test(&reopened);
+        assert_eq!(svg_first, svg_reopened, "保存重开后 SVG 应逐字节一致");
+        assert_eq!(
+            crate::mm::to_xml(&reopened).unwrap(),
+            written,
+            "二次保存应保持幂等"
+        );
+        // 重开后关键样式仍生效
+        assert!(svg_reopened.contains("rx=\"2.0\" fill=\"#60a5fa\" fill-opacity=\"0.18\""));
+        assert!(svg_reopened.contains("font-family=\"&quot;SimSun&quot;, sans-serif\""));
+        assert!(svg_reopened.contains("font-family=\"monospace\""));
+        assert!(svg_reopened.contains("stroke=\"#00aa00\" stroke-width=\"3.0\""));
+        assert!(svg_reopened.contains("stroke-dasharray=\"7 7\""));
+        assert!(svg_reopened.contains("stroke-dasharray=\"2 7 7 7\""));
+        assert!(svg_reopened.contains("stroke=\"#2e86ab\""));
+        assert!(reopened.save_risks().is_empty());
+    }
+
+    /// 判断位图中是否存在满足条件的像素（RGBA 非预乘）。
+    fn bitmap_has_pixel(bmp: &RenderedBitmap, pred: impl Fn(u8, u8, u8, u8) -> bool) -> bool {
+        bmp.rgba
+            .chunks_exact(4)
+            .any(|p| pred(p[0], p[1], p[2], p[3]))
+    }
+
+    /// 集成（T55/T56 × T32/T35/T36）：带新样式的地图在 SVG 与离屏 PNG/JPEG 中
+    /// 均按范围/折叠/备注选项输出；派生副本清除 T23 过滤隐藏且不修改原文档。
+    #[test]
+    fn t55_t56_t32_t35_样式在svg与位图导出选项中一致生效() {
+        use crate::model::{EdgeStyle, NodeFont};
+        let mut m = MindMap::with_root_text("根");
+        {
+            let n = &mut m.root;
+            n.style = Some("bubble".into());
+            n.background = Some("#eef2ff".into());
+            n.color = Some("#112233".into());
+            n.max_width = Some(120.0);
+            n.padding_x = Some(16.0);
+            n.padding_y = Some(8.0);
+            n.border_color = Some("#ff0000".into());
+            n.border_width = Some(2.5);
+            n.border_dash = Some("DASHES".into());
+            n.cloud = Some("#60a5fa".into());
+            n.cloud_shape = Some("STAR".into());
+            n.font = Some(NodeFont {
+                name: Some("Microsoft YaHei".into()),
+                size: Some(16.0),
+                bold: true,
+                italic: false,
+            });
+        }
+        let a = m.add_child(1, "叉形分支", None).unwrap();
+        {
+            let n = m.find_mut(a).unwrap();
+            n.style = Some("fork".into());
+            n.note = Some("备注甲".into());
+            n.border_color = Some("#16a34a".into());
+            n.border_width = Some(2.0);
+            n.border_dash = Some("DISTANT_DOTS".into());
+            n.cloud = Some("#fbbf24".into());
+            n.cloud_shape = Some("ROUND_RECT".into());
+            n.edge = Some(EdgeStyle {
+                color: Some("#ff0000".into()),
+                style: Some("horizontal".into()),
+                width: Some(3.0),
+                dash: Some("DASHES".into()),
+            });
+            n.icons = vec!["Mail".into(), "custom-unknown".into()];
+        }
+        let b = m.add_child(1, "折叠分支", None).unwrap();
+        {
+            let n = m.find_mut(b).unwrap();
+            n.edge = Some(EdgeStyle {
+                color: Some("#00aa00".into()),
+                style: Some("linear".into()),
+                width: Some(2.0),
+                dash: Some("DISTANT_DOTS".into()),
+            });
+        }
+        let b1 = m.add_child(b, "隐藏后代", None).unwrap();
+        {
+            let n = m.find_mut(b1).unwrap();
+            n.note = Some("备注乙".into());
+            n.background = Some("#fef3c7".into());
+        }
+        // 添加子节点会自动展开父节点，因此在挂上后代后再设置折叠状态。
+        m.find_mut(b).unwrap().folded = true;
+        let before = crate::mm::to_xml(&m).unwrap();
+        let style = LayoutStyle::default();
+        let legacy_bopt = BitmapOptions {
+            size: BitmapSize::Scale(1.0),
+            transparent: false,
+        };
+
+        // SVG（GUI 默认选项：全图、展开、含备注附录）：新样式与备注/折叠选项都生效
+        let svg = export_svg_with_options(&m, &style, None, &ExportOptions::default()).unwrap();
+        assert!(svg.contains(
+            "fill=\"#eef2ff\" stroke=\"#ff0000\" stroke-width=\"2.5\" stroke-dasharray=\"7 7\"/>"
+        ));
+        assert!(svg.contains(
+            "fill=\"#60a5fa\" fill-opacity=\"0.18\" stroke=\"#60a5fa\" stroke-width=\"1.5\"/>"
+        ));
+        assert!(svg.contains("font-family=\"&quot;Microsoft YaHei&quot;, sans-serif\""));
+        assert!(svg.contains(
+            "stroke=\"#16a34a\" stroke-width=\"2.0\" stroke-linecap=\"round\" stroke-dasharray=\"2 7\"/>"
+        ));
+        assert!(svg.contains(
+            "stroke=\"#ff0000\" stroke-width=\"3.0\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-dasharray=\"7 7\"/>"
+        ));
+        assert!(svg.contains("fbbf24"));
+        assert!(svg.contains("隐藏后代"));
+        assert!(svg.contains("notes-appendix"));
+        assert!(svg.contains("备注甲") && svg.contains("备注乙"));
+
+        // 折叠选项：仅当前折叠时隐藏后代与其备注不进入 SVG；展开时恢复
+        let current = ExportOptions {
+            fold: ExportFold::Current,
+            ..Default::default()
+        };
+        let svg_current = export_svg_with_options(&m, &style, None, &current).unwrap();
+        assert!(!svg_current.contains("隐藏后代"));
+        assert!(svg_current.contains("折叠分支"));
+        assert!(!svg_current.contains("备注乙"));
+        assert!(svg_current.contains("备注甲"));
+        // 关闭备注：备注与备注附录一并消失，样式仍在
+        let no_notes = ExportOptions {
+            include_notes: false,
+            ..Default::default()
+        };
+        let svg_no_notes = export_svg_with_options(&m, &style, None, &no_notes).unwrap();
+        assert!(!svg_no_notes.contains("notes-appendix"));
+        assert!(!svg_no_notes.contains("备注甲"));
+        assert!(svg_no_notes.contains("fill=\"#eef2ff\""));
+
+        // 分支范围：以叉形分支为根，云框/叉形/边框/图标仍输出
+        let branch_opts = ExportOptions {
+            scope: ExportScope::Branch(a),
+            ..Default::default()
+        };
+        let svg_branch = export_svg_with_options(&m, &style, None, &branch_opts).unwrap();
+        assert!(svg_branch.contains("叉形分支"));
+        assert!(!svg_branch.contains("折叠分支"));
+        assert!(svg_branch.contains(
+            "fill=\"#fbbf24\" fill-opacity=\"0.18\" stroke=\"#fbbf24\" stroke-width=\"1.5\"/>"
+        ));
+        assert!(svg_branch.contains("stroke=\"#16a34a\" stroke-width=\"2.0\""));
+
+        // T23：过滤视图中的隐藏节点不进入导出派生副本（默认展开导出全部节点与备注）
+        let mut filtered = m.clone();
+        filtered.apply_filter_visibility(&[a]);
+        assert!(filtered.find(b1).unwrap().filter_hidden);
+        let svg_filtered =
+            export_svg_with_options(&filtered, &style, None, &ExportOptions::default()).unwrap();
+        assert!(svg_filtered.contains("隐藏后代"));
+        assert!(svg_filtered.contains("折叠分支"));
+        assert!(svg_filtered.contains("备注乙"));
+        assert!(svg_filtered.contains("fill=\"#eef2ff\""));
+        assert!(
+            filtered.find(b1).unwrap().filter_hidden,
+            "导出不应清除原图过滤标记"
+        );
+
+        // T56 离屏位图（1.0 倍率，无备注附录）：新样式真实绘制到像素
+        let expanded_lite = ExportOptions {
+            fold: ExportFold::Expanded,
+            include_notes: false,
+            notes_appendix: false,
+            scope: ExportScope::Whole,
+        };
+        let bmp = render_export_bitmap(&m, &style, None, &expanded_lite, &legacy_bopt).unwrap();
+        assert!(bmp.width > 100 && bmp.height > 60);
+        // 根节点背景 #eef2ff 存在成片像素
+        let bg_count = bmp
+            .rgba
+            .chunks_exact(4)
+            .filter(|p| p[0] == 0xee && p[1] == 0xf2 && p[2] == 0xff && p[3] == 255)
+            .count();
+        assert!(bg_count > 200, "位图应绘制自定义背景色，像素数={bg_count}");
+        // 红色边框/连线
+        assert!(bitmap_has_pixel(&bmp, |r, g, b, a| a == 255
+            && r > 200
+            && g < 90
+            && b < 90));
+        // 星形云框蓝色填充（18% 混白后的蓝色区域）
+        assert!(bitmap_has_pixel(&bmp, |r, g, b, a| a == 255
+            && (200..=240).contains(&r)
+            && (220..=250).contains(&g)
+            && b >= 240
+            && !(r == 255 && g == 255 && b == 255)));
+        // 叉形绿色下划线
+        assert!(bitmap_has_pixel(&bmp, |r, g, b, a| a == 255
+            && r < 90
+            && (120..=200).contains(&g)
+            && b < 110));
+        // 位图/编码确定性：重复渲染一致；PNG/JPEG 均可编码且尺寸一致
+        let bmp2 = render_export_bitmap(&m, &style, None, &expanded_lite, &legacy_bopt).unwrap();
+        assert_eq!(bmp, bmp2);
+        let png = encode_bitmap(bmp.clone(), BitmapFormat::Png).unwrap();
+        let jpg = encode_bitmap(bmp.clone(), BitmapFormat::Jpeg).unwrap();
+        assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        assert_eq!(&jpg[..3], &[0xFF, 0xD8, 0xFF]);
+        let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!((decoded.width(), decoded.height()), (bmp.width, bmp.height));
+        // 无样式地图的位图与带样式位图不同（证明自定义外观/云框/边框参与渲染）
+        fn strip_look(n: &mut Node) {
+            n.style = None;
+            n.background = None;
+            n.color = None;
+            n.max_width = None;
+            n.wrap = None;
+            n.padding_x = None;
+            n.padding_y = None;
+            n.border_color = None;
+            n.border_width = None;
+            n.border_dash = None;
+            n.font = None;
+            n.icons.clear();
+            n.cloud = None;
+            n.cloud_shape = None;
+            n.edge = None;
+            for c in &mut n.children {
+                strip_look(c);
+            }
+        }
+        let mut plain = m.clone();
+        strip_look(&mut plain.root);
+        let bmp_plain =
+            render_export_bitmap(&plain, &style, None, &expanded_lite, &legacy_bopt).unwrap();
+        assert_ne!(bmp.rgba, bmp_plain.rgba);
+
+        // T55 折叠选项接入 T56 位图：当前折叠导出的位图比展开导出更小（隐藏后代被裁剪）
+        let current_lite = ExportOptions {
+            fold: ExportFold::Current,
+            ..expanded_lite
+        };
+        let bmp_current =
+            render_export_bitmap(&m, &style, None, &current_lite, &legacy_bopt).unwrap();
+        let bmp_expanded =
+            render_export_bitmap(&m, &style, None, &expanded_lite, &legacy_bopt).unwrap();
+        assert!(
+            (bmp_current.width as u64) * (bmp_current.height as u64)
+                < (bmp_expanded.width as u64) * (bmp_expanded.height as u64),
+            "当前折叠位图应小于展开位图：{}×{} vs {}×{}",
+            bmp_current.width,
+            bmp_current.height,
+            bmp_expanded.width,
+            bmp_expanded.height
+        );
+        // 备注附录选项接入 T56：含备注附录的位图比不含更高，且样式仍渲染
+        let with_notes = ExportOptions {
+            fold: ExportFold::Expanded,
+            include_notes: true,
+            notes_appendix: true,
+            scope: ExportScope::Whole,
+        };
+        let bmp_notes = render_export_bitmap(&m, &style, None, &with_notes, &legacy_bopt).unwrap();
+        assert!(bmp_notes.height > bmp_expanded.height);
+        assert!(bitmap_has_pixel(&bmp_notes, |r, g, b, a| a == 255
+            && r == 0xee
+            && g == 0xf2
+            && b == 0xff));
+        // 导出全过程不修改原文档（含折叠状态、备注、时间与样式字段）
+        assert_eq!(crate::mm::to_xml(&m).unwrap(), before);
+        assert!(m.find(b).unwrap().folded);
+        assert_eq!(m.find(b1).unwrap().text, "隐藏后代");
     }
 }

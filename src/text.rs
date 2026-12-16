@@ -3,6 +3,7 @@
 //! egui 自带字体不含中文字形，启动时按平台从系统字体目录加载一款中文字体，
 //! 并放到比例字体族首位（ASCII 也一起用同一字体，风格统一）。
 
+use crate::model::Node;
 use egui::{Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Vec2};
 use std::sync::Arc;
 
@@ -145,9 +146,14 @@ pub fn install_fonts(ctx: &Context) -> Option<String> {
     loaded
 }
 
-/// 测量文本显示尺寸（支持 `\n` 换行；当 `max_width` 为 `Some` 时按最大宽度自动折行）。
-pub fn measure_text(ctx: &Context, text: &str, font_size: f32, max_width: Option<f32>) -> Vec2 {
-    let font = FontId::proportional(font_size);
+/// 按指定字体族/字号测量文本（`max_width` 为 `Some` 时按最大宽度折行）。
+pub fn measure_text_with_font(
+    ctx: &Context,
+    text: &str,
+    font: FontId,
+    max_width: Option<f32>,
+) -> Vec2 {
+    let font_size = font.size;
     if text.is_empty() {
         // 空节点保留一个字符的宽度，便于双击选中
         let galley = ctx.fonts(|f| f.layout_no_wrap("　".to_owned(), font, Color32::WHITE));
@@ -157,6 +163,76 @@ pub fn measure_text(ctx: &Context, text: &str, font_size: f32, max_width: Option
     let galley = ctx.fonts(|f| f.layout(text.to_owned(), font, Color32::WHITE, wrap));
     let sz = galley.size();
     Vec2::new(sz.x, sz.y.max(font_size * 1.2))
+}
+
+/// 根据 `<font NAME>` 选择界面可用的字体族（T32）。
+///
+/// egui 只加载了比例/等宽两个系统字体族，因此等宽类名称映射到 `Monospace`，
+/// 其余（含衬线与中文字体名）回退到已加载的中文比例字体；导出 SVG/界面仍写入
+/// 原始 `NAME`，保证重开与导出不丢字体名。
+pub fn family_for(name: Option<&str>) -> FontFamily {
+    match name.map(|n| n.to_ascii_lowercase()).as_deref() {
+        Some(n) if n.contains("mono") || n.contains("courier") || n.contains("consolas") => {
+            FontFamily::Monospace
+        }
+        _ => FontFamily::Proportional,
+    }
+}
+
+/// 按字体名生成界面文本字体。
+pub fn font_id(size: f32, name: Option<&str>) -> FontId {
+    FontId::new(size, family_for(name))
+}
+
+/// 节点文字字体：显式粗体或根/一级节点默认加粗时使用粗体族。
+pub fn node_font_id(size: f32, node: &Node, bold: bool) -> FontId {
+    if bold {
+        FontId::new(size, bold_family())
+    } else {
+        font_id(size, node.font.as_ref().and_then(|f| f.name.as_deref()))
+    }
+}
+
+/// 节点的实际粗体规则（界面与 SVG 共用）：显式 `BOLD="true"` 或根/一级节点默认加粗。
+pub fn node_is_bold(node: &Node, depth: usize) -> bool {
+    depth <= 1 || node.font.as_ref().map(|f| f.bold).unwrap_or(false)
+}
+
+/// SVG `font-family` 值（T32）：逻辑字体名映射为 CSS 通用族，自定义字体名写入原名称。
+pub fn css_font_family(name: Option<&str>) -> Option<String> {
+    let n = name?.trim();
+    if n.is_empty() {
+        return None;
+    }
+    let lower = n.to_ascii_lowercase();
+    Some(match lower.as_str() {
+        "sansserif" | "sans-serif" => "sans-serif".to_string(),
+        "serif" => "serif".to_string(),
+        "monospaced" | "monospace" => "monospace".to_string(),
+        _ => {
+            let generic = if lower.contains("mono")
+                || lower.contains("courier")
+                || lower.contains("consolas")
+            {
+                "monospace"
+            } else {
+                "sans-serif"
+            };
+            format!("\"{}\", {}", n.replace('"', ""), generic)
+        }
+    })
+}
+
+/// 测量节点文字：使用 `<font NAME>` 对应的字体族与显式粗体。
+pub fn measure_node_text(
+    ctx: &Context,
+    node: &Node,
+    font_size: f32,
+    max_width: Option<f32>,
+) -> Vec2 {
+    let bold = node.font.as_ref().map(|f| f.bold).unwrap_or(false);
+    let font = node_font_id(font_size, node, bold);
+    measure_text_with_font(ctx, &node.text, font, max_width)
 }
 
 /// 按最大像素宽度把文本折成多行（供 SVG 导出与画布排版保持一致；不依赖 egui 上下文时按字符估算）。
@@ -215,5 +291,40 @@ mod tests {
         // 关闭折行时保留单行
         let single = wrap_text_approx("单行文本", 14.0, None);
         assert_eq!(single, vec!["单行文本"]);
+    }
+
+    #[test]
+    fn 字体名映射与svg字体族() {
+        assert_eq!(family_for(None), FontFamily::Proportional);
+        assert_eq!(family_for(Some("Monospaced")), FontFamily::Monospace);
+        assert_eq!(family_for(Some("Courier New")), FontFamily::Monospace);
+        assert_eq!(
+            family_for(Some("Microsoft YaHei")),
+            FontFamily::Proportional
+        );
+        assert_eq!(css_font_family(None), None);
+        assert_eq!(css_font_family(Some(" ")), None);
+        assert_eq!(
+            css_font_family(Some("SansSerif")).as_deref(),
+            Some("sans-serif")
+        );
+        assert_eq!(css_font_family(Some("serif")).as_deref(), Some("serif"));
+        assert_eq!(
+            css_font_family(Some("Monospaced")).as_deref(),
+            Some("monospace")
+        );
+        assert_eq!(
+            css_font_family(Some("Microsoft YaHei")).as_deref(),
+            Some("\"Microsoft YaHei\", sans-serif")
+        );
+        assert_eq!(
+            css_font_family(Some("Courier New")).as_deref(),
+            Some("\"Courier New\", monospace")
+        );
+        // 字体名中的引号被去除，避免破坏 SVG 属性
+        assert_eq!(
+            css_font_family(Some("Bad\"Font")).as_deref(),
+            Some("\"BadFont\", sans-serif")
+        );
     }
 }

@@ -122,6 +122,56 @@ pub fn parse_hex(s: &str) -> Option<Color32> {
     }
 }
 
+/// 解析样式面板里输入的颜色（T32）：除 `#rgb` / `#rrggbb` 外，还接受
+/// `rgb(r, g, b)`、`rgba(r, g, b, a)` 与 `r,g,b` / `r g b`（十进制 0..=255）。
+pub fn parse_color_input(input: &str) -> Option<Color32> {
+    let s = input.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.starts_with('#') {
+        return parse_hex(s);
+    }
+    let lower = s.to_ascii_lowercase();
+    let inner = if let Some(rest) = lower
+        .strip_prefix("rgb(")
+        .or_else(|| lower.strip_prefix("rgba("))
+    {
+        rest.strip_suffix(')')?.trim()
+    } else {
+        lower.as_str()
+    };
+    let parts: Vec<&str> = if inner.contains(',') {
+        inner.split(',').map(str::trim).collect()
+    } else {
+        inner.split_whitespace().collect()
+    };
+    if parts.len() != 3 && parts.len() != 4 {
+        return None;
+    }
+    if parts.len() == 4 {
+        // alpha 仅做合法性校验，颜色按不透明处理，避免误把 0..1 与 0..255 混用。
+        let alpha: f32 = parts[3].parse().ok()?;
+        if !(0.0..=255.0).contains(&alpha) {
+            return None;
+        }
+    }
+    let mut rgb = [0u8; 3];
+    for (i, part) in parts.iter().take(3).enumerate() {
+        let value: u32 = part.parse().ok()?;
+        if value > 255 {
+            return None;
+        }
+        rgb[i] = value as u8;
+    }
+    Some(Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+}
+
+/// 把 `#rrggbb` 或 RGB 文本规范化为小写 `#rrggbb`（无效输入返回 None）。
+pub fn normalize_color_input(input: &str) -> Option<String> {
+    parse_color_input(input).map(to_hex)
+}
+
 /// 相对亮度（0 黑 ~ 1 白）。
 pub fn luminance(c: Color32) -> f32 {
     (0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32) / 255.0
@@ -172,6 +222,287 @@ pub struct NodeVisual {
     pub fill: Color32,
     pub text: Color32,
     pub border: Stroke,
+    /// 节点形状（FreeMind `STYLE`）
+    pub shape: NodeShape,
+    /// 边框线型（Freeplane `BORDER_DASH`；叉形时用于下划线）
+    pub border_dash: DashKind,
+}
+
+/// 节点形状：默认圆角节点、气泡（胶囊）、叉形下划线，其他 `STYLE` 保留原值。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum NodeShape {
+    #[default]
+    Default,
+    Bubble,
+    Fork,
+    Unknown,
+}
+
+/// 解析节点 `STYLE`（`bubble` / `fork`；其余非空值原样保留并显示为未知样式）。
+pub fn node_shape(node: &Node) -> NodeShape {
+    match node
+        .style
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => NodeShape::Default,
+        Some(s) if s.eq_ignore_ascii_case("bubble") => NodeShape::Bubble,
+        Some(s) if s.eq_ignore_ascii_case("fork") => NodeShape::Fork,
+        Some(_) => NodeShape::Unknown,
+    }
+}
+
+/// 线型（Freeplane `Dash` 枚举及兼容旧写法）；未知值保留并统一按实线显示。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DashKind {
+    #[default]
+    Solid,
+    CloseDots,
+    Dashes,
+    DistantDots,
+    DotsAndDashes,
+    Unknown,
+}
+
+impl DashKind {
+    /// 解析存储值：接受 Freeplane `Dash` 名（大小写不敏感）与常见别名。
+    pub fn from_raw(raw: Option<&str>) -> Self {
+        let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::Solid;
+        };
+        match s.to_ascii_uppercase().as_str() {
+            "SOLID" => Self::Solid,
+            "CLOSE_DOTS" => Self::CloseDots,
+            "DASHES" | "DASH" | "DASHED" => Self::Dashes,
+            "DISTANT_DOTS" | "DOTS" | "DOTTED" | "DOT" => Self::DistantDots,
+            "DOTS_AND_DASHES" | "DOT_DASH" => Self::DotsAndDashes,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// 写回文件/设置时使用的 Freeplane `Dash` 枚举名；未知值返回 None。
+    pub fn freeplane_name(self) -> Option<&'static str> {
+        match self {
+            Self::Solid => Some("SOLID"),
+            Self::CloseDots => Some("CLOSE_DOTS"),
+            Self::Dashes => Some("DASHES"),
+            Self::DistantDots => Some("DISTANT_DOTS"),
+            Self::DotsAndDashes => Some("DOTS_AND_DASHES"),
+            Self::Unknown => None,
+        }
+    }
+
+    /// 画布与 SVG 共用的虚实节拍（像素；未乘缩放）；实线或未知返回空切片（按实线绘制）。
+    pub fn pattern(self) -> &'static [f32] {
+        match self {
+            Self::Solid | Self::Unknown => &[],
+            Self::CloseDots => &[3.0, 3.0],
+            Self::Dashes => &[7.0, 7.0],
+            Self::DistantDots => &[2.0, 7.0],
+            Self::DotsAndDashes => &[2.0, 7.0, 7.0, 7.0],
+        }
+    }
+
+    /// 面板显示名。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Solid => "实线",
+            Self::CloseDots => "密点线",
+            Self::Dashes => "虚线",
+            Self::DistantDots => "点线",
+            Self::DotsAndDashes => "点划线",
+            Self::Unknown => "未知线型（保留原值，按实线显示）",
+        }
+    }
+}
+
+/// 面板提供的线型选项（不包括未知值）。
+pub const DASH_OPTIONS: [DashKind; 5] = [
+    DashKind::Solid,
+    DashKind::Dashes,
+    DashKind::DistantDots,
+    DashKind::CloseDots,
+    DashKind::DotsAndDashes,
+];
+
+/// 分支连线线型（`<edge DASH="...">`）。
+pub fn edge_dash(node: &Node) -> DashKind {
+    DashKind::from_raw(node.edge.as_ref().and_then(|e| e.dash.as_deref()))
+}
+
+/// 节点边框线型（`BORDER_DASH`）。
+pub fn border_dash(node: &Node) -> DashKind {
+    DashKind::from_raw(node.border_dash.as_deref())
+}
+
+/// 分支连线形状（Freeplane `EdgeStyle` 名称）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum EdgeShape {
+    #[default]
+    Bezier,
+    Straight,
+    Elbow,
+    Hidden,
+    Unknown,
+}
+
+/// 解析连线形状；未知 `STYLE` 保留原值并统一按贝塞尔曲线显示/导出。
+pub fn edge_shape(node: &Node) -> EdgeShape {
+    match node
+        .edge
+        .as_ref()
+        .and_then(|e| e.style.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => EdgeShape::Bezier,
+        Some(s) => match s.to_ascii_lowercase().as_str() {
+            "bezier" | "sharp_bezier" | "summary" => EdgeShape::Bezier,
+            "linear" | "sharp_linear" => EdgeShape::Straight,
+            "horizontal" => EdgeShape::Elbow,
+            "hide_edge" => EdgeShape::Hidden,
+            _ => EdgeShape::Unknown,
+        },
+    }
+}
+
+/// 云框形状（Freeplane `CloudShape`）；未知值保留原值并按 `ARC` 显示。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CloudShape {
+    #[default]
+    Arc,
+    Star,
+    Rect,
+    RoundRect,
+    Unknown,
+}
+
+/// 解析云框形状（`<cloud SHAPE="...">`）；缺省为 `ARC`。
+pub fn cloud_shape_from(raw: Option<&str>) -> CloudShape {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => CloudShape::Arc,
+        Some(s) => match s.to_ascii_uppercase().as_str() {
+            "ARC" => CloudShape::Arc,
+            "STAR" => CloudShape::Star,
+            "RECT" => CloudShape::Rect,
+            "ROUND_RECT" => CloudShape::RoundRect,
+            _ => CloudShape::Unknown,
+        },
+    }
+}
+
+/// 节点云框形状。
+pub fn cloud_shape(node: &Node) -> CloudShape {
+    cloud_shape_from(node.cloud_shape.as_deref())
+}
+
+/// 云框填充色（画布与 SVG 统一使用 18% 透明度）。
+pub fn cloud_fill_color(c: Color32) -> Color32 {
+    with_alpha(c, 46)
+}
+
+/// 云框描边色（画布、SVG 与离屏位图统一使用不透明描边；填充仍为 18% 透明）。
+pub fn cloud_stroke_color(c: Color32) -> Color32 {
+    c
+}
+
+/// 云框描边宽度。
+pub const CLOUD_STROKE_WIDTH: f32 = 1.5;
+
+/// 云框 SVG 填充透明度（与画布 `cloud_fill_color` 的 46/255≈0.18 对齐）。
+pub const CLOUD_FILL_OPACITY: &str = "0.18";
+
+/// 圆角半径：气泡为半高胶囊，默认节点 6。
+pub fn node_corner_radius(shape: NodeShape, height: f32) -> f32 {
+    match shape {
+        NodeShape::Bubble => (height * 0.5).max(0.0),
+        _ => 6.0,
+    }
+}
+
+/// 星形云框顶点（外/内半径交替）；画布与 SVG 导出共用同一几何，保证形状一致。
+pub fn star_points(center: egui::Pos2, rx: f32, ry: f32, spikes: usize) -> Vec<egui::Pos2> {
+    let n = spikes.max(3);
+    let mut pts = Vec::with_capacity(n * 2);
+    for i in 0..n * 2 {
+        let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / (n * 2) as f32;
+        let k = if i % 2 == 0 { 1.0 } else { 0.62 };
+        pts.push(egui::pos2(
+            center.x + a.cos() * rx * k,
+            center.y + a.sin() * ry * k,
+        ));
+    }
+    pts
+}
+
+/// 沿折线按虚实节拍切出需要绘制的线段（T35：画布与离屏位图共用）。
+///
+/// `pattern` 为像素长度交替数组（绘制段、空白段、绘制段……）；为空或不足两点时返回空。
+pub fn dash_segments(points: &[egui::Pos2], pattern: &[f32]) -> Vec<[egui::Pos2; 2]> {
+    let mut out = Vec::new();
+    if pattern.is_empty() || points.len() < 2 {
+        return out;
+    }
+    let mut pat_idx = 0usize;
+    let mut remain = pattern[0];
+    let mut draw = true;
+    for pair in points.windows(2) {
+        let mut a = pair[0];
+        let b = pair[1];
+        let mut seg_len = (b - a).length();
+        if !seg_len.is_finite() || seg_len <= 1e-4 {
+            continue;
+        }
+        let dir = (b - a) / seg_len;
+        // 防止极端参数（零长度节拍）导致死循环
+        let mut guard = 0usize;
+        while seg_len > 1e-4 && guard < 20000 {
+            guard += 1;
+            let step = remain.min(seg_len);
+            let nxt = a + dir * step;
+            if draw && step > 0.01 {
+                out.push([a, nxt]);
+            }
+            a = nxt;
+            seg_len -= step;
+            remain -= step;
+            if remain <= 1e-4 {
+                pat_idx = (pat_idx + 1) % pattern.len();
+                remain = pattern[pat_idx];
+                draw = pat_idx.is_multiple_of(2);
+            }
+        }
+    }
+    out
+}
+
+/// 圆角矩形轮廓采样点（顺时针闭合），用于绘制虚线边框（T35）。
+pub fn rounded_rect_points(rect: egui::Rect, radius: f32, steps: usize) -> Vec<egui::Pos2> {
+    let r = radius.clamp(0.0, rect.width().min(rect.height()) * 0.5);
+    let steps = steps.max(1);
+    let corners = [
+        (rect.right() - r, rect.bottom() - r, 0.0_f32),
+        (
+            rect.left() + r,
+            rect.bottom() - r,
+            std::f32::consts::FRAC_PI_2,
+        ),
+        (rect.left() + r, rect.top() + r, std::f32::consts::PI),
+        (
+            rect.right() - r,
+            rect.top() + r,
+            3.0 * std::f32::consts::FRAC_PI_2,
+        ),
+    ];
+    let mut pts = Vec::with_capacity(corners.len() * (steps + 1));
+    for (cx, cy, start) in corners {
+        for i in 0..=steps {
+            let a = start + std::f32::consts::FRAC_PI_2 * i as f32 / steps as f32;
+            pts.push(egui::pos2(cx + a.cos() * r, cy + a.sin() * r));
+        }
+    }
+    pts
 }
 
 /// 计算节点最终外观（浅色默认版本，兼容 SVG 导出与旧调用）。
@@ -182,6 +513,7 @@ pub fn node_visual(node: &Node, branch: usize, depth: usize) -> NodeVisual {
 /// 按当前主题计算节点最终外观：优先使用 FreeMind 文件里的颜色设置。
 pub fn node_visual_themed(node: &Node, branch: usize, depth: usize, mode: ThemeMode) -> NodeVisual {
     let base = branch_color(branch);
+    let shape = node_shape(node);
     let default_fill = if depth == 0 {
         mode.root_fill()
     } else if depth == 1 {
@@ -198,8 +530,15 @@ pub fn node_visual_themed(node: &Node, branch: usize, depth: usize, mode: ThemeM
         .color
         .as_deref()
         .and_then(parse_hex)
-        .unwrap_or_else(|| contrast_text(fill));
-    let border = if depth <= 1 {
+        .unwrap_or_else(|| {
+            if shape == NodeShape::Fork {
+                // 叉形不绘制节点底色，默认文字色应与画布背景形成对比，避免浅色画布上出现白字
+                contrast_text(mode.canvas_bg())
+            } else {
+                contrast_text(fill)
+            }
+        });
+    let base_border = if depth <= 1 {
         Stroke::new(1.0_f32, darken(fill, 0.25))
     } else {
         Stroke::new(
@@ -207,7 +546,23 @@ pub fn node_visual_themed(node: &Node, branch: usize, depth: usize, mode: ThemeM
             with_alpha(base, if mode.is_dark() { 170 } else { 120 }),
         )
     };
-    NodeVisual { fill, text, border }
+    // 自定义边框（T32）：颜色/宽度任一显式设置即覆盖默认描边。
+    let border = Stroke::new(
+        node.border_width
+            .map(|w| w.clamp(0.5, 8.0))
+            .unwrap_or(base_border.width),
+        node.border_color
+            .as_deref()
+            .and_then(parse_hex)
+            .unwrap_or(base_border.color),
+    );
+    NodeVisual {
+        fill,
+        text,
+        border,
+        shape,
+        border_dash: border_dash(node),
+    }
 }
 
 /// 解析云框颜色：未指定颜色（空串或非法颜色）时返回默认云框色。
@@ -231,15 +586,6 @@ pub fn edge_width_for(node: &Node) -> f32 {
         .and_then(|e| e.width)
         .map(|w| w.clamp(0.8, 8.0))
         .unwrap_or(2.0)
-}
-
-/// 分支连线是否为直线风格（`<edge STYLE="linear"/>`）。
-pub fn edge_is_linear(node: &Node) -> bool {
-    node.edge
-        .as_ref()
-        .and_then(|e| e.style.as_deref())
-        .map(|s| s.eq_ignore_ascii_case("linear") || s.eq_ignore_ascii_case("sharp_linear"))
-        .unwrap_or(false)
 }
 
 /// 把颜色转成 `#rrggbb` 文本（SVG/OPML 导出用）。
@@ -281,6 +627,160 @@ mod tests {
         assert_eq!(
             node_visual(&n, 0, 3).text,
             Color32::from_rgb(0x12, 0x34, 0x56)
+        );
+    }
+
+    #[test]
+    fn 取色输入支持hex与rgb() {
+        assert_eq!(
+            parse_color_input("#abc"),
+            Some(Color32::from_rgb(0xAA, 0xBB, 0xCC))
+        );
+        assert_eq!(
+            parse_color_input("  #2E86AB "),
+            Some(Color32::from_rgb(0x2E, 0x86, 0xAB))
+        );
+        assert_eq!(
+            parse_color_input("rgb(46, 134, 171)"),
+            Some(Color32::from_rgb(0x2E, 0x86, 0xAB))
+        );
+        assert_eq!(
+            parse_color_input("RGBA(1, 2, 3, 0.5)"),
+            Some(Color32::from_rgb(1, 2, 3))
+        );
+        assert_eq!(
+            parse_color_input("46,134,171"),
+            Some(Color32::from_rgb(0x2E, 0x86, 0xAB))
+        );
+        assert_eq!(
+            parse_color_input("46 134 171"),
+            Some(Color32::from_rgb(0x2E, 0x86, 0xAB))
+        );
+        // 非法输入返回 None，不产生错误颜色
+        for bad in [
+            "",
+            "  ",
+            "#12",
+            "#gggggg",
+            "rgb(256, 0, 0)",
+            "rgb(1, 2)",
+            "rgb(1, 2, 3, x)",
+            "1 2 3 4 5",
+            "not-a-color",
+            "-1,2,3",
+        ] {
+            assert_eq!(parse_color_input(bad), None, "应拒绝：{bad:?}");
+        }
+        assert_eq!(
+            normalize_color_input("rgb(255, 204, 0)").as_deref(),
+            Some("#ffcc00")
+        );
+    }
+
+    #[test]
+    fn 节点形状与连线云框样式解析() {
+        let mut n = crate::model::Node::new(1, "x");
+        assert_eq!(node_shape(&n), NodeShape::Default);
+        n.style = Some("bubble".into());
+        assert_eq!(node_shape(&n), NodeShape::Bubble);
+        n.style = Some("FORK".into());
+        assert_eq!(node_shape(&n), NodeShape::Fork);
+        n.style = Some("oval".into());
+        assert_eq!(node_shape(&n), NodeShape::Unknown);
+
+        // 连线形状：已知 Freeplane 名称映射，未知值保留为 Unknown（渲染回退贝塞尔）
+        for (raw, expected) in [
+            ("bezier", EdgeShape::Bezier),
+            ("linear", EdgeShape::Straight),
+            ("sharp_linear", EdgeShape::Straight),
+            ("sharp_bezier", EdgeShape::Bezier),
+            ("horizontal", EdgeShape::Elbow),
+            ("hide_edge", EdgeShape::Hidden),
+            ("summary", EdgeShape::Bezier),
+            ("weird_style", EdgeShape::Unknown),
+        ] {
+            n.edge = Some(crate::model::EdgeStyle {
+                style: Some(raw.into()),
+                ..Default::default()
+            });
+            assert_eq!(edge_shape(&n), expected, "style={raw}");
+        }
+
+        // 线型：Freeplane Dash 名 + 常见别名；未知非空值保留为 Unknown
+        for (raw, expected) in [
+            (None, DashKind::Solid),
+            (Some("SOLID"), DashKind::Solid),
+            (Some("DASHES"), DashKind::Dashes),
+            (Some("dashed"), DashKind::Dashes),
+            (Some("DISTANT_DOTS"), DashKind::DistantDots),
+            (Some("dotted"), DashKind::DistantDots),
+            (Some("CLOSE_DOTS"), DashKind::CloseDots),
+            (Some("DOTS_AND_DASHES"), DashKind::DotsAndDashes),
+            (Some("zigzag"), DashKind::Unknown),
+        ] {
+            assert_eq!(DashKind::from_raw(raw), expected, "dash={raw:?}");
+        }
+        n.edge = Some(crate::model::EdgeStyle {
+            dash: Some("DASHES".into()),
+            ..Default::default()
+        });
+        assert_eq!(edge_dash(&n), DashKind::Dashes);
+        assert_eq!(DashKind::Dashes.freeplane_name(), Some("DASHES"));
+        assert_eq!(DashKind::Unknown.freeplane_name(), None);
+        assert!(DashKind::Unknown.pattern().is_empty());
+        assert!(DashKind::Solid.pattern().is_empty());
+        assert_eq!(DashKind::DotsAndDashes.pattern(), &[2.0, 7.0, 7.0, 7.0]);
+        n.border_dash = Some("DISTANT_DOTS".into());
+        assert_eq!(border_dash(&n), DashKind::DistantDots);
+
+        // 云框形状
+        for (raw, expected) in [
+            (None, CloudShape::Arc),
+            (Some("ARC"), CloudShape::Arc),
+            (Some("star"), CloudShape::Star),
+            (Some("RECT"), CloudShape::Rect),
+            (Some("ROUND_RECT"), CloudShape::RoundRect),
+            (Some("HEX"), CloudShape::Unknown),
+        ] {
+            assert_eq!(cloud_shape_from(raw), expected, "shape={raw:?}");
+        }
+    }
+
+    #[test]
+    fn 自定义边框与气泡叉形进入视觉结果() {
+        let mut n = crate::model::Node::new(1, "x");
+        n.border_color = Some("#ff0000".into());
+        n.border_width = Some(99.0);
+        n.border_dash = Some("DASHES".into());
+        n.style = Some("bubble".into());
+        let v = node_visual(&n, 0, 2);
+        assert_eq!(v.border.color, Color32::from_rgb(0xFF, 0x00, 0x00));
+        assert_eq!(v.border.width, 8.0, "边框宽度应限制在可绘制范围");
+        assert_eq!(v.border_dash, DashKind::Dashes);
+        assert_eq!(v.shape, NodeShape::Bubble);
+        assert_eq!(node_corner_radius(NodeShape::Bubble, 30.0), 15.0);
+        assert_eq!(node_corner_radius(NodeShape::Default, 30.0), 6.0);
+        // 非法边框颜色回退默认描边色
+        n.border_color = Some("bad".into());
+        n.border_width = Some(0.1);
+        let v = node_visual(&n, 0, 2);
+        assert_eq!(v.border.width, 0.5);
+        assert_ne!(v.border.color, Color32::from_rgb(0xFF, 0x00, 0x00));
+        // 叉形不绘制底色：默认文字色按画布背景取对比色（浅色画布深字、深色画布浅字）
+        let mut fork = crate::model::Node::new(2, "fork");
+        fork.style = Some("fork".into());
+        assert_eq!(
+            node_visual_themed(&fork, 0, 1, ThemeMode::Light).text,
+            TEXT_DARK
+        );
+        assert_eq!(
+            node_visual_themed(&fork, 0, 1, ThemeMode::Dark).text,
+            TEXT_LIGHT
+        );
+        fork.color = Some("#abcdef".into());
+        assert_eq!(
+            node_visual_themed(&fork, 0, 1, ThemeMode::Light).text,
+            Color32::from_rgb(0xAB, 0xCD, 0xEF)
         );
     }
 }

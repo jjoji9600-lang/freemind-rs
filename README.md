@@ -116,7 +116,7 @@
   - 限制：细粒度样式/图标/链接/模板内容操作仍走面板或窗口，未逐一建立命令 ID 与快捷键；macOS 物理修饰键未实机手测
 - **中文交互与多语言（T71/T73）**
   - 中文交互（T71）：IME 候选确认不误提交/取消，编辑焦点释放避免丢字；中文标点避头尾、中英混排与 emoji 字素簇不截断；中文字体首选与回退链并保留默认 emoji 字体；中文路径、GBK 打开与 UTF-8 保存；125/150/200% 缩放下输入/命中已有测试
-  - 多语言（T73）：「视图 → 界面语言」支持跟随系统/简体中文/English 并持久化；共 1833 条英文资源（含 T70 异步状态/`--perf-t70` 提示、T57 PDF 与 T59/T60 打印提示），覆盖主要菜单、面板、弹窗、状态与错误；切换语言只改界面，不改文档、备注、搜索、撤销栈、缓存或快捷键；低层解析/导出错误、内置图标具体名称、模板正文与离线 HTML 内嵌 UI 等仍中文回退可读；可选离线拼写检查未实现
+  - 多语言（T73）：「视图 → 界面语言」支持跟随系统/简体中文/English 并持久化；共 1876 条英文资源（含 T70 异步状态/`--perf-t70` 提示、T57 PDF 与 T59/T60 打印提示），覆盖主要菜单、面板、弹窗、状态与错误；切换语言只改界面，不改文档、备注、搜索、撤销栈、缓存或快捷键；低层解析/导出错误、内置图标具体名称、模板正文与离线 HTML 内嵌 UI 等仍中文回退可读；可选离线拼写检查未实现
 - **分屏与跨图拖放（T26）**
   - 视图 → 左右分屏（或标签页右键）固定 50/50（中间 6px 缝，无拖动分隔条、无每窗格独立标签栏）；左右各显示一个标签页文档，点击窗格或 `F6` 切换焦点，焦点窗格决定菜单/快捷键/搜索/撤销/保存/关闭/导出作用对象；标签栏切换焦点窗格文档
   - 跨图拖放默认复制整棵子树（源图不变、目标一次撤销）：支持常规落点、多选顶层组与根级落点，源根节点拒绝；新运行期 ID，清除文件内 ID 与箭头链接；图片与自定义图标复制到目标 `images/`、`icons/` 且不覆盖同名，失败整体回滚；不迁移节点 `LINK` 的相对附件
@@ -143,17 +143,21 @@
   - **分支与插入**：文件 → 导出还提供「分支另存为 .mm…」（保留分支后代、备注与分支内部箭头，不修改当前文档；非根分支不复制整图级未知 XML/属性）与「插入导图（.mm）…」（把另一个 `.mm` 作为子树插入当前选中节点下，仅修改活动标签页的当前文档，源文件只读，可一步撤销；插入会清除 `file_id` 与箭头链接，内部箭头不重映射）
   - 命令行批量导出：`--export svg|pdf|opml|md|html|png|jpeg`（`jpg` 为 JPEG 别名）；`pdf` 为单页矢量 PDF，`--scale`/`--width`/`--height`/`--transparent` 对 PDF 无效；`--notes-appendix` 对 svg/pdf/png/jpeg 生效。旧三参数保持旧语义（SVG 不追加备注附录），新选项 `--branch <先序序号|文件内 ID|唯一标题>`、`--current-fold`、`--expanded`、`--no-notes`、`--notes-appendix`、`--scale <倍率>`、`--width <像素>`、`--height <像素>`、`--transparent`
   - 导出限制：导出只读取当前活动文档，不改地图/撤销栈/脏标记；切换/关闭标签页、新建/打开/导入替换会重置导出设置。PDF（T57）导出仍为单页输出，无导出内部分页（打印分页由 T59 打印预览提供，已合入 main）；无 PDF 链接注解或标题元数据；自定义图标为位图且来源受 T37 限制；富文本 `font-family` 统一使用嵌入的 Noto Sans SC，粗体/斜体为合成；生僻字或 emoji 无允许回退字体时会被跳过且无 UI 缺字提示；不支持 CFF 轮廓系统回退；`--scale`/`--width`/`--height`/`--transparent` 对 PDF 无效；过滤隐藏仍按完整文档导出。旧画布截图 PNG 路径保留但常规导出不再触发
-  - **打印预览与系统打印（T59/T60，已合入 `5b8a9c5`）**：文件→打印预览（`Ctrl+P`），支持 A4/A3、横竖、毫米边距、单页适配与多页拼接；同一 `PrintPlan` 驱动真实每页位图预览、多页 PDF 输出与页码校验；命令表、T70 异步、虚拟打印文件；默认“打印固定全图+全部展开”。T60 Windows 切片支持 winspool 枚举设备/默认设备、页码范围、取消（后台生成/写盘前；提交 OS 后无法取消）、无打印机/设备不存在/提交失败提示；系统打印通过 ShellExecuteW `"printto"` 交给默认 PDF 关联程序，非 Windows 仅支持打印到文件。
-  - **打印限制（T59/T60）**：固定全图全部展开；跨页缝可能切开节点；每页 360px 缩略图连续重建；临时打印 PDF 留在 `%TEMP%\freemind-rs-print` 不自动清理；真实鼠标按钮未逐一点击手测（截图/离屏渲染验证）；T60 仅部分完成（未完整）——真实物理打印机未验证（需系统 PDF 程序支持 printto；本机无物理打印机），非 Windows 系统打印未实现（仅打印到文件），提交 OS 后无法取消。
+  - **打印预览与系统打印（T59/T60；T60 在 v0.5.1 标记 `[x]`，带限制）**：文件→打印预览（`Ctrl+P`），支持 A4/A3、横竖、毫米边距、单页适配与多页拼接；同一 `PrintPlan` 驱动真实每页位图预览、多页 PDF 输出与页码校验；命令表、T70 异步、虚拟打印文件；默认“打印固定全图+全部展开”。T60 Windows 切片（5b8a9c5 起）支持 winspool 枚举设备/默认设备、页码范围、取消（后台生成/写盘前；提交 OS 后无法取消）、无打印机/设备不存在/提交失败提示，系统打印通过 ShellExecuteW `"printto"` 交给默认 PDF 关联程序。Linux/macOS（808abeb，新 `src/print_unix.rs` 1182 行 + print.rs/app.rs/ui.rs/lib.rs/i18n_data.rs，无新依赖、未改 Cargo 版本）使用 CUPS：`lpstat -a` 枚举队列、`lpstat -d` 默认队列、`lp -d <queue> -P <pages> -- <tmp.pdf>` 分页提交（PDF 已按用户范围筛选为 1..N；`-P` 限制输出页）；队列名保守白名单、逐项 argv 无 shell；lpstat/lp 缺失、启动失败、非零退出、信号终止、无队列/无默认、无设备/空页数等错误提示与 UI CUPS 诊断；临时 PDF 在提交返回后清理；取消仍只保证提交前（T70 契约；交给 lp/OS 后无法取消）；Android/非 Windows 非 Unix 仍仅打印到文件。
+  - **打印限制与未验证项（T59/T60）**：真实物理打印机和真实 CUPS 命令未在本机/CI 实际执行（测试用假执行器；Linux CI 另有 Unix-only 真实 Command 执行器/缺失命令测试）；Windows ShellExecute `printto` 仍未实测；CUPS 同步 `lpstat` 可能阻塞 UI；队列名白名单拒绝非 ASCII/额外标点；CUPS 返回即认为文件已被接收故随后清理临时 PDF；提交 OS 后不可取消；固定全图全部展开、跨页缝可能切开节点、每页 360px 缩略图连续重建、真实鼠标按钮未逐一点击手测（截图/离屏渲染验证）；Windows 切片既有临时打印 PDF 留在 `%TEMP%\freemind-rs-print` 不自动清理的记录保留，CUPS 路径在提交返回后清理。
 
 
 ## 下载
 
-> **发布状态**：最新正式发布为 **v0.5.0**（发布时间 2026-12-16T18:43:58Z，北京时间 2026-12-17 02:43；[Release v0.5.0](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.5.0)）。发布工作流 run 49874608103 成功（Android / Windows / Linux / macOS 构建、Publish GitHub Release、三平台便携包冒烟、Windows 安装生命周期验证与 `SHA256SUMS` 生成/校验/上传均成功）；首发 run 49873126951 仅 Android 因 `android/rust/Cargo.lock` 缺少 T57 新依赖失败，`ec33d2f` 同步锁文件后、在未发布任何资产前把 v0.5.0 tag 从 `dc0d041` 移到 `ec33d2f` 重跑成功。当前 `main`/`origin/main` 为 `ec33d2f`（已推送）；此发布后文档更新仅改文档，不改变发布代码、tag 或资产；`cargo test --locked` 为 461 passed、3 ignored（共 464 项；Rust 1.100 英文 locale 本地 461/3）。`ec33d2f` 的 main CI run 49875694075：attempt 2 三平台 Test 全部通过（Linux：fmt + Clippy + test；Windows/macOS：test）；attempt 1 的 macOS Test 曾因排队 15 分钟无 runner 被系统取消（基础设施，不是断言失败），重试（attempt 2）成功；同提交 Release run 49874608103 成功；历史 CI：`5b8a9c5` run 49870461025 与 `78fc9fb` run 49864295200 三平台通过。T57、T59、T79、T80、T81 已完成 `[x]`（T81 仅 Windows 安装包；T79/T81 有范围限制，见下文）；T60 系统打印仅部分完成 `[~]`（真实设备未测、非 Windows 只支持打印到文件）；T73 可选离线拼写检查未实现。
+> **当前正式发布仍为 v0.5.0**：2026-12-16T18:43:58Z（北京时间 2026-12-17 02:43），[Release v0.5.0](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.5.0)，tag 指向 `ec33d2f`；发布工作流 run 49874608103 成功（三平台构建、便携包冒烟、Windows 安装生命周期、`SHA256SUMS` 与 Publish GitHub Release）；CI run 49875694075 attempt 2 三平台通过（attempt 1 的 macOS 因排队 15 分钟无 runner 取消，基础设施）。v0.5.0 发布记录、资产表与校验和保持在下文及历史文档中。
+>
+> **v0.5.1 准备中、尚未打 tag/尚未发布**：`Cargo.toml`/`android/rust/Cargo.toml` 为 0.5.1，`Cargo.lock`/`android/rust/Cargo.lock` 中 `freemind-rs`/`freemind-rs-android` 为 0.5.1，Android `versionCode 6` / `versionName "0.5.1"`；本地 `main` 为 `3f2ce55`、`origin/main` 仍为 `808abeb`（`3f2ce55` 与本次文档提交尚未推送；`3f2ce55` 仅版本升级、尚无 CI 记录）；本文档更新仅改文档，不改变 `3f2ce55` 发布代码、版本或资产。v0.5.1 新资产、`SHA256SUMS` 与发布验收待发布后更新。
+>
+> **v0.5.1 状态**：T57/T59 `[x]` 带限制；T60 在 v0.5.1 标记 `[x]` 带限制（Windows ShellExecute `printto` 与真实物理打印机未实测；Linux/macOS CUPS `lpstat`/`lp -P` 用假执行器测试，真实 CUPS 命令/物理打印机未实测；CUPS 同步 `lpstat` 可能阻塞 UI；队列名白名单拒绝非 ASCII/额外标点；CUPS 返回即视为文件已接收并在返回后清理临时 PDF；提交 OS 后不可取消；Android/非 Windows 非 Unix 仍仅打印到文件）；T79/T80/T81 维持 `[x]`（T81 仅 Windows 安装包范围；v0.5.1 将重新发布这些资产，校验和/验收待发布后更新）；T73 可选离线拼写检查未实现。测试：静态 471 项 `#[test]`（3 ignored）；Windows 本机/CI 467 passed、3 ignored（运行 470 项）；Linux Ubuntu 与 macOS CI 466 passed、3 ignored（运行 469 项）；CI run 49889660487（`808abeb`，attempt 1）三平台通过（Ubuntu/macOS 466 passed/3 ignored，Windows 467/3）；本地 fmt/Clippy 1.100/英文 locale 通过。i18n 当前 1876 条（静态 1489 + 模板 387；T60 Unix +4 静态/+5 模板）；v0.5.0 实际 1867 条（1485+382），旧文档 1833 为多行 `(` 元组漏数的行数口径，已纠正。
 
-### v0.5.0 发布资产（当前正式发布）
+### 当前正式发布：v0.5.0 资产（v0.5.1 待发布）
 
-从 [Releases v0.5.0](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.5.0) 下载。实际资产大小与 SHA-256（已核对 `SHA256SUMS`、`generate_checksums.py --check` 与 GitHub API digest 一致）：
+v0.5.1 尚未发布，新资产与校验和待发布后更新；以下为当前正式发布 v0.5.0 资产。从 [Releases v0.5.0](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.5.0) 下载。实际资产大小与 SHA-256（已核对 `SHA256SUMS`、`generate_checksums.py --check` 与 GitHub API digest 一致）：
 
 | 资产 | 文件 | 大小（字节） | SHA-256 |
 | --- | --- | ---: | --- |
@@ -206,7 +210,7 @@ cargo build --release
 
 要求：Rust 1.80+，Windows / Linux / macOS（本仓库主要在 Windows 上验证）；Android 构建见下文。
 
-版本：当前 `Cargo.toml` / `Cargo.lock`、`android/rust/Cargo.toml` / `Cargo.lock` 为 `0.5.0`，Android `android/app/build.gradle` 为 `versionCode 5` / `versionName 0.5.0`；`v0.5.0` 已发布（tag 指向 `ec33d2f`），v0.4.0 历史记录保留。
+版本：`Cargo.toml` / `android/rust/Cargo.toml` 为 `0.5.1`，`Cargo.lock` / `android/rust/Cargo.lock` 中 `freemind-rs` / `freemind-rs-android` 为 `0.5.1`，Android `android/app/build.gradle` 为 `versionCode 6` / `versionName "0.5.1"`；v0.5.1 尚未打 tag/未发布，当前正式发布仍为 v0.5.0（tag 指向 `ec33d2f`），v0.4.0 历史记录保留。
 
 ### PDF 导出依赖与随包字体许可（0.5.0 新增）
 
@@ -303,14 +307,15 @@ src/
 ├── commands.rs  统一命令表、快捷键解析/冲突检测与命令搜索
 ├── templates.rs 内置内容模板（会议/项目/学习/SWOT）
 ├── i18n.rs      界面语言、系统语言检测与缺翻译回退
-├── i18n_data.rs 中英文界面资源（1833 条，含 T70 异步/基准、T57 PDF 与 T59/T60 打印提示）
+├── i18n_data.rs 中英文界面资源（v0.5.1 当前 1876 条 = 静态 1489 + 模板 387；v0.5.0 实际 1867 条）
 ├── zh.rs        中文检索辅助（拼音/首字母与简繁归一化）
 ├── async_task.rs T70 后台任务（异步加载/保存/导出/打印预览、取消与代际记录）
 ├── undo.rs      T70 结构共享增量撤销快照（120 步）
 ├── platform.rs  平台适配（文件对话框；Android 安全区留白，文件选择待 SAF）
 ├── export.rs    SVG / OPML / Markdown / 离线 HTML / 离屏 PNG / JPEG 导出（统一范围/折叠/备注；PDF 见 export_pdf.rs）
 ├── export_pdf.rs 单页矢量 PDF 导出（ToUnicode 文字、OFL 字体子集、矢量图形与位图 XObject）
-├── print.rs     T59/T60 打印分页模型、每页位图预览、多页 PDF 与虚拟/系统打印
+├── print.rs     T59/T60 打印分页模型、每页位图预览、多页 PDF 与虚拟/系统打印（Windows/Unix 调度）
+├── print_unix.rs T60 Linux/macOS CUPS 系统打印（lpstat 枚举/默认、lp -P 分页提交、诊断与假执行器测试）
 ├── offline_html.rs 单文件离线 HTML（内联 CSS/JS、静态大纲与交互导图）
 └── perf.rs      T68 性能基线工具（--perf / --perf-gui，perf feature）
 assets/
@@ -344,7 +349,7 @@ android/         Android Gradle 工程与包装层（GameActivity 壳、manifest
 cargo test --locked
 ```
 
-当前本地结果：`cargo test --locked` **461 项通过、3 项 ignored**（共 464 项；ignored 为 `t69_大纲面板帧耗时基准`、`t69_增量布局性能基准`、`t69_文字测量缓存性能基准` 3 项手动性能基准，不计入通过数；T57 新增 9 项、T59/T60 新增 13 项）。构成：168 基线 + 批次 18 新增 40（T24/T25 10、T52 9、T54 5、T55/T56 16）+ 后续合入新增 256（含 T70 新增 25、T57 新增 9、T59/T60 新增 13；其中 3 项 ignored）。Rust 1.100 英文 locale 本地 461 passed、3 ignored；`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`git diff --check` 通过。当前 `main` 与 `origin/main` 均为 `ec33d2f`（2026-12-17 核对，已推送；含 v0.5.0 发布修复与 tag）。`v0.5.0` 已正式发布（2026-12-16T18:43:58Z，北京时间 2026-12-17 02:43；v0.4.0 历史保留）；发布工作流 run 49874608103 成功。远端 CI：`ec33d2f` 的 main CI run 49875694075：attempt 2 三平台 Test 全部通过（Linux：fmt + Clippy + test；Windows/macOS：test）；attempt 1 的 macOS Test 曾因排队 15 分钟无 runner 被系统取消（基础设施，不是断言失败），重试（attempt 2）成功；同提交 Release run 49874608103 成功；已确认通过的历史 CI：`5b8a9c5` run 49870461025 与 `78fc9fb` run 49864295200 三平台全部通过（Linux：fmt + Clippy + test；Windows/macOS：test）；T57 期间 `593162b` 的 run 49856942144 曾失败（字体许可测试跨平台假设：Linux 无系统回退字体、Windows 未用字体 Ref(0)），`95cf252` 修复后 Ubuntu/Windows 通过、macOS 因排队 15 分钟无 runner 被取消（基础设施问题，不是断言失败）；更早 `537f912` 的失败与 `4033b85` 的修复记录保留；T05 的 run 49793894294 三平台通过。
+当前 v0.5.1 测试：静态 `#[test]` 共 471 项（3 ignored；v0.5.0 为 464 项，新增 7 项 = print_unix 6 + app 1）；**Windows 本机/CI 467 passed、3 ignored（运行 470 项）**；**Linux Ubuntu 与 macOS CI 466 passed、3 ignored（运行 469 项）**（Ubuntu/macOS 运行 `print_unix::tests::t60_unix_真实命令执行器执行与缺失命令 ... ok`；平台专属测试使 Linux/Windows 运行总数相差 1）；本地 Rust 1.100 英文 locale、fmt/Clippy/diff check 通过。测试数历史：T78 后 106→111、批次 18 后 168→208、批次 19 至 071d880 为 414、T70 合入（537f912）+25→439、T57 合入（593162b/95cf252）+9→448、T59/T60 合入（5b8a9c5）+13→461（共 464）；v0.5.1 新增 7 项后静态 471 项，Windows 467/3（470 项）、Linux/macOS 466/3（469 项）。CI：`808abeb` 的 run 49889660487（attempt 1）三平台通过（Ubuntu/macOS 466/3、Windows 467/3）；`8ff1bcc` 的 run 49881307455 三平台通过；`ec33d2f` 的 run 49875694075 attempt 2 三平台通过（attempt 1 macOS 因排队 15 分钟无 runner 取消，基础设施；同提交 Release run 49874608103 成功）；`5b8a9c5` run 49870461025、`78fc9fb` run 49864295200 三平台通过；T57 期间 `593162b` 失败→`95cf252` 修复（当时 macOS 因 runner 排队取消）；`537f912` 失败→`4033b85` 修复；T05 run 49793894294 通过。本地 `main` 为 `3f2ce55`、`origin/main` 仍为 `808abeb`（`3f2ce55` 与本次文档提交尚未推送；`3f2ce55` 仅版本升级、尚无 CI 记录）；当前正式发布仍为 v0.5.0，v0.5.1 尚未打 tag/未发布；i18n 当前 1876 条（静态 1489 + 模板 387；T60 Unix +4 静态/+5 模板），v0.5.0 实际 1867 条（1485+382），旧 1833 为多行 `(` 元组漏数的行数口径，已纠正。
 
 原版 FreeMind 1.0.1 交叉验证（T05）已通过，该提交的 GitHub Actions CI run 49793894294 在 ubuntu / windows / macos 三平台通过；样例来源与结果见 [T05_REAL_FREEMIND.md](freemind-rs-plan/T05_REAL_FREEMIND.md)。
 
@@ -354,7 +359,7 @@ cargo test --locked
 
 批次 19 功能整合另覆盖：属性、时间与条件过滤（T40/T41/T23：属性增删改/顺序/重名/批量赋值、CREATED/MODIFIED 只更新受影响节点、过滤条件 AND/OR、预设保存、过滤视图与投影/只读/导出联动）、富文本标题与常驻备注（T27/T28：局部字体/链接/列表/表格保存、未知片段保留、备注草稿隔离与只读守卫、简单表格预览与复杂表格只读）、媒体与附件（T29–T31：图片入口/暂存/显示缓存/放大/缺图回退、另存迁移、未引用清理预览、ZIP 打包与安全解包）、外观/连线云框/图标（T32/T35/T36/T37：外观字段、虚线/云框、94 个内置图标、自定义位图图标、导出对齐与只读守卫）、格式刷/导图主题/模板（T33/T34：复制套用/按层级/清除、主题分离与自定义、模板副本）、链接/箭头/克隆（T38/T39/T42：多链接往返与清理、链接跳转/历史、箭头形状与失效目标、克隆同步/解除/冲突保留/运行期关系）、层级折叠/专注只读/独占大纲（T46–T49）、命令表/快捷键/首选项/命令面板（T61/T62：冲突检测、上下文、坏配置回退、只读禁用原因）、中文交互/中文检索/多语言（T71–T73：IME 保护、字体回退、拼音/简繁/自然排序、英文资源与回退）、分屏与跨图拖放（T26：焦点隔离、复制子树与资源迁移/回滚、会话还原、标签页维护）、内存与异步（T70：后台打开/保存/导出、uid+map_rev 代际校验与取消、结构共享增量撤销、`--perf-t70`、媒体/图标/克隆/缓存/分屏/多语言集成）。
 
-T57、T59/T60 与发布验收另覆盖：T57 矢量 PDF（单页、文字 ToUnicode 可选中/复制、边/云框/节点形状/内置图标/箭头/徽标/折叠标记/备注附录为矢量、富文本图片/自定义图标为位图 XObject、范围/折叠/备注/主题、GUI/CLI/命令表 `export.pdf`/T70 异步、`--export pdf`、i18n 新增 9 条）由 `export_pdf::tests::t57_*`、`app::tests::t57_*`、`commands::tests::t57_*` 等 9 项测试覆盖；Xpdf 4.05 / Poppler 23.13.0 / MuPDF(PyMuPDF) / pypdf(strict) 打开与中文提取通过，MuPDF 检查 6 份样例文本/图片/绘制越出页面为 0，600dpi 中文/图形清晰，`pdffonts` 显示嵌入子集 + ToUnicode。T59/T60 打印（已合入 `5b8a9c5`）：A4/A3、横竖、毫米边距、单页适配/多页拼接；同一 `PrintPlan` 驱动每页位图预览、多页 PDF 输出与页码校验；文件→打印预览 `Ctrl+P`、命令表、T70 异步、虚拟打印文件；T60 Windows 切片 winspool 设备/默认、页码范围、取消、错误提示与 ShellExecuteW `"printto"` 交默认 PDF 关联程序；新增 13 项测试，i18n 新增 55 条（T57 与打印后共 1833 条）；T59 已完成带限制、T60 仅部分完成（真实物理打印机未验证、非 Windows 仅打印到文件、提交 OS 后无法取消、固定全图全部展开/跨页缝可能切开节点/每页 360px 缩略图连续重建/临时打印 PDF 留在 `%TEMP%\freemind-rs-print` 不自动清理/真实鼠标按钮未逐一点击手测）。T79/T80/T81 验收与发布（已完成 `[x]`，T81 仅 Windows 安装包范围）：`packaging/` 与 `release.yml` 已随 v0.5.0 发布，发布工作流 run 49874608103 成功（三平台便携包干净中文路径冒烟、Windows 安装生命周期验证、`SHA256SUMS` 生成/校验/上传、Publish GitHub Release）；首发 run 49873126951 仅 Android 因 `android/rust/Cargo.lock` 缺少 T57 新依赖失败，`ec33d2f` 同步锁文件并在未发布任何资产前将 v0.5.0 tag 从 `dc0d041` 移到 `ec33d2f` 后重跑成功；实际资产大小/SHA-256 见下载区与 CHANGELOG（`SHA256SUMS` 已与 GitHub API digest 核对）；Windows 便携包另有本地中文路径冒烟通过；Linux/macOS 安装包未做，Windows exe/安装包未签名、Android 仍 debug 签名且 APK 未带字体 OFL 许可文件；T79 记录 T05/T27 原版互操作证据与本次未重跑完整原版 GUI 重开的限制、T69/T70 性能沿用此前实测；`ec33d2f` 的 main CI run 49875694075：attempt 2 三平台 Test 全部通过（Linux：fmt + Clippy + test；Windows/macOS：test）；attempt 1 的 macOS Test 曾因排队 15 分钟无 runner 被系统取消（基础设施，不是断言失败），重试（attempt 2）成功；同提交 Release run 49874608103 成功。
+T57、T59/T60 与发布验收另覆盖：T57 矢量 PDF（单页、文字 ToUnicode 可选中/复制、边/云框/节点形状/内置图标/箭头/徽标/折叠标记/备注附录为矢量、富文本图片/自定义图标为位图 XObject、范围/折叠/备注/主题、GUI/CLI/命令表 `export.pdf`/T70 异步、`--export pdf`、i18n 新增 9 条）由 `export_pdf::tests::t57_*`、`app::tests::t57_*`、`commands::tests::t57_*` 等 9 项测试覆盖；Xpdf 4.05 / Poppler 23.13.0 / MuPDF(PyMuPDF) / pypdf(strict) 打开与中文提取通过，MuPDF 检查 6 份样例文本/图片/绘制越出页面为 0，600dpi 中文/图形清晰，`pdffonts` 显示嵌入子集 + ToUnicode。T59/T60 打印：T59 预览/多页 PDF/虚拟打印既有覆盖；T60 Windows 切片（winspool/ShellExecuteW `"printto"`）与 Linux/macOS CUPS（808abeb：`lpstat -a`/`lpstat -d`、`lp -d <queue> -P <pages> -- <tmp.pdf>`、队列名保守白名单、逐项 argv 无 shell、错误提示与 UI 诊断、提交返回后清理临时 PDF）由 v0.5.1 新增 7 项（print_unix 6 + app 1）覆盖；T60 在 v0.5.1 标记 `[x]` 带限制：真实物理打印机/CUPS 命令未在本机/CI 实际执行（测试用假执行器；Linux CI 另有 Unix-only 真实 Command 执行器/缺失命令测试）、Windows `printto` 未实测、CUPS 同步 `lpstat` 可能阻塞 UI、队列名白名单拒绝非 ASCII/额外标点、CUPS 返回即视为文件已接收并清理临时 PDF、提交 OS 后不可取消；Android/非 Windows 非 Unix 仍仅打印到文件。T79/T80/T81 已随 v0.5.0 验收（T81 仅 Windows 安装包范围；v0.5.1 将重新发布这些资产，校验和/验收待发布后更新）；T80 本地验证（95cf252 上 448/3、Clippy 1.100、release build、actionlint）与安装生命周期证据保留。当前 i18n 1876 条（静态 1489 + 模板 387；T60 Unix +4/+5）；v0.5.0 实际 1867 条（1485+382；旧文档 1833 为多行 `(` 元组漏数的行数口径，已纠正）。
 
 性能基线（开发用，不进入默认二进制）：T68 通过 `perf` feature 提供 `--perf` / `--perf-gui` 子命令，并由 [perf-baseline.ps1](freemind-rs-plan/perf-baseline.ps1) 驱动 1k/10k/50k/100k 宽树/深树的启动、打开、搜索、拖拽帧与 120 步撤销内存测量；T70 追加 `--perf-t70`（`undo old|new <wide|deep> <节点数>`、`ops <wide|deep> <节点数>`），比较整图撤销与结构共享增量撤销的工作集/耗时。当前机器结果、失败点、限制与复现命令见 [PERF_BASELINE.md](freemind-rs-plan/PERF_BASELINE.md)。构建：`cargo build --release --locked --features perf`。该工具不改变默认构建。批次 17 视口裁剪、树边裁剪批量提交、缩略图网格去重与 T69 增量布局、文字/缩略图跨帧缓存、大纲虚拟化均已完成并通过正确性测试；T69 的 3 项 `#[ignore]` 性能基准在最新整合后未重跑（沿用分支此前同机数据）。T70 已实现结构共享增量撤销（100k 宽/深树 120 步工作集约 8.2GiB → 约 162MiB，旧模式在 110/120 步预算停止）与后台异步打开/保存/导出（异步保存 UI 提交阻塞约 133ms → 约 36ms，Windows 实测；部分保存路径仍同步、两处 UI 整图克隆约 36ms、撤销 pop 约 63–67ms、取消为协作式且存在极小写序竞争、Linux/macOS 性能未测）；未实现仅脏子树重排。完整前后数据、剩余项与限制见 [CHANGELOG.md](freemind-rs-plan/CHANGELOG.md) 与 TODO。
 

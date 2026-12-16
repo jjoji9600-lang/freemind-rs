@@ -93,6 +93,7 @@ pub(crate) enum CommandId {
     ExportOpml,
     ExportMarkdown,
     ExportHtml,
+    PrintPreview,
     Undo,
     Redo,
     Cut,
@@ -324,6 +325,14 @@ static COMMANDS: &[CommandSpec] = &[
         category: Category::File,
         context: CommandContext::Canvas,
         defaults: &[],
+    },
+    CommandSpec {
+        id: CommandId::PrintPreview,
+        key: "file.print_preview",
+        label: "打印预览…",
+        category: Category::File,
+        context: CommandContext::Canvas,
+        defaults: &["Ctrl+P"],
     },
     CommandSpec {
         id: CommandId::Undo,
@@ -1937,5 +1946,88 @@ mod tests {
             "PDF Document (Vector)"
         );
         assert_eq!(tr(UiLocale::En, "思维导图.pdf"), "mindmap.pdf");
+    }
+
+    /// T59/T60：打印预览命令接入命令表（Ctrl+P、只读可用、中英文可检索）与新增文案翻译。
+    #[test]
+    fn t59_打印预览命令接入命令表与只读可用() {
+        let bindings = default_bindings();
+        let spec = CommandId::PrintPreview.spec();
+        assert_eq!(spec.key, "file.print_preview");
+        assert_eq!(spec.label, "打印预览…");
+        assert_eq!(spec.category, Category::File);
+        assert_eq!(
+            spec.defaults,
+            &["Ctrl+P"],
+            "打印预览使用 FreeMind 习惯的 Ctrl+P"
+        );
+        // 打印预览只读文档；只读模式仍然可用
+        assert!(!is_mutating(CommandId::PrintPreview));
+        assert_eq!(
+            CommandId::PrintPreview.label_lang(UiLocale::En),
+            "Print Preview…"
+        );
+        assert_eq!(
+            CommandId::PrintPreview.label_lang(UiLocale::ZhCn),
+            "打印预览…"
+        );
+        assert!(
+            search_commands("打印预览", &bindings, false, UiLocale::ZhCn)
+                .contains(&CommandId::PrintPreview)
+        );
+        assert!(
+            search_commands("print preview", &bindings, false, UiLocale::En)
+                .contains(&CommandId::PrintPreview)
+        );
+        // Ctrl+P 解析到打印预览；默认绑定表无冲突
+        assert_eq!(
+            resolve(
+                &bindings,
+                Shortcut::parse("Ctrl+P").unwrap(),
+                CommandContext::Canvas
+            ),
+            Resolve::One(CommandId::PrintPreview)
+        );
+        assert!(conflicts(&bindings).is_empty(), "默认绑定不应有冲突");
+        // 新增界面文案已登记英文；中文模式原样返回
+        assert_eq!(tr(UiLocale::En, "打印预览"), "Print Preview");
+        assert_eq!(tr(UiLocale::En, "打印预览…"), "Print Preview…");
+        assert_eq!(tr(UiLocale::En, "单页适配"), "Fit to one page");
+        assert_eq!(tr(UiLocale::En, "多页拼接"), "Tile across pages");
+        assert_eq!(tr(UiLocale::En, "纵向"), "Portrait");
+        assert_eq!(tr(UiLocale::En, "横向"), "Landscape");
+        assert_eq!(tr(UiLocale::En, "正在准备打印…"), "Preparing to print…");
+        assert_eq!(
+            tr(UiLocale::En, "打印到文件（虚拟打印）"),
+            "Print to file (virtual printer)"
+        );
+        assert_eq!(
+            tr(UiLocale::En, "未检测到可用的系统打印机"),
+            "No system printer detected"
+        );
+        assert_eq!(tr(UiLocale::ZhCn, "打印预览…"), "打印预览…");
+        // 动态文案模板：页数、页码范围与打印结果
+        // 界面先把方向/分页标签翻译后再拼接，整体模板按占位符捕获重排（捕获值不改写）。
+        assert_eq!(
+            crate::i18n::translate(
+                UiLocale::En,
+                "共 3 页 · A4 Portrait · 边距 10.0 mm · Tile across pages"
+            ),
+            "3 pages · A4 Portrait · margin 10.0 mm · Tile across pages"
+        );
+        assert_eq!(crate::i18n::translate(UiLocale::En, "第 2 页"), "Page 2");
+        assert_eq!(
+            crate::i18n::translate(UiLocale::En, "页码超出范围：6（共 5 页）"),
+            "Page 6 is out of range (5 pages total)"
+        );
+        assert_eq!(
+            crate::i18n::translate(UiLocale::En, "打印文件已写出：out.pdf（2 页）"),
+            "Print file written: out.pdf (2 pages)"
+        );
+        // 缺翻译仍回退中文原文
+        assert_eq!(
+            crate::i18n::translate(UiLocale::En, "尚未翻译的打印提示"),
+            "尚未翻译的打印提示"
+        );
     }
 }

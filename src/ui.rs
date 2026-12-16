@@ -1083,6 +1083,23 @@ impl FreemindApp {
             }
         });
         ui.separator();
+        // T59/T60：打印预览与系统打印（A4/A3、横纵、边距、单页适配/多页拼接、页码范围与设备选择）
+        if ui
+            .button(format!(
+                "{}{}",
+                tr(lang, "打印预览…"),
+                self.key_hint(CommandId::PrintPreview)
+            ))
+            .on_hover_text(tr(
+                lang,
+                "预览每页真实内容；可输出多页 PDF 或发送到系统打印机（只读文档也可预览）",
+            ))
+            .clicked()
+        {
+            self.open_print_preview();
+            ui.close_menu();
+        }
+        ui.separator();
         // T31：附件列表、资源迁移与 ZIP 打包/解包
         if ui
             .button(tr(lang, "图片与附件…"))
@@ -5569,6 +5586,276 @@ impl FreemindApp {
         }
     }
 
+    /// T59/T60 打印预览窗口：纸张/方向/边距/分页设置、每页真实缩略图、页码范围、
+    /// 输出目标（打印到文件或发送到系统打印机）与取消正在进行的打印任务。
+    ///
+    /// 窗口、菜单与命令表共用入口；预览与输出使用同一份分页计划，缩略图是每页真实内容的
+    /// 离屏渲染结果（不是页数占位）。只读模式下同样可预览与输出，不修改文档。
+    pub(crate) fn print_dialog_window(&mut self, ctx: &Context) {
+        if self.print_dialog.is_none() {
+            return;
+        }
+        // 预览缓存：文档或设置变化时重建真实页缩略图（与输出相同的分页计划与几何）。
+        self.ensure_print_preview(ctx);
+        let printing = self.print_job_running();
+        let mut open = true;
+        let mut close = false;
+        let mut confirm = false;
+        let mut refresh_printers = false;
+        let mut cancel_print = false;
+        egui::Window::new(crate::i18n::trc("打印预览"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_size([760.0, 660.0])
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                let Some(state) = self.print_dialog.as_mut() else {
+                    return;
+                };
+                // ---- 页面设置：纸张、方向、边距 ----
+                ui.horizontal(|ui| {
+                    ui.label(crate::i18n::trc("纸张："));
+                    for paper in crate::print::PaperSize::ALL {
+                        ui.radio_value(&mut state.options.paper, paper, paper.label());
+                    }
+                    ui.separator();
+                    ui.label(crate::i18n::trc("方向："));
+                    for orientation in crate::print::PrintOrientation::ALL {
+                        ui.radio_value(
+                            &mut state.options.orientation,
+                            orientation,
+                            crate::i18n::trc(orientation.label()),
+                        );
+                    }
+                    ui.separator();
+                    ui.label(crate::i18n::trc("边距（毫米）："));
+                    ui.add(
+                        egui::DragValue::new(&mut state.options.margin_mm)
+                            .range(0.0..=crate::print::MAX_MARGIN_MM)
+                            .speed(0.5)
+                            .suffix(" mm"),
+                    );
+                });
+                // ---- 分页方式：单页适配 / 多页拼接 ----
+                ui.horizontal(|ui| {
+                    ui.label(crate::i18n::trc("分页："));
+                    for fit in crate::print::PrintFit::ALL {
+                        ui.radio_value(&mut state.options.fit, fit, crate::i18n::trc(fit.label()));
+                    }
+                    ui.checkbox(
+                        &mut state.options.include_notes,
+                        crate::i18n::trc("包含备注"),
+                    );
+                    if state.options.fit == crate::print::PrintFit::Tile {
+                        ui.separator();
+                        ui.label(crate::i18n::trc("拼接缩放："));
+                        ui.add(
+                            egui::DragValue::new(&mut state.options.scale)
+                                .range(crate::print::MIN_TILE_SCALE..=crate::print::MAX_TILE_SCALE)
+                                .speed(0.05)
+                                .suffix("×"),
+                        );
+                        ui.label(crate::i18n::trc("页间重叠（毫米）："));
+                        ui.add(
+                            egui::DragValue::new(&mut state.options.overlap_mm)
+                                .range(0.0..=crate::print::MAX_OVERLAP_MM)
+                                .speed(0.5)
+                                .suffix(" mm"),
+                        );
+                    }
+                });
+                let plan_page_count = state
+                    .preview
+                    .as_ref()
+                    .and_then(|p| p.plan.as_ref())
+                    .map(|p| p.page_count());
+                if let Some(count) = plan_page_count {
+                    ui.label(crate::ui_fmt!(
+                        "共 {} 页 · {} {} · 边距 {:.1} mm · {}",
+                        count,
+                        state.options.paper.label(),
+                        crate::i18n::trc(state.options.orientation.label()),
+                        state.options.margin_mm,
+                        crate::i18n::trc(state.options.fit.label())
+                    ));
+                } else if let Some(error) = state.preview.as_ref().and_then(|p| p.error.clone()) {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(0xB0, 0x30, 0x30),
+                        crate::i18n::tt(&error),
+                    );
+                }
+                ui.separator();
+                // ---- 每页真实内容缩略图（与输出相同的分页几何渲染的位图） ----
+                egui::ScrollArea::vertical()
+                    .max_height(300.0)
+                    .show(ui, |ui| {
+                        let Some(preview) = state.preview.as_ref() else {
+                            ui.label(crate::i18n::trc("正在生成预览…"));
+                            return;
+                        };
+                        let Some(plan) = preview.plan.as_ref() else {
+                            return;
+                        };
+                        if preview.textures.is_empty() {
+                            ui.label(crate::i18n::trc("没有页面可预览"));
+                            return;
+                        }
+                        // 页码范围之外的页面以深灰显示，提示不会被输出；范围非法时不置灰。
+                        let selected: Vec<usize> =
+                            crate::print::parse_page_range(&state.range, plan.page_count())
+                                .unwrap_or_else(|_| (0..plan.page_count()).collect());
+                        ui.horizontal_wrapped(|ui| {
+                            for (index, texture) in preview.textures.iter().enumerate() {
+                                let page = &plan.pages[index];
+                                let show_w = 160.0_f32;
+                                let show_h = show_w * page.page_h_pt / page.page_w_pt;
+                                let in_range = selected.contains(&index);
+                                ui.vertical(|ui| {
+                                    let caption = if in_range {
+                                        crate::ui_fmt!("第 {} 页", page.number())
+                                    } else {
+                                        crate::ui_fmt!("第 {} 页（不在页码范围）", page.number())
+                                    };
+                                    ui.label(caption);
+                                    let image = egui::Image::new((
+                                        texture.id(),
+                                        egui::vec2(show_w, show_h),
+                                    ))
+                                    .tint(if in_range {
+                                        egui::Color32::WHITE
+                                    } else {
+                                        egui::Color32::from_gray(0x90)
+                                    });
+                                    ui.add(image);
+                                });
+                            }
+                        });
+                    });
+                ui.separator();
+                // ---- 输出目标与页码范围 ----
+                ui.horizontal(|ui| {
+                    ui.label(crate::i18n::trc("输出目标："));
+                    ui.radio_value(
+                        &mut state.to_printer,
+                        false,
+                        crate::i18n::trc("打印到文件（虚拟打印）"),
+                    );
+                    ui.radio_value(
+                        &mut state.to_printer,
+                        true,
+                        crate::i18n::trc("发送到系统打印机"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label(crate::i18n::trc("页码范围："));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.range)
+                            .hint_text(crate::i18n::trc("例如 1-3,5（留空表示全部）"))
+                            .desired_width(180.0),
+                    );
+                    match plan_page_count {
+                        Some(count) => match crate::print::parse_page_range(&state.range, count) {
+                            Ok(pages) => {
+                                ui.label(crate::ui_fmt!("已选 {} 页", pages.len()));
+                            }
+                            Err(e) => {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(0xB0, 0x30, 0x30),
+                                    crate::i18n::tt(&e),
+                                );
+                            }
+                        },
+                        None => {
+                            ui.label(crate::i18n::trc("预览生成后才可校验页码范围"));
+                        }
+                    }
+                });
+                if state.to_printer {
+                    ui.horizontal(|ui| {
+                        ui.label(crate::i18n::trc("打印机："));
+                        if state.printers.is_empty() {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(0xB0, 0x30, 0x30),
+                                crate::i18n::trc("未检测到可用的系统打印机"),
+                            );
+                            ui.label(crate::i18n::trc(
+                                "可改用“打印到文件（虚拟打印）”输出多页 PDF。",
+                            ));
+                        } else {
+                            let current = state.printer.clone().unwrap_or_default();
+                            egui::ComboBox::from_id_salt("freemind-print-device")
+                                .selected_text(if current.is_empty() {
+                                    crate::i18n::trc("请选择打印机").to_string()
+                                } else {
+                                    current
+                                })
+                                .show_ui(ui, |ui| {
+                                    for name in &state.printers {
+                                        ui.selectable_value(
+                                            &mut state.printer,
+                                            Some(name.clone()),
+                                            name,
+                                        );
+                                    }
+                                });
+                        }
+                        if ui.button(crate::i18n::trc("刷新设备")).clicked() {
+                            refresh_printers = true;
+                        }
+                    });
+                    ui.label(crate::i18n::trc(
+                        "设备列表来自系统；发送后由系统打印队列管理，应用无法再取消。",
+                    ));
+                }
+                if printing {
+                    ui.horizontal(|ui| {
+                        ui.label(crate::i18n::trc("正在准备打印…"));
+                        if ui.button(crate::i18n::trc("取消打印")).clicked() {
+                            cancel_print = true;
+                        }
+                    });
+                }
+                if let Some(error) = state.error.clone() {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(0xB0, 0x30, 0x30),
+                        crate::i18n::tt(&error),
+                    );
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let confirm_label = if state.to_printer {
+                        crate::i18n::trc("打印…")
+                    } else {
+                        crate::i18n::trc("输出打印文件…")
+                    };
+                    if ui
+                        .add_enabled(!printing, egui::Button::new(confirm_label))
+                        .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if ui.button(crate::i18n::trc("关闭")).clicked() {
+                        close = true;
+                    }
+                    ui.label(crate::i18n::trc(
+                        "打印预览只读取当前文档，不修改地图或撤销栈。",
+                    ));
+                });
+            });
+        if refresh_printers {
+            self.refresh_print_printers();
+        }
+        if cancel_print {
+            self.cancel_print_job(ctx);
+        }
+        if !open || close {
+            self.close_print_dialog();
+        } else if confirm {
+            self.confirm_print_dialog(ctx);
+        }
+    }
+
     // -----------------------------------------------------------------------
     // 链接、箭头与克隆窗口（T38/T39/T42）
     // -----------------------------------------------------------------------
@@ -6643,6 +6930,8 @@ impl FreemindApp {
     pub(crate) fn show_windows(&mut self, ctx: &Context) {
         self.link_windows(ctx);
         self.export_dialog_window(ctx);
+        // T59/T60：打印预览与系统打印窗口（预览缓存按文档/设置签名刷新）。
+        self.print_dialog_window(ctx);
         // T62：首选项窗口（草稿编辑，应用后才写回）。
         self.preferences_window(ctx);
         let muted = self.prefs.theme.text_muted();

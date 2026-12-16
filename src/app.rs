@@ -23,6 +23,7 @@ use crate::model::{
     FilterPreset, MindMap, Node, NodeFont, NodeId, SaveRisk, SearchOptions, SearchRange,
     SearchScope,
 };
+use crate::print::{PrintJobKind, PrintOptions, PrintPlan};
 use crate::templates::{self, TemplateKind};
 use crate::text;
 use crate::theme::{self, CustomMapTheme, MapTheme, NodeAppearance, ThemeMode};
@@ -692,6 +693,38 @@ impl ExportDialogState {
             transparent: false,
         }
     }
+}
+
+/// T59 打印预览缓存：分页计划 + 每页真实缩略图纹理。
+///
+/// 仅当文档修订号、布局修订号或打印设置变化时重建；预览页数与输出页数来自同一份分页计划。
+pub(crate) struct PrintPreviewCache {
+    /// 生成缓存时的签名（文档/布局修订号 + 打印设置 + 主题）。
+    pub(crate) signature: u64,
+    /// 分页计划；生成失败时为 None。
+    pub(crate) plan: Option<PrintPlan>,
+    /// 每页缩略图纹理（与分页计划页序一一对应）。
+    pub(crate) textures: Vec<egui::TextureHandle>,
+    /// 预览生成失败时的说明（例如页数过多、边距过大）。
+    pub(crate) error: Option<String>,
+}
+
+/// T59/T60 打印预览与系统打印窗口状态（保存在 [`FreemindApp`]）。
+pub(crate) struct PrintDialogState {
+    /// 纸张、方向、边距与分页设置。
+    pub(crate) options: PrintOptions,
+    /// 页码范围文本（空 = 全部；支持 `1-3,5`）。
+    pub(crate) range: String,
+    /// 输出目标：false = 打印到文件（虚拟打印），true = 发送到系统打印机。
+    pub(crate) to_printer: bool,
+    /// 已枚举到的系统打印设备（Windows 来自 winspool；其它平台为空）。
+    pub(crate) printers: Vec<String>,
+    /// 当前选中的打印设备。
+    pub(crate) printer: Option<String>,
+    /// 预览缓存。
+    pub(crate) preview: Option<PrintPreviewCache>,
+    /// 最近一次校验/执行失败的原因（中文，显示时按界面语言翻译）。
+    pub(crate) error: Option<String>,
 }
 
 /// 导入类型。
@@ -1632,6 +1665,8 @@ pub(crate) enum JobOutput {
     Save(Result<SavedPayload, String>),
     /// 导出（设置窗口导出 / 分支另存到独立文件）：成功或失败说明；目标路径见任务种类
     Export(Result<(), String>),
+    /// T60 打印（虚拟打印写多页 PDF / 发送到系统打印机）：成功时给出页数与目标，失败为说明
+    Print(Result<crate::print::PrintJobOutcome, String>),
 }
 
 /// 打开任务成功后的产物：解析好的导图与原始文件字节的内容指纹（用于 T12 外部修改检测）。
@@ -1798,6 +1833,8 @@ pub struct FreemindApp {
     pub(crate) allow_close: bool,
     /// 导出设置窗口状态（T55/T56）；None 表示未打开。替换旧版直接弹出保存框的流程。
     pub(crate) export_dialog: Option<ExportDialogState>,
+    /// T59/T60 打印预览与系统打印窗口状态；None 表示未打开。
+    pub(crate) print_dialog: Option<PrintDialogState>,
     /// 等待保存的 PNG 路径
     pub(crate) pending_png: Option<PathBuf>,
     /// 下一帧画布渲染完成后请求截图（同时在该帧隐藏悬浮覆盖层保证画面纯净）
@@ -2036,6 +2073,7 @@ impl FreemindApp {
             show_close_dialog: false,
             allow_close: false,
             export_dialog: None,
+            print_dialog: None,
             pending_png: None,
             png_need_frame: false,
             note_editor: None,
@@ -3798,6 +3836,8 @@ impl FreemindApp {
         self.close_search();
         // T55：当前文档被加载/新建/替换时关闭导出设置窗口，避免对话框引用旧文档。
         self.export_dialog = None;
+        // T59/T60：当前文档被替换时同时关闭打印预览窗口，避免预览缩略图引用旧文档。
+        self.print_dialog = None;
         // T23：视图过滤属于当前文档；切换/新建文档时关闭并清空条件（已保存预设仍保留）。
         self.reset_filter_state_for_document();
         // T40：属性编辑器行内编辑草稿属于旧文档，替换内容时清空。
@@ -4659,6 +4699,7 @@ impl FreemindApp {
                     self.finish_async_save(tab_uid, &kind, map_rev, result, ctx)
                 }
                 JobOutput::Export(result) => self.finish_async_export(tab_uid, &kind, result, ctx),
+                JobOutput::Print(result) => self.finish_async_print(tab_uid, &kind, result, ctx),
             }
         }
     }
@@ -4885,6 +4926,42 @@ impl FreemindApp {
         }
         match result {
             Ok(()) => self.set_status(ctx, success_msg),
+            Err(e) => self.set_status(ctx, self.async_message(&e)),
+        }
+    }
+
+    /// 处理异步打印结果（T60）：成功时按目标（文件/设备）与页数提示，失败时显示原因。
+    ///
+    /// 打印只产生独立输出，不修改任何文档；标签页关闭或已不是活动标签页时不写状态栏。
+    fn finish_async_print(
+        &mut self,
+        tab_uid: u64,
+        kind: &JobKind,
+        result: Result<crate::print::PrintJobOutcome, String>,
+        ctx: &Context,
+    ) {
+        if !kind.is_print() {
+            return;
+        }
+        let Some(idx) = self.tab_index_by_uid(tab_uid) else {
+            return;
+        };
+        if idx != self.tabs.active {
+            return;
+        }
+        match result {
+            Ok(outcome) => {
+                let msg = if let Some(path) = outcome.path {
+                    crate::ui_fmt!("打印文件已写出：{}（{} 页）", path.display(), outcome.pages)
+                } else {
+                    crate::ui_fmt!(
+                        "已发送到打印机：{}（{} 页）",
+                        outcome.device.unwrap_or_default(),
+                        outcome.pages
+                    )
+                };
+                self.set_status(ctx, msg);
+            }
             Err(e) => self.set_status(ctx, self.async_message(&e)),
         }
     }
@@ -6272,6 +6349,286 @@ impl FreemindApp {
     /// 关闭导出设置窗口（取消或点右上角关闭）。
     pub(crate) fn close_export_dialog(&mut self) {
         self.export_dialog = None;
+    }
+
+    /// 打开打印预览窗口（T59/T60）：初始化打印设置、枚举系统打印设备并准备预览。
+    ///
+    /// 只读取当前文档与样式；打开预览不修改地图、选区、撤销栈或脏标记，只读模式也可使用。
+    pub(crate) fn open_print_preview(&mut self) {
+        let (printers, default) = crate::print::system_printers();
+        let printer = default.or_else(|| printers.first().cloned());
+        self.print_dialog = Some(PrintDialogState {
+            options: PrintOptions::default(),
+            range: String::new(),
+            to_printer: false,
+            printers,
+            printer,
+            preview: None,
+            error: None,
+        });
+    }
+
+    /// 关闭打印预览窗口。
+    pub(crate) fn close_print_dialog(&mut self) {
+        self.print_dialog = None;
+    }
+
+    /// 重新枚举系统打印设备（保留仍然存在的当前选择）。
+    pub(crate) fn refresh_print_printers(&mut self) {
+        let (printers, default) = crate::print::system_printers();
+        if let Some(dialog) = self.print_dialog.as_mut() {
+            let keep = dialog
+                .printer
+                .as_ref()
+                .filter(|p| printers.iter().any(|x| x == *p))
+                .cloned();
+            dialog.printer = keep.or(default).or_else(|| printers.first().cloned());
+            dialog.printers = printers;
+        }
+    }
+
+    /// 打印预览签名：文档修订号、布局修订号、打印设置与导图主题任一变化都会触发重建。
+    fn print_preview_signature(&self, options: &PrintOptions) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.map_rev.hash(&mut hasher);
+        self.layout_rev.hash(&mut hasher);
+        format!(
+            "{options:?}|{:?}|{:?}",
+            self.style.map_theme, self.style.custom_map_theme
+        )
+        .hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// 确保打印预览缓存与当前文档/设置一致（每帧绘制窗口前调用）。
+    ///
+    /// 缓存按签名失效；预览重新生成时使用与 PDF 输出相同的分页计划与几何，因此页面缩略图
+    /// 真实显示每页内容，且页数与输出一致。渲染在离屏 egui 上下文中进行，不依赖窗口大小。
+    pub(crate) fn ensure_print_preview(&mut self, ctx: &Context) {
+        let Some(dialog) = self.print_dialog.as_ref() else {
+            return;
+        };
+        let signature = self.print_preview_signature(&dialog.options);
+        if dialog.preview.as_ref().map(|p| p.signature) == Some(signature) {
+            return;
+        }
+        let options = dialog.options.clone();
+        let base_dir = self
+            .file_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_path_buf());
+        let rendered = crate::export::render_print_preview(
+            &self.map,
+            &self.style,
+            base_dir.as_deref(),
+            &options,
+            crate::print::PREVIEW_WIDTH_PX,
+        );
+        let (plan, textures, error) = match rendered {
+            Ok((plan, bitmaps)) => {
+                let mut textures = Vec::with_capacity(bitmaps.len());
+                for (index, bitmap) in bitmaps.iter().enumerate() {
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [bitmap.width as usize, bitmap.height as usize],
+                        &bitmap.rgba,
+                    );
+                    textures.push(ctx.load_texture(
+                        format!("print-preview-{signature}-{index}"),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+                (Some(plan), textures, None)
+            }
+            Err(e) => (None, Vec::new(), Some(format!("生成打印预览失败：{e}"))),
+        };
+        // 生成期间设置可能被改动：仅当签名仍一致时写入缓存，否则下一帧会按新设置重建。
+        let still_current = self
+            .print_dialog
+            .as_ref()
+            .map(|dialog| self.print_preview_signature(&dialog.options))
+            == Some(signature);
+        if still_current {
+            if let Some(dialog) = self.print_dialog.as_mut() {
+                dialog.preview = Some(PrintPreviewCache {
+                    signature,
+                    plan,
+                    textures,
+                    error,
+                });
+            }
+        }
+    }
+
+    /// 校验当前打印对话框的页码范围，返回选中的 0 起始页下标（按页序升序去重）。
+    ///
+    /// 页数来自当前预览的分页计划；预览未生成/生成失败或范围非法时返回中文错误说明。
+    pub(crate) fn print_dialog_pages(&self) -> Result<Vec<usize>, String> {
+        let Some(dialog) = self.print_dialog.as_ref() else {
+            return Err("打印窗口未打开".to_string());
+        };
+        let Some(preview) = dialog.preview.as_ref() else {
+            return Err("打印预览尚未生成".to_string());
+        };
+        let Some(plan) = preview.plan.as_ref() else {
+            return Err(preview
+                .error
+                .clone()
+                .unwrap_or_else(|| "打印预览生成失败".to_string()));
+        };
+        crate::print::parse_page_range(&dialog.range, plan.page_count())
+    }
+
+    /// 当前标签页是否有正在进行的打印任务（T60：对话框显示“正在打印”与取消按钮）。
+    pub(crate) fn print_job_running(&self) -> bool {
+        let uid = self.current_tab_uid();
+        self.async_tasks
+            .has_pending(|kind, job_uid| kind.is_print() && job_uid == uid)
+    }
+
+    /// 取消当前标签页上正在进行的打印任务（T60）。
+    ///
+    /// 任务从待处理列表移除并置取消标记，工作线程在生成前/写盘或提交前检查标记，
+    /// 已取消的任务不产生输出文件、不提交打印机、也不再回传状态栏提示。
+    pub(crate) fn cancel_print_job(&mut self, ctx: &Context) {
+        let uid = self.current_tab_uid();
+        let cancelled = self
+            .async_tasks
+            .cancel_where(|kind, job_uid| kind.is_print() && job_uid == uid);
+        if cancelled > 0 {
+            self.set_status(ctx, crate::i18n::trc("已取消打印"));
+        } else {
+            self.set_status(ctx, crate::i18n::trc("没有正在进行的打印任务"));
+        }
+    }
+
+    /// 打印输出文件的默认名称：已保存文档沿用文件名，未命名文档使用“思维导图.pdf”。
+    fn print_default_file_name(&self) -> String {
+        let stem = self
+            .file_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| crate::i18n::trc("思维导图").to_string());
+        format!("{stem}.pdf")
+    }
+
+    /// 确认打印（T60）：校验页码与设备后启动后台打印任务。
+    ///
+    /// - 虚拟打印：弹出保存对话框选择多页 PDF 输出路径（取消保存则保持窗口不启动任务）；
+    /// - 系统打印：要求已枚举到设备且选中了有效设备，否则在窗口内给出明确错误；
+    /// - 启动成功后窗口保持打开，可看到“正在打印…”并取消尚未提交的任务。
+    pub(crate) fn confirm_print_dialog(&mut self, ctx: &Context) -> bool {
+        if self.print_dialog.is_none() {
+            return false;
+        }
+        if let Err(message) = self.print_dialog_pages() {
+            if let Some(dialog) = self.print_dialog.as_mut() {
+                dialog.error = Some(message);
+            }
+            return false;
+        }
+        let Some(dialog) = self.print_dialog.as_ref() else {
+            return false;
+        };
+        let options = dialog.options.clone();
+        let range = dialog.range.clone();
+        let to_printer = dialog.to_printer;
+        let printer = dialog.printer.clone();
+        let printers = dialog.printers.clone();
+        if to_printer {
+            if printers.is_empty() {
+                if let Some(dialog) = self.print_dialog.as_mut() {
+                    dialog.error = Some(crate::print::NO_PRINTER_MSG.to_string());
+                }
+                return false;
+            }
+            let Some(device) = printer else {
+                if let Some(dialog) = self.print_dialog.as_mut() {
+                    dialog.error = Some("请选择要使用的打印机".to_string());
+                }
+                return false;
+            };
+            if !printers.iter().any(|x| x == &device) {
+                if let Some(dialog) = self.print_dialog.as_mut() {
+                    dialog.error = Some(format!("未找到打印设备：{device}"));
+                }
+                return false;
+            }
+            if let Some(dialog) = self.print_dialog.as_mut() {
+                dialog.error = None;
+            }
+            self.start_print_job(PrintJobKind::Printer { device }, options, range, ctx);
+            return true;
+        }
+        // 虚拟打印：先让用户选择输出文件；取消保存对话框不启动任务。
+        let default_name = self.print_default_file_name();
+        let Some(path) =
+            crate::platform::save_file(crate::i18n::trc("PDF 文档"), &["pdf"], &default_name, None)
+        else {
+            return false;
+        };
+        let path = if path.extension().is_none() {
+            path.with_extension("pdf")
+        } else {
+            path
+        };
+        if let Some(dialog) = self.print_dialog.as_mut() {
+            dialog.error = None;
+        }
+        self.start_print_job(PrintJobKind::File { path }, options, range, ctx);
+        true
+    }
+
+    /// 启动后台打印任务（T59/T60 × T70）。
+    ///
+    /// 多页 PDF 生成与写盘/设备提交都在工作线程完成；只读取当前文档的副本，不修改地图、
+    /// 撤销栈、选区与脏标记，也不阻塞界面。任务带协作式取消标记，完成提示只对仍存在的
+    /// 活动标签页显示；关闭标签页会取消其打印任务且不写文件。
+    pub(crate) fn start_print_job(
+        &mut self,
+        kind: PrintJobKind,
+        options: PrintOptions,
+        range: String,
+        ctx: &Context,
+    ) {
+        let uid = self.current_tab_uid();
+        let map_rev = self.map_rev;
+        let map = self.map.clone();
+        let style = self.style.clone();
+        let base_dir = self
+            .file_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_path_buf());
+        let repaint_ctx = ctx.clone();
+        let job_kind = kind.clone();
+        self.async_tasks.spawn(
+            JobKind::Print { kind },
+            uid,
+            map_rev,
+            move || repaint_ctx.request_repaint(),
+            move |cancel| {
+                let is_cancelled = || cancel.load(Ordering::SeqCst);
+                let backend = crate::print::SystemPrintBackend;
+                let result = crate::print::run_print_job(
+                    &map,
+                    &style,
+                    base_dir.as_deref(),
+                    &options,
+                    &range,
+                    &job_kind,
+                    &backend,
+                    &is_cancelled,
+                );
+                JobOutput::Print(result)
+            },
+        );
+        self.set_status(ctx, crate::i18n::trc("正在准备打印…"));
     }
 
     /// 按导出设置执行导出：选择保存路径后写出文件（T55/T56 × T70）。
@@ -12492,6 +12849,7 @@ impl FreemindApp {
             CommandId::ExportOpml => self.open_export_dialog(ExportKind::Opml),
             CommandId::ExportMarkdown => self.open_export_dialog(ExportKind::Markdown),
             CommandId::ExportHtml => self.open_export_dialog(ExportKind::Html),
+            CommandId::PrintPreview => self.open_print_preview(),
             CommandId::Undo => self.do_undo(ctx),
             CommandId::Redo => self.do_redo(ctx),
             CommandId::Cut => self.cut_selected(ctx),
@@ -13077,6 +13435,8 @@ impl FreemindApp {
     fn put_active_doc(&mut self, doc: Document) {
         // T55：切换/载入其他文档时关闭导出设置窗口，避免对话框继续引用旧文档的范围与选区。
         self.export_dialog = None;
+        // T59/T60：切换标签页时同样关闭打印预览窗口（打印任务在后台独立继续）。
+        self.print_dialog = None;
         let Document {
             map,
             layout,
@@ -13776,6 +14136,8 @@ impl FreemindApp {
         self.async_tasks.cancel_for_tab(closing_uid);
         // T55：关闭标签页（含关闭非活动标签页）时收起导出设置窗口，避免停留在已变化的标签页集合上。
         self.export_dialog = None;
+        // T59/T60：关闭标签页时收起打印窗口；该标签页名下的打印任务已在上方取消。
+        self.print_dialog = None;
         let was_active = idx == self.tabs.active;
         let removed_uid = self.tabs.entries[idx].uid;
         let other_uid = self.tabs.split.as_ref().map(|s| s.other_uid);
@@ -15013,6 +15375,18 @@ impl eframe::App for FreemindApp {
         #[cfg(feature = "screenshot")]
         if std::env::var_os("FREEMIND_SCREENSHOT_STYLE").is_some() && !self.prefs.show_inspector {
             self.prefs.show_inspector = true;
+        }
+        // 截图验证辅助：T59/T60 打印预览窗口（仅 screenshot feature 构建）。
+        // 设置 FREEMIND_SCREENSHOT_PRINT=1 自动打开打印预览；可选 FREEMIND_SCREENSHOT_PRINT_TILE=1
+        // 切换到“多页拼接”，用于截图核对每页真实缩略图与设置界面。
+        #[cfg(feature = "screenshot")]
+        if std::env::var_os("FREEMIND_SCREENSHOT_PRINT").is_some() && self.print_dialog.is_none() {
+            self.open_print_preview();
+            if std::env::var_os("FREEMIND_SCREENSHOT_PRINT_TILE").is_some() {
+                if let Some(dialog) = self.print_dialog.as_mut() {
+                    dialog.options.fit = crate::print::PrintFit::Tile;
+                }
+            }
         }
         #[cfg(feature = "screenshot")]
         if let Some(needle) = std::env::var_os("FREEMIND_SCREENSHOT_SELECT_TEXT") {
@@ -16442,6 +16816,7 @@ mod tests {
             show_close_dialog: false,
             allow_close: false,
             export_dialog: None,
+            print_dialog: None,
             pending_png: None,
             png_need_frame: false,
             note_editor: None,
@@ -37924,6 +38299,281 @@ mod tests {
         // 切回中文后同一流程恢复中文提示
         app.prefs.language = crate::i18n::Language::ZhCn;
         assert_eq!(app.ui_lang(), UiLocale::ZhCn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // T59/T60 打印预览与系统打印
+    // -----------------------------------------------------------------------
+
+    /// 打印测试用导图：根节点 + 多行子节点（足以拼成多页），含最末边缘节点。
+    fn print_test_map(root: &str, children: usize, prefix: &str) -> MindMap {
+        let mut map = MindMap::with_root_text(root);
+        for i in 0..children {
+            map.add_child(1, format!("{prefix} {i:02} 分页内容"), None)
+                .unwrap();
+        }
+        map.add_child(1, format!("{prefix} 最末边缘节点XYZ"), None)
+            .unwrap();
+        map
+    }
+
+    /// T59：打印预览窗口渲染真实页缩略图；预览页数 = 输出 PDF 页数；只读可预览且不改文档。
+    #[test]
+    fn t59_打印预览窗口与输出页数一致且只读不改文档() {
+        let ctx = egui::Context::default();
+        let mut app = t70_app();
+        app.prefs.read_only = true;
+        app.map = print_test_map("打印预览根节点", 70, "预览子节点");
+        app.selected = Some(1);
+        app.touch();
+        let before = (
+            app.dirty,
+            app.map_rev,
+            app.undo.len(),
+            app.selected,
+            app.map.root.text.clone(),
+        );
+        // 只读模式下通过命令表入口打开打印预览：命令可用且不修改文档。
+        assert!(
+            app.command_disabled_reason(CommandId::PrintPreview)
+                .is_none(),
+            "只读模式不应禁用打印预览"
+        );
+        app.execute_command(CommandId::PrintPreview, &ctx);
+        assert!(app.print_dialog.is_some(), "应打开打印预览窗口");
+        // 多页拼接：应生成多页真实缩略图
+        app.print_dialog.as_mut().unwrap().options.fit = crate::print::PrintFit::Tile;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.print_dialog_window(ctx);
+        });
+        assert!(app.print_dialog.is_some(), "仅渲染不应关闭打印窗口");
+        let (plan, textures, options) = {
+            let dialog = app.print_dialog.as_ref().expect("窗口应保持打开");
+            let preview = dialog.preview.as_ref().expect("应生成预览缓存");
+            assert!(preview.error.is_none(), "预览不应失败：{:?}", preview.error);
+            let plan = preview.plan.as_ref().expect("应有分页计划").clone();
+            (plan, preview.textures.len(), dialog.options.clone())
+        };
+        assert!(
+            plan.page_count() >= 2,
+            "宽导图应分多页：{}",
+            plan.page_count()
+        );
+        assert_eq!(textures, plan.page_count(), "每页都应有真实缩略图纹理");
+        // 全量输出 PDF 页数 = 预览页数；边缘节点文字都在输出中
+        let indices: Vec<usize> = (0..plan.page_count()).collect();
+        let pdf = crate::export::export_print_pdf(&app.map, &app.style, None, &options, &indices)
+            .unwrap();
+        assert_eq!(
+            crate::export_pdf::debug_page_count(&pdf),
+            plan.page_count(),
+            "预览页数应等于输出 PDF 页数"
+        );
+        let text = crate::export_pdf::debug_extract_text_all(&pdf);
+        for needle in [
+            "打印预览根节点",
+            "预览子节点 00",
+            "预览子节点 69",
+            "预览子节点 最末边缘节点XYZ",
+        ] {
+            assert!(text.contains(needle), "输出应包含节点文字：{needle}");
+        }
+        // 单页适配：改设置后重新渲染 → 1 页、1 张缩略图
+        app.print_dialog.as_mut().unwrap().options.fit = crate::print::PrintFit::SinglePage;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.print_dialog_window(ctx);
+        });
+        let dialog = app.print_dialog.as_ref().unwrap();
+        let preview = dialog.preview.as_ref().unwrap();
+        assert_eq!(
+            preview.plan.as_ref().unwrap().page_count(),
+            1,
+            "单页适配应只有 1 页"
+        );
+        assert_eq!(preview.textures.len(), 1, "单页适配应有 1 张真实缩略图");
+        let single_pdf =
+            crate::export::export_print_pdf(&app.map, &app.style, None, &dialog.options, &[0])
+                .unwrap();
+        assert_eq!(crate::export_pdf::debug_page_count(&single_pdf), 1);
+        // 只读与文档状态完全不变
+        assert!(app.prefs.read_only, "预览不应关闭只读模式");
+        assert_eq!(
+            (
+                app.dirty,
+                app.map_rev,
+                app.undo.len(),
+                app.selected,
+                app.map.root.text.clone()
+            ),
+            before,
+            "打印预览不得修改文档、撤销栈或选区"
+        );
+        app.close_print_dialog();
+        assert!(app.print_dialog.is_none());
+    }
+
+    /// T60：打印窗口页码范围校验、无打印机/设备无效处理（不启动任务）。
+    #[test]
+    fn t60_打印窗口页码范围与无打印机处理() {
+        let ctx = egui::Context::default();
+        let mut app = t70_app();
+        app.map = print_test_map("打印根", 50, "节点");
+        app.touch();
+        app.open_print_preview();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.print_dialog_window(ctx);
+        });
+        // 默认单页适配：范围只能选第 1 页
+        assert_eq!(app.print_dialog_pages().unwrap(), vec![0]);
+        app.print_dialog.as_mut().unwrap().range = "2".to_string();
+        let err = app.print_dialog_pages().unwrap_err();
+        assert!(err.contains("超出范围"), "{err}");
+        assert!(!app.confirm_print_dialog(&ctx), "非法页码不得启动打印任务");
+        assert!(app
+            .print_dialog
+            .as_ref()
+            .unwrap()
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("超出范围"));
+        assert!(!app.print_job_running());
+        // 多页拼接：范围 1-2 校验通过
+        app.print_dialog.as_mut().unwrap().options.fit = crate::print::PrintFit::Tile;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.print_dialog_window(ctx);
+        });
+        let page_count = app
+            .print_dialog
+            .as_ref()
+            .unwrap()
+            .preview
+            .as_ref()
+            .unwrap()
+            .plan
+            .as_ref()
+            .unwrap()
+            .page_count();
+        assert!(page_count >= 2, "多页拼接应至少 2 页：{page_count}");
+        app.print_dialog.as_mut().unwrap().range = "1-2".to_string();
+        assert_eq!(app.print_dialog_pages().unwrap(), vec![0, 1]);
+        // 无打印机：明确提示，不启动任务（也不会弹出保存对话框）
+        app.print_dialog.as_mut().unwrap().to_printer = true;
+        app.print_dialog.as_mut().unwrap().printers.clear();
+        app.print_dialog.as_mut().unwrap().printer = None;
+        assert!(!app.confirm_print_dialog(&ctx));
+        assert_eq!(
+            app.print_dialog.as_ref().unwrap().error.as_deref(),
+            Some(crate::print::NO_PRINTER_MSG)
+        );
+        assert!(!app.print_job_running());
+        // 有设备但选中的设备不在列表：明确错误
+        app.print_dialog.as_mut().unwrap().printers = vec!["测试打印机".to_string()];
+        app.print_dialog.as_mut().unwrap().printer = Some("不存在的设备".to_string());
+        assert!(!app.confirm_print_dialog(&ctx));
+        let err = app.print_dialog.as_ref().unwrap().error.clone().unwrap();
+        assert!(err.contains("未找到打印设备"), "{err}");
+        assert!(!app.print_job_running());
+        // 关闭窗口
+        app.close_print_dialog();
+        assert!(app.print_dialog.is_none());
+    }
+
+    /// T60：虚拟打印后台任务写出多页 PDF；取消任务不写文件；全程不改文档状态。
+    #[test]
+    fn t60_虚拟打印后台任务写出与取消() {
+        let ctx = egui::Context::default();
+        let dir = t15_dir("t60-print");
+        let mut app = t70_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.map = print_test_map("虚拟打印根", 60, "虚拟打印节点");
+        app.touch();
+        let before = (
+            app.dirty,
+            app.map_rev,
+            app.undo.len(),
+            app.selected,
+            app.map.root.text.clone(),
+        );
+        let opts = crate::print::PrintOptions {
+            fit: crate::print::PrintFit::Tile,
+            scale: 1.0,
+            ..crate::print::PrintOptions::default()
+        };
+        let plan = crate::export::print_plan(&app.map, &app.style, None, &opts).unwrap();
+        assert!(plan.page_count() >= 2, "测试导图应拼成多页");
+
+        // 取消：闸门阻塞后台任务，取消后不产生输出文件
+        let gate = app.async_tasks.set_test_gate();
+        let cancelled_path = dir.join("cancelled.pdf");
+        app.start_print_job(
+            crate::print::PrintJobKind::File {
+                path: cancelled_path.clone(),
+            },
+            opts.clone(),
+            String::new(),
+            &ctx,
+        );
+        assert!(app.status.contains("正在准备打印"), "{}", app.status);
+        assert!(app.print_job_running(), "应显示正在打印");
+        app.cancel_print_job(&ctx);
+        assert!(app.status.contains("已取消打印"), "{}", app.status);
+        assert!(!app.print_job_running(), "取消后不应再有进行中的打印任务");
+        gate.release();
+        t70_wait_async(&mut app, &ctx);
+        assert!(!cancelled_path.exists(), "已取消的打印不得写出文件");
+        app.async_tasks.clear_test_gate();
+
+        // 正常输出：页码范围 1-2 → 恰好 2 页
+        let out = dir.join("range.pdf");
+        app.start_print_job(
+            crate::print::PrintJobKind::File { path: out.clone() },
+            opts.clone(),
+            "1-2".to_string(),
+            &ctx,
+        );
+        assert!(app.status.contains("正在准备打印"), "{}", app.status);
+        t70_wait_async(&mut app, &ctx);
+        let bytes = std::fs::read(&out).expect("虚拟打印文件应写出");
+        assert_eq!(&bytes[..8], b"%PDF-1.7");
+        assert_eq!(
+            crate::export_pdf::debug_page_count(&bytes),
+            2,
+            "页码范围 1-2 应只输出 2 页"
+        );
+        assert!(
+            app.status.contains("打印文件已写出") && app.status.contains("2 页"),
+            "{}",
+            app.status
+        );
+        // 全量输出：PDF 页数 = 分页计划页数
+        let all = dir.join("all.pdf");
+        app.start_print_job(
+            crate::print::PrintJobKind::File { path: all.clone() },
+            opts.clone(),
+            String::new(),
+            &ctx,
+        );
+        t70_wait_async(&mut app, &ctx);
+        let bytes = std::fs::read(&all).unwrap();
+        assert_eq!(
+            crate::export_pdf::debug_page_count(&bytes),
+            plan.page_count(),
+            "全量打印页数应等于分页计划页数"
+        );
+        // 文档、撤销栈、选区与脏标记完全不变
+        assert_eq!(
+            (
+                app.dirty,
+                app.map_rev,
+                app.undo.len(),
+                app.selected,
+                app.map.root.text.clone()
+            ),
+            before,
+            "打印任务不得修改文档状态"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

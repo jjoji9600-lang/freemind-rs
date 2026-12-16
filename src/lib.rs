@@ -29,6 +29,7 @@ mod offline_html;
 #[cfg(feature = "perf")]
 mod perf;
 mod platform;
+mod print;
 mod rich;
 mod templates;
 mod text;

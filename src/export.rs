@@ -460,6 +460,7 @@ pub(crate) const NOTES_NOTE_LH: f32 = 18.0;
 pub(crate) const NOTES_GAP: f32 = 8.0;
 
 /// 备注附录的一行：节点路径（灰色小字）、备注正文或条目间空行。
+#[derive(Clone)]
 pub(crate) enum NoteRow {
     Path(String),
     Note(String),
@@ -974,7 +975,8 @@ pub struct RenderedBitmap {
     pub rgba: Vec<u8>,
 }
 
-/// 位图导出用的逻辑尺寸与几何参数。
+/// 位图导出与打印预览用的逻辑尺寸与几何参数。
+#[derive(Clone)]
 struct SceneGeometry {
     map_w: f32,
     map_h: f32,
@@ -982,6 +984,9 @@ struct SceneGeometry {
     total_h: f32,
     ox: f32,
     oy: f32,
+    /// 备注附录相对场景原点的平移（普通导出为 0；T59 分页预览时随页平移）。
+    appendix_ox: f32,
+    appendix_oy: f32,
     notes_rows: Vec<NoteRow>,
 }
 
@@ -1015,6 +1020,8 @@ fn scene_geometry(map: &MindMap, layout: &Layout, include_notes: bool) -> SceneG
         total_h: map_h + added,
         ox,
         oy,
+        appendix_ox: 0.0,
+        appendix_oy: 0.0,
         notes_rows,
     }
 }
@@ -1747,28 +1754,37 @@ fn paint_export_node(
 }
 
 /// 画备注附录（标题、分隔线与全部条目；行模型与 SVG 附录共用）。
-fn paint_export_notes_appendix(painter: &egui::Painter, rows: &[NoteRow], map_w: f32, top: f32) {
+///
+/// `ox`/`oy` 为附录相对场景原点的平移：普通导出为 0，T59 分页预览按页源矩形原点平移。
+fn paint_export_notes_appendix(
+    painter: &egui::Painter,
+    rows: &[NoteRow],
+    map_w: f32,
+    top: f32,
+    ox: f32,
+    oy: f32,
+) {
     let sep = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(0xcb, 0xd5, 0xe1));
     painter.line_segment(
         [
-            egui::pos2(NOTES_PAD, top),
-            egui::pos2((map_w - NOTES_PAD).max(NOTES_PAD), top),
+            egui::pos2(NOTES_PAD + ox, top + oy),
+            egui::pos2((map_w - NOTES_PAD).max(NOTES_PAD) + ox, top + oy),
         ],
         sep,
     );
     painter.text(
-        egui::pos2(NOTES_PAD, top + 4.0),
+        egui::pos2(NOTES_PAD + ox, top + 4.0 + oy),
         egui::Align2::LEFT_TOP,
         "备注",
         egui::FontId::proportional(14.0),
         egui::Color32::from_rgb(0x33, 0x41, 0x55),
     );
-    let mut y = top + 4.0 + NOTES_TITLE_H;
+    let mut y = top + 4.0 + NOTES_TITLE_H + oy;
     for row in rows {
         match row {
             NoteRow::Path(text) => {
                 painter.text(
-                    egui::pos2(NOTES_PAD, y),
+                    egui::pos2(NOTES_PAD + ox, y),
                     egui::Align2::LEFT_TOP,
                     text.as_str(),
                     egui::FontId::proportional(NOTES_PATH_FS),
@@ -1778,7 +1794,7 @@ fn paint_export_notes_appendix(painter: &egui::Painter, rows: &[NoteRow], map_w:
             }
             NoteRow::Note(text) => {
                 painter.text(
-                    egui::pos2(NOTES_PAD, y),
+                    egui::pos2(NOTES_PAD + ox, y),
                     egui::Align2::LEFT_TOP,
                     text.as_str(),
                     egui::FontId::proportional(NOTES_NOTE_FS),
@@ -1810,7 +1826,14 @@ fn paint_export_scene(
     });
     paint_export_arrowlinks(painter, map, layout, geo.ox, geo.oy);
     if !geo.notes_rows.is_empty() {
-        paint_export_notes_appendix(painter, &geo.notes_rows, geo.map_w, geo.map_h);
+        paint_export_notes_appendix(
+            painter,
+            &geo.notes_rows,
+            geo.map_w,
+            geo.map_h,
+            geo.appendix_ox,
+            geo.appendix_oy,
+        );
     }
 }
 
@@ -2216,6 +2239,217 @@ pub fn esc_xml(s: &str) -> String {
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// T59 打印：分页计划、多页 PDF 与真实页预览
+// ---------------------------------------------------------------------------
+
+/// 打印场景准备结果：与 T57 相同的离屏布局 + 分页计划（预览与 PDF 共用）。
+struct PrintScene {
+    ctx: egui::Context,
+    derived: MindMap,
+    layout: Layout,
+    geo: SceneGeometry,
+    plan: crate::print::PrintPlan,
+}
+
+/// 准备打印场景：按“全图、全部展开、按选项含备注”派生地图，在离屏上下文中测量并布局，
+/// 再用与 T57 单页 PDF 相同的场景尺寸计算分页计划。
+///
+/// 只读取 `map`/`style`，不修改文档；折叠节点会被展开（打印不丢隐藏后代）。
+fn prepare_print_scene(
+    map: &MindMap,
+    style: &LayoutStyle,
+    base_dir: Option<&Path>,
+    options: &crate::print::PrintOptions,
+) -> Result<PrintScene> {
+    let export_options = ExportOptions {
+        scope: ExportScope::Whole,
+        fold: ExportFold::Expanded,
+        include_notes: options.include_notes,
+        notes_appendix: true,
+    };
+    let derived = derive_export_map(map, &export_options)?;
+    let ctx = export_measure_ctx();
+    let layout = layout_for_export(&ctx, &derived, style, base_dir);
+    if !layout.bounds.is_finite() || layout.bounds.width() <= 0.0 || layout.bounds.height() <= 0.0 {
+        anyhow::bail!("导图为空或布局无效，无法打印");
+    }
+    let geo = scene_geometry(&derived, &layout, options.include_notes);
+    let plan = crate::print::plan_pages(geo.total_w, geo.total_h, options)?;
+    Ok(PrintScene {
+        ctx,
+        derived,
+        layout,
+        geo,
+        plan,
+    })
+}
+
+/// T59：计算当前文档的打印分页计划（预览页数与输出页数都以此为准）。
+///
+/// 只读取地图与样式；打印固定为全图、全部展开，备注由 `options.include_notes` 控制。
+pub(crate) fn print_plan(
+    map: &MindMap,
+    style: &LayoutStyle,
+    base_dir: Option<&Path>,
+    options: &crate::print::PrintOptions,
+) -> Result<crate::print::PrintPlan> {
+    Ok(prepare_print_scene(map, style, base_dir, options)?.plan)
+}
+
+/// T59：按分页计划生成多页矢量 PDF（`page_indices` 为 0 起始页下标，来自分页计划）。
+///
+/// 与预览使用同一份页列表与几何，因此“预览页数 = 全量输出页数”；只读文档也可生成。
+pub(crate) fn export_print_pdf(
+    map: &MindMap,
+    style: &LayoutStyle,
+    base_dir: Option<&Path>,
+    options: &crate::print::PrintOptions,
+    page_indices: &[usize],
+) -> Result<Vec<u8>> {
+    let scene = prepare_print_scene(map, style, base_dir, options)?;
+    let count = scene.plan.page_count();
+    if let Some(bad) = page_indices.iter().find(|&&i| i >= count) {
+        anyhow::bail!("页码超出范围：{}（共 {count} 页）", bad + 1);
+    }
+    crate::export_pdf::export_print_pages_bytes(
+        &scene.derived,
+        &scene.layout,
+        style,
+        base_dir,
+        &scene.plan,
+        page_indices,
+        options.include_notes,
+    )
+}
+
+/// T59：按分页计划渲染每页的真实预览位图（与 PDF 输出同一页列表、同一裁剪与缩放）。
+///
+/// 返回分页计划与每页 RGBA 位图（页序一致）；位图只依赖文档与打印设置，与窗口大小无关。
+/// `width_px` 为单页缩略图的目标像素宽度（按页宽等比缩放高度）。
+pub(crate) fn render_print_preview(
+    map: &MindMap,
+    style: &LayoutStyle,
+    base_dir: Option<&Path>,
+    options: &crate::print::PrintOptions,
+    width_px: f32,
+) -> Result<(crate::print::PrintPlan, Vec<RenderedBitmap>)> {
+    if !width_px.is_finite() || width_px <= 0.0 {
+        anyhow::bail!("预览宽度必须大于 0");
+    }
+    let scene = prepare_print_scene(map, style, base_dir, options)?;
+    // 每 pt 对应的预览像素数；所有页共用同一 zoom，缩略图大小随纸张方向变化。
+    let zoom = width_px / scene.plan.page_w_pt;
+    // 多页共用同一个离屏上下文，纹理（字体图集、自定义图标等）跨页累积。
+    let mut textures: HashMap<egui::TextureId, TexImage> = HashMap::new();
+    let mut bitmaps = Vec::with_capacity(scene.plan.page_count());
+    for page in &scene.plan.pages {
+        bitmaps.push(render_print_page(
+            &scene,
+            style,
+            base_dir,
+            page,
+            zoom,
+            &mut textures,
+        )?);
+    }
+    Ok((scene.plan, bitmaps))
+}
+
+/// 渲染分页计划中的一页：场景坐标按页平移/缩放后用与 T56 位图相同的光栅化流程输出。
+fn render_print_page(
+    scene: &PrintScene,
+    style: &LayoutStyle,
+    base_dir: Option<&Path>,
+    page: &crate::print::PageSpec,
+    zoom: f32,
+    textures: &mut HashMap<egui::TextureId, TexImage>,
+) -> Result<RenderedBitmap> {
+    let scale = page.scale;
+    // 逻辑屏幕单位 = 场景单位：ppp = 场景→pt × pt→像素；输出像素 = 页面 pt × zoom。
+    let ppp = scale * zoom;
+    if !(scale.is_finite() && scale > 0.0 && ppp.is_finite() && ppp > 0.0) {
+        anyhow::bail!("打印预览缩放无效");
+    }
+    let out_w = ((page.page_w_pt * zoom).round().max(1.0) as u64).min(u32::MAX as u64) as u32;
+    let out_h = ((page.page_h_pt * zoom).round().max(1.0) as u64).min(u32::MAX as u64) as u32;
+    if out_w == 0 || out_h == 0 {
+        anyhow::bail!("打印预览尺寸无效");
+    }
+    let screen = egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(page.page_w_pt / scale, page.page_h_pt / scale),
+    );
+    // 场景坐标 → 屏幕逻辑坐标：减去本页源矩形原点，再叠加页面落点（换算回逻辑单位）。
+    let shift_x = -page.source_x + page.dest_x_pt / scale;
+    let shift_y = -page.source_y + page.dest_y_pt / scale;
+    let mut page_geo = scene.geo.clone();
+    page_geo.ox = scene.geo.ox + shift_x;
+    page_geo.oy = scene.geo.oy + shift_y;
+    page_geo.appendix_ox = shift_x;
+    page_geo.appendix_oy = shift_y;
+    // 内容区裁剪：画布坐标 = 页面 pt / scale（见上方平移/缩放），因此裁剪矩形为
+    // [边距, 边距+内容区] / scale；页边距之外不显示，与 PDF 输出的页边距裁剪完全一致。
+    let clip = egui::Rect::from_min_size(
+        egui::pos2(page.margin_pt / scale, page.margin_pt / scale),
+        egui::vec2(page.content_w_pt / scale, page.content_h_pt / scale),
+    );
+    let input = export_raw_input(screen, ppp);
+    let output = scene.ctx.run(input, |ctx| {
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Background,
+            egui::Id::new("freemind-print-preview"),
+        ));
+        let painter = painter.with_clip_rect(clip);
+        paint_export_scene(
+            ctx,
+            &painter,
+            &scene.derived,
+            &scene.layout,
+            style,
+            base_dir,
+            &page_geo,
+        );
+    });
+    let ppp_out = output.pixels_per_point;
+    let primitives = scene.ctx.tessellate(output.shapes, ppp_out);
+    // 字体图集使用完整图像（不依赖增量 delta），跨页纹理累积在 `textures` 中。
+    let font_image = scene.ctx.fonts(|f| f.image());
+    for (id, delta) in output.textures_delta.set.into_iter() {
+        if let egui::epaint::ImageData::Color(image) = delta.image {
+            apply_texture_delta(textures, id, image.as_ref(), delta.pos);
+        }
+    }
+    textures.insert(
+        egui::TextureId::default(),
+        TexImage::from_font_image(&font_image),
+    );
+    let (w, h) = (out_w as usize, out_h as usize);
+    let mut buffer = vec![0u8; w * h * 4];
+    let bg = if style.map_theme == theme::MapTheme::Classic {
+        egui::Color32::WHITE
+    } else {
+        style.map_palette().canvas_bg
+    };
+    if bg == egui::Color32::WHITE {
+        buffer.fill(255);
+    } else {
+        for px in buffer.as_chunks_mut::<4>().0 {
+            px[0] = bg.r();
+            px[1] = bg.g();
+            px[2] = bg.b();
+            px[3] = 255;
+        }
+    }
+    rasterize_primitives(&primitives, ppp_out, textures, &mut buffer, w, h);
+    unpremultiply_rgba(&mut buffer);
+    Ok(RenderedBitmap {
+        width: out_w,
+        height: out_h,
+        rgba: buffer,
+    })
 }
 
 #[cfg(test)]
@@ -4143,5 +4377,64 @@ mod tests {
         assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
         let jpg = export_bitmap_bytes(&m, &style, None, &opts, &bopt, BitmapFormat::Jpeg).unwrap();
         assert!(jpg.starts_with(&[0xFF, 0xD8]));
+    }
+
+    /// T59：分页计划覆盖全部节点（含边缘节点）；单页适配时全部节点完整落在第 1 页。
+    #[test]
+    fn t59_打印分页覆盖全部节点与边缘节点() {
+        let mut map = MindMap::with_root_text("分页覆盖根");
+        for i in 0..80 {
+            map.add_child(1, format!("分页节点 {i:02} 较长标题用于覆盖测试"), None)
+                .unwrap();
+        }
+        map.add_child(1, "最右边缘节点ABC", None).unwrap();
+        map.add_child(1, "最下边缘节点ABC", None).unwrap();
+        let style = LayoutStyle::default();
+        let mut opts = crate::print::PrintOptions {
+            fit: crate::print::PrintFit::Tile,
+            scale: 1.0,
+            ..crate::print::PrintOptions::default()
+        };
+        let scene = prepare_print_scene(&map, &style, None, &opts).unwrap();
+        assert!(
+            scene.plan.page_count() >= 2,
+            "测试导图应拼成多页：{}",
+            scene.plan.page_count()
+        );
+        // 每个节点的中心与四角都至少落在某一页的源矩形内（页缝可能把节点分到两页，但绝不丢）。
+        let ox = scene.geo.ox;
+        let oy = scene.geo.oy;
+        for (id, node_box) in &scene.layout.boxes {
+            let r = node_box.rect;
+            let points = [
+                (r.center().x + ox, r.center().y + oy),
+                (r.left() + ox, r.top() + oy),
+                (r.right() + ox, r.top() + oy),
+                (r.left() + ox, r.bottom() + oy),
+                (r.right() + ox, r.bottom() + oy),
+            ];
+            for (x, y) in points {
+                assert!(
+                    scene.plan.covers_point(x, y),
+                    "节点 {id:?} 的点 ({x:.1},{y:.1}) 未被任何页覆盖"
+                );
+            }
+        }
+        // 单页适配：全部节点矩形完整落在唯一的第 1 页源矩形内，不被裁切。
+        opts.fit = crate::print::PrintFit::SinglePage;
+        let scene = prepare_print_scene(&map, &style, None, &opts).unwrap();
+        assert_eq!(scene.plan.page_count(), 1);
+        for (id, node_box) in &scene.layout.boxes {
+            let r = node_box.rect;
+            assert!(
+                scene.plan.contains_rect(
+                    r.left() + scene.geo.ox,
+                    r.top() + scene.geo.oy,
+                    r.width(),
+                    r.height()
+                ),
+                "单页适配应完整包含节点 {id:?}"
+            );
+        }
     }
 }

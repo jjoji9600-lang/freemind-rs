@@ -19,6 +19,7 @@ use crate::export::{
 };
 use crate::layout::{Layout, LayoutStyle, NodeBox, Side};
 use crate::model::{MindMap, Node};
+use crate::print::PrintPlan;
 use crate::theme;
 use anyhow::{anyhow, bail, Context, Result};
 use egui::{Color32, Rect};
@@ -461,39 +462,111 @@ fn deflate(data: &[u8]) -> Vec<u8> {
     encoder.finish().unwrap_or_default()
 }
 
-/// 内容流生成器：负责坐标映射（场景 y 向下 → PDF y 向上）、颜色、路径、文字与图片。
-struct PdfCanvas {
-    out: String,
-    /// 场景单位 → PDF pt 的比例（仅在页面超限时小于 1）
-    scale: f32,
-    /// 页面高度（pt）
-    page_h: f32,
+/// PDF 共享资源：字体子集、图片对象与填充透明度状态。
+///
+/// T59 多页输出时由所有页共享（字体与图片只嵌入一次），资源字典在每页重复引用同一批对象。
+struct PdfResources {
     fonts: PdfFonts,
     images: ImageRegistry,
     /// 使用过的填充透明度（ExtGState /ca），索引对应 /GS{i}
     gs_alphas: Vec<f32>,
 }
 
-impl PdfCanvas {
-    fn new(scale: f32, page_h: f32) -> Result<Self> {
+impl PdfResources {
+    fn new() -> Result<Self> {
         Ok(Self {
-            out: String::with_capacity(16 * 1024),
-            scale,
-            page_h,
             fonts: PdfFonts::new()?,
             images: ImageRegistry::default(),
             gs_alphas: Vec::new(),
         })
     }
+}
+
+/// 内容流生成器：负责坐标映射（场景 y 向下 → PDF y 向上）、颜色、路径、文字与图片。
+///
+/// 场景坐标先减去页源矩形原点（`origin_x`/`origin_y`，逻辑坐标），再乘以缩放并落到页面
+/// 内容区；T57 单页输出时原点恒为 (0, 0)，与旧版坐标完全一致。
+struct PdfCanvas<'a> {
+    out: String,
+    /// 场景单位 → PDF pt 的比例（仅在页面超限时小于 1）
+    scale: f32,
+    /// 页面高度（pt）
+    page_h: f32,
+    /// 页源矩形左上角在场景中的坐标（逻辑单位）
+    origin_x: f32,
+    origin_y: f32,
+    /// 跨页共享的字体、图片与透明度资源
+    res: &'a mut PdfResources,
+}
+
+impl<'a> PdfCanvas<'a> {
+    fn new(
+        scale: f32,
+        page_h: f32,
+        origin_x: f32,
+        origin_y: f32,
+        res: &'a mut PdfResources,
+    ) -> Result<Self> {
+        Ok(Self {
+            out: String::with_capacity(16 * 1024),
+            scale,
+            page_h,
+            origin_x,
+            origin_y,
+            res,
+        })
+    }
 
     /// 场景 x → PDF x。
     fn px(&self, x: f32) -> f32 {
-        x * self.scale
+        (x - self.origin_x) * self.scale
     }
 
     /// 场景 y（向下）→ PDF y（向上）。
     fn py(&self, y: f32) -> f32 {
-        self.page_h - y * self.scale
+        self.page_h - (y - self.origin_y) * self.scale
+    }
+
+    /// 取走内容流文本（结束本页绘制）。
+    fn into_content(self) -> String {
+        self.out
+    }
+
+    /// 以 PDF 页面坐标填充整页背景（不受场景变换影响；p 为页面左上角原点、y 向下）。
+    fn fill_page_rect_pt(&mut self, y_top_pt: f32, w_pt: f32, h_pt: f32, color: Color32) {
+        writeln!(
+            self.out,
+            "{} {} {} rg",
+            c(color.r() as f32 / 255.0),
+            c(color.g() as f32 / 255.0),
+            c(color.b() as f32 / 255.0)
+        )
+        .expect("写入字符串不会失败");
+        writeln!(
+            self.out,
+            "0 {} {} {} re\nf",
+            n(self.page_h - y_top_pt - h_pt),
+            n(w_pt),
+            n(h_pt)
+        )
+        .expect("写入字符串不会失败");
+    }
+
+    /// 开始裁剪到页面内容区（PDF 页面坐标，y 自页面顶部向下量取）；需与 [`Self::end_clip`] 成对。
+    fn begin_clip_pt(&mut self, y_top_pt: f32, w_pt: f32, h_pt: f32) {
+        writeln!(
+            self.out,
+            "q\n0 {} {} {} re\nW n",
+            n(self.page_h - y_top_pt - h_pt),
+            n(w_pt),
+            n(h_pt)
+        )
+        .expect("写入字符串不会失败");
+    }
+
+    /// 结束内容区裁剪。
+    fn end_clip(&mut self) {
+        self.out.push_str("Q\n");
     }
 
     fn fill_color(&mut self, color: Color32) {
@@ -539,11 +612,16 @@ impl PdfCanvas {
 
     /// 登记/复用填充透明度 ExtGState，返回资源序号。
     fn alpha_gs(&mut self, alpha: f32) -> usize {
-        if let Some(pos) = self.gs_alphas.iter().position(|a| (a - alpha).abs() < 1e-4) {
+        if let Some(pos) = self
+            .res
+            .gs_alphas
+            .iter()
+            .position(|a| (a - alpha).abs() < 1e-4)
+        {
             return pos;
         }
-        self.gs_alphas.push(alpha);
-        self.gs_alphas.len() - 1
+        self.res.gs_alphas.push(alpha);
+        self.res.gs_alphas.len() - 1
     }
 
     // ---- 路径 ----
@@ -672,11 +750,11 @@ impl PdfCanvas {
         if text.is_empty() || size <= 0.0 {
             return 0.0;
         }
-        let runs = self.fonts.encode_runs(text);
+        let runs = self.res.fonts.encode_runs(text);
         if runs.is_empty() {
             return 0.0;
         }
-        let width = self.fonts.runs_width(&runs, size);
+        let width = self.res.fonts.runs_width(&runs, size);
         let mut cx = match align {
             TextAlign::Left => x,
             TextAlign::Center => x - width * 0.5,
@@ -692,7 +770,7 @@ impl PdfCanvas {
             let run_w = cids
                 .iter()
                 .map(|&cid| {
-                    self.fonts.faces[*fi]
+                    self.res.fonts.faces[*fi]
                         .widths
                         .get(cid as usize)
                         .copied()
@@ -1068,9 +1146,9 @@ fn draw_node_icon(
         return;
     }
     if let Some((bytes, mime)) = crate::icons::pdf_custom_icon(code, base_dir) {
-        if let Some(idx) = canvas.images.register_encoded(&bytes, mime) {
+        if let Some(idx) = canvas.res.images.register_encoded(&bytes, mime) {
             // 与 SVG preserveAspectRatio="xMidYMid meet" 一致：等比缩放后居中放入方框。
-            let img = &canvas.images.entries[idx];
+            let img = &canvas.res.images.entries[idx];
             let (w, h) = (img.width.max(1) as f32, img.height.max(1) as f32);
             let scale = (size / w).min(size / h);
             let dw = (w * scale).max(1.0);
@@ -1394,7 +1472,7 @@ fn draw_rich_doc(
             SvgBlock::Image { src, w, h } => {
                 let mut drawn = false;
                 if let Some((bytes, mime)) = crate::rich::pdf_image_source(src, base_dir) {
-                    if let Some(idx) = canvas.images.register_encoded(&bytes, &mime) {
+                    if let Some(idx) = canvas.res.images.register_encoded(&bytes, &mime) {
                         canvas.draw_image(x, y, *w, *h, idx);
                         drawn = true;
                     }
@@ -1560,218 +1638,240 @@ fn build_to_unicode(face: &PdfFontFace) -> Vec<u8> {
     cmap.finish().into_vec()
 }
 
-impl PdfCanvas {
-    /// 把画布内容、字体、图片与透明度状态写成完整 PDF 字节。
-    fn finish_pdf_with_size(self, page_w: f32, page_h: f32) -> Result<Vec<u8>> {
-        let PdfCanvas {
-            out: content,
-            fonts,
-            images,
-            gs_alphas,
-            ..
-        } = self;
+/// 一页的内容流与页面尺寸（多页 PDF 写出使用）。
+struct PdfPageContent {
+    width: f32,
+    height: f32,
+    content: String,
+}
 
-        let mut pdf = Pdf::new();
-        let mut next = 1i32;
-        let catalog_id = alloc_ref(&mut next);
-        let pages_id = alloc_ref(&mut next);
-        let page_id = alloc_ref(&mut next);
-        let content_id = alloc_ref(&mut next);
+/// 把一页或多页内容流写成完整 PDF 字节。
+///
+/// 字体子集、图片对象与透明度状态跨页共享：对象只写一次，每页的资源字典都引用同一批对象。
+/// 单页时对象的写出顺序与 T57 旧实现一致，保证既有 PDF 输出不变。
+fn finish_pdf_pages(res: PdfResources, pages: &[PdfPageContent]) -> Result<Vec<u8>> {
+    if pages.is_empty() {
+        bail!("PDF 至少需要一页");
+    }
+    let PdfResources {
+        fonts,
+        images,
+        gs_alphas,
+    } = res;
 
-        // 每个已用字体 5 个对象：Type0、CIDFont、FontDescriptor、FontFile2、ToUnicode。
-        let mut font_ids: Vec<(Ref, Ref, Ref, Ref, Ref)> = Vec::new();
-        for face in &fonts.faces {
-            if face.used {
-                font_ids.push((
-                    alloc_ref(&mut next),
-                    alloc_ref(&mut next),
-                    alloc_ref(&mut next),
-                    alloc_ref(&mut next),
-                    alloc_ref(&mut next),
-                ));
-            } else {
-                // 未使用字体不注册到资源字典，但索引仍需与字体面数组对齐；
-                // pdf_writer 不接受 Ref(0)，分配未写入对象的合法编号占位（PDF 允许对象编号不连续）。
-                font_ids.push((
-                    alloc_ref(&mut next),
-                    alloc_ref(&mut next),
-                    alloc_ref(&mut next),
-                    alloc_ref(&mut next),
-                    alloc_ref(&mut next),
-                ));
-            }
+    let mut pdf = Pdf::new();
+    let mut next = 1i32;
+    let catalog_id = alloc_ref(&mut next);
+    let pages_id = alloc_ref(&mut next);
+    let mut page_ids: Vec<Ref> = Vec::with_capacity(pages.len());
+    let mut content_ids: Vec<Ref> = Vec::with_capacity(pages.len());
+    for _ in pages {
+        page_ids.push(alloc_ref(&mut next));
+        content_ids.push(alloc_ref(&mut next));
+    }
+
+    // 每个已用字体 5 个对象：Type0、CIDFont、FontDescriptor、FontFile2、ToUnicode。
+    let mut font_ids: Vec<(Ref, Ref, Ref, Ref, Ref)> = Vec::new();
+    for face in &fonts.faces {
+        if face.used {
+            font_ids.push((
+                alloc_ref(&mut next),
+                alloc_ref(&mut next),
+                alloc_ref(&mut next),
+                alloc_ref(&mut next),
+                alloc_ref(&mut next),
+            ));
+        } else {
+            // 未使用字体不注册到资源字典，但索引仍需与字体面数组对齐；
+            // pdf_writer 不接受 Ref(0)，分配未写入对象的合法编号占位（PDF 允许对象编号不连续）。
+            font_ids.push((
+                alloc_ref(&mut next),
+                alloc_ref(&mut next),
+                alloc_ref(&mut next),
+                alloc_ref(&mut next),
+                alloc_ref(&mut next),
+            ));
         }
-        let mut image_ids: Vec<(Ref, Option<Ref>)> = Vec::new();
-        for img in &images.entries {
-            let id = alloc_ref(&mut next);
-            let smask = img.alpha.as_ref().map(|_| alloc_ref(&mut next));
-            image_ids.push((id, smask));
-        }
-        let gs_ids: Vec<Ref> = (0..gs_alphas.len()).map(|_| alloc_ref(&mut next)).collect();
+    }
+    let mut image_ids: Vec<(Ref, Option<Ref>)> = Vec::new();
+    for img in &images.entries {
+        let id = alloc_ref(&mut next);
+        let smask = img.alpha.as_ref().map(|_| alloc_ref(&mut next));
+        image_ids.push((id, smask));
+    }
+    let gs_ids: Vec<Ref> = (0..gs_alphas.len()).map(|_| alloc_ref(&mut next)).collect();
 
-        pdf.catalog(catalog_id).pages(pages_id);
-        pdf.pages(pages_id).kids([page_id]).count(1);
+    pdf.catalog(catalog_id).pages(pages_id);
+    pdf.pages(pages_id)
+        .kids(page_ids.iter().copied())
+        .count(page_ids.len() as i32);
 
+    for (page_index, page_content) in pages.iter().enumerate() {
+        let mut page = pdf.page(page_ids[page_index]);
+        page.parent(pages_id)
+            .media_box(PdfRect::new(
+                0.0,
+                0.0,
+                page_content.width,
+                page_content.height,
+            ))
+            .contents(content_ids[page_index]);
+        let mut resources = page.resources();
+        if font_ids
+            .iter()
+            .enumerate()
+            .any(|(i, _)| fonts.faces[i].used)
         {
-            let mut page = pdf.page(page_id);
-            page.parent(pages_id)
-                .media_box(PdfRect::new(0.0, 0.0, page_w, page_h))
-                .contents(content_id);
-            let mut resources = page.resources();
-            if font_ids
-                .iter()
-                .enumerate()
-                .any(|(i, _)| fonts.faces[i].used)
-            {
-                let mut font_dict = resources.fonts();
-                for (i, ids) in font_ids.iter().enumerate() {
-                    if fonts.faces[i].used {
-                        let name = format!("F{i}");
-                        font_dict.pair(Name(name.as_bytes()), ids.0);
-                    }
-                }
-            }
-            if !image_ids.is_empty() {
-                let mut xobjects = resources.x_objects();
-                for (i, (id, _)) in image_ids.iter().enumerate() {
-                    let name = format!("Im{i}");
-                    xobjects.pair(Name(name.as_bytes()), *id);
-                }
-            }
-            if !gs_ids.is_empty() {
-                let mut gs_dict = resources.ext_g_states();
-                for (i, id) in gs_ids.iter().enumerate() {
-                    let name = format!("GS{i}");
-                    gs_dict.pair(Name(name.as_bytes()), *id);
+            let mut font_dict = resources.fonts();
+            for (i, ids) in font_ids.iter().enumerate() {
+                if fonts.faces[i].used {
+                    let name = format!("F{i}");
+                    font_dict.pair(Name(name.as_bytes()), ids.0);
                 }
             }
         }
+        if !image_ids.is_empty() {
+            let mut xobjects = resources.x_objects();
+            for (i, (id, _)) in image_ids.iter().enumerate() {
+                let name = format!("Im{i}");
+                xobjects.pair(Name(name.as_bytes()), *id);
+            }
+        }
+        if !gs_ids.is_empty() {
+            let mut gs_dict = resources.ext_g_states();
+            for (i, id) in gs_ids.iter().enumerate() {
+                let name = format!("GS{i}");
+                gs_dict.pair(Name(name.as_bytes()), *id);
+            }
+        }
+    }
 
-        // 内容流：压缩后更小则用 FlateDecode。
+    // 内容流：压缩后更小则用 FlateDecode。
+    for (page_index, page_content) in pages.iter().enumerate() {
+        let content = &page_content.content;
         let compressed = deflate(content.as_bytes());
         if !compressed.is_empty() && compressed.len() < content.len() {
-            pdf.stream(content_id, &compressed)
+            pdf.stream(content_ids[page_index], &compressed)
                 .filter(Filter::FlateDecode);
         } else {
-            pdf.stream(content_id, content.as_bytes());
+            pdf.stream(content_ids[page_index], content.as_bytes());
         }
-
-        // 字体对象
-        for (i, face) in fonts.faces.iter().enumerate() {
-            if !face.used {
-                continue;
-            }
-            let (type0_id, cid_id, desc_id, file_id, cmap_id) = font_ids[i];
-            let base_name = format!("{}+{}", subset_tag(face), face.ps_name);
-
-            // 子集化并嵌入字体文件（Flate 压缩，/Length1 记录解压后长度）。
-            let subset = subsetter::subset(face.data.as_slice(), face.index, &face.remapper)
-                .map_err(|e| anyhow!("PDF 字体子集化失败（{}）：{e}", face.ps_name))?;
-            let compressed_font = deflate(&subset);
-            {
-                let mut stream = pdf.stream(file_id, &compressed_font);
-                stream.pair(Name(b"Length1"), subset.len() as i32);
-                stream.filter(Filter::FlateDecode);
-            }
-
-            // 字体描述符
-            {
-                let mut desc = pdf.font_descriptor(desc_id);
-                desc.name(Name(base_name.as_bytes()))
-                    .flags(FontFlags::SYMBOLIC)
-                    .bbox(PdfRect::new(
-                        face.bbox[0],
-                        face.bbox[1],
-                        face.bbox[2],
-                        face.bbox[3],
-                    ))
-                    .italic_angle(0.0)
-                    .ascent(face.ascender * 1000.0)
-                    .descent(face.descender * 1000.0)
-                    .cap_height(face.ascender * 1000.0 * 0.7)
-                    .stem_v(80.0)
-                    .font_file2(file_id);
-            }
-
-            // CIDFontType2：Identity-H 的 CID 即子集字体 GID。
-            {
-                let mut cid = pdf.cid_font(cid_id);
-                cid.subtype(CidFontType::Type2)
-                    .base_font(Name(base_name.as_bytes()))
-                    .system_info(SystemInfo {
-                        registry: Str(b"Adobe"),
-                        ordering: Str(b"Identity"),
-                        supplement: 0,
-                    })
-                    .font_descriptor(desc_id)
-                    .default_width(1000.0)
-                    .cid_to_gid_map_predefined(Name(b"Identity"));
-                cid.widths()
-                    .consecutive(0, face.widths.iter().map(|w| w * 1000.0));
-            }
-
-            // ToUnicode CMap
-            let cmap = build_to_unicode(face);
-            pdf.stream(cmap_id, &cmap);
-
-            // Type0 字体
-            {
-                let mut type0 = pdf.type0_font(type0_id);
-                type0
-                    .base_font(Name(base_name.as_bytes()))
-                    .encoding_predefined(Name(b"Identity-H"))
-                    .descendant_font(cid_id)
-                    .to_unicode(cmap_id);
-            }
-        }
-
-        // 图片对象
-        for (i, img) in images.entries.iter().enumerate() {
-            let (id, smask_id) = image_ids[i];
-            let write_image = |pdf: &mut Pdf, id: Ref, data: &[u8], alpha: Option<&[u8]>| {
-                let mut obj = pdf.image_xobject(id, data);
-                obj.width(img.width as i32)
-                    .height(img.height as i32)
-                    .bits_per_component(8);
-                if img.jpeg.is_some() {
-                    obj.filter(Filter::DctDecode);
-                } else {
-                    obj.filter(Filter::FlateDecode);
-                }
-                if img.gray {
-                    obj.color_space().device_gray();
-                } else {
-                    obj.color_space().device_rgb();
-                }
-                if let Some(mask_id) = smask_id {
-                    obj.s_mask(mask_id);
-                }
-                let _ = alpha;
-            };
-            if let Some(jpeg) = &img.jpeg {
-                write_image(&mut pdf, id, jpeg, None);
-            } else {
-                let rgb = deflate(&img.rgb);
-                write_image(&mut pdf, id, &rgb, None);
-            }
-            if let (Some(mask_id), Some(alpha)) = (smask_id, &img.alpha) {
-                let mask = deflate(alpha);
-                let mut obj = pdf.image_xobject(mask_id, &mask);
-                obj.width(img.width as i32)
-                    .height(img.height as i32)
-                    .bits_per_component(8)
-                    .filter(Filter::FlateDecode);
-                obj.color_space().device_gray();
-            }
-        }
-
-        // 填充透明度状态（云框 18%）
-        for (i, alpha) in gs_alphas.iter().enumerate() {
-            pdf.ext_graphics(gs_ids[i]).non_stroking_alpha(*alpha);
-        }
-
-        Ok(pdf.finish())
     }
+    // 字体对象
+    for (i, face) in fonts.faces.iter().enumerate() {
+        if !face.used {
+            continue;
+        }
+        let (type0_id, cid_id, desc_id, file_id, cmap_id) = font_ids[i];
+        let base_name = format!("{}+{}", subset_tag(face), face.ps_name);
+
+        // 子集化并嵌入字体文件（Flate 压缩，/Length1 记录解压后长度）。
+        let subset = subsetter::subset(face.data.as_slice(), face.index, &face.remapper)
+            .map_err(|e| anyhow!("PDF 字体子集化失败（{}）：{e}", face.ps_name))?;
+        let compressed_font = deflate(&subset);
+        {
+            let mut stream = pdf.stream(file_id, &compressed_font);
+            stream.pair(Name(b"Length1"), subset.len() as i32);
+            stream.filter(Filter::FlateDecode);
+        }
+
+        // 字体描述符
+        {
+            let mut desc = pdf.font_descriptor(desc_id);
+            desc.name(Name(base_name.as_bytes()))
+                .flags(FontFlags::SYMBOLIC)
+                .bbox(PdfRect::new(
+                    face.bbox[0],
+                    face.bbox[1],
+                    face.bbox[2],
+                    face.bbox[3],
+                ))
+                .italic_angle(0.0)
+                .ascent(face.ascender * 1000.0)
+                .descent(face.descender * 1000.0)
+                .cap_height(face.ascender * 1000.0 * 0.7)
+                .stem_v(80.0)
+                .font_file2(file_id);
+        }
+
+        // CIDFontType2：Identity-H 的 CID 即子集字体 GID。
+        {
+            let mut cid = pdf.cid_font(cid_id);
+            cid.subtype(CidFontType::Type2)
+                .base_font(Name(base_name.as_bytes()))
+                .system_info(SystemInfo {
+                    registry: Str(b"Adobe"),
+                    ordering: Str(b"Identity"),
+                    supplement: 0,
+                })
+                .font_descriptor(desc_id)
+                .default_width(1000.0)
+                .cid_to_gid_map_predefined(Name(b"Identity"));
+            cid.widths()
+                .consecutive(0, face.widths.iter().map(|w| w * 1000.0));
+        }
+
+        // ToUnicode CMap
+        let cmap = build_to_unicode(face);
+        pdf.stream(cmap_id, &cmap);
+
+        // Type0 字体
+        {
+            let mut type0 = pdf.type0_font(type0_id);
+            type0
+                .base_font(Name(base_name.as_bytes()))
+                .encoding_predefined(Name(b"Identity-H"))
+                .descendant_font(cid_id)
+                .to_unicode(cmap_id);
+        }
+    }
+
+    // 图片对象
+    for (i, img) in images.entries.iter().enumerate() {
+        let (id, smask_id) = image_ids[i];
+        let write_image = |pdf: &mut Pdf, id: Ref, data: &[u8], alpha: Option<&[u8]>| {
+            let mut obj = pdf.image_xobject(id, data);
+            obj.width(img.width as i32)
+                .height(img.height as i32)
+                .bits_per_component(8);
+            if img.jpeg.is_some() {
+                obj.filter(Filter::DctDecode);
+            } else {
+                obj.filter(Filter::FlateDecode);
+            }
+            if img.gray {
+                obj.color_space().device_gray();
+            } else {
+                obj.color_space().device_rgb();
+            }
+            if let Some(mask_id) = smask_id {
+                obj.s_mask(mask_id);
+            }
+            let _ = alpha;
+        };
+        if let Some(jpeg) = &img.jpeg {
+            write_image(&mut pdf, id, jpeg, None);
+        } else {
+            let rgb = deflate(&img.rgb);
+            write_image(&mut pdf, id, &rgb, None);
+        }
+        if let (Some(mask_id), Some(alpha)) = (smask_id, &img.alpha) {
+            let mask = deflate(alpha);
+            let mut obj = pdf.image_xobject(mask_id, &mask);
+            obj.width(img.width as i32)
+                .height(img.height as i32)
+                .bits_per_component(8)
+                .filter(Filter::FlateDecode);
+            obj.color_space().device_gray();
+        }
+    }
+
+    // 填充透明度状态（云框 18%）
+    for (i, alpha) in gs_alphas.iter().enumerate() {
+        pdf.ext_graphics(gs_ids[i]).non_stroking_alpha(*alpha);
+    }
+
+    Ok(pdf.finish())
 }
 
 // ---------------------------------------------------------------------------
@@ -1828,7 +1928,8 @@ pub(crate) fn export_pdf_bytes(
     let page_w = logical_w * scale;
     let page_h = logical_h * scale;
 
-    let mut canvas = PdfCanvas::new(scale, page_h)?;
+    let mut resources = PdfResources::new()?;
+    let mut canvas = PdfCanvas::new(scale, page_h, 0.0, 0.0, &mut resources)?;
     // 背景：经典主题白底，其余主题跟随导图主题画布色（与 SVG 一致）。
     let pal = style.map_palette();
     let background = if style.map_theme == theme::MapTheme::Classic {
@@ -1852,9 +1953,102 @@ pub(crate) fn export_pdf_bytes(
         draw_notes_appendix(&mut canvas, &rows, width, height);
     }
 
-    canvas
-        .finish_pdf_with_size(page_w, page_h)
-        .context("PDF 写出失败")
+    let content = canvas.into_content();
+    let pages = [PdfPageContent {
+        width: page_w,
+        height: page_h,
+        content,
+    }];
+    finish_pdf_pages(resources, &pages).context("PDF 写出失败")
+}
+
+/// T59：按分页计划把所选页写成多页矢量 PDF（不修改 `map` / `layout`）。
+///
+/// - 每页 MediaBox 为纸张尺寸（pt，随横纵方向变化），内容区按页边距裁剪；
+/// - 页面绘制复用 T57 的矢量绘制函数（边、云框、图标、文字、富文本、备注附录），
+///   字体子集/图片/透明度资源跨页共享，字体与文字仍可选中复制；
+/// - `page_indices` 为 0 起始页下标（来自 [`PrintPlan::pages`]），输出页序与下标顺序一致；
+/// - 每页只绘制本页源矩形对应的场景内容（通过坐标平移与裁剪实现），背景填充整页。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn export_print_pages_bytes(
+    map: &MindMap,
+    layout: &Layout,
+    style: &LayoutStyle,
+    base_dir: Option<&Path>,
+    plan: &PrintPlan,
+    page_indices: &[usize],
+    include_notes: bool,
+) -> Result<Vec<u8>> {
+    const PAD: f32 = 40.0;
+    let b = layout.bounds;
+    if !b.is_finite() || b.width() <= 0.0 || b.height() <= 0.0 {
+        bail!("导图为空或布局无效，无法导出打印 PDF");
+    }
+    if page_indices.is_empty() {
+        bail!("没有选择要打印的页面");
+    }
+    let width = b.width() + PAD * 2.0;
+    let height = b.height() + PAD * 2.0;
+    let ox = PAD - b.left();
+    let oy = PAD - b.top();
+
+    // 备注附录（与 T57 单页 PDF 相同的行模型与高度计算）。
+    let rows = if include_notes {
+        let entries = note_entries(map, layout);
+        if entries.is_empty() {
+            Vec::new()
+        } else {
+            let wrap_w = (width - NOTES_PAD * 2.0).max(160.0);
+            build_note_rows(&entries, wrap_w)
+        }
+    } else {
+        Vec::new()
+    };
+
+    let pal = style.map_palette();
+    let background = if style.map_theme == theme::MapTheme::Classic {
+        Color32::WHITE
+    } else {
+        pal.canvas_bg
+    };
+    let mut resources = PdfResources::new()?;
+    let mut pages: Vec<PdfPageContent> = Vec::with_capacity(page_indices.len());
+    for &index in page_indices {
+        let Some(page) = plan.pages.get(index) else {
+            bail!("页码超出范围：{}（共 {} 页）", index + 1, plan.page_count());
+        };
+        // 场景坐标 → 页面坐标：先减去本页源矩形原点，再按页缩放并平移到落点。
+        let origin_x = page.source_x - page.dest_x_pt / page.scale;
+        let origin_y = page.source_y - page.dest_y_pt / page.scale;
+        let mut canvas = PdfCanvas::new(
+            page.scale,
+            page.page_h_pt,
+            origin_x,
+            origin_y,
+            &mut resources,
+        )?;
+        canvas.fill_page_rect_pt(0.0, page.page_w_pt, page.page_h_pt, background);
+        // 只让内容区可见：超出页边距的相邻页内容被裁剪掉。
+        canvas.begin_clip_pt(page.margin_pt, page.content_w_pt, page.content_h_pt);
+        // 绘制顺序与 SVG/T57 一致：边 → 节点 → 箭头链接 → 备注附录。
+        draw_edges(&mut canvas, map, layout, style, ox, oy);
+        map.for_each(|node| {
+            if let Some(nb) = layout.boxes.get(&node.id) {
+                draw_node(&mut canvas, node, nb, style, ox, oy, base_dir);
+            }
+        });
+        draw_arrowlinks(&mut canvas, map, layout, ox, oy);
+        if !rows.is_empty() {
+            draw_notes_appendix(&mut canvas, &rows, width, height);
+        }
+        canvas.end_clip();
+        pages.push(PdfPageContent {
+            width: page.page_w_pt,
+            height: page.page_h_pt,
+            content: canvas.into_content(),
+        });
+    }
+    finish_pdf_pages(resources, &pages).context("打印 PDF 写出失败")
 }
 
 // ---------------------------------------------------------------------------
@@ -1933,23 +2127,40 @@ fn debug_ref_after(text: &str, key: &str) -> Option<i32> {
     digits.parse().ok()
 }
 
-/// 页面对象体（不含 `/Type /Pages`）。
+/// 全部页面对象体（按对象号顺序，不含 `/Type /Pages`）。
 #[cfg(test)]
-fn debug_page_body(pdf: &[u8]) -> Vec<u8> {
-    debug_objects(pdf)
+fn debug_page_bodies(pdf: &[u8]) -> Vec<Vec<u8>> {
+    let pages: Vec<Vec<u8>> = debug_objects(pdf)
         .into_iter()
         .map(|(_, body)| body)
-        .find(|body| {
+        .filter(|body| {
             let text = String::from_utf8_lossy(body);
             text.contains("/Type /Page\n") && !text.contains("/Type /Pages")
         })
+        .collect();
+    assert!(!pages.is_empty(), "PDF 应包含页面对象");
+    pages
+}
+
+/// 页面对象体（不含 `/Type /Pages`；单页/首页用）。
+#[cfg(test)]
+fn debug_page_body(pdf: &[u8]) -> Vec<u8> {
+    debug_page_bodies(pdf)
+        .into_iter()
+        .next()
         .expect("PDF 应包含页面对象")
 }
 
-/// 页面 MediaBox 的（宽, 高）。
+/// PDF 页数（T59：与分页计划页数对照）。
 #[cfg(test)]
-pub(crate) fn debug_media_box(pdf: &[u8]) -> (f32, f32) {
-    let page = String::from_utf8_lossy(&debug_page_body(pdf)).into_owned();
+pub(crate) fn debug_page_count(pdf: &[u8]) -> usize {
+    debug_page_bodies(pdf).len()
+}
+
+/// 解析单页 MediaBox 的（宽, 高）。
+#[cfg(test)]
+fn debug_media_box_of(page_body: &[u8]) -> (f32, f32) {
+    let page = String::from_utf8_lossy(page_body).into_owned();
     let pos = page.find("/MediaBox [").expect("页面应有 MediaBox");
     let rest = &page[pos + "/MediaBox [".len()..];
     let end = rest.find(']').expect("MediaBox 应有右括号");
@@ -1961,10 +2172,25 @@ pub(crate) fn debug_media_box(pdf: &[u8]) -> (f32, f32) {
     (vals[2] - vals[0], vals[3] - vals[1])
 }
 
-/// 解码后的页面内容流文本。
+/// 页面 MediaBox 的（宽, 高）。
 #[cfg(test)]
-pub(crate) fn debug_content(pdf: &[u8]) -> String {
-    let page = String::from_utf8_lossy(&debug_page_body(pdf)).into_owned();
+pub(crate) fn debug_media_box(pdf: &[u8]) -> (f32, f32) {
+    debug_media_box_of(&debug_page_body(pdf))
+}
+
+/// 全部页面的 MediaBox（按页序）。
+#[cfg(test)]
+pub(crate) fn debug_media_boxes(pdf: &[u8]) -> Vec<(f32, f32)> {
+    debug_page_bodies(pdf)
+        .iter()
+        .map(|body| debug_media_box_of(body))
+        .collect()
+}
+
+/// 解码单页的内容流文本。
+#[cfg(test)]
+fn debug_content_of(pdf: &[u8], page_body: &[u8]) -> String {
+    let page = String::from_utf8_lossy(page_body).into_owned();
     let content_id = debug_ref_after(&page, "/Contents ").expect("页面应有 /Contents");
     let objects = debug_objects(pdf);
     let body = &objects
@@ -1973,6 +2199,12 @@ pub(crate) fn debug_content(pdf: &[u8]) -> String {
         .expect("找不到内容流对象")
         .1;
     String::from_utf8_lossy(&debug_stream_data(body)).into_owned()
+}
+
+/// 解码后的页面内容流文本（首页）。
+#[cfg(test)]
+pub(crate) fn debug_content(pdf: &[u8]) -> String {
+    debug_content_of(pdf, &debug_page_body(pdf))
 }
 
 /// 解析 ToUnicode CMap 的 `beginbfchar` 部分（CID → Unicode）。
@@ -2018,14 +2250,15 @@ fn debug_parse_cmap(text: &str) -> std::collections::HashMap<u16, char> {
     map
 }
 
-/// 页面字体资源名（如 `/F0`）到 ToUnicode 映射的字典。
+/// 单页字体资源名（如 `/F0`）到 ToUnicode 映射的字典。
 #[cfg(test)]
-fn debug_font_cmaps(
+fn debug_font_cmaps_of_page(
     pdf: &[u8],
+    page_body: &[u8],
 ) -> std::collections::HashMap<String, std::collections::HashMap<u16, char>> {
     use std::collections::HashMap;
     let mut out: HashMap<String, HashMap<u16, char>> = HashMap::new();
-    let page = String::from_utf8_lossy(&debug_page_body(pdf)).into_owned();
+    let page = String::from_utf8_lossy(page_body).into_owned();
     let Some(pos) = page.find("/Font <<") else {
         return out;
     };
@@ -2066,11 +2299,12 @@ fn debug_font_cmaps(
     out
 }
 
-/// 按内容流操作顺序提取文字（通过 ToUnicode 反查），用于验证文字可选中/复制。
+/// 按单页内容流操作顺序提取文字。
 #[cfg(test)]
-pub(crate) fn debug_extract_text(pdf: &[u8]) -> String {
-    let content = debug_content(pdf);
-    let maps = debug_font_cmaps(pdf);
+fn debug_extract_text_from(
+    content: &str,
+    maps: &std::collections::HashMap<String, std::collections::HashMap<u16, char>>,
+) -> String {
     let mut cur_font = String::new();
     let mut out = String::new();
     for raw in content.lines() {
@@ -2098,6 +2332,27 @@ pub(crate) fn debug_extract_text(pdf: &[u8]) -> String {
                 i += 4;
             }
         }
+    }
+    out
+}
+
+/// 按内容流操作顺序提取文字（通过 ToUnicode 反查），用于验证文字可选中/复制（首页）。
+#[cfg(test)]
+pub(crate) fn debug_extract_text(pdf: &[u8]) -> String {
+    let content = debug_content(pdf);
+    let maps = debug_font_cmaps_of_page(pdf, &debug_page_body(pdf));
+    debug_extract_text_from(&content, &maps)
+}
+
+/// 提取全部页面的文字（按页序拼接；T59 多页输出对照）。
+#[cfg(test)]
+pub(crate) fn debug_extract_text_all(pdf: &[u8]) -> String {
+    let mut out = String::new();
+    for body in debug_page_bodies(pdf) {
+        let content = debug_content_of(pdf, &body);
+        let maps = debug_font_cmaps_of_page(pdf, &body);
+        out.push_str(&debug_extract_text_from(&content, &maps));
+        out.push('\n');
     }
     out
 }

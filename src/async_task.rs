@@ -35,6 +35,8 @@ pub(crate) enum JobKind {
     Export { path: PathBuf },
     /// 把当前主选分支另存为独立 `.mm` 文件
     ExportBranch { path: PathBuf },
+    /// T60：按 T59 分页模型打印（写多页 PDF 文件或提交系统打印机）
+    Print { kind: crate::print::PrintJobKind },
 }
 
 impl JobKind {
@@ -46,6 +48,11 @@ impl JobKind {
     /// 是否为保存任务。
     pub(crate) fn is_save(&self) -> bool {
         matches!(self, JobKind::Save { .. })
+    }
+
+    /// 是否为打印任务（T60）。
+    pub(crate) fn is_print(&self) -> bool {
+        matches!(self, JobKind::Print { .. })
     }
 }
 
@@ -224,8 +231,7 @@ impl<T> AsyncTasks<T> {
         self.cancel_where(|kind, uid| uid == tab_uid && pred(kind))
     }
 
-    /// 是否存在指定标签页上满足条件的待处理任务。
-    #[cfg(test)]
+    /// 是否存在满足条件的待处理任务（测试与打印对话框的“正在打印”状态共用）。
     pub(crate) fn has_pending<F>(&self, mut pred: F) -> bool
     where
         F: FnMut(&JobKind, u64) -> bool,

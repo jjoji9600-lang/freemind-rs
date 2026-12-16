@@ -16460,7 +16460,12 @@ mod tests {
             link_notice: None,
             arrow_editor: None,
             clone_notice: None,
-            prefs: AppPrefs::default(),
+            // 测试默认固定简体中文界面，状态栏/提示断言不依赖宿主机语言；
+            // 系统语言识别与界面语言切换由 T73 专门用例显式覆盖。
+            prefs: AppPrefs {
+                language: Language::ZhCn,
+                ..AppPrefs::default()
+            },
             color_inputs: StyleColorInputs::default(),
             style_brush: None,
             show_preferences: false,
@@ -31970,6 +31975,8 @@ mod tests {
             ui_font_size: 15.0,
             wrap_width: 320.0,
             autosave_interval_secs: 20,
+            // 固定中文偏好，坏配置诊断文案不依赖宿主机语言。
+            language: Language::ZhCn,
             ..AppPrefs::default()
         };
         prefs.key_bindings.insert(
@@ -31990,7 +31997,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
 
         // 文本坏配置：回退默认并报告，其余有效项保留。
-        std::fs::write(&path, "theme=neon\nnode_font_size=20\n").unwrap();
+        std::fs::write(&path, "language=zh\ntheme=neon\nnode_font_size=20\n").unwrap();
         let (bad, issues) = AppPrefs::load_from(&path);
         assert_eq!(bad.theme, ThemeMode::Light);
         assert_eq!(bad.node_font_size, 20.0, "同文件中的有效项应保留");

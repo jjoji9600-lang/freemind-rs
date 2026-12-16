@@ -1026,7 +1026,7 @@ fn blend_pixel(buffer: &mut [u8], i: usize, src: [f32; 4]) {
 
 /// 把预乘 RGBA 缓冲原地还原为非预乘 RGBA（PNG/JPEG 编码使用）。
 fn unpremultiply_rgba(buffer: &mut [u8]) {
-    for px in buffer.chunks_exact_mut(4) {
+    for px in buffer.as_chunks_mut::<4>().0 {
         let a = px[3];
         if a == 0 {
             px[0] = 0;
@@ -1154,7 +1154,7 @@ fn rasterize_mesh(
         return;
     }
     let vertices = &mesh.vertices;
-    for tri in mesh.indices.chunks_exact(3) {
+    for tri in mesh.indices.as_chunks::<3>().0 {
         let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
         if i0 >= vertices.len() || i1 >= vertices.len() || i2 >= vertices.len() {
             continue;
@@ -1541,7 +1541,7 @@ fn paint_export_arrowlinks(
                 .as_deref()
                 .and_then(theme::parse_hex)
                 .unwrap_or(theme::DEFAULT_ARROW);
-            let stroke = egui::Stroke::new(1.5, theme::with_alpha(color, 210));
+            let stroke = egui::Stroke::new(1.5_f32, theme::with_alpha(color, 210));
             if c.cubic {
                 paint_export_cubic_dashed(painter, p0, c1, c2, p3, stroke);
             } else {
@@ -1709,7 +1709,11 @@ fn paint_export_node(
             egui::pos2(rect.right() + 9.0, rect.center().y)
         };
         painter.circle_filled(c, 8.0, egui::Color32::WHITE);
-        painter.circle_stroke(c, 8.0, egui::Stroke::new(1.2, pal.branch_color(nb.branch)));
+        painter.circle_stroke(
+            c,
+            8.0,
+            egui::Stroke::new(1.2_f32, pal.branch_color(nb.branch)),
+        );
         painter.text(
             c,
             egui::Align2::CENTER_CENTER,
@@ -1722,7 +1726,7 @@ fn paint_export_node(
 
 /// 画备注附录（标题、分隔线与全部条目；行模型与 SVG 附录共用）。
 fn paint_export_notes_appendix(painter: &egui::Painter, rows: &[NoteRow], map_w: f32, top: f32) {
-    let sep = egui::Stroke::new(1.0, egui::Color32::from_rgb(0xcb, 0xd5, 0xe1));
+    let sep = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(0xcb, 0xd5, 0xe1));
     painter.line_segment(
         [
             egui::pos2(NOTES_PAD, top),
@@ -1956,7 +1960,7 @@ pub fn render_export_bitmap(
         if bg == egui::Color32::WHITE {
             buffer.fill(255);
         } else {
-            for px in buffer.chunks_exact_mut(4) {
+            for px in buffer.as_chunks_mut::<4>().0 {
                 px[0] = bg.r();
                 px[1] = bg.g();
                 px[2] = bg.b();
@@ -1995,7 +1999,7 @@ pub fn encode_bitmap(bitmap: RenderedBitmap, format: BitmapFormat) -> Result<Vec
         }
         BitmapFormat::Jpeg => {
             let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
-            for px in rgba.chunks_exact(4) {
+            for px in rgba.as_chunks::<4>().0 {
                 let a = px[3] as f32 / 255.0;
                 for channel in px.iter().take(3) {
                     let v = *channel as f32 * a + 255.0 * (1.0 - a);
@@ -3179,7 +3183,9 @@ mod tests {
         }
         let ink = bmp1
             .rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|p| p[0] < 240 || p[1] < 240 || p[2] < 240)
             .count();
         assert!(ink > 500, "导图内容应绘制到画布上，非白像素={ink}");
@@ -3219,7 +3225,13 @@ mod tests {
             let i = (y as usize * bmp_t.width as usize + x as usize) * 4;
             assert_eq!(bmp_t.rgba[i + 3], 0, "透明导出边角 alpha 应为 0");
         }
-        let opaque = bmp_t.rgba.chunks_exact(4).filter(|p| p[3] > 0).count();
+        let opaque = bmp_t
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] > 0)
+            .count();
         assert!(opaque > 500);
 
         // 是否含备注：含备注时（默认选项）画布更高，关闭备注后变矮
@@ -3731,7 +3743,9 @@ mod tests {
     /// 判断位图中是否存在满足条件的像素（RGBA 非预乘）。
     fn bitmap_has_pixel(bmp: &RenderedBitmap, pred: impl Fn(u8, u8, u8, u8) -> bool) -> bool {
         bmp.rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|p| pred(p[0], p[1], p[2], p[3]))
     }
 
@@ -3884,7 +3898,9 @@ mod tests {
         // 根节点背景 #eef2ff 存在成片像素
         let bg_count = bmp
             .rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|p| p[0] == 0xee && p[1] == 0xf2 && p[2] == 0xff && p[3] == 255)
             .count();
         assert!(bg_count > 200, "位图应绘制自定义背景色，像素数={bg_count}");
@@ -4073,13 +4089,17 @@ mod tests {
         );
         assert!(
             bmp.rgba
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|p| p[0] > 180 && p[1] < 100 && p[2] < 100 && p[3] > 0),
             "位图应出现红色箭头像素"
         );
         assert!(
             bmp.rgba
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|p| p[2] > 180 && p[0] < 100 && p[1] < 100 && p[3] > 0),
             "位图应出现蓝色箭头像素"
         );

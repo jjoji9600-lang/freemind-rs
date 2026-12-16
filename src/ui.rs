@@ -2542,10 +2542,8 @@ impl FreemindApp {
                     egui::RichText::new(crate::ui_fmt!("条件（{} 项）", self.filter.conditions.len()))
                         .strong(),
                 );
-                let cond_len = self.filter.conditions.len();
                 let mut remove_index: Option<usize> = None;
-                for i in 0..cond_len {
-                    let condition = &mut self.filter.conditions[i];
+                for (i, condition) in self.filter.conditions.iter_mut().enumerate() {
                     ui.group(|ui| {
                         ui.horizontal(|ui| {
                             ui.label(format!("{} · {}", i + 1, condition.kind_label()));

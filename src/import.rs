@@ -3246,10 +3246,7 @@ fn json_extract_note(value: &Value, unsupported: &mut Vec<(String, usize)>) -> O
     }
     let content = match plain {
         Some(p) if !p.trim().is_empty() => p.to_string(),
-        _ => match rich {
-            Some(html) => strip_html_to_text(html),
-            None => return None,
-        },
+        _ => strip_html_to_text(rich?),
     };
     normalize_note(&content)
 }

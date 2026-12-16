@@ -2693,6 +2693,1446 @@ fn build_dir_node(item: &DirTreeNode, text: &str, is_root: bool) -> Result<Node>
     Ok(node)
 }
 
+// ---------------------------------------------------------------------------
+// T54 XMind 导入（只读；支持版本/字段与未支持内容报告）
+// ---------------------------------------------------------------------------
+//
+// 支持范围（不承诺完整兼容；未支持的已知内容会在 `XmindImportReport` 中逐项计数）：
+// 1) XMind 8 / XMind 2013 等旧格式：ZIP 内 `content.xml`（xmap-content 2.0）。
+//    映射：`sheet`（多画布）、`topic` 的 `title`、`children/topics type="attached"`
+//    的层级、`notes/plain` 备注（无 plain 时取 html 的纯文字）、`topic/@href`。
+//    报告：detached/summary/callout 等其他 topics 类型、labels、markers、theme、
+//    relationships、boundaries、extensions、备注富文本格式等。
+// 2) XMind Zen / XMind 2020–2024 等 JSON 格式：ZIP 内 `content.json`（画布数组；
+//    也容忍被对象包裹的 `{"sheets": [...]}`）。映射：`sheet.title`、
+//    `rootTopic`、`children.attached` 层级、`title`、`href`、`notes.plain.content`
+//    （无 plain 时回退 `realHTML`/`html` 的纯文字）。报告：`children.detached`、
+//    `summary`、`callout`、`labels`、`markers`、`image`、`task`、`extensions`、
+//    `theme`、`relationships` 等未映射内容。
+// 3) 同时存在 content.json 与 content.xml 时优先 content.json，并在报告 warnings 中说明。
+// 4) ZIP 容器：仅支持 stored(0) / deflate(8)，不支持加密、ZIP64、分卷或其他压缩方法；
+//    只读取 content.json 或 content.xml 一个条目，不读取/不写回 resources 等条目。
+//    解压输出上限 64 MiB、ZIP 条目上限 4096、CRC32/长度校验；原文件只读（API 只接收
+//    字节切片，不提供任何写回路径）。
+// 5) 多画布：`xmind_list_sheets` 返回每个画布标题、可导入主题数与格式；
+//    `from_xmind_sheet(bytes, index, fallback_title)` 导入指定画布并返回导图与报告。
+//    画布序号从 0 开始。未映射：样式/主题配色字体、布局（structureClass）、浮动主题、
+//    概要、标注、关系线、边界、标签、标记、图片、附件、任务、评论、公式、富文本样式。
+// 6) 编码：content.json/xml 按 UTF-8 解码（允许开头 BOM）；失败报错。
+// 7) 根节点标题为空时依次回退 fallback_title、画布标题、“未命名主题”；备注只写入
+//    node.note（纯文本），不写 note_html/rich_html，不写入 file_id。
+
+/// XMind 内嵌内容格式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XmindFormat {
+    /// XMind Zen / 2020+：`content.json`。
+    ContentJson,
+    /// XMind 8 / 更早：`content.xml`。
+    ContentXml,
+}
+
+impl XmindFormat {
+    /// 对话框/报告中的格式显示名。
+    pub fn label(self) -> &'static str {
+        match self {
+            XmindFormat::ContentJson => "XMind Zen/2020+（content.json）",
+            XmindFormat::ContentXml => "XMind 8 及更早（content.xml）",
+        }
+    }
+}
+
+/// XMind 画布（sheet）简要信息，用于多画布选择。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XmindSheetInfo {
+    /// 画布序号（0 基，与 `from_xmind_sheet` 的 `sheet_index` 一致）。
+    pub index: usize,
+    /// 画布标题（缺失时回退“画布 N”）。
+    pub title: String,
+    /// 该画布可导入的 attached 主题总数（含根主题；不含被跳过的浮动/概要/标注主题）。
+    pub topic_count: usize,
+    pub format: XmindFormat,
+}
+
+/// XMind 导入结果与未支持内容报告。
+#[derive(Clone, Debug)]
+pub struct XmindImport {
+    pub map: MindMap,
+    pub report: XmindImportReport,
+}
+
+/// 未支持内容报告（仅统计选中的画布与该文件内嵌资源）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XmindImportReport {
+    pub format: XmindFormat,
+    pub sheet_title: String,
+    pub sheet_count: usize,
+    pub node_count: usize,
+    /// 未映射内容：显示名与数量（如“浮动主题（detached）”“主题标签（labels）”）。
+    pub unsupported: Vec<(String, usize)>,
+    pub warnings: Vec<String>,
+}
+
+impl XmindImportReport {
+    /// 供 UI 展示的一行/多行摘要；没有已知未支持内容时也明确说明“不保证完整兼容”。
+    pub fn unsupported_summary(&self) -> String {
+        if self.unsupported.is_empty() {
+            "未发现已知未支持内容（仍不保证与 XMind 完全兼容）".to_string()
+        } else {
+            self.unsupported
+                .iter()
+                .map(|(label, count)| format!("{label}：{count}"))
+                .collect::<Vec<_>>()
+                .join("；")
+        }
+    }
+}
+
+/// XMind 内容条目解压上限。
+const MAX_XMIND_CONTENT_BYTES: usize = 64 * 1024 * 1024;
+/// ZIP 中央目录条目数上限。
+const MAX_XMIND_ZIP_ENTRIES: usize = 4096;
+
+/// 列出 XMind 文件中的画布（只读解析；不修改文件）。
+pub fn xmind_list_sheets(bytes: &[u8]) -> Result<Vec<XmindSheetInfo>> {
+    let parsed = parse_xmind(bytes)?;
+    Ok(parsed
+        .sheets
+        .iter()
+        .enumerate()
+        .map(|(index, sheet)| XmindSheetInfo {
+            index,
+            title: sheet.title.clone(),
+            topic_count: count_topic_nodes(&sheet.root),
+            format: parsed.format,
+        })
+        .collect())
+}
+
+/// 导入 XMind 指定画布（序号从 0 开始），返回导图与未支持内容报告。
+pub fn from_xmind_sheet(
+    bytes: &[u8],
+    sheet_index: usize,
+    fallback_title: &str,
+) -> Result<XmindImport> {
+    let parsed = parse_xmind(bytes)?;
+    let sheet = parsed.sheets.get(sheet_index).ok_or_else(|| {
+        anyhow!(
+            "画布序号 {sheet_index} 超出范围（共 {} 个画布，序号从 0 开始）",
+            parsed.sheets.len()
+        )
+    })?;
+    let root_fallback = if !fallback_title.trim().is_empty() {
+        fallback_title
+    } else if !sheet.title.trim().is_empty() {
+        sheet.title.as_str()
+    } else {
+        "未命名主题"
+    };
+    let root = topic_to_node(&sheet.root, 1, true, root_fallback)?;
+    let mut map = MindMap::from_root(root, crate::mm::DEFAULT_VERSION);
+    reassign_sequential_ids(&mut map);
+    let mut unsupported = sheet.unsupported.clone();
+    if parsed.resource_entries > 0 {
+        add_unsupported(
+            &mut unsupported,
+            "ZIP 内嵌图片/资源条目（resources/ 等）",
+            parsed.resource_entries,
+        );
+    }
+    let report = XmindImportReport {
+        format: parsed.format,
+        sheet_title: sheet.title.clone(),
+        sheet_count: parsed.sheets.len(),
+        node_count: map.total_nodes(),
+        unsupported,
+        warnings: parsed.warnings.clone(),
+    };
+    Ok(XmindImport { map, report })
+}
+
+/// 解析后的 XMind 文档。
+struct ParsedXmind {
+    format: XmindFormat,
+    sheets: Vec<ParsedSheet>,
+    resource_entries: usize,
+    warnings: Vec<String>,
+}
+
+struct ParsedSheet {
+    title: String,
+    root: TopicNode,
+    unsupported: Vec<(String, usize)>,
+}
+
+/// XMind 主题的中间表示（只保留映射到 MindMap 的字段）。
+#[derive(Clone, Debug)]
+struct TopicNode {
+    title: String,
+    link: Option<String>,
+    note: Option<String>,
+    children: Vec<TopicNode>,
+}
+
+/// 读取 ZIP 中央目录、选择内容条目并解析 XMind。
+fn parse_xmind(bytes: &[u8]) -> Result<ParsedXmind> {
+    let entries = read_zip_directory(bytes)?;
+    let json_idx = entries
+        .iter()
+        .position(|e| entry_matches(&e.name, "content.json"));
+    let xml_idx = entries
+        .iter()
+        .position(|e| entry_matches(&e.name, "content.xml"));
+    let (format, content_idx) = match (json_idx, xml_idx) {
+        (Some(i), _) => (XmindFormat::ContentJson, i),
+        (None, Some(i)) => (XmindFormat::ContentXml, i),
+        (None, None) => bail!(
+            "不是受支持的 XMind 文件：ZIP 内缺少 content.json（XMind Zen/2020+）或 content.xml（XMind 8）"
+        ),
+    };
+    let mut warnings = Vec::new();
+    if json_idx.is_some() && xml_idx.is_some() {
+        warnings
+            .push("ZIP 同时包含 content.json 与 content.xml，已优先使用 content.json".to_string());
+    }
+    let resource_entries = entries
+        .iter()
+        .filter(|e| is_resource_entry(&e.name))
+        .count();
+    let content = read_zip_entry(bytes, &entries[content_idx])?;
+    let content = content.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&content);
+    let text = std::str::from_utf8(content).map_err(|_| {
+        anyhow!(
+            "XMind {} 不是有效的 UTF-8 文本",
+            match format {
+                XmindFormat::ContentJson => "content.json",
+                XmindFormat::ContentXml => "content.xml",
+            }
+        )
+    })?;
+    let sheets = match format {
+        XmindFormat::ContentJson => parse_xmind_json(text)?,
+        XmindFormat::ContentXml => parse_xmind_xml(text)?,
+    };
+    if sheets.is_empty() {
+        bail!("XMind 文件中没有画布（sheet）");
+    }
+    Ok(ParsedXmind {
+        format,
+        sheets,
+        resource_entries,
+        warnings,
+    })
+}
+
+fn add_unsupported(list: &mut Vec<(String, usize)>, label: &str, count: usize) {
+    if count == 0 {
+        return;
+    }
+    if let Some((_, existing)) = list.iter_mut().find(|(name, _)| name == label) {
+        *existing += count;
+    } else {
+        list.push((label.to_string(), count));
+    }
+}
+
+fn count_topic_nodes(topic: &TopicNode) -> usize {
+    1 + topic.children.iter().map(count_topic_nodes).sum::<usize>()
+}
+
+/// 将中间主题树转为 Node（根标题为空时用 fallback；检查 XML 非法控制字符与深度）。
+fn topic_to_node(
+    topic: &TopicNode,
+    depth: usize,
+    is_root: bool,
+    fallback_title: &str,
+) -> Result<Node> {
+    if depth > MAX_IMPORT_DEPTH {
+        bail!("XMind 主题层级超过上限 {MAX_IMPORT_DEPTH} 层，无法导入");
+    }
+    let text = if is_root && topic.title.trim().is_empty() {
+        fallback_title.to_string()
+    } else {
+        topic.title.clone()
+    };
+    if let Some(c) = invalid_xml_char(&text) {
+        bail!(
+            "XMind 主题标题含有 XML 1.0 不允许的控制字符 U+{:04X}，无法保存为 .mm",
+            c as u32
+        );
+    }
+    if let Some(note) = &topic.note {
+        if let Some(c) = invalid_xml_char(note) {
+            bail!(
+                "XMind 备注含有 XML 1.0 不允许的控制字符 U+{:04X}，无法保存为 .mm",
+                c as u32
+            );
+        }
+    }
+    if let Some(link) = &topic.link {
+        if let Some(c) = invalid_xml_char(link) {
+            bail!(
+                "XMind 链接含有 XML 1.0 不允许的控制字符 U+{:04X}，无法保存为 .mm",
+                c as u32
+            );
+        }
+    }
+    let mut node = Node::new(0, text);
+    node.link = topic.link.clone();
+    node.note = topic.note.clone();
+    for child in &topic.children {
+        node.children
+            .push(topic_to_node(child, depth + 1, false, fallback_title)?);
+    }
+    Ok(node)
+}
+
+/// 处理 href：外部链接映射到节点；`xmind:#` 内部主题链接不映射并计入报告。
+fn classify_xmind_href(
+    href: Option<String>,
+    unsupported: &mut Vec<(String, usize)>,
+) -> Option<String> {
+    let href = href?;
+    let href = href.trim();
+    if href.is_empty() {
+        return None;
+    }
+    if href.starts_with("xmind:#") {
+        add_unsupported(unsupported, "内部主题链接（xmind:#…）", 1);
+        return None;
+    }
+    Some(href.to_string())
+}
+
+// ---- XMind JSON (content.json) ---------------------------------------------
+
+fn parse_xmind_json(text: &str) -> Result<Vec<ParsedSheet>> {
+    let value: Value = serde_json::from_str(text).map_err(|e| {
+        anyhow!(
+            "XMind content.json 解析失败（第 {} 行第 {} 列）：{e}",
+            e.line(),
+            e.column()
+        )
+    })?;
+    let sheet_values = match value {
+        Value::Array(arr) => arr,
+        Value::Object(mut map) => match map.remove("sheets") {
+            Some(Value::Array(arr)) => arr,
+            _ => bail!("XMind content.json 顶层应为画布数组（或包含 sheets 数组的对象）"),
+        },
+        _ => bail!("XMind content.json 顶层应为画布数组"),
+    };
+    if sheet_values.is_empty() {
+        bail!("XMind 文件中没有画布（sheet）");
+    }
+    let mut sheets = Vec::with_capacity(sheet_values.len());
+    for (i, sheet_value) in sheet_values.iter().enumerate() {
+        let sheet_obj = sheet_value
+            .as_object()
+            .ok_or_else(|| anyhow!("XMind 第 {} 个画布不是 JSON 对象", i + 1))?;
+        let mut unsupported = Vec::new();
+        let title = json_sheet_title(sheet_obj, i, &mut unsupported);
+        for (key, val) in sheet_obj {
+            if val.is_null() {
+                continue;
+            }
+            match key.as_str() {
+                "id" | "class" | "title" | "rootTopic" | "topicPositioning" | "structureClass" => {}
+                "theme" => add_unsupported(&mut unsupported, "画布主题样式（颜色/字体/布局）", 1),
+                "relationships" => {
+                    add_unsupported(&mut unsupported, "画布关系线", array_len(val).max(1));
+                }
+                "extensions" => {
+                    add_unsupported(
+                        &mut unsupported,
+                        "画布扩展字段（extensions）",
+                        array_len(val).max(1),
+                    );
+                }
+                other => add_unsupported(&mut unsupported, &format!("未识别字段 {other}"), 1),
+            }
+        }
+        let root_value = sheet_obj
+            .get("rootTopic")
+            .ok_or_else(|| anyhow!("XMind 画布「{title}」缺少 rootTopic"))?;
+        let root = json_topic(root_value, &mut unsupported, 1)
+            .with_context(|| format!("解析 XMind 画布「{title}」失败"))?;
+        sheets.push(ParsedSheet {
+            title,
+            root,
+            unsupported,
+        });
+    }
+    Ok(sheets)
+}
+
+fn json_sheet_title(
+    sheet_obj: &Map<String, Value>,
+    index: usize,
+    unsupported: &mut Vec<(String, usize)>,
+) -> String {
+    match sheet_obj.get("title") {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+        Some(Value::String(_)) | None | Some(Value::Null) => format!("画布 {}", index + 1),
+        Some(_) => {
+            add_unsupported(unsupported, "非字符串的画布标题已忽略", 1);
+            format!("画布 {}", index + 1)
+        }
+    }
+}
+
+fn array_len(value: &Value) -> usize {
+    match value {
+        Value::Array(arr) => arr.len(),
+        Value::Null => 0,
+        _ => 1,
+    }
+}
+
+/// 统计任意 JSON 主题树（用于 detached/summary/callout 等未支持分组）的主题数。
+fn count_json_topic_tree(value: &Value) -> usize {
+    match value {
+        Value::Array(arr) => arr.iter().map(count_json_topic_tree).sum(),
+        Value::Object(obj) => {
+            1 + obj
+                .get("children")
+                .map(|children| match children {
+                    Value::Object(groups) => {
+                        groups.values().map(count_json_topic_tree).sum::<usize>()
+                    }
+                    _ => 0,
+                })
+                .unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+fn json_topic(
+    value: &Value,
+    unsupported: &mut Vec<(String, usize)>,
+    depth: usize,
+) -> Result<TopicNode> {
+    if depth > MAX_IMPORT_DEPTH {
+        bail!("XMind 主题层级超过上限 {MAX_IMPORT_DEPTH} 层，无法导入");
+    }
+    let obj = value
+        .as_object()
+        .ok_or_else(|| anyhow!("主题节点不是 JSON 对象"))?;
+    let title = match obj.get("title") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Null) | None => String::new(),
+        Some(_) => {
+            add_unsupported(unsupported, "非字符串的主题标题已忽略", 1);
+            String::new()
+        }
+    };
+    let href = match obj.get("href") {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Null) | None => None,
+        Some(_) => {
+            add_unsupported(unsupported, "非字符串的 href 已忽略", 1);
+            None
+        }
+    };
+    let link = classify_xmind_href(href, unsupported);
+    let note = obj
+        .get("notes")
+        .and_then(|n| json_extract_note(n, unsupported));
+    let mut children = Vec::new();
+    if let Some(children_value) = obj.get("children") {
+        if let Some(groups) = children_value.as_object() {
+            for (kind, group) in groups {
+                match kind.as_str() {
+                    "attached" => {
+                        let Some(arr) = group.as_array() else {
+                            add_unsupported(unsupported, "attached 子主题不是数组已忽略", 1);
+                            continue;
+                        };
+                        for child in arr {
+                            children.push(json_topic(child, unsupported, depth + 1)?);
+                        }
+                    }
+                    "detached" => add_unsupported(
+                        unsupported,
+                        "浮动主题（detached）",
+                        count_json_topic_tree(group),
+                    ),
+                    "summary" => add_unsupported(
+                        unsupported,
+                        "概要主题（summary）",
+                        count_json_topic_tree(group),
+                    ),
+                    "callout" => add_unsupported(
+                        unsupported,
+                        "标注主题（callout）",
+                        count_json_topic_tree(group),
+                    ),
+                    other => add_unsupported(
+                        unsupported,
+                        &format!("未识别的子主题分组 {other}"),
+                        count_json_topic_tree(group),
+                    ),
+                }
+            }
+        } else if !children_value.is_null() {
+            add_unsupported(unsupported, "未识别的 children 结构", 1);
+        }
+    }
+    for (key, val) in obj {
+        if val.is_null() {
+            continue;
+        }
+        match key.as_str() {
+            "id" | "class" | "title" | "children" | "notes" | "href" | "structureClass" => {}
+            "labels" => add_unsupported(unsupported, "主题标签（labels）", array_len(val).max(1)),
+            "markers" => add_unsupported(unsupported, "主题标记（markers）", array_len(val).max(1)),
+            "image" => add_unsupported(unsupported, "主题图片（image）", 1),
+            "task" => add_unsupported(unsupported, "任务信息（task）", 1),
+            "extensions" => {
+                add_unsupported(unsupported, "主题扩展（extensions）", array_len(val).max(1))
+            }
+            "style" | "properties" => {
+                add_unsupported(unsupported, "主题样式（style/properties）", 1)
+            }
+            other => add_unsupported(unsupported, &format!("未识别字段 {other}"), 1),
+        }
+    }
+    Ok(TopicNode {
+        title,
+        link,
+        note,
+        children,
+    })
+}
+
+/// 从 JSON `notes` 中提取纯文本备注；富文本格式存在时只保留文字并计入报告。
+fn json_extract_note(value: &Value, unsupported: &mut Vec<(String, usize)>) -> Option<String> {
+    let Value::Object(obj) = value else {
+        if let Some(s) = value.as_str() {
+            return normalize_note(s);
+        }
+        if !value.is_null() {
+            add_unsupported(unsupported, "未识别的备注结构", 1);
+        }
+        return None;
+    };
+    let mut plain: Option<&str> = None;
+    if let Some(p) = obj.get("plain") {
+        plain = p
+            .as_str()
+            .or_else(|| p.get("content").and_then(Value::as_str));
+    }
+    let mut rich: Option<&str> = None;
+    for key in ["realHTML", "html"] {
+        if let Some(v) = obj.get(key) {
+            if let Some(s) = v
+                .as_str()
+                .or_else(|| v.get("content").and_then(Value::as_str))
+            {
+                if rich.is_none() || !s.trim().is_empty() {
+                    rich = Some(s);
+                }
+            }
+        }
+    }
+    if obj.contains_key("realHTML") || obj.contains_key("html") {
+        add_unsupported(unsupported, "备注富文本格式（仅保留纯文本）", 1);
+    }
+    for (key, val) in obj {
+        if matches!(key.as_str(), "plain" | "realHTML" | "html") || val.is_null() {
+            continue;
+        }
+        add_unsupported(unsupported, &format!("备注未识别字段 {key}"), 1);
+    }
+    let content = match plain {
+        Some(p) if !p.trim().is_empty() => p.to_string(),
+        _ => match rich {
+            Some(html) => strip_html_to_text(html),
+            None => return None,
+        },
+    };
+    normalize_note(&content)
+}
+
+// ---- XMind 8 XML (content.xml) ---------------------------------------------
+
+/// 极简 XML DOM（只用于解析 XMind 8 的 content.xml）。
+#[derive(Debug, Default)]
+struct XmlNode {
+    name: String,
+    attrs: Vec<(String, String)>,
+    children: Vec<XmlNode>,
+    text: String,
+}
+
+fn xml_attr<'a>(node: &'a XmlNode, name: &str) -> Option<&'a str> {
+    node.attrs
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
+}
+
+fn parse_xml_dom(text: &str) -> Result<XmlNode> {
+    let mut reader = Reader::from_str(text);
+    reader.config_mut().trim_text(false);
+    let mut stack: Vec<XmlNode> = Vec::new();
+    let mut root: Option<XmlNode> = None;
+    loop {
+        match reader
+            .read_event()
+            .context("解析 XMind content.xml 失败（XML 不合法或已损坏）")?
+        {
+            Event::Start(e) => stack.push(xml_node_from_start(&e)),
+            Event::Empty(e) => {
+                let node = xml_node_from_start(&e);
+                if let Some(parent) = stack.last_mut() {
+                    parent.children.push(node);
+                } else if root.is_none() {
+                    root = Some(node);
+                }
+            }
+            Event::Text(t) => {
+                if let Some(top) = stack.last_mut() {
+                    top.text.push_str(&t.unescape().unwrap_or_default());
+                }
+            }
+            Event::CData(t) => {
+                if let Some(top) = stack.last_mut() {
+                    top.text.push_str(&String::from_utf8_lossy(&t));
+                }
+            }
+            Event::End(_) => {
+                if let Some(node) = stack.pop() {
+                    if let Some(parent) = stack.last_mut() {
+                        parent.children.push(node);
+                    } else if root.is_none() {
+                        root = Some(node);
+                    }
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    root.ok_or_else(|| anyhow!("XMind content.xml 为空或没有根元素"))
+}
+
+fn xml_node_from_start(e: &BytesStart) -> XmlNode {
+    let name = local_name_lower(e.name().as_ref());
+    let mut attrs = Vec::new();
+    for a in e.attributes().flatten() {
+        let key = local_name_lower(a.key.as_ref());
+        let value = a
+            .unescape_value()
+            .map(|v| v.into_owned())
+            .unwrap_or_default();
+        attrs.push((key, value));
+    }
+    XmlNode {
+        name,
+        attrs,
+        children: Vec::new(),
+        text: String::new(),
+    }
+}
+
+/// 迭代收集一个 XML 子树内的文字，非空文字块之间用换行分隔。
+fn xml_collect_text(node: &XmlNode) -> String {
+    let mut out = String::new();
+    let mut stack: Vec<&XmlNode> = vec![node];
+    while let Some(current) = stack.pop() {
+        if !current.text.is_empty() {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&current.text);
+        }
+        for child in current.children.iter().rev() {
+            stack.push(child);
+        }
+    }
+    out
+}
+
+fn count_xml_descendants(node: &XmlNode, names: &[&str]) -> usize {
+    let mut count = 0usize;
+    let mut stack: Vec<&XmlNode> = node.children.iter().collect();
+    while let Some(current) = stack.pop() {
+        if names.contains(&current.name.as_str()) {
+            count += 1;
+        }
+        stack.extend(current.children.iter());
+    }
+    count
+}
+
+fn parse_xmind_xml(text: &str) -> Result<Vec<ParsedSheet>> {
+    let root = parse_xml_dom(text)?;
+    if root.name != "xmap-content" {
+        bail!(
+            "不是受支持的 XMind content.xml（根元素应为 xmap-content，实际为 {}）",
+            root.name
+        );
+    }
+    let sheet_nodes: Vec<&XmlNode> = root
+        .children
+        .iter()
+        .filter(|child| child.name == "sheet")
+        .collect();
+    if sheet_nodes.is_empty() {
+        bail!("XMind content.xml 中没有画布（sheet）");
+    }
+    let mut sheets = Vec::with_capacity(sheet_nodes.len());
+    for (i, sheet_node) in sheet_nodes.iter().enumerate() {
+        let mut unsupported = Vec::new();
+        let mut title = String::new();
+        let mut root_topic: Option<&XmlNode> = None;
+        for child in &sheet_node.children {
+            match child.name.as_str() {
+                "title" => {
+                    let t = xml_collect_text(child);
+                    let t = t.trim();
+                    if !t.is_empty() {
+                        title = t.to_string();
+                    }
+                }
+                "topic" => {
+                    if root_topic.is_none() {
+                        root_topic = Some(child);
+                    } else {
+                        add_unsupported(&mut unsupported, "画布中的额外根主题", 1);
+                    }
+                }
+                "relationships" => add_unsupported(
+                    &mut unsupported,
+                    "画布关系线（relationships）",
+                    count_xml_descendants(child, &["relationship"]).max(1),
+                ),
+                "boundaries" => add_unsupported(
+                    &mut unsupported,
+                    "画布边界（boundaries）",
+                    count_xml_descendants(child, &["boundary"]).max(1),
+                ),
+                "summaries" => add_unsupported(
+                    &mut unsupported,
+                    "画布概要（summaries）",
+                    count_xml_descendants(child, &["summary"]).max(1),
+                ),
+                "extensions" => add_unsupported(&mut unsupported, "画布扩展字段（extensions）", 1),
+                other => add_unsupported(&mut unsupported, &format!("未识别元素 {other}"), 1),
+            }
+        }
+        if xml_attr(sheet_node, "theme").is_some_and(|t| !t.trim().is_empty()) {
+            add_unsupported(&mut unsupported, "画布主题样式（颜色/字体/布局）", 1);
+        }
+        if title.is_empty() {
+            title = format!("画布 {}", i + 1);
+        }
+        let root_topic =
+            root_topic.ok_or_else(|| anyhow!("XMind 画布「{title}」缺少根 <topic>"))?;
+        let root = xml_parse_topic(root_topic, &mut unsupported, 1)
+            .with_context(|| format!("解析 XMind 画布「{title}」失败"))?;
+        sheets.push(ParsedSheet {
+            title,
+            root,
+            unsupported,
+        });
+    }
+    Ok(sheets)
+}
+
+fn xml_parse_topic(
+    node: &XmlNode,
+    unsupported: &mut Vec<(String, usize)>,
+    depth: usize,
+) -> Result<TopicNode> {
+    if depth > MAX_IMPORT_DEPTH {
+        bail!("XMind 主题层级超过上限 {MAX_IMPORT_DEPTH} 层，无法导入");
+    }
+    let title = node
+        .children
+        .iter()
+        .find(|child| child.name == "title")
+        .map(xml_collect_text)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let href = xml_attr(node, "href").map(|s| s.to_string());
+    let link = classify_xmind_href(href, unsupported);
+    let note = node
+        .children
+        .iter()
+        .find(|child| child.name == "notes")
+        .and_then(|notes| xml_extract_note(notes, unsupported));
+    let mut children = Vec::new();
+    for child in &node.children {
+        match child.name.as_str() {
+            "title" | "notes" | "position" => {}
+            "children" => {
+                for groups in &child.children {
+                    if groups.name != "topics" {
+                        add_unsupported(
+                            unsupported,
+                            &format!("未识别子主题容器 {}", groups.name),
+                            1,
+                        );
+                        continue;
+                    }
+                    let kind = xml_attr(groups, "type").unwrap_or("attached");
+                    if kind == "attached" {
+                        for topic in &groups.children {
+                            if topic.name == "topic" {
+                                children.push(xml_parse_topic(topic, unsupported, depth + 1)?);
+                            }
+                        }
+                    } else {
+                        let label = match kind {
+                            "detached" => "浮动主题（detached）",
+                            "summary" => "概要主题（summary）",
+                            "callout" => "标注主题（callout）",
+                            other => {
+                                add_unsupported(
+                                    unsupported,
+                                    &format!("未识别的子主题类型 {other}"),
+                                    count_xml_descendants(groups, &["topic"]),
+                                );
+                                continue;
+                            }
+                        };
+                        add_unsupported(
+                            unsupported,
+                            label,
+                            count_xml_descendants(groups, &["topic"]),
+                        );
+                    }
+                }
+            }
+            "labels" => add_unsupported(
+                unsupported,
+                "主题标签（labels）",
+                count_xml_descendants(child, &["label"]).max(1),
+            ),
+            "markers" => add_unsupported(
+                unsupported,
+                "主题标记（markers）",
+                count_xml_descendants(child, &["marker-ref", "marker"]).max(1),
+            ),
+            "extensions" => add_unsupported(unsupported, "主题扩展（extensions）", 1),
+            "style" => add_unsupported(unsupported, "主题样式（style）", 1),
+            other => add_unsupported(unsupported, &format!("未识别元素 {other}"), 1),
+        }
+    }
+    Ok(TopicNode {
+        title,
+        link,
+        note,
+        children,
+    })
+}
+
+fn xml_extract_note(notes: &XmlNode, unsupported: &mut Vec<(String, usize)>) -> Option<String> {
+    let mut plain = String::new();
+    let mut html_text = String::new();
+    let mut has_html = false;
+    for child in &notes.children {
+        match child.name.as_str() {
+            "plain" => {
+                let t = xml_collect_text(child);
+                if !t.trim().is_empty() {
+                    plain = t;
+                }
+            }
+            "html" => {
+                has_html = true;
+                let t = xml_collect_text(child);
+                if !t.trim().is_empty() && html_text.trim().is_empty() {
+                    html_text = t;
+                }
+            }
+            "extensions" => add_unsupported(unsupported, "备注扩展字段", 1),
+            other => add_unsupported(unsupported, &format!("备注未识别元素 {other}"), 1),
+        }
+    }
+    if has_html {
+        add_unsupported(unsupported, "备注富文本格式（仅保留纯文本）", 1);
+    }
+    let content = if !plain.trim().is_empty() {
+        plain
+    } else if has_html {
+        html_text
+    } else {
+        return None;
+    };
+    normalize_note(&content)
+}
+
+/// 把 HTML 片段粗略转为纯文本（用于 XMind 备注 realHTML/html 回退）；
+/// 跳过 script/style/head，块级标签转为换行，合并多余空白。
+fn strip_html_to_text(html: &str) -> String {
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < html.len() {
+        let Some(rel) = html[i..].find('<') else {
+            out.push_str(&decode_html_entities(&html[i..]));
+            break;
+        };
+        let lt = i + rel;
+        out.push_str(&decode_html_entities(&html[i..lt]));
+        let Some(gt_rel) = html[lt..].find('>') else {
+            break;
+        };
+        let raw_tag = &html[lt + 1..lt + gt_rel];
+        let trimmed = raw_tag.trim();
+        let closing = trimmed.starts_with('/');
+        let tag = trimmed
+            .trim_start_matches('/')
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if !closing && matches!(tag.as_str(), "script" | "style" | "head") {
+            let close = format!("</{tag}");
+            let lower_rest = html[lt + gt_rel + 1..].to_ascii_lowercase();
+            if let Some(pos) = lower_rest.find(&close) {
+                let after = lt + gt_rel + 1 + pos;
+                if let Some(end_rel) = html[after..].find('>') {
+                    i = after + end_rel + 1;
+                    continue;
+                }
+            }
+            break;
+        }
+        if matches!(
+            tag.as_str(),
+            "br" | "p" | "div" | "li" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+        ) && !out.is_empty()
+            && !out.ends_with('\n')
+        {
+            out.push('\n');
+        }
+        i = lt + gt_rel + 1;
+    }
+    out.split('\n')
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// ---- ZIP 容器与 DEFLATE 解压（无新增依赖的自包含实现） ----------------------
+
+#[derive(Debug)]
+struct ZipEntry {
+    name: String,
+    method: u16,
+    flags: u16,
+    crc32: u32,
+    compressed_size: u64,
+    uncompressed_size: u64,
+    local_header_offset: u64,
+}
+
+fn read_u16_le(data: &[u8], at: usize) -> Option<u16> {
+    let bytes = data.get(at..at.checked_add(2)?)?;
+    Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+fn read_u32_le(data: &[u8], at: usize) -> Option<u32> {
+    let bytes = data.get(at..at.checked_add(4)?)?;
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+/// 解析 ZIP 结束记录与中央目录（不支持 ZIP64/分卷/加密）。
+fn read_zip_directory(data: &[u8]) -> Result<Vec<ZipEntry>> {
+    if data.len() < 22 {
+        bail!("不是有效的 ZIP/XMind 文件（文件过短）");
+    }
+    let min_start = data.len().saturating_sub(22 + 0xFFFF);
+    let mut eocd = None;
+    let mut pos = data.len() - 22;
+    loop {
+        if data[pos..pos + 4] == [0x50, 0x4b, 0x05, 0x06] {
+            let comment_len = read_u16_le(data, pos + 20).unwrap_or(0) as usize;
+            if pos + 22 + comment_len <= data.len() {
+                eocd = Some(pos);
+                break;
+            }
+        }
+        if pos == min_start {
+            break;
+        }
+        pos -= 1;
+    }
+    let eocd = eocd.ok_or_else(|| anyhow!("不是有效的 ZIP/XMind 文件（找不到 ZIP 结束记录）"))?;
+    let disk = read_u16_le(data, eocd + 4).ok_or_else(|| anyhow!("ZIP 结束记录损坏"))?;
+    let cd_disk = read_u16_le(data, eocd + 6).ok_or_else(|| anyhow!("ZIP 结束记录损坏"))?;
+    let entries_on_disk = read_u16_le(data, eocd + 8).ok_or_else(|| anyhow!("ZIP 结束记录损坏"))?;
+    let total_entries = read_u16_le(data, eocd + 10).ok_or_else(|| anyhow!("ZIP 结束记录损坏"))?;
+    let cd_size = read_u32_le(data, eocd + 12).ok_or_else(|| anyhow!("ZIP 结束记录损坏"))? as usize;
+    let cd_offset =
+        read_u32_le(data, eocd + 16).ok_or_else(|| anyhow!("ZIP 结束记录损坏"))? as usize;
+    if disk != 0 || cd_disk != 0 || entries_on_disk != total_entries {
+        bail!("不支持分卷 ZIP（XMind 文件）");
+    }
+    if total_entries == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF {
+        bail!("不支持 ZIP64 格式的 XMind 文件");
+    }
+    let entry_count = total_entries as usize;
+    if entry_count > MAX_XMIND_ZIP_ENTRIES {
+        bail!("ZIP 条目数过多（{entry_count}，上限 {MAX_XMIND_ZIP_ENTRIES}）");
+    }
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .filter(|&end| end <= data.len())
+        .ok_or_else(|| anyhow!("ZIP 中央目录超出文件范围"))?;
+    let mut entries = Vec::with_capacity(entry_count);
+    let mut pos = cd_offset;
+    for _ in 0..entry_count {
+        if pos.checked_add(46).map_or(true, |end| end > cd_end) {
+            bail!("ZIP 中央目录损坏（条目头越界）");
+        }
+        if data[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
+            bail!("ZIP 中央目录损坏（条目标记错误）");
+        }
+        let flags = read_u16_le(data, pos + 8).unwrap();
+        let method = read_u16_le(data, pos + 10).unwrap();
+        let crc = read_u32_le(data, pos + 16).unwrap();
+        let compressed = read_u32_le(data, pos + 20).unwrap();
+        let uncompressed = read_u32_le(data, pos + 24).unwrap();
+        let name_len = read_u16_le(data, pos + 28).unwrap() as usize;
+        let extra_len = read_u16_le(data, pos + 30).unwrap() as usize;
+        let comment_len = read_u16_le(data, pos + 32).unwrap() as usize;
+        let local_offset = read_u32_le(data, pos + 42).unwrap();
+        let header_end = pos + 46 + name_len + extra_len + comment_len;
+        if header_end > cd_end {
+            bail!("ZIP 中央目录损坏（条目长度越界）");
+        }
+        let name = String::from_utf8_lossy(&data[pos + 46..pos + 46 + name_len]).into_owned();
+        if compressed == 0xFFFF_FFFF || uncompressed == 0xFFFF_FFFF || local_offset == 0xFFFF_FFFF {
+            bail!("不支持 ZIP64 条目：{name}");
+        }
+        entries.push(ZipEntry {
+            name,
+            method,
+            flags,
+            crc32: crc,
+            compressed_size: compressed as u64,
+            uncompressed_size: uncompressed as u64,
+            local_header_offset: local_offset as u64,
+        });
+        pos = header_end;
+    }
+    Ok(entries)
+}
+
+fn entry_matches(name: &str, target: &str) -> bool {
+    let normalized = name.replace('\\', "/");
+    let normalized = normalized.trim_start_matches("./").trim_start_matches('/');
+    normalized.eq_ignore_ascii_case(target)
+}
+
+fn is_resource_entry(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("resources/") || lower.contains("/resources/") {
+        return true;
+    }
+    const EXTS: &[&str] = &[
+        ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".bmp", ".mp3", ".mp4", ".wav", ".pdf",
+    ];
+    EXTS.iter().any(|ext| lower.ends_with(ext))
+}
+
+/// 读取一个 ZIP 条目（stored 或 deflate），校验声明长度与 CRC32。
+fn read_zip_entry(data: &[u8], entry: &ZipEntry) -> Result<Vec<u8>> {
+    if entry.flags & 0x0001 != 0 {
+        bail!("XMind 文件已加密（ZIP 加密），暂不支持导入加密文件");
+    }
+    if entry.uncompressed_size as usize > MAX_XMIND_CONTENT_BYTES {
+        bail!(
+            "XMind 内容条目过大（{} 字节，超过上限 {MAX_XMIND_CONTENT_BYTES} 字节）：{}",
+            entry.uncompressed_size,
+            entry.name
+        );
+    }
+    if entry.compressed_size as usize > MAX_XMIND_CONTENT_BYTES {
+        bail!(
+            "XMind 压缩条目过大（{} 字节，超过上限 {MAX_XMIND_CONTENT_BYTES} 字节）：{}",
+            entry.compressed_size,
+            entry.name
+        );
+    }
+    let offset = entry.local_header_offset as usize;
+    if offset.checked_add(30).map_or(true, |end| end > data.len()) {
+        bail!("ZIP 本地文件头超出文件范围：{}", entry.name);
+    }
+    if data[offset..offset + 4] != [0x50, 0x4b, 0x03, 0x04] {
+        bail!("ZIP 本地文件头损坏：{}", entry.name);
+    }
+    let name_len =
+        read_u16_le(data, offset + 26).ok_or_else(|| anyhow!("ZIP 本地文件头损坏"))? as usize;
+    let extra_len =
+        read_u16_le(data, offset + 28).ok_or_else(|| anyhow!("ZIP 本地文件头损坏"))? as usize;
+    let data_start = offset
+        .checked_add(30)
+        .and_then(|v| v.checked_add(name_len))
+        .and_then(|v| v.checked_add(extra_len))
+        .ok_or_else(|| anyhow!("ZIP 本地文件头长度溢出：{}", entry.name))?;
+    let compressed_len = entry.compressed_size as usize;
+    let data_end = data_start
+        .checked_add(compressed_len)
+        .filter(|&end| end <= data.len())
+        .ok_or_else(|| anyhow!("ZIP 条目数据超出文件范围：{}", entry.name))?;
+    let compressed = &data[data_start..data_end];
+    let out = match entry.method {
+        0 => {
+            if entry.compressed_size != entry.uncompressed_size {
+                bail!("ZIP 存储条目声明大小不一致：{}", entry.name);
+            }
+            compressed.to_vec()
+        }
+        8 => inflate_raw(
+            compressed,
+            entry.uncompressed_size as usize,
+            MAX_XMIND_CONTENT_BYTES,
+        )
+        .with_context(|| format!("解压 ZIP 条目失败：{}", entry.name))?,
+        other => bail!(
+            "不支持的 ZIP 压缩方法 {other}（条目 {}；仅支持 stored/deflate）",
+            entry.name
+        ),
+    };
+    if out.len() != entry.uncompressed_size as usize {
+        bail!("ZIP 解压长度与声明不一致：{}", entry.name);
+    }
+    if crc32(&out) != entry.crc32 {
+        bail!("ZIP 数据校验失败（CRC32 不匹配）：{}", entry.name);
+    }
+    Ok(out)
+}
+
+/// 标准 CRC-32（IEEE 802.3，多项式 0xEDB88320）。
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+// ---- 自实现 raw DEFLATE 解压（RFC 1951） -----------------------------------
+
+const LEN_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+const LEN_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DIST_EXTRA: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    bit_buf: u64,
+    bit_count: u32,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: 0,
+            bit_buf: 0,
+            bit_count: 0,
+        }
+    }
+
+    fn read_bits(&mut self, n: u32) -> Result<u32> {
+        while self.bit_count < n {
+            let byte = *self
+                .data
+                .get(self.pos)
+                .ok_or_else(|| anyhow!("deflate 数据不完整"))?;
+            self.bit_buf |= (byte as u64) << self.bit_count;
+            self.pos += 1;
+            self.bit_count += 8;
+        }
+        let mask = if n >= 32 {
+            u32::MAX as u64
+        } else {
+            (1u64 << n) - 1
+        };
+        let value = (self.bit_buf & mask) as u32;
+        self.bit_buf >>= n;
+        self.bit_count -= n;
+        Ok(value)
+    }
+
+    /// 丢弃当前字节剩余的填充位（供 stored 块按字节读取）。
+    fn align_to_byte(&mut self) {
+        self.bit_buf = 0;
+        self.bit_count = 0;
+    }
+
+    fn read_raw_byte(&mut self) -> Result<u8> {
+        if self.bit_count != 0 {
+            bail!("deflate 内部错误：未按字节对齐");
+        }
+        let byte = *self
+            .data
+            .get(self.pos)
+            .ok_or_else(|| anyhow!("deflate 数据不完整"))?;
+        self.pos += 1;
+        Ok(byte)
+    }
+
+    fn read_raw_u16(&mut self) -> Result<u16> {
+        let lo = self.read_raw_byte()? as u16;
+        let hi = self.read_raw_byte()? as u16;
+        Ok(lo | (hi << 8))
+    }
+
+    fn read_raw_slice(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .filter(|&end| end <= self.data.len())
+            .ok_or_else(|| anyhow!("deflate 存储块数据不完整"))?;
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+}
+
+/// DEFLATE 规范霍夫曼树：counts[len] 为码长计数，symbols 按码长、符号排序。
+struct Huffman {
+    counts: [u16; 16],
+    symbols: Vec<u16>,
+}
+
+impl Huffman {
+    fn from_lengths(lengths: &[u8]) -> Result<Self> {
+        let mut counts = [0u16; 16];
+        for &len in lengths {
+            if len > 15 {
+                bail!("deflate 霍夫曼码长超过 15");
+            }
+            if len > 0 {
+                counts[len as usize] += 1;
+            }
+        }
+        // 拒绝超额树（left 为负）；允许不完整树（单符号距离树等）。
+        let mut left: i32 = 1;
+        for len in 1..=15 {
+            left <<= 1;
+            left -= counts[len] as i32;
+            if left < 0 {
+                bail!("deflate 霍夫曼树码长超额");
+            }
+        }
+        let mut offsets = [0usize; 16];
+        let mut total = 0usize;
+        for len in 1..=15 {
+            offsets[len] = total;
+            total += counts[len] as usize;
+        }
+        let mut next = offsets;
+        let mut symbols = vec![0u16; total];
+        for (sym, &len) in lengths.iter().enumerate() {
+            if len > 0 {
+                symbols[next[len as usize]] = sym as u16;
+                next[len as usize] += 1;
+            }
+        }
+        Ok(Self { counts, symbols })
+    }
+
+    /// 按 RFC 1951 的 MSB 优先码字逐位解码（与 zlib puff 相同算法）。
+    fn decode(&self, reader: &mut BitReader) -> Result<u16> {
+        let mut code: i32 = 0;
+        let mut first: i32 = 0;
+        let mut index: i32 = 0;
+        for len in 1..=15 {
+            code |= reader.read_bits(1)? as i32;
+            let count = self.counts[len] as i32;
+            if code - count < first {
+                return Ok(self.symbols[(index + (code - first)) as usize]);
+            }
+            index += count;
+            first += count;
+            first <<= 1;
+            code <<= 1;
+        }
+        bail!("deflate 霍夫曼解码失败（非法码字）");
+    }
+}
+
+fn read_dynamic_trees(reader: &mut BitReader) -> Result<(Huffman, Huffman)> {
+    const ORDER: [usize; 19] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
+    let hlit = reader.read_bits(5)? as usize + 257;
+    let hdist = reader.read_bits(5)? as usize + 1;
+    let hclen = reader.read_bits(4)? as usize + 4;
+    if hlit > 286 || hdist > 30 {
+        bail!("deflate 动态头非法（HLIT={hlit}, HDIST={hdist}）");
+    }
+    let mut code_lengths = [0u8; 19];
+    for &index in ORDER.iter().take(hclen) {
+        code_lengths[index] = reader.read_bits(3)? as u8;
+    }
+    let code_tree = Huffman::from_lengths(&code_lengths)?;
+    let total = hlit + hdist;
+    let mut lengths: Vec<u8> = Vec::with_capacity(total);
+    while lengths.len() < total {
+        let sym = code_tree.decode(reader)?;
+        match sym {
+            0..=15 => lengths.push(sym as u8),
+            16 => {
+                let prev = *lengths
+                    .last()
+                    .ok_or_else(|| anyhow!("deflate 码长重复缺少前值"))?;
+                let repeat = reader.read_bits(2)? as usize + 3;
+                if lengths.len() + repeat > total {
+                    bail!("deflate 码长重复越过表尾");
+                }
+                lengths.extend(std::iter::repeat(prev).take(repeat));
+            }
+            17 => {
+                let repeat = reader.read_bits(3)? as usize + 3;
+                if lengths.len() + repeat > total {
+                    bail!("deflate 零码长重复越过表尾");
+                }
+                lengths.extend(std::iter::repeat(0u8).take(repeat));
+            }
+            18 => {
+                let repeat = reader.read_bits(7)? as usize + 11;
+                if lengths.len() + repeat > total {
+                    bail!("deflate 零码长重复越过表尾");
+                }
+                lengths.extend(std::iter::repeat(0u8).take(repeat));
+            }
+            _ => bail!("deflate 码长码非法"),
+        }
+    }
+    let lit = Huffman::from_lengths(&lengths[..hlit])?;
+    let dist = Huffman::from_lengths(&lengths[hlit..])?;
+    Ok((lit, dist))
+}
+
+fn inflate_block(
+    reader: &mut BitReader,
+    lit_tree: &Huffman,
+    dist_tree: &Huffman,
+    out: &mut Vec<u8>,
+    limit: usize,
+) -> Result<()> {
+    loop {
+        let sym = lit_tree.decode(reader)?;
+        match sym {
+            0..=255 => {
+                if out.len() >= limit {
+                    bail!("deflate 解压结果超过大小上限 {limit} 字节");
+                }
+                out.push(sym as u8);
+            }
+            256 => break,
+            257..=285 => {
+                let index = (sym - 257) as usize;
+                let length =
+                    LEN_BASE[index] as usize + reader.read_bits(LEN_EXTRA[index] as u32)? as usize;
+                let dist_sym = dist_tree.decode(reader)? as usize;
+                if dist_sym >= 30 {
+                    bail!("deflate 距离码非法");
+                }
+                let distance = DIST_BASE[dist_sym] as usize
+                    + reader.read_bits(DIST_EXTRA[dist_sym] as u32)? as usize;
+                if distance == 0 || distance > out.len() {
+                    bail!("deflate 回溯距离超出已解压数据");
+                }
+                if out.len() + length > limit {
+                    bail!("deflate 解压结果超过大小上限 {limit} 字节");
+                }
+                for _ in 0..length {
+                    let byte = out[out.len() - distance];
+                    out.push(byte);
+                }
+            }
+            _ => bail!("deflate 字面量/长度码非法"),
+        }
+    }
+    Ok(())
+}
+
+/// 解压 raw DEFLATE 流（ZIP 条目内容不带 zlib 头/尾）。
+/// `expected_len` 为 ZIP 声明的解压长度，`limit` 为安全上限；长度不符或越界报错。
+fn inflate_raw(data: &[u8], expected_len: usize, limit: usize) -> Result<Vec<u8>> {
+    if expected_len > limit {
+        bail!("deflate 声明解压长度 {expected_len} 超过上限 {limit} 字节");
+    }
+    let mut reader = BitReader::new(data);
+    let mut out: Vec<u8> = Vec::with_capacity(expected_len.min(limit));
+    loop {
+        let final_block = reader.read_bits(1)?;
+        let block_type = reader.read_bits(2)?;
+        match block_type {
+            0 => {
+                reader.align_to_byte();
+                let len = reader.read_raw_u16()? as usize;
+                let nlen = reader.read_raw_u16()?;
+                if len != ((!nlen) & 0xFFFF) as usize {
+                    bail!("deflate 存储块长度校验失败");
+                }
+                if out.len() + len > limit {
+                    bail!("deflate 解压结果超过大小上限 {limit} 字节");
+                }
+                let bytes = reader.read_raw_slice(len)?;
+                out.extend_from_slice(bytes);
+            }
+            1 => {
+                let mut lit_lengths = [0u8; 288];
+                for (i, len) in lit_lengths.iter_mut().enumerate() {
+                    *len = match i {
+                        0..=143 => 8,
+                        144..=255 => 9,
+                        256..=279 => 7,
+                        _ => 8,
+                    };
+                }
+                let lit_tree = Huffman::from_lengths(&lit_lengths)?;
+                let dist_tree = Huffman::from_lengths(&[5u8; 32])?;
+                inflate_block(&mut reader, &lit_tree, &dist_tree, &mut out, limit)?;
+            }
+            2 => {
+                let (lit_tree, dist_tree) = read_dynamic_trees(&mut reader)?;
+                inflate_block(&mut reader, &lit_tree, &dist_tree, &mut out, limit)?;
+            }
+            _ => bail!("deflate 块类型 3 非法"),
+        }
+        if final_block == 1 {
+            break;
+        }
+    }
+    if out.len() != expected_len {
+        bail!(
+            "deflate 解压长度与声明不一致（声明 {expected_len}，实际 {}）",
+            out.len()
+        );
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3698,5 +5138,392 @@ root,root,2,重,\n";
         let missing = base.join("不存在");
         assert!(preview_directory(&missing, &DirImportOptions::default()).is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // -----------------------------------------------------------------------
+    // T54 XMind / ZIP / DEFLATE 测试
+    // -----------------------------------------------------------------------
+
+    const T54_ZEN_XMIND_B64: &str = "UEsDBBQAAAAIAAAAIVhzFwQCMAIAAM0EAAAMAAAAY29udGVudC5qc29uhVTPaxNBFP5f5lyzbLyFJRcvBhQ89FZzmOxOu4OzM8vMLCSUhahgWonaQwXBCm3RUrCtB5GmafSPKdmkPfVf8O3sdpMY2d5m3nzf+/G992ZtE1EP1ZDyCdEPbLSCXIaVurPAXVPNCNyT82/j33vT3ctk8BrMUgi9KkLqolruIrXM8bV5nPFvDi6mn88m+xfjweXN4Sd4UVpGro4keZRThNyotAPKvUpEKwEOKxFvYYa5SzyAc6GJSqOFDFOeHlzBNeEamOA2+dqb/DyenpyMB93rg/5zvmAb9sGGYsibYPZ49emTRb7j64DVnZbwOnUnrC+7c6yw7ljZu2XAKAZvviTrQPe1DlXNskgbByEjFVcEVi4Hwy3CIO01yLE3Pf0D7sCan4d91FxBAZYviEwxm/m5keoZSiok1R3oSgwo16fMk8QUjrXGrg+qpBQjvrZLpE+23kx2f2SRy1TMcFnlprz7YtrzQU538s7GTeDeYarLeQz7t6OtZOf7VXcvGX1MPpxfdb+MB+8n7w7zvvXAy+1oG828PPxPNduoVH/gpLJ55N+0vfmsJ7/OkrfHxUiWF+zZy9TFsiGgigJoYmfGUguko1fXRy8LBkTEjIlIz+DuAnw/7cW8rkj7JCDF0pmb2VvYF7DGZsQZ1lRw5dNQzRyD2QAJ9+xGMTNwqzbyTqX5mNl5JhRNPVC+AS/rtA0qFM3IvopqyVeRLVzZV1FdQsPK3at/216iZcNgpImbfwFQSwMEFAAAAAgAAAAhWIK2c9IxAAAAOwAAAA0AAABtYW5pZmVzdC5qc29uq1ZKy8xJ1U3NKynKTC1WslKoVkrOzysB8vWyivPzQAK1OgpKuakliSmJJYkIwdpaAFBLAwQUAAAACAAAACFYKV61uyAAAAAgAAAADQAAAG1ldGFkYXRhLmpzb26rVkouSk0syS9SslKoVspLzE0FMpTSMitKSotSlWprAVBLAQIUABQAAAAIAAAAIVhzFwQCMAIAAM0EAAAMAAAAAAAAAAAAAACkAQAAAABjb250ZW50Lmpzb25QSwECFAAUAAAACAAAACFYgrZz0jEAAAA7AAAADQAAAAAAAAAAAAAApAFaAgAAbWFuaWZlc3QuanNvblBLAQIUABQAAAAIAAAAIVgpXrW7IAAAACAAAAANAAAAAAAAAAAAAACkAbYCAABtZXRhZGF0YS5qc29uUEsFBgAAAAADAAMAsAAAAAEDAAAAAA==";
+    const T54_XMIND8_B64: &str = "UEsDBBQAAAAIAAAAIVg8ahv7WAIAALkFAAALAAAAY29udGVudC54bWyFVE1v1DAQvfdXRLkn3oQLG2XTW0/cAImrN3Ebq44dOU5394aERBHiwKEHJDgAAqmHfhwQYksFv2Y/1H/BJE62SZpdTmPPPI/nPc/Y358mzDghMqOCj0zHHpgG4aGIKD8amc+fHViPTSNTmEeYCU5GJhfmfrDnTxOcWqHginBlQAqejcxccm+aUB55RdQrvV6F8dwis3YdipEZK5V6CE0mE3vyyBbyCDnD4RC9ePoEHQiZYFWDs5OjPrQ7GAwQxGrYNFYJ25q2jG6gjPLj7dAiat4rUtQd7BmGn8WEKINGI7NcWY5pqJgkIElpYF/AAKhESsMSKIVQhXoyD1UuiRUynIFOcJdd6mTn1Aal7JyPMcM8JFGVo8hCFSPB3Zeb9cer1eebxfz27usHH2l3DeJCkSzwU4YpDwC1/Ha6+nHuI+3wkY7X6DCmLJKE14661sxQsxR4YKVwGDeK6NBRQDmW5FBrl4F4ZIqTlBE7FAlSTuvchsLyzevV2fVi/rJTfB8Fjd3JostlG4VW3U6x19Vcvm9LCbYA1hZKQQ91ggsr2BZl3J3cf7/r587wmDC4sbTwfqfry78+0rvKdnknWB5DawbVwoLnCFJJhaRqZjk+arjrTbaTx4b3lqaISI+i0b2gq59Xy7fn/9G07sCOtK1iasl+fV/8+bQ+u13OX7VU8yVhWMFMZjFNQYDmVk8bYcVQEh45uldh5ZZvg6CS9mmdcSxy+NckLRqwWs/KVGOnPNOIFz8AKge/9zNwe4bf3Wi0vriAHoD57ArUJK5BD4hvbvVR888N/gFQSwMEFAAAAAgAAAAhWPjZJcJ/AAAAoAAAABUAAABNRVRBLUlORi9tYW5pZmVzdC54bWw1jEEOgyAQRa9CZo+2u4YA7nqCegCiYzsJjATHBm9fbOLmL17ef3aoKaovlo1WdnDvbqCQp3UmfjsYX0/9gMHbFJgW3EQ1mzcHe2FTE/HcNmTzp+aSzFnxdqGIGlnKoZY9Rp2DfBxMK0uDXbuASjhT0HJkdCBYpT9p721/pfwPUEsBAhQAFAAAAAgAAAAhWDxqG/tYAgAAuQUAAAsAAAAAAAAAAAAAAKQBAAAAAGNvbnRlbnQueG1sUEsBAhQAFAAAAAgAAAAhWPjZJcJ/AAAAoAAAABUAAAAAAAAAAAAAAKQBgQIAAE1FVEEtSU5GL21hbmlmZXN0LnhtbFBLBQYAAAAAAgACAHwAAAAzAwAAAAA=";
+    const T54_DEFLATE_SMALL_B64: &str = "80jNycnXUYjwzcxLUVR4snfB06V73+/pAfPf72nkAgA=";
+    const T54_DEFLATE_STORED_B64: &str = "ARQA6/9zdG9yZWQtYmxvY2st5pWw5o2uCg==";
+    const T54_DEFLATE_DYNAMIC_B64: &str = "tdM/TsJwHEDx3VNwAZN+/ykex0ScHD1AMQaMRuOABNHBGAeiASaSBks4jO2vZfIKurr71je87VNfDdJoWRWfu9fJfpZl3+W03T6myW/Kq+K9Gc2q9V1a3bTLh85J7/Ts+LzXqa9nKe/vnm/rt4/0VDbluHnpN9PLqpin8TAtVu395iu/2Kv/vgV8K/g28O3gO8D3Afg+BN9d8H3EvQV0KaBLAV0K6FJAlwK6FNClgC4FdCmgSwVdKuhSQZcKulTQpYIuFXSpoEsFXSro0kCXBro00KWBLg10aaBLA10a6NJAlwa6dNClgy4ddOmgSwddOujSQZcOunTQpYMuA3QZoMsAXQboMkCXAboM0GWALgN0Gf/q8gc=";
+
+    fn t54_b64(s: &str) -> Vec<u8> {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .decode(s)
+            .expect("base64 夹具应可解码")
+    }
+
+    /// 构造测试用 ZIP（stored 条目；可覆盖 flags/method/声明大小/CRC 以测试错误路径）。
+    struct T54ZipSpec<'a> {
+        name: &'a str,
+        data: &'a [u8],
+        method: u16,
+        flags: u16,
+        declared_uncompressed: Option<u32>,
+        declared_crc: Option<u32>,
+    }
+
+    impl<'a> T54ZipSpec<'a> {
+        fn new(name: &'a str, data: &'a [u8]) -> Self {
+            Self {
+                name,
+                data,
+                method: 0,
+                flags: 0,
+                declared_uncompressed: None,
+                declared_crc: None,
+            }
+        }
+    }
+
+    fn t54_build_zip(specs: &[T54ZipSpec]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        let mut central: Vec<u8> = Vec::new();
+        for spec in specs {
+            let name = spec.name.as_bytes();
+            let crc = spec.declared_crc.unwrap_or_else(|| crc32(spec.data));
+            let size = spec.declared_uncompressed.unwrap_or(spec.data.len() as u32);
+            let local_offset = out.len() as u32;
+            // 本地文件头（30 字节 + 名称 + 数据）
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&spec.flags.to_le_bytes());
+            out.extend_from_slice(&spec.method.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(spec.data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(spec.data);
+            // 中央目录条目
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&spec.flags.to_le_bytes());
+            central.extend_from_slice(&spec.method.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&(spec.data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&size.to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&local_offset.to_le_bytes());
+            central.extend_from_slice(name);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(specs.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(specs.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn t54_stored_zip(name: &str, data: &[u8]) -> Vec<u8> {
+        t54_build_zip(&[T54ZipSpec::new(name, data)])
+    }
+
+    #[test]
+    fn t54_deflate_固定动态存储块解压() {
+        // 固定霍夫曼块（Python zlib 生成的真实 deflate 流）
+        let small = t54_b64(T54_DEFLATE_SMALL_B64);
+        let expected = "Hello, XMind! 你好，XMind！\n";
+        assert_eq!(
+            inflate_raw(&small, expected.len(), 1 << 20).unwrap(),
+            expected.as_bytes()
+        );
+        // 输出上限：超过则拒绝
+        let e = inflate_raw(&small, expected.len(), 8)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("上限"), "{e}");
+
+        // 存储块（BTYPE=0）
+        let stored = t54_b64(T54_DEFLATE_STORED_B64);
+        let expected = "stored-block-数据\n";
+        assert_eq!(
+            inflate_raw(&stored, expected.len(), 1 << 20).unwrap(),
+            expected.as_bytes()
+        );
+
+        // 动态霍夫曼块（BTYPE=2，含回溯距离/长度）
+        let dynamic = t54_b64(T54_DEFLATE_DYNAMIC_B64);
+        let expected: String = (0..60)
+            .map(|i| {
+                format!("分支主题-{i:03}：这是一个用于测试 deflate 动态霍夫曼编码的中文段落。\n")
+            })
+            .collect();
+        assert_eq!(
+            inflate_raw(&dynamic, expected.len(), 1 << 20).unwrap(),
+            expected.as_bytes()
+        );
+        // 声明长度不符 / 截断流 / 垃圾数据：返回错误而不是 panic。
+        assert!(inflate_raw(&dynamic, expected.len() - 1, 1 << 20).is_err());
+        assert!(inflate_raw(&dynamic[..dynamic.len() / 2], expected.len(), 1 << 20).is_err());
+        assert!(inflate_raw(b"not deflate data", 10, 1024).is_err());
+    }
+
+    #[test]
+    fn t54_xmind_json_多画布报告与字段映射() {
+        let bytes = t54_b64(T54_ZEN_XMIND_B64);
+        let sheets = xmind_list_sheets(&bytes).unwrap();
+        assert_eq!(sheets.len(), 2);
+        assert_eq!(
+            sheets[0],
+            XmindSheetInfo {
+                index: 0,
+                title: "工作画布".into(),
+                topic_count: 5,
+                format: XmindFormat::ContentJson,
+            }
+        );
+        assert_eq!(sheets[1].title, "第二画布");
+        assert_eq!(sheets[1].topic_count, 2);
+        assert_eq!(sheets[0].format.label(), "XMind Zen/2020+（content.json）");
+
+        let imported = from_xmind_sheet(&bytes, 0, "兜底").unwrap();
+        let map = &imported.map;
+        assert_eq!(map.root.text, "项目根主题");
+        assert_eq!(map.root.note.as_deref(), Some("根备注第一行\n根备注第二行"));
+        assert_eq!(map.root.link.as_deref(), Some("https://example.com/root"));
+        assert_eq!(
+            map.root
+                .children
+                .iter()
+                .map(|n| n.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["分支一", "分支二（含“引号”与换行\n标题）", "分支三"]
+        );
+        assert_eq!(map.root.children[0].note.as_deref(), Some("分支备注"));
+        assert_eq!(map.root.children[0].children[0].text, "子主题");
+        assert_eq!(
+            map.root.children[2].link.as_deref(),
+            Some("https://example.com/t3")
+        );
+        assert_eq!(map.total_nodes(), 5);
+        map.for_each(|n| {
+            assert!(n.rich_html.is_none());
+            assert!(n.note_html.is_none());
+            assert!(n.file_id.is_none());
+        });
+
+        let report = &imported.report;
+        assert_eq!(report.format, XmindFormat::ContentJson);
+        assert_eq!(report.sheet_title, "工作画布");
+        assert_eq!(report.sheet_count, 2);
+        assert_eq!(report.node_count, 5);
+        let summary = report.unsupported_summary();
+        assert!(summary.contains("浮动主题（detached）：2"), "{summary}");
+        assert!(summary.contains("概要主题（summary）：1"), "{summary}");
+        assert!(summary.contains("标注主题（callout）：1"), "{summary}");
+        assert!(summary.contains("主题标签（labels）：2"), "{summary}");
+        assert!(summary.contains("主题标记（markers）：1"), "{summary}");
+        assert!(
+            summary.contains("画布主题样式") && summary.contains("画布关系线"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("备注富文本格式（仅保留纯文本）：1"),
+            "{summary}"
+        );
+        assert!(report.warnings.is_empty());
+
+        // 第二画布：没有已知未支持内容时也要明确“不保证完整兼容”。
+        let second = from_xmind_sheet(&bytes, 1, "兜底").unwrap();
+        assert_eq!(second.map.root.text, "第二根");
+        assert_eq!(second.map.root.children[0].text, "第二分支");
+        assert!(
+            second.report.unsupported.is_empty(),
+            "{:?}",
+            second.report.unsupported
+        );
+        assert_eq!(
+            second.report.unsupported_summary(),
+            "未发现已知未支持内容（仍不保证与 XMind 完全兼容）"
+        );
+        let e = from_xmind_sheet(&bytes, 2, "兜底").unwrap_err().to_string();
+        assert!(e.contains("超出范围") && e.contains("2 个画布"), "{e}");
+    }
+
+    #[test]
+    fn t54_xmind_xml_字段与报告() {
+        let bytes = t54_b64(T54_XMIND8_B64);
+        let sheets = xmind_list_sheets(&bytes).unwrap();
+        assert_eq!(sheets.len(), 2);
+        assert_eq!(sheets[0].title, "工作画布");
+        assert_eq!(sheets[0].topic_count, 4);
+        assert_eq!(sheets[0].format, XmindFormat::ContentXml);
+        assert_eq!(sheets[0].format.label(), "XMind 8 及更早（content.xml）");
+
+        let imported = from_xmind_sheet(&bytes, 0, "兜底").unwrap();
+        let map = &imported.map;
+        assert_eq!(map.root.text, "项目根主题");
+        assert_eq!(map.root.note.as_deref(), Some("根备注"));
+        assert_eq!(
+            map.root
+                .children
+                .iter()
+                .map(|n| n.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["分支一", "分支二"]
+        );
+        assert_eq!(
+            map.root.children[0].link.as_deref(),
+            Some("https://example.com/t1")
+        );
+        assert_eq!(map.root.children[0].note.as_deref(), Some("分支备注"));
+        assert_eq!(map.root.children[0].children[0].text, "子主题");
+        assert_eq!(map.total_nodes(), 4);
+        let summary = imported.report.unsupported_summary();
+        assert!(summary.contains("浮动主题（detached）：1"), "{summary}");
+        assert!(summary.contains("主题标签（labels）：1"), "{summary}");
+        assert!(summary.contains("主题标记（markers）：1"), "{summary}");
+        assert!(
+            summary.contains("画布关系线（relationships）：1"),
+            "{summary}"
+        );
+        assert!(summary.contains("画布边界（boundaries）：1"), "{summary}");
+        assert!(
+            summary.contains("画布主题样式（颜色/字体/布局）：1"),
+            "{summary}"
+        );
+
+        let second = from_xmind_sheet(&bytes, 1, "兜底").unwrap();
+        assert_eq!(second.map.root.text, "第二根");
+        assert!(
+            second.report.unsupported.is_empty(),
+            "{:?}",
+            second.report.unsupported
+        );
+    }
+
+    #[test]
+    fn t54_zip容器错误与边界() {
+        // 存储条目（非 deflate）也可以导入；根标题为空用画布标题/参数兜底。
+        let json = r#"[{"title":"画布标题","rootTopic":{"title":"","children":{"attached":[{"title":"子"}]}}}]"#;
+        let zip = t54_stored_zip("content.json", json.as_bytes());
+        let sheets = xmind_list_sheets(&zip).unwrap();
+        assert_eq!(sheets.len(), 1);
+        assert_eq!(sheets[0].title, "画布标题");
+        assert_eq!(sheets[0].topic_count, 2);
+        let imported = from_xmind_sheet(&zip, 0, "参数标题").unwrap();
+        assert_eq!(imported.map.root.text, "参数标题");
+        assert_eq!(imported.map.root.children[0].text, "子");
+        let imported = from_xmind_sheet(&zip, 0, "").unwrap();
+        assert_eq!(imported.map.root.text, "画布标题");
+
+        // 对象包裹的 sheets 也支持。
+        let wrapped = r#"{"sheets":[{"title":"W","rootTopic":{"title":"R"}}]}"#;
+        let zip = t54_stored_zip("content.json", wrapped.as_bytes());
+        assert_eq!(xmind_list_sheets(&zip).unwrap()[0].title, "W");
+
+        // 内部主题链接不映射到 LINK，并进入报告。
+        let internal = r#"[{"title":"S","rootTopic":{"title":"R","href":"xmind:#topic-1"}}]"#;
+        let zip = t54_stored_zip("content.json", internal.as_bytes());
+        let imported = from_xmind_sheet(&zip, 0, "兜底").unwrap();
+        assert!(imported.map.root.link.is_none());
+        assert!(
+            imported
+                .report
+                .unsupported_summary()
+                .contains("内部主题链接"),
+            "{}",
+            imported.report.unsupported_summary()
+        );
+
+        // 同时存在 content.json 与 content.xml：优先 JSON 并给出警告。
+        let zip = t54_build_zip(&[
+            T54ZipSpec::new("content.xml", b"<xmap-content/>"),
+            T54ZipSpec::new("content.json", json.as_bytes()),
+        ]);
+        let imported = from_xmind_sheet(&zip, 0, "兜底").unwrap();
+        assert_eq!(imported.map.root.text, "兜底");
+        assert!(imported
+            .report
+            .warnings
+            .join("")
+            .contains("优先使用 content.json"));
+
+        // resources 图片条目进入未支持报告。
+        let zip = t54_build_zip(&[
+            T54ZipSpec::new("content.json", json.as_bytes()),
+            T54ZipSpec::new("resources/pic.png", &[0u8, 1, 2, 3]),
+        ]);
+        let imported = from_xmind_sheet(&zip, 0, "兜底").unwrap();
+        assert!(
+            imported
+                .report
+                .unsupported_summary()
+                .contains("ZIP 内嵌图片/资源条目（resources/ 等）：1"),
+            "{}",
+            imported.report.unsupported_summary()
+        );
+
+        // 错误路径：不是 ZIP / 缺少内容条目 / 加密 / 不支持压缩方法 / 过大 / CRC 不匹配。
+        let e = xmind_list_sheets(b"this is not a zip file at all......")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("ZIP"), "{e}");
+        let zip = t54_stored_zip("other.txt", b"hello");
+        let e = xmind_list_sheets(&zip).unwrap_err().to_string();
+        assert!(e.contains("缺少 content.json"), "{e}");
+
+        let mut encrypted = T54ZipSpec::new("content.json", json.as_bytes());
+        encrypted.flags = 1;
+        let zip = t54_build_zip(&[encrypted]);
+        let e = xmind_list_sheets(&zip).unwrap_err().to_string();
+        assert!(e.contains("加密"), "{e}");
+
+        let mut method = T54ZipSpec::new("content.json", json.as_bytes());
+        method.method = 99;
+        let zip = t54_build_zip(&[method]);
+        let e = xmind_list_sheets(&zip).unwrap_err().to_string();
+        assert!(e.contains("压缩方法 99"), "{e}");
+
+        let mut huge = T54ZipSpec::new("content.json", json.as_bytes());
+        huge.declared_uncompressed = Some(MAX_XMIND_CONTENT_BYTES as u32 + 1);
+        let zip = t54_build_zip(&[huge]);
+        let e = xmind_list_sheets(&zip).unwrap_err().to_string();
+        assert!(e.contains("过大"), "{e}");
+
+        let mut bad_crc = T54ZipSpec::new("content.json", json.as_bytes());
+        bad_crc.declared_crc = Some(0x1234_5678);
+        let zip = t54_build_zip(&[bad_crc]);
+        let e = xmind_list_sheets(&zip).unwrap_err().to_string();
+        assert!(e.contains("CRC32"), "{e}");
+
+        // JSON / XML 内容错误。
+        let zip = t54_stored_zip("content.json", b"[{\"rootTopic\": }]");
+        let e = xmind_list_sheets(&zip).unwrap_err().to_string();
+        assert!(
+            e.contains("content.json 解析失败") && e.contains("第 1 行"),
+            "{e}"
+        );
+        let zip = t54_stored_zip("content.json", b"[]");
+        let e = xmind_list_sheets(&zip).unwrap_err().to_string();
+        assert!(e.contains("没有画布"), "{e}");
+        let zip = t54_stored_zip("content.xml", b"<foo/>");
+        let e = xmind_list_sheets(&zip).unwrap_err().to_string();
+        assert!(e.contains("根元素应为 xmap-content"), "{e}");
+        let zip = t54_stored_zip("content.xml", &[0xFF, 0xFE, 0x00]);
+        let e = xmind_list_sheets(&zip).unwrap_err().to_string();
+        assert!(e.contains("不是有效的 UTF-8"), "{e}");
     }
 }

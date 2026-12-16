@@ -894,7 +894,8 @@ impl FreemindApp {
                         .on_hover_text(path.display().to_string())
                         .clicked()
                     {
-                        self.open_path_with_backup(path, ctx);
+                        // T70：最近/收藏打开走后台线程读取+解析，不阻塞界面。
+                        self.open_path_async(path, ctx);
                         ui.close_menu();
                     }
                 }
@@ -926,7 +927,7 @@ impl FreemindApp {
                         .on_hover_text(path.display().to_string())
                         .clicked()
                     {
-                        self.open_path_with_backup(path, ctx);
+                        self.open_path_async(path, ctx);
                         ui.close_menu();
                     }
                 }
@@ -972,7 +973,8 @@ impl FreemindApp {
             ))
             .clicked()
         {
-            self.save_document(ctx);
+            // T70：保存放入后台线程（资源迁移/风险确认等仍回退同步流程）。
+            self.save_document_async(ctx);
             ui.close_menu();
         }
         if ui

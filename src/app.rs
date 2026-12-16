@@ -5,6 +5,7 @@
 //! - `canvas.rs`：画布渲染、三区拖拽、右键菜单、内联编辑、箭头连线拾取与缩略图
 //! - `ui.rs`：菜单栏、工具栏、搜索条、左侧大纲面板、右侧样式面板、状态栏与弹窗
 
+use crate::async_task::{AsyncTasks, FinishedJob, JobKind};
 use crate::commands::{self, Binding, CommandContext, CommandId, Conflict, Resolve, Shortcut};
 use crate::export;
 use crate::export::{
@@ -25,9 +26,11 @@ use crate::model::{
 use crate::templates::{self, TemplateKind};
 use crate::text;
 use crate::theme::{self, CustomMapTheme, MapTheme, NodeAppearance, ThemeMode};
+use crate::undo::UndoStack;
 use eframe::egui::{self, Color32, Context, Key, Pos2, Rect, Vec2};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 视图变换：屏幕坐标 = 画布中心 + pan + 世界坐标 * zoom
@@ -1323,8 +1326,9 @@ pub(crate) struct Document {
     pub(crate) multi_selected: Vec<NodeId>,
     pub(crate) selection_anchor: Option<NodeId>,
     pub(crate) editing: Option<Editing>,
-    pub(crate) undo: Vec<MindMap>,
-    pub(crate) redo: Vec<MindMap>,
+    /// T70：增量撤销历史（结构共享快照栈，接口与旧 `Vec<MindMap>` 的 len/is_empty/clear/pop 兼容）
+    pub(crate) undo: UndoStack,
+    pub(crate) redo: UndoStack,
     pub(crate) file_path: Option<PathBuf>,
     pub(crate) dirty: bool,
     pub(crate) note_editor: Option<NoteEditor>,
@@ -1402,8 +1406,8 @@ impl Document {
             multi_selected: vec![root],
             selection_anchor: Some(root),
             editing: None,
-            undo: Vec::new(),
-            redo: Vec::new(),
+            undo: UndoStack::new(),
+            redo: UndoStack::new(),
             file_path: None,
             dirty: false,
             note_editor: None,
@@ -1613,6 +1617,29 @@ impl Default for PaletteState {
     }
 }
 
+/// T70：后台任务产物。每个后台任务只返回自包含的数据，绝不直接接触应用状态；
+/// 由 UI 线程在 `poll_async_tasks` 中校验标签页身份与内容版本后再决定是否应用。
+pub(crate) enum JobOutput {
+    /// 打开（读取 + 解析 `.mm`）：成功时给出导图与文件内容指纹，失败时为中文错误说明
+    Open(Result<OpenedPayload, String>),
+    /// 保存：成功时给出实际写入内容的内容指纹，失败时为中文错误说明
+    Save(Result<SavedPayload, String>),
+    /// 导出（设置窗口导出 / 分支另存到独立文件）：成功或失败说明；目标路径见任务种类
+    Export(Result<(), String>),
+}
+
+/// 打开任务成功后的产物：解析好的导图与原始文件字节的内容指纹（用于 T12 外部修改检测）。
+pub(crate) struct OpenedPayload {
+    /// 解析好的导图（装箱以避免任务结果枚举过大；MindMap 的根节点体积较大）
+    pub(crate) map: Box<MindMap>,
+    pub(crate) hash: u64,
+}
+
+/// 保存任务成功后的产物：写入内容的内容指纹。
+pub(crate) struct SavedPayload {
+    pub(crate) hash: u64,
+}
+
 /// 应用状态。
 /// 样式面板 HEX/RGB 颜色输入缓冲（T32）。
 ///
@@ -1753,8 +1780,8 @@ pub struct FreemindApp {
     pub(crate) clipboard: Vec<Node>,
     /// 上次复制时写入系统剪贴板的文本（用于区分内部无损粘贴还是外部文本粘贴）
     pub(crate) clipboard_text: Option<String>,
-    pub(crate) undo: Vec<MindMap>,
-    pub(crate) redo: Vec<MindMap>,
+    pub(crate) undo: UndoStack,
+    pub(crate) redo: UndoStack,
     pub(crate) file_path: Option<PathBuf>,
     pub(crate) dirty: bool,
     pub(crate) status: String,
@@ -1861,6 +1888,8 @@ pub struct FreemindApp {
     pub(crate) last_history_rev: u64,
     /// 标签页与会话状态（T24/T25）；活动标签页的实时状态仍保存在本结构上方字段中
     pub(crate) tabs: Tabs,
+    /// T70：后台异步任务（打开 / 保存 / 导出）与取消状态；不随标签页切换或分屏焦点切换移动。
+    pub(crate) async_tasks: AsyncTasks<JobOutput>,
     /// 启动时命令行传入的文件
     pub(crate) initial_path: Option<PathBuf>,
     /// 专注模式临时根（T47）：只改变画布/侧栏展示，不修改原树与折叠状态。
@@ -1990,8 +2019,8 @@ impl FreemindApp {
             linking_from: None,
             clipboard: Vec::new(),
             clipboard_text: None,
-            undo: Vec::new(),
-            redo: Vec::new(),
+            undo: UndoStack::new(),
+            redo: UndoStack::new(),
             file_path: None,
             dirty: false,
             status,
@@ -2053,6 +2082,7 @@ impl FreemindApp {
             last_history_time: now,
             last_history_rev: 1,
             tabs: Tabs::for_startup(),
+            async_tasks: AsyncTasks::new(),
             initial_path,
             focus_root: None,
             focus_view_backup: None,
@@ -2095,12 +2125,11 @@ impl FreemindApp {
 
     pub(crate) fn push_undo(&mut self) {
         // T22：撤销快照不应包含搜索临时展开的折叠状态，否则关闭搜索后再撤销
-        // 会把临时展开永久带回文档。
-        let snapshot = self.map_snapshot_without_search_folds();
-        self.undo.push(snapshot);
-        if self.undo.len() > 120 {
-            self.undo.remove(0);
-        }
+        // 会把临时展开永久带回文档；过滤临时隐藏同理不进入历史。
+        // T70：增量历史直接引用当前地图，只保存与上一快照不同的节点/子节点块，
+        // 不再为每一步复制整棵地图；`search.fold_backup` 作为折叠覆盖值传入，
+        // 超过 120 条时由 `UndoStack::push_from` 淘汰最旧快照并归还存储。
+        self.undo.push_from(&self.map, &self.search.fold_backup);
         self.redo.clear();
     }
 
@@ -4050,42 +4079,9 @@ impl FreemindApp {
     // 历史版本（T14）：全 ID 快照、按 ID 对比、只清理本应用生成的过期版本、恢复单分支
     // -----------------------------------------------------------------------
 
-    /// 历史版本目录：`<备份目录>/history`，与草稿/自动备份分开。
-    fn history_dir(&self) -> PathBuf {
-        self.backup_dir().join("history")
-    }
-
     /// 列出属于指定来源、且带本应用 `kind=history` 元数据的快照（新→旧）。
     fn history_entries_for_source(&self, source: &Path) -> Vec<(PathBuf, SystemTime)> {
-        let dir = self.history_dir();
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            return Vec::new();
-        };
-        let mut entries = Vec::new();
-        for item in rd.flatten() {
-            let path = item.path();
-            let is_mm = path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .map(|ext| ext.eq_ignore_ascii_case("mm"))
-                .unwrap_or(false);
-            if !is_mm {
-                continue;
-            }
-            let Some(meta_source) = read_history_source(&path) else {
-                continue;
-            };
-            if !paths_same(&meta_source, source) {
-                continue;
-            }
-            let modified = item
-                .metadata()
-                .and_then(|m| m.modified())
-                .unwrap_or(UNIX_EPOCH);
-            entries.push((path, modified));
-        }
-        entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
-        entries
+        history_entries_for_source_at(self.backup_root.as_deref(), source)
     }
 
     /// 列出当前来源的历史版本；损坏文件仍列出但标记 `valid=false`（T14）。
@@ -4112,19 +4108,7 @@ impl FreemindApp {
 
     /// 清理当前来源超出保留上限的本应用历史快照；不碰无 `kind=history` 元数据的文件。
     fn prune_history_for_source(&self, source: &Path, limit: usize) -> usize {
-        let limit = limit.max(1);
-        let mut removed = 0usize;
-        for (path, _) in self
-            .history_entries_for_source(source)
-            .into_iter()
-            .skip(limit)
-        {
-            if std::fs::remove_file(&path).is_ok() {
-                removed += 1;
-            }
-            let _ = std::fs::remove_file(backup_meta_path(&path));
-        }
-        removed
+        prune_history_for_source_at(self.backup_root.as_deref(), source, limit)
     }
 
     /// 用户修改保留上限后立即按当前来源清理一次（T14）。
@@ -4139,35 +4123,13 @@ impl FreemindApp {
         let source = self.file_path.clone()?;
         // T22：历史快照不记录搜索的临时展开。
         let snapshot = self.map_snapshot_without_search_folds();
-        let xml = mm::to_xml_with_all_ids(&snapshot).ok()?;
-        let entries = self.history_entries_for_source(&source);
-        if let Some((latest, _)) = entries.first() {
-            if std::fs::read(latest)
-                .map(|bytes| bytes == xml.as_bytes())
-                .unwrap_or(false)
-            {
-                return None;
-            }
-        }
-        let dir = self.history_dir();
-        std::fs::create_dir_all(&dir).ok()?;
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let key = lock_key(&source);
-        let mut path = dir.join(format!("history-{key:016x}-{ts}.mm"));
-        let mut seq = 1;
-        while path.exists() {
-            path = dir.join(format!("history-{key:016x}-{ts}-{seq}.mm"));
-            seq += 1;
-        }
-        write_file_atomic(&path, xml.as_bytes()).ok()?;
-        if !write_history_meta(&path, &source) {
-            let _ = std::fs::remove_file(&path);
-            return None;
-        }
-        let _ = self.prune_history_for_source(&source, self.prefs.history_limit);
+        let backup_root = self.backup_root.clone();
+        let path = capture_history_snapshot(
+            &snapshot,
+            &source,
+            backup_root.as_deref(),
+            self.prefs.history_limit,
+        )?;
         self.last_history_rev = self.map_rev;
         Some(path)
     }
@@ -4653,13 +4615,534 @@ impl FreemindApp {
         self.tabs.session_dirty = true;
     }
 
+    // -----------------------------------------------------------------------
+    // T70：后台异步任务（打开 / 保存 / 导出）、取消与文档代际校验
+    // -----------------------------------------------------------------------
+
+    /// 当前活动标签页的稳定 uid（T25 文档身份）。
+    fn current_tab_uid(&self) -> u64 {
+        self.tabs.entries[self.tabs.active].uid
+    }
+
+    /// 按稳定 uid 查找标签页索引；标签页关闭后返回 None。
+    fn tab_index_by_uid(&self, uid: u64) -> Option<usize> {
+        self.tabs.entries.iter().position(|entry| entry.uid == uid)
+    }
+
+    /// 处理所有已完成的后台任务（每帧在 `update` 开头调用一次）。
+    ///
+    /// 每个结果都会核对“标签页仍存在 + 内容版本未变 + 任务未被取消”，
+    /// 过期或不匹配的结果只丢弃，绝不写入其它文档或已关闭的文档。
+    pub(crate) fn poll_async_tasks(&mut self, ctx: &Context) {
+        let finished = self.async_tasks.take_finished();
+        for job in finished {
+            let FinishedJob {
+                kind,
+                tab_uid,
+                map_rev,
+                output,
+                ..
+            } = job;
+            match output {
+                JobOutput::Open(result) => {
+                    self.finish_async_open(tab_uid, &kind, map_rev, result, ctx)
+                }
+                JobOutput::Save(result) => {
+                    self.finish_async_save(tab_uid, &kind, map_rev, result, ctx)
+                }
+                JobOutput::Export(result) => self.finish_async_export(tab_uid, &kind, result, ctx),
+            }
+        }
+    }
+
+    /// 处理异步打开结果：只写回发起任务的标签页；标签页关闭或内容已变化时丢弃。
+    fn finish_async_open(
+        &mut self,
+        tab_uid: u64,
+        kind: &JobKind,
+        map_rev: u64,
+        result: Result<OpenedPayload, String>,
+        ctx: &Context,
+    ) {
+        let JobKind::Open {
+            path,
+            created_tab,
+            prev_tab_uid,
+        } = kind.clone()
+        else {
+            return;
+        };
+        let Some(idx) = self.tab_index_by_uid(tab_uid) else {
+            // 标签页已关闭：结果直接丢弃，不写状态栏，避免干扰当前文档。
+            return;
+        };
+        let current_rev = if idx == self.tabs.active {
+            self.map_rev
+        } else {
+            self.tabs.entries[idx].doc.map_rev
+        };
+        if current_rev != map_rev {
+            // 打开期间该标签页被编辑或被替换：保留用户内容，丢弃旧打开结果。
+            if idx == self.tabs.active {
+                self.set_status(
+                    ctx,
+                    format!(
+                        "打开 {} 的结果已过期（标签页内容已变化），已丢弃，未覆盖当前文档",
+                        path.display()
+                    ),
+                );
+            }
+            return;
+        }
+        match result {
+            Ok(payload) => {
+                let is_active = idx == self.tabs.active;
+                let other_instance;
+                if is_active {
+                    // 活动标签页：与同步 load_file 成功路径保持完全一致。
+                    self.reset_transient_state();
+                    self.map = *payload.map;
+                    self.map_rev += 1;
+                    self.time_baseline = self.map.clone();
+                    self.undo.clear();
+                    self.redo.clear();
+                    self.select_only(self.map.root.id);
+                    self.file_path = Some(path.clone());
+                    self.dirty = false;
+                    self.fit_pending = true;
+                    // T12：记录磁盘内容基线并获取跨实例编辑锁
+                    self.remember_disk_state_hash(&path, payload.hash);
+                    other_instance = self.other_instance;
+                } else {
+                    // 非活动标签页：只改写发起打开的那个标签页条目（用户可能已切到别的标签页）。
+                    // 用全新文档状态替换空白标签页，避免旧搜索/过滤/编辑器瞬态残留。
+                    let mut doc = Document::fresh();
+                    doc.map = *payload.map;
+                    doc.map_rev = doc.map_rev.wrapping_add(1);
+                    doc.cached_total_nodes = doc.map.total_nodes();
+                    doc.cached_visible_nodes = doc.map.visible_nodes();
+                    doc.time_baseline = doc.map.clone();
+                    doc.undo.clear();
+                    doc.redo.clear();
+                    let root = doc.map.root.id;
+                    doc.selected = Some(root);
+                    doc.multi_selected = vec![root];
+                    doc.selection_anchor = Some(root);
+                    doc.file_path = Some(path.clone());
+                    doc.dirty = false;
+                    doc.fit_pending = true;
+                    doc.disk_state = Some(DiskState {
+                        path: path.clone(),
+                        hash: payload.hash,
+                    });
+                    acquire_lock_at(
+                        &mut doc.doc_lock,
+                        &mut doc.other_instance,
+                        self.backup_root.as_deref(),
+                        &path,
+                    );
+                    other_instance = doc.other_instance;
+                    self.tabs.entries[idx].doc = doc;
+                }
+                self.prefs.record_recent(&path);
+                self.tabs.session_dirty = true;
+                let mut msg = format!("已打开 {}", path.display());
+                if other_instance {
+                    msg.push_str("（另一实例正在编辑；保存时将提示冲突）");
+                }
+                self.set_status(ctx, msg);
+            }
+            Err(e) => {
+                if created_tab && idx == self.tabs.active && self.current_tab_is_pristine_blank() {
+                    // 本次新建的空白标签页加载失败且仍未被使用：关闭它并回到原标签页。
+                    let fallback = prev_tab_uid
+                        .and_then(|uid| self.tab_index_by_uid(uid))
+                        .unwrap_or_else(|| idx.saturating_sub(1));
+                    self.drop_fresh_active_tab(fallback);
+                }
+                self.set_status(ctx, e);
+            }
+        }
+    }
+
+    /// 处理异步保存结果：只更新发起保存的标签页；文档被替换或关闭时丢弃。
+    fn finish_async_save(
+        &mut self,
+        tab_uid: u64,
+        kind: &JobKind,
+        map_rev: u64,
+        result: Result<SavedPayload, String>,
+        ctx: &Context,
+    ) {
+        let JobKind::Save { path } = kind.clone() else {
+            return;
+        };
+        let Some(idx) = self.tab_index_by_uid(tab_uid) else {
+            // 标签页已关闭：不更新任何文档状态（文件可能已按快照写出，但绝不写回关闭的文档）。
+            return;
+        };
+        let is_active = idx == self.tabs.active;
+        // 文档在保存期间被另存/打开替换到别的路径时，本次结果属于旧路径，不能覆盖新文档的磁盘基线。
+        let current_path = if is_active {
+            self.file_path.clone()
+        } else {
+            self.tabs.entries[idx].doc.file_path.clone()
+        };
+        let same_path = current_path
+            .as_deref()
+            .map(|p| paths_same(p, &path))
+            .unwrap_or(false);
+        match result {
+            Ok(saved) => {
+                if !same_path {
+                    return;
+                }
+                if is_active {
+                    self.remember_disk_state_hash(&path, saved.hash);
+                    if self.map_rev == map_rev {
+                        self.dirty = false;
+                        self.map.clear_save_risks();
+                        // T41：保存时迁移资源/改写相对路径不代表用户编辑，同步时间基线。
+                        self.time_baseline = self.map.clone();
+                        self.last_history_rev = self.map_rev;
+                        self.set_status(ctx, format!("已保存 {}", path.display()));
+                    } else {
+                        self.set_status(
+                            ctx,
+                            format!(
+                                "已写入 {}，但保存期间文档又有修改，仍为未保存状态；请再次保存",
+                                path.display()
+                            ),
+                        );
+                    }
+                } else {
+                    let backup_root = self.backup_root.clone();
+                    let doc = &mut self.tabs.entries[idx].doc;
+                    doc.disk_state = Some(DiskState {
+                        path: path.clone(),
+                        hash: saved.hash,
+                    });
+                    acquire_lock_at(
+                        &mut doc.doc_lock,
+                        &mut doc.other_instance,
+                        backup_root.as_deref(),
+                        &path,
+                    );
+                    if doc.map_rev == map_rev {
+                        doc.dirty = false;
+                        doc.map.clear_save_risks();
+                        doc.time_baseline = doc.map.clone();
+                        doc.last_history_rev = doc.map_rev;
+                    }
+                }
+            }
+            Err(e) => {
+                if is_active && same_path {
+                    self.set_status(ctx, e);
+                }
+            }
+        }
+    }
+
+    /// 处理异步导出结果：导出文件是独立输出，不修改任何文档；
+    /// 标签页关闭或已不是活动标签页时不写状态栏，避免旧任务消息落到新文档上。
+    fn finish_async_export(
+        &mut self,
+        tab_uid: u64,
+        kind: &JobKind,
+        result: Result<(), String>,
+        ctx: &Context,
+    ) {
+        let success_msg = match kind {
+            JobKind::Export { path } => format!("已导出 {}", path.display()),
+            JobKind::ExportBranch { path } => {
+                format!("已另存分支：{}（当前文档未改动）", path.display())
+            }
+            _ => return,
+        };
+        let Some(idx) = self.tab_index_by_uid(tab_uid) else {
+            return;
+        };
+        if idx != self.tabs.active {
+            return;
+        }
+        match result {
+            Ok(()) => self.set_status(ctx, success_msg),
+            Err(e) => self.set_status(ctx, e),
+        }
+    }
+
+    /// T70：后台异步打开 `.mm` 文件（UI 入口使用）。
+    ///
+    /// 只把“读取 + 解析”放到工作线程；标签页复用/新建与失败回退仍遵循 T25 规则：
+    /// - 空白未命名标签页就地打开，否则追加新标签页并把原文档留在原标签页；
+    /// - 任务完成时若目标标签页已关闭、或内容版本已变化（用户编辑/重新打开），结果丢弃；
+    /// - 用户切到别的标签页时，结果仍写回**发起打开的标签页**，绝不写入当前活动的新文档。
+    /// - OPML/Markdown 打开依赖导入语义（T52/T54 不受影响），仍走同步 `open_path_with_backup`。
+    pub(crate) fn open_path_async(&mut self, path: &Path, ctx: &Context) {
+        self.clear_import_dialogs(ctx);
+        if self.tabs.pending_close.is_some() {
+            self.set_status(ctx, "请先处理标签页关闭确认");
+            return;
+        }
+        // T12/T25：同路径已在标签页中打开时切换过去，不重复加载。
+        if let Some(idx) = self.find_tab_by_path(path) {
+            if idx != self.tabs.active {
+                self.switch_tab(idx, ctx);
+            }
+            self.set_status(ctx, format!("{} 已打开，沿用当前文档", path.display()));
+            return;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if matches!(ext.as_str(), "opml" | "md" | "markdown") {
+            // 大纲导入有独立语义（T52/T54），保持同步路径不变。
+            self.open_path_with_backup(path, ctx);
+            return;
+        }
+        if self.editing.is_some() {
+            self.commit_edit(ctx);
+        }
+        let backup = self.backup_current(ctx);
+        let reuse = self.current_tab_is_pristine_blank();
+        let prev_uid = if reuse {
+            None
+        } else {
+            Some(self.current_tab_uid())
+        };
+        if !reuse {
+            self.append_fresh_tab(false);
+        }
+        let uid = self.current_tab_uid();
+        let map_rev = self.map_rev;
+        // 同一标签页重新发起打开：取消旧的打开任务（旧结果不再处理）。
+        self.async_tasks
+            .cancel_kind_for_tab(uid, |kind| kind.is_open());
+        let repaint_ctx = ctx.clone();
+        let worker_path = path.to_path_buf();
+        self.async_tasks.spawn(
+            JobKind::Open {
+                path: path.to_path_buf(),
+                created_tab: !reuse,
+                prev_tab_uid: prev_uid,
+            },
+            uid,
+            map_rev,
+            move || repaint_ctx.request_repaint(),
+            move |cancel| {
+                if cancel.load(Ordering::SeqCst) {
+                    return JobOutput::Open(Err("打开任务已取消".to_string()));
+                }
+                match std::fs::read(&worker_path) {
+                    Ok(bytes) => {
+                        // 解析在后台线程进行；解析前再检查一次取消标记。
+                        if cancel.load(Ordering::SeqCst) {
+                            return JobOutput::Open(Err("打开任务已取消".to_string()));
+                        }
+                        match mm::parse(&bytes) {
+                            Ok(map) => {
+                                // 文件内容指纹在后台计算，UI 线程不再重复哈希大文件。
+                                JobOutput::Open(Ok(OpenedPayload {
+                                    map: Box::new(map),
+                                    hash: content_hash(&bytes),
+                                }))
+                            }
+                            Err(e) => {
+                                JobOutput::Open(Err(format!("不是有效的 FreeMind 文件：{e}")))
+                            }
+                        }
+                    }
+                    Err(e) => JobOutput::Open(Err(format!("读取文件失败：{e}"))),
+                }
+            },
+        );
+        let mut msg = format!("正在打开 {} …", path.display());
+        if let Some(p) = backup {
+            msg.push_str(&format!("（旧内容备份到 {}）", p.display()));
+        }
+        self.set_status(ctx, msg);
+    }
+
+    /// T70：异步保存是否可用——只对“已命名且保存到当前路径、无需资源迁移”的文档启用。
+    ///
+    /// 暂存图片（T29/T31）、备注草稿/编辑器中的待迁移图片仍走同步 `write_file`，
+    /// 保留其资源迁移与失败回滚语义；保存风险/冲突确认也仍由同步流程处理。
+    fn async_save_eligible(&self, path: &Path) -> bool {
+        let Some(current) = self.file_path.as_deref() else {
+            return false;
+        };
+        if !paths_same(current, path) {
+            return false;
+        }
+        if self.pending_save.is_some() || self.pending_conflict.is_some() {
+            return false;
+        }
+        !self.has_pending_save_resources()
+    }
+
+    /// 当前文档是否包含需要同步保存流程处理/报告的资源：
+    /// 暂存图片（含富文本编辑器、备注面板草稿、图片查看器），以及暂存或缺失/非法的自定义图标（T37）。
+    fn has_pending_save_resources(&self) -> bool {
+        if crate::media::collect_image_srcs(&self.map)
+            .iter()
+            .any(|src| crate::media::is_pending_image(src))
+        {
+            return true;
+        }
+        let html_has_pending = |html: &str| {
+            crate::media::html_image_srcs(html)
+                .iter()
+                .any(|src| crate::media::is_pending_image(src))
+        };
+        if self
+            .rich_editor
+            .as_ref()
+            .map(|e| html_has_pending(&e.html))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        if self
+            .image_viewer
+            .as_ref()
+            .map(|v| crate::media::is_pending_image(&v.src))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        if self
+            .note_panel
+            .drafts
+            .values()
+            .any(|draft| html_has_pending(&draft.html))
+        {
+            return true;
+        }
+        // T37：暂存自定义图标、缺失/非法自定义图标需要同步 `write_file` 里的
+        // `prepare_save_resources`（写入 icons/、改名并回报缺失），异步保存跳过资源迁移，
+        // 因此这些情况回退同步保存；正常 user: 图标原地保存是 no-op，仍可走异步。
+        let base = self
+            .file_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let mut icons_need_sync = false;
+        self.map.for_each(|node| {
+            for code in &node.icons {
+                if crate::icons::is_pending_icon(code) {
+                    icons_need_sync = true;
+                } else if crate::icons::is_custom_icon(code) {
+                    match crate::icons::custom_icon_name(code) {
+                        Some(name) if base.join("icons").join(name).is_file() => {}
+                        _ => icons_need_sync = true,
+                    }
+                }
+            }
+        });
+        icons_need_sync
+    }
+
+    /// T70：UI 入口的保存。满足条件时把序列化与写盘交给后台线程，否则回退同步保存。
+    ///
+    /// 与同步 `save_document` 相同的前置检查（只读、待确认保存/冲突、外部修改、保存风险）
+    /// 仍在 UI 线程完成；同一标签页已有保存任务时拒绝重复启动，避免旧结果覆盖新基线。
+    pub(crate) fn save_document_async(&mut self, ctx: &Context) -> bool {
+        if !self.ensure_writable(ctx, "保存文档") {
+            return false;
+        }
+        if self.pending_save.is_some() {
+            self.set_status(ctx, "请先处理保存风险提示");
+            return false;
+        }
+        if self.pending_conflict.is_some() {
+            self.set_status(ctx, "请先处理保存冲突提示");
+            return false;
+        }
+        let Some(path) = self.file_path.clone() else {
+            return self.save_as(ctx);
+        };
+        if self.check_external_conflict(&path, ctx) {
+            return false;
+        }
+        if self.risky_save_guard(&path, false, ctx) {
+            return false;
+        }
+        let uid = self.current_tab_uid();
+        if self.async_tasks.has_pending_save(uid) {
+            self.set_status(ctx, "正在保存当前文档，请稍候");
+            return false;
+        }
+        if !self.async_save_eligible(&path) {
+            return self.write_file(&path, ctx);
+        }
+        self.start_async_save(path, ctx);
+        true
+    }
+
+    /// 启动异步保存：在 UI 线程取地图快照（还原搜索临时展开），后台线程序列化、原子写盘并记录历史快照。
+    fn start_async_save(&mut self, path: PathBuf, ctx: &Context) {
+        let uid = self.current_tab_uid();
+        let map_rev = self.map_rev;
+        // T22：与 write_file 一致，快照还原搜索临时展开的折叠、剔除过滤临时隐藏。
+        let snapshot = self.map_snapshot_without_search_folds();
+        let backup_root = self.backup_root.clone();
+        let history_limit = self.prefs.history_limit;
+        let repaint_ctx = ctx.clone();
+        let worker_path = path.clone();
+        let worker_source = path.clone();
+        self.async_tasks.spawn(
+            JobKind::Save { path: path.clone() },
+            uid,
+            map_rev,
+            move || repaint_ctx.request_repaint(),
+            move |cancel| {
+                if cancel.load(Ordering::SeqCst) {
+                    return JobOutput::Save(Err("保存已取消，原文件未改动".to_string()));
+                }
+                let xml = match mm::to_xml(&snapshot) {
+                    Ok(xml) => xml,
+                    Err(e) => return JobOutput::Save(Err(format!("序列化失败：{e}"))),
+                };
+                // 写盘前最后一次检查取消：已取消的任务不产生输出文件。
+                if cancel.load(Ordering::SeqCst) {
+                    return JobOutput::Save(Err("保存已取消，原文件未改动".to_string()));
+                }
+                match write_file_atomic(&worker_path, xml.as_bytes()) {
+                    Ok(()) => {
+                        // T14：保存成功后记录一版历史快照（与同步保存相同，内容未变时跳过）；
+                        // 在后台线程完成，避免大图全 ID 序列化阻塞界面。
+                        let _ = capture_history_snapshot(
+                            &snapshot,
+                            &worker_source,
+                            backup_root.as_deref(),
+                            history_limit,
+                        );
+                        JobOutput::Save(Ok(SavedPayload {
+                            hash: content_hash(xml.as_bytes()),
+                        }))
+                    }
+                    Err(e) => {
+                        JobOutput::Save(Err(format!("写入失败：{e}（原文件未改动，可重试）")))
+                    }
+                }
+            },
+        );
+        self.set_status(ctx, format!("正在保存 {} …", path.display()));
+    }
+
     pub(crate) fn action_open(&mut self, ctx: &Context) {
         self.clear_import_dialogs(ctx);
         if let Some(path) = crate::platform::pick_file(
             crate::i18n::trc("思维导图与大纲"),
             &["mm", "mindmap", "opml", "md", "markdown"],
         ) {
-            self.open_path_with_backup(&path, ctx);
+            // T70：UI 打开走后台线程读取+解析（OPML/Markdown 在大纲分支内部回退同步）。
+            self.open_path_async(&path, ctx);
         }
     }
 
@@ -5462,47 +5945,24 @@ impl FreemindApp {
 
     /// 获取当前文件的跨实例编辑锁；被其它实例占用时设置 `other_instance`（T12）。
     fn acquire_doc_lock(&mut self, path: &Path) {
-        if let Some((locked_path, _)) = &self.doc_lock {
-            if !self.other_instance && paths_same(locked_path, path) {
-                return;
-            }
-        }
-        self.doc_lock = None;
-        self.other_instance = false;
-        let lock_dir = self.backup_dir().join("locks");
-        if std::fs::create_dir_all(&lock_dir).is_err() {
-            // 锁目录不可用时只依赖内容指纹，不因此阻塞普通保存
-            return;
-        }
-        let lock_path = lock_dir.join(format!("{:016x}.lock", lock_key(path)));
-        let file = match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-        {
-            Ok(f) => f,
-            Err(_) => return,
-        };
-        match file.try_lock() {
-            Ok(()) => {
-                self.doc_lock = Some((path.to_path_buf(), file));
-            }
-            Err(std::fs::TryLockError::WouldBlock) => {
-                self.other_instance = true;
-            }
-            Err(std::fs::TryLockError::Error(_)) => {
-                // 系统不支持或权限异常：不把普通保存误判为冲突，内容指纹仍生效
-            }
-        }
+        acquire_lock_at(
+            &mut self.doc_lock,
+            &mut self.other_instance,
+            self.backup_root.as_deref(),
+            path,
+        );
     }
 
     /// 记录刚打开/保存成功文件的内容指纹，并刷新编辑锁（T12）。
     fn remember_disk_state(&mut self, path: &Path, bytes: &[u8]) {
+        self.remember_disk_state_hash(path, content_hash(bytes));
+    }
+
+    /// 只凭已算好的内容指纹记录磁盘状态（异步任务在后台线程已算好指纹；T70）。
+    fn remember_disk_state_hash(&mut self, path: &Path, hash: u64) {
         self.disk_state = Some(DiskState {
             path: path.to_path_buf(),
-            hash: content_hash(bytes),
+            hash,
         });
         self.acquire_doc_lock(path);
     }
@@ -5611,6 +6071,11 @@ impl FreemindApp {
     }
 
     fn write_file(&mut self, path: &Path, ctx: &Context) -> bool {
+        // T70：同步写文件（保存副本/风险确认/关闭确认/右键另存等）前，取消当前标签页
+        // 正在进行的异步保存，避免旧异步结果稍后覆盖这里的磁盘基线。
+        let active_uid = self.current_tab_uid();
+        self.async_tasks
+            .cancel_kind_for_tab(active_uid, |kind| kind.is_save());
         // T29/T31：保存前先把未命名文档的暂存图片写入 images/，另存为/首次保存时迁移已有资源
         // 并改写为相对路径；目标已有同名不同内容文件时自动改名，不覆盖、不删除原资源。
         let new_base = path
@@ -5789,11 +6254,16 @@ impl FreemindApp {
         self.export_dialog = None;
     }
 
-    /// 按导出设置执行导出：选择保存路径后写出文件（T55/T56）。
+    /// 按导出设置执行导出：选择保存路径后写出文件（T55/T56 × T70）。
     ///
     /// 只读取当前文档并导出派生副本，不修改地图、撤销栈、选中、脏标记与路径；
     /// SVG/位图按统一选项（范围/折叠/备注）在离屏上下文中测量布局，位图为离屏整图渲染，
     /// 与窗口大小和当前视图无关。
+    ///
+    /// T70：生成字节与写文件都在后台线程执行（大图位图渲染/离线 HTML 导出可能耗时数百毫秒），
+    /// 界面与其它标签页保持可交互。导出任务不直接改文档；完成时仅当发起导出的标签页仍存在
+    /// 且仍为活动标签页时才更新状态栏。用户关闭该标签页会取消任务，工作线程在写盘前检查取消标记，
+    /// 已取消的导出不产生输出文件。
     pub(crate) fn confirm_export_dialog(&mut self, ctx: &Context) {
         let Some(state) = self.export_dialog.take() else {
             return;
@@ -5822,89 +6292,73 @@ impl FreemindApp {
             .as_ref()
             .and_then(|p| p.parent())
             .map(|p| p.to_path_buf());
-        let content = self.export_dialog_bytes(&state, base_dir.as_deref());
-        match content
-            .and_then(|bytes| write_file_atomic(&path, &bytes).map_err(|e| anyhow::anyhow!("{e}")))
-        {
-            Ok(()) => self.set_status(ctx, crate::ui_fmt!("已导出 {}", path.display())),
-            Err(e) => self.set_status(ctx, crate::ui_fmt!("导出失败：{e}")),
-        }
+        self.start_export_job(state, path, base_dir, ctx);
+    }
+
+    /// 启动导出后台任务（导出设置窗口与自动测试共用）。
+    ///
+    /// 导出只读当前文档：把地图/样式/选区复制一份交给后台线程生成字节并写盘，
+    /// 不修改地图、撤销栈、选中、脏标记与路径。任务完成时由 `finish_async_export`
+    /// 校验标签页身份，标签页已关闭或不是活动标签页时不写状态栏。
+    pub(crate) fn start_export_job(
+        &mut self,
+        state: ExportDialogState,
+        path: PathBuf,
+        base_dir: Option<PathBuf>,
+        ctx: &Context,
+    ) {
+        // 导出只读当前文档：把地图/样式/选区复制一份交给后台线程，不持有应用状态。
+        let uid = self.current_tab_uid();
+        let map_rev = self.map_rev;
+        let map = self.map.clone();
+        let style = self.style.clone();
+        let selected = self.selected;
+        let repaint_ctx = ctx.clone();
+        let worker_path = path.clone();
+        self.async_tasks.spawn(
+            JobKind::Export { path: path.clone() },
+            uid,
+            map_rev,
+            move || repaint_ctx.request_repaint(),
+            move |cancel| {
+                if cancel.load(Ordering::SeqCst) {
+                    return JobOutput::Export(Err("导出已取消，未写出文件".to_string()));
+                }
+                let bytes =
+                    match export_bytes_for(&map, &style, selected, &state, base_dir.as_deref()) {
+                        Ok(bytes) => bytes,
+                        Err(e) => return JobOutput::Export(Err(format!("导出失败：{e}"))),
+                    };
+                // 写盘前最后一次检查取消：标签页已关闭/任务已取消时不写输出文件。
+                if cancel.load(Ordering::SeqCst) {
+                    return JobOutput::Export(Err("导出已取消，未写出文件".to_string()));
+                }
+                match write_file_atomic(&worker_path, &bytes) {
+                    Ok(()) => JobOutput::Export(Ok(())),
+                    Err(e) => JobOutput::Export(Err(format!("导出失败：{e}"))),
+                }
+            },
+        );
+        self.set_status(ctx, crate::ui_fmt!("正在导出 {} …", path.display()));
     }
 
     /// 按导出设置生成文件字节（不选择路径、不修改文档；分支选项按当前主选解析）。
     ///
     /// 供 [`Self::confirm_export_dialog`] 与自动测试复用，覆盖全部导出格式与范围/折叠/备注/位图选项。
+    #[allow(dead_code)] // 保留给自动测试与程序化导出复用（界面已改走后台线程）
     pub(crate) fn export_dialog_bytes(
         &self,
         state: &ExportDialogState,
         base_dir: Option<&Path>,
     ) -> anyhow::Result<Vec<u8>> {
-        let scope = if state.branch_only {
-            match self.selected.filter(|id| self.map.find(*id).is_some()) {
-                Some(id) => ExportScope::Branch(id),
-                None => anyhow::bail!(crate::i18n::trc("请先选择要导出的分支节点")),
-            }
-        } else {
-            ExportScope::Whole
-        };
-        let options = ExportOptions {
-            scope,
-            fold: if state.current_fold {
-                ExportFold::Current
-            } else {
-                ExportFold::Expanded
-            },
-            include_notes: state.include_notes,
-            // GUI 默认开启备注附录；取消“包含备注”时备注连同附录一起不导出
-            notes_appendix: state.include_notes,
-        };
-        match state.kind {
-            ExportKind::Svg => {
-                export::export_svg_with_options(&self.map, &self.style, base_dir, &options)
-                    .map(String::into_bytes)
-            }
-            ExportKind::Opml => {
-                export::to_opml_with_options(&self.map, &options).map(String::into_bytes)
-            }
-            ExportKind::Markdown => {
-                export::to_markdown_with_options(&self.map, &options).map(String::into_bytes)
-            }
-            ExportKind::Html => {
-                export::to_html_with_options(&self.map, &options).map(String::into_bytes)
-            }
-            ExportKind::Png | ExportKind::Jpeg => {
-                let size = if let Some(w) = state.width_px {
-                    BitmapSize::Width(w)
-                } else if let Some(h) = state.height_px {
-                    BitmapSize::Height(h)
-                } else {
-                    BitmapSize::Scale(state.scale)
-                };
-                let bitmap = BitmapOptions {
-                    size,
-                    transparent: state.transparent,
-                };
-                let format = if state.kind == ExportKind::Png {
-                    BitmapFormat::Png
-                } else {
-                    BitmapFormat::Jpeg
-                };
-                export::export_bitmap_bytes(
-                    &self.map,
-                    &self.style,
-                    base_dir,
-                    &options,
-                    &bitmap,
-                    format,
-                )
-            }
-        }
+        export_bytes_for(&self.map, &self.style, self.selected, state, base_dir)
     }
 
-    /// T55：把当前主选分支另存为独立 `.mm` 文件。
+    /// T55：把当前主选分支另存为独立 `.mm` 文件（T70：后台线程生成并写盘）。
     ///
     /// 不修改当前文档（地图、路径、脏标记、撤销栈、选中均保持不变），只读取并克隆分支；
     /// 分支保留全部后代（含折叠隐藏的节点）、备注与分支内部箭头链接，指向分支外的箭头链接会被清理。
+    /// 与导出设置窗口相同：任务完成时只对仍存在的原标签页提示，标签页关闭即取消且不写文件。
     pub(crate) fn export_selected_branch_mm(&mut self, ctx: &Context) {
         let Some(id) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
             self.set_status(ctx, crate::i18n::trc("请先选择要另存的分支节点"));
@@ -5929,17 +6383,43 @@ impl FreemindApp {
         } else {
             path
         };
-        let written = self.export_branch_mm_to_path(id, &path);
-        match written {
-            Ok(()) => self.set_status(
-                ctx,
-                crate::ui_fmt!("已另存分支：{}（当前文档未改动）", path.display()),
-            ),
-            Err(e) => self.set_status(ctx, crate::ui_fmt!("另存分支失败：{e}")),
-        }
+        self.start_branch_export_job(id, path, ctx);
+    }
+
+    /// 启动“分支另存”后台任务（分支另存入口与自动测试共用）：后台线程克隆分支并写盘。
+    pub(crate) fn start_branch_export_job(&mut self, id: NodeId, path: PathBuf, ctx: &Context) {
+        let uid = self.current_tab_uid();
+        let map_rev = self.map_rev;
+        let map = self.map.clone();
+        let repaint_ctx = ctx.clone();
+        let worker_path = path.clone();
+        self.async_tasks.spawn(
+            JobKind::ExportBranch { path: path.clone() },
+            uid,
+            map_rev,
+            move || repaint_ctx.request_repaint(),
+            move |cancel| {
+                if cancel.load(Ordering::SeqCst) {
+                    return JobOutput::Export(Err("另存分支已取消，未写出文件".to_string()));
+                }
+                let xml = match export::branch_to_mm(&map, id) {
+                    Ok(xml) => xml,
+                    Err(e) => return JobOutput::Export(Err(format!("另存分支失败：{e}"))),
+                };
+                if cancel.load(Ordering::SeqCst) {
+                    return JobOutput::Export(Err("另存分支已取消，未写出文件".to_string()));
+                }
+                match write_file_atomic(&worker_path, xml.as_bytes()) {
+                    Ok(()) => JobOutput::Export(Ok(())),
+                    Err(e) => JobOutput::Export(Err(format!("另存分支失败：{e}"))),
+                }
+            },
+        );
+        self.set_status(ctx, crate::ui_fmt!("正在另存分支：{} …", path.display()));
     }
 
     /// T55：把主选分支的 `.mm` 文本写入指定路径（不修改当前文档状态）。供“分支另存”与测试复用。
+    #[allow(dead_code)] // 保留给自动测试与程序化分支导出复用（界面已改走后台线程）
     pub(crate) fn export_branch_mm_to_path(&self, id: NodeId, path: &Path) -> anyhow::Result<()> {
         let xml = export::branch_to_mm(&self.map, id)?;
         write_file_atomic(path, xml.as_bytes()).map_err(|e| anyhow::anyhow!("{e}"))
@@ -8531,7 +9011,8 @@ impl FreemindApp {
             let mut current = std::mem::replace(&mut self.map, prev);
             self.restore_search_folds_in_map(&mut current);
             let _ = current.clear_filter_visibility();
-            self.redo.push(current);
+            // T70：重做栈同样保存增量快照（`current` 已还原搜索折叠并清除过滤隐藏）。
+            self.redo.push_from(&current, &[]);
             // 搜索仍开启时保持当前搜索命中的临时展开显示。
             self.reapply_search_folds();
             // T41：撤销恢复旧快照时不得改写时间戳，只同步基线。
@@ -8550,7 +9031,8 @@ impl FreemindApp {
             let mut current = std::mem::replace(&mut self.map, next);
             self.restore_search_folds_in_map(&mut current);
             let _ = current.clear_filter_visibility();
-            self.undo.push(current);
+            // T70：撤销栈同样保存增量快照（`current` 已还原搜索折叠并清除过滤隐藏）。
+            self.undo.push_from(&current, &[]);
             self.reapply_search_folds();
             self.touch_without_time_sync();
             self.editing = None;
@@ -11970,7 +12452,8 @@ impl FreemindApp {
             CommandId::New => self.action_new(ctx),
             CommandId::Open => self.action_open(ctx),
             CommandId::Save => {
-                self.save_document(ctx);
+                // T70：命令表/快捷键/命令面板的保存同样走异步保存（不满足条件时内部回退同步）。
+                self.save_document_async(ctx);
             }
             CommandId::SaveAs => {
                 self.save_as(ctx);
@@ -13148,6 +13631,9 @@ impl FreemindApp {
             return;
         }
         let idx = self.tabs.active;
+        // T70：丢弃空白标签页时同时取消它名下的后台任务，旧结果不再处理。
+        let removed_uid = self.tabs.entries[idx].uid;
+        self.async_tasks.cancel_for_tab(removed_uid);
         self.tabs.entries.remove(idx);
         self.tabs.active = fallback.min(self.tabs.entries.len() - 1);
         self.load_active_doc();
@@ -13263,6 +13749,10 @@ impl FreemindApp {
         if idx >= self.tabs.entries.len() {
             return;
         }
+        // T70：关闭标签页时取消它名下的全部后台任务（打开/保存/导出），
+        // 旧任务结果不会再处理，也不会写入已关闭的文档或当前活动文档。
+        let closing_uid = self.tabs.entries[idx].uid;
+        self.async_tasks.cancel_for_tab(closing_uid);
         // T55：关闭标签页（含关闭非活动标签页）时收起导出设置窗口，避免停留在已变化的标签页集合上。
         self.export_dialog = None;
         let was_active = idx == self.tabs.active;
@@ -14080,6 +14570,8 @@ impl eframe::App for FreemindApp {
         if std::env::var_os("EFRAME_SCREENSHOT_TO").is_some() {
             ctx.request_repaint();
         }
+        // T70：先取回已完成的后台任务（打开/保存/导出），按文档身份与内容版本决定应用或丢弃。
+        self.poll_async_tasks(ctx);
         // T25：启动时优先打开命令行指定的文件；没有时尝试还原上次会话的标签页顺序、固定与视图。
         if self.tabs.restore_pending {
             self.tabs.restore_pending = false;
@@ -14490,7 +14982,8 @@ impl eframe::App for FreemindApp {
                         state.focus_pending = false;
                     }
                 }
-                self.open_path_with_backup(&path, ctx);
+                // T70：拖入 .mm 同样走后台加载；OPML/Markdown 在异步入口内回退同步导入路径。
+                self.open_path_async(&path, ctx);
             }
         }
         // 截图验证辅助：右侧样式面板与指定节点（T32/T35/T36）。
@@ -15006,6 +15499,67 @@ pub(crate) fn write_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()>
     Ok(())
 }
 
+/// 按导出设置生成文件字节（不选择路径、不修改文档；分支选项按传入的主选解析）。
+///
+/// 供同步的 [`FreemindApp::export_dialog_bytes`]（测试与程序化导出）和后台导出线程共用；
+/// 只依赖传入的地图、样式、主选与设置，不接触应用状态，因此在后台线程中也能安全调用。
+fn export_bytes_for(
+    map: &MindMap,
+    style: &LayoutStyle,
+    selected: Option<NodeId>,
+    state: &ExportDialogState,
+    base_dir: Option<&Path>,
+) -> anyhow::Result<Vec<u8>> {
+    let scope = if state.branch_only {
+        match selected.filter(|id| map.find(*id).is_some()) {
+            Some(id) => ExportScope::Branch(id),
+            None => anyhow::bail!("请先选择要导出的分支节点"),
+        }
+    } else {
+        ExportScope::Whole
+    };
+    let options = ExportOptions {
+        scope,
+        fold: if state.current_fold {
+            ExportFold::Current
+        } else {
+            ExportFold::Expanded
+        },
+        include_notes: state.include_notes,
+        // GUI 默认开启备注附录；取消“包含备注”时备注连同附录一起不导出
+        notes_appendix: state.include_notes,
+    };
+    match state.kind {
+        ExportKind::Svg => {
+            export::export_svg_with_options(map, style, base_dir, &options).map(String::into_bytes)
+        }
+        ExportKind::Opml => export::to_opml_with_options(map, &options).map(String::into_bytes),
+        ExportKind::Markdown => {
+            export::to_markdown_with_options(map, &options).map(String::into_bytes)
+        }
+        ExportKind::Html => export::to_html_with_options(map, &options).map(String::into_bytes),
+        ExportKind::Png | ExportKind::Jpeg => {
+            let size = if let Some(w) = state.width_px {
+                BitmapSize::Width(w)
+            } else if let Some(h) = state.height_px {
+                BitmapSize::Height(h)
+            } else {
+                BitmapSize::Scale(state.scale)
+            };
+            let bitmap = BitmapOptions {
+                size,
+                transparent: state.transparent,
+            };
+            let format = if state.kind == ExportKind::Png {
+                BitmapFormat::Png
+            } else {
+                BitmapFormat::Jpeg
+            };
+            export::export_bitmap_bytes(map, style, base_dir, &options, &bitmap, format)
+        }
+    }
+}
+
 /// 分支另存 `.mm` 的默认文件名主干：去掉文件系统不可用字符并限长，空标题回退为“分支”。
 fn safe_branch_file_stem(title: &str) -> String {
     let cleaned: String = title
@@ -15288,6 +15842,161 @@ pub(crate) fn node_time_label(raw: Option<&str>) -> String {
             None => crate::ui_fmt!("无法解析（{text}）"),
         },
     }
+}
+
+/// 获取指定文件的跨实例编辑锁（T12）；被其它实例占用时置 `other_instance`。
+///
+/// 自由函数版本，供非活动标签页的异步打开/保存完成处理复用，只依赖传入的路径参数，
+/// 不接触应用其它状态。锁目录不可用或系统不支持文件锁时只依赖内容指纹。
+fn acquire_lock_at(
+    doc_lock: &mut Option<(PathBuf, std::fs::File)>,
+    other_instance: &mut bool,
+    backup_root: Option<&Path>,
+    path: &Path,
+) {
+    if let Some((locked_path, _)) = doc_lock.as_ref() {
+        if !*other_instance && paths_same(locked_path, path) {
+            return;
+        }
+    }
+    *doc_lock = None;
+    *other_instance = false;
+    let lock_dir = backup_dir_at(backup_root).join("locks");
+    if std::fs::create_dir_all(&lock_dir).is_err() {
+        // 锁目录不可用时只依赖内容指纹，不因此阻塞普通保存
+        return;
+    }
+    let lock_path = lock_dir.join(format!("{:016x}.lock", lock_key(path)));
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+    {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            *doc_lock = Some((path.to_path_buf(), file));
+        }
+        Err(std::fs::TryLockError::WouldBlock) => {
+            *other_instance = true;
+        }
+        Err(std::fs::TryLockError::Error(_)) => {
+            // 系统不支持或权限异常：不把普通保存误判为冲突，内容指纹仍生效
+        }
+    }
+}
+
+/// 备份/草稿根目录（T13）：优先使用测试或自定义覆盖，默认系统临时目录。
+///
+/// 抽成自由函数后，异步保存线程补写历史快照、以及非活动标签页获取编辑锁时
+/// 也能只凭不可变的路径参数完成，不需要接触应用状态。
+fn backup_dir_at(backup_root: Option<&Path>) -> PathBuf {
+    backup_root
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| std::env::temp_dir().join("freemind-rs-backup"))
+}
+
+/// 历史版本目录：`<备份目录>/history`，与草稿/自动备份分开。
+fn history_dir_at(backup_root: Option<&Path>) -> PathBuf {
+    backup_dir_at(backup_root).join("history")
+}
+
+/// 列出属于指定来源、且带本应用 `kind=history` 元数据的快照（新→旧）。
+fn history_entries_for_source_at(
+    backup_root: Option<&Path>,
+    source: &Path,
+) -> Vec<(PathBuf, SystemTime)> {
+    let dir = history_dir_at(backup_root);
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for item in rd.flatten() {
+        let path = item.path();
+        let is_mm = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.eq_ignore_ascii_case("mm"))
+            .unwrap_or(false);
+        if !is_mm {
+            continue;
+        }
+        let Some(meta_source) = read_history_source(&path) else {
+            continue;
+        };
+        if !paths_same(&meta_source, source) {
+            continue;
+        }
+        let modified = item
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(UNIX_EPOCH);
+        entries.push((path, modified));
+    }
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    entries
+}
+
+/// 清理指定来源超出保留上限的本应用历史快照；不碰无 `kind=history` 元数据的文件。
+fn prune_history_for_source_at(backup_root: Option<&Path>, source: &Path, limit: usize) -> usize {
+    let limit = limit.max(1);
+    let mut removed = 0usize;
+    for (path, _) in history_entries_for_source_at(backup_root, source)
+        .into_iter()
+        .skip(limit)
+    {
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+        let _ = std::fs::remove_file(backup_meta_path(&path));
+    }
+    removed
+}
+
+/// 为已命名的来源写一个全 ID 历史快照；与最新版本内容相同则跳过（T14）。
+///
+/// 只依赖传入的地图副本、来源路径、备份根目录与保留上限，可在后台保存线程中调用；
+/// 不触碰当前文档、选区或撤销栈。返回写入的版本文件路径。
+fn capture_history_snapshot(
+    snapshot: &MindMap,
+    source: &Path,
+    backup_root: Option<&Path>,
+    limit: usize,
+) -> Option<PathBuf> {
+    let xml = mm::to_xml_with_all_ids(snapshot).ok()?;
+    let entries = history_entries_for_source_at(backup_root, source);
+    if let Some((latest, _)) = entries.first() {
+        if std::fs::read(latest)
+            .map(|bytes| bytes == xml.as_bytes())
+            .unwrap_or(false)
+        {
+            return None;
+        }
+    }
+    let dir = history_dir_at(backup_root);
+    std::fs::create_dir_all(&dir).ok()?;
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let key = lock_key(source);
+    let mut path = dir.join(format!("history-{key:016x}-{ts}.mm"));
+    let mut seq = 1;
+    while path.exists() {
+        path = dir.join(format!("history-{key:016x}-{ts}-{seq}.mm"));
+        seq += 1;
+    }
+    write_file_atomic(&path, xml.as_bytes()).ok()?;
+    if !write_history_meta(&path, source) {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    let _ = prune_history_for_source_at(backup_root, source, limit);
+    Some(path)
 }
 
 /// 写入历史版本侧车元数据（`kind=history` + 来源路径）；失败返回 false（T14）。
@@ -15698,8 +16407,8 @@ mod tests {
             linking_from: None,
             clipboard: Vec::new(),
             clipboard_text: None,
-            undo: Vec::new(),
-            redo: Vec::new(),
+            undo: UndoStack::new(),
+            redo: UndoStack::new(),
             file_path: None,
             dirty: false,
             status: String::new(),
@@ -15768,6 +16477,7 @@ mod tests {
                 ),
                 ..Tabs::default()
             },
+            async_tasks: AsyncTasks::new(),
             initial_path: None,
             focus_root: None,
             focus_view_backup: None,
@@ -36354,6 +37064,576 @@ mod tests {
         assert!(!app.prefs.read_only);
         app.reset_transient_state();
         drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // T70 异步加载/保存/导出、取消与文档代际校验
+    // -----------------------------------------------------------------------
+
+    /// 等待所有后台任务结束并轮询应用结果（带超时，避免测试挂死）。
+    fn t70_wait_async(app: &mut FreemindApp, ctx: &Context) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            app.poll_async_tasks(ctx);
+            if !app.async_tasks.is_busy() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "后台任务未在超时内完成"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        app.poll_async_tasks(ctx);
+    }
+
+    /// 写一个最小可解析的 `.mm` 测试文件。
+    fn t70_write_map(path: &Path, root: &str) {
+        let xml = format!(
+            r#"<map version="1.0.1"><node TEXT="{root}"><node TEXT="子节点"/></node></map>"#
+        );
+        write_file_atomic(path, xml.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn t70_异步打开不阻塞当前文档且切页后结果写回原标签页() {
+        let ctx = Context::default();
+        let dir = t15_dir("t70-open-switch");
+        let a = dir.join("a.mm");
+        let b = dir.join("b.mm");
+        t70_write_map(&a, "文件A");
+        t70_write_map(&b, "文件B");
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        let gate = app.async_tasks.set_test_gate();
+        app.open_path_async(&a, &ctx);
+        // 任务阻塞在闸门上：当前文档未被替换，状态栏提示正在打开，界面不被阻塞。
+        assert_eq!(app.map.root.text, "根", "打开任务未完成前不得替换当前文档");
+        assert!(app.status.contains("正在打开"), "{}", app.status);
+        assert!(app.async_tasks.has_pending(|kind, _| kind.is_open()));
+        // 打开进行中切到另一个标签页。
+        app.append_fresh_tab(false);
+        app.clear_interaction_transient();
+        gate.release();
+        t70_wait_async(&mut app, &ctx);
+        // 当前活动的新空白标签页不被旧任务写入；结果写回发起打开的标签页。
+        assert_eq!(
+            app.map.root.text, "中心主题",
+            "异步结果不得写入当前活动的新文档"
+        );
+        assert!(app.file_path.is_none());
+        assert_eq!(app.tabs.entries.len(), 2);
+        let first = &app.tabs.entries[0].doc;
+        assert_eq!(first.map.root.text, "文件A");
+        assert_eq!(first.file_path.as_deref(), Some(a.as_path()));
+        assert!(!first.dirty);
+        assert_eq!(first.map.root.children.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t70_异步打开新标签页后切回旧文档且结果只落新标签() {
+        let ctx = Context::default();
+        let dir = t15_dir("t70-open-newtab");
+        let a = dir.join("a.mm");
+        t70_write_map(&a, "文件A");
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.map.root.text = "已有内容".into();
+        app.touch();
+        let gate = app.async_tasks.set_test_gate();
+        app.open_path_async(&a, &ctx);
+        assert_eq!(
+            app.tabs.entries.len(),
+            2,
+            "非空白标签页打开应新开标签页（T25）"
+        );
+        assert!(app.file_path.is_none(), "新标签页在加载完成前仍是空白");
+        // 打开进行中切回原标签页。
+        app.switch_tab(0, &ctx);
+        gate.release();
+        t70_wait_async(&mut app, &ctx);
+        assert_eq!(app.map.root.text, "已有内容", "旧任务不得写入当前活动文档");
+        let loaded = &app.tabs.entries[1].doc;
+        assert_eq!(loaded.map.root.text, "文件A");
+        assert_eq!(loaded.file_path.as_deref(), Some(a.as_path()));
+        assert!(!loaded.dirty);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t70_异步打开期间关闭标签页则丢弃结果不污染新文档() {
+        let ctx = Context::default();
+        let dir = t15_dir("t70-open-close");
+        let a = dir.join("a.mm");
+        t70_write_map(&a, "文件A");
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        let gate = app.async_tasks.set_test_gate();
+        app.open_path_async(&a, &ctx);
+        assert!(app.async_tasks.has_pending(|kind, _| kind.is_open()));
+        // 直接关闭正在加载的空白标签页（未修改，无需确认）。
+        app.close_tab_now(0);
+        assert!(
+            !app.async_tasks.has_pending(|kind, _| kind.is_open()),
+            "关闭标签页应取消其后台打开任务"
+        );
+        assert_eq!(app.tabs.entries.len(), 1);
+        gate.release();
+        t70_wait_async(&mut app, &ctx);
+        assert_eq!(
+            app.map.root.text, "中心主题",
+            "已关闭标签页的打开结果不得写入新文档"
+        );
+        assert_eq!(app.tabs.entries[0].doc.map.root.text, "中心主题");
+        assert!(app.tabs.entries[0].doc.file_path.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t70_异步打开期间编辑同标签页则丢弃旧结果() {
+        let ctx = Context::default();
+        let dir = t15_dir("t70-open-edit");
+        let a = dir.join("a.mm");
+        t70_write_map(&a, "文件A");
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        let gate = app.async_tasks.set_test_gate();
+        app.open_path_async(&a, &ctx);
+        // 用户在加载完成前在同一个空白标签页里输入了内容。
+        app.map.root.text = "用户输入".into();
+        app.touch();
+        let rev = app.map_rev;
+        gate.release();
+        t70_wait_async(&mut app, &ctx);
+        assert_eq!(app.map.root.text, "用户输入", "旧打开结果不得覆盖用户编辑");
+        assert_eq!(app.map_rev, rev);
+        assert!(app.status.contains("已丢弃"), "{}", app.status);
+        assert!(app.file_path.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t70_同一标签页重新打开只采纳最新任务() {
+        let ctx = Context::default();
+        let dir = t15_dir("t70-open-latest");
+        let a = dir.join("a.mm");
+        let b = dir.join("b.mm");
+        t70_write_map(&a, "文件A");
+        t70_write_map(&b, "文件B");
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        let gate = app.async_tasks.set_test_gate();
+        app.open_path_async(&a, &ctx);
+        app.open_path_async(&b, &ctx);
+        gate.release();
+        t70_wait_async(&mut app, &ctx);
+        assert_eq!(app.map.root.text, "文件B", "旧打开任务的结果必须被取消");
+        assert_eq!(app.file_path.as_deref(), Some(b.as_path()));
+        assert_eq!(app.tabs.entries.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t70_异步打开失败回退新开的空白标签页() {
+        let ctx = Context::default();
+        let dir = t15_dir("t70-open-fail");
+        let missing = dir.join("missing.mm");
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.map.root.text = "已有内容".into();
+        app.touch();
+        app.open_path_async(&missing, &ctx);
+        assert_eq!(app.tabs.entries.len(), 2);
+        t70_wait_async(&mut app, &ctx);
+        assert_eq!(app.tabs.entries.len(), 1, "打开失败应回到原标签页");
+        assert_eq!(app.map.root.text, "已有内容");
+        assert!(app.status.contains("读取文件失败"), "{}", app.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t70_异步保存期间修改不标已保存且再次保存成功() {
+        let ctx = Context::default();
+        let dir = t15_dir("t70-save-edit");
+        let path = dir.join("save.mm");
+        write_file_atomic(
+            &path,
+            r#"<map version="1.0.1"><node TEXT="旧"/></map>"#.as_bytes(),
+        )
+        .unwrap();
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.file_path = Some(path.clone());
+        app.map.root.text = "第一次保存".into();
+        app.touch();
+        let gate = app.async_tasks.set_test_gate();
+        assert!(app.save_document_async(&ctx));
+        assert!(app.status.contains("正在保存"), "{}", app.status);
+        assert!(app.dirty, "异步保存完成前必须保持未保存状态");
+        // 保存进行中继续编辑：后台写入的是发起保存时的快照。
+        app.map.root.text = "保存期间的新修改".into();
+        app.touch();
+        gate.release();
+        t70_wait_async(&mut app, &ctx);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("第一次保存"), "{saved}");
+        assert!(!saved.contains("保存期间的新修改"));
+        assert!(app.dirty, "保存期间有新修改时必须仍为未保存");
+        assert_eq!(app.map.root.text, "保存期间的新修改");
+        assert!(app.status.contains("仍为未保存"), "{}", app.status);
+        // 磁盘基线应更新为刚写入的快照，避免下一次保存误报外部修改冲突。
+        assert_eq!(
+            app.disk_state.as_ref().map(|s| s.hash),
+            Some(content_hash(saved.as_bytes()))
+        );
+        // 再次保存（无闸门）应完成并标记为已保存，同时写入历史快照。
+        app.async_tasks.clear_test_gate();
+        assert!(app.save_document_async(&ctx));
+        t70_wait_async(&mut app, &ctx);
+        assert!(!app.dirty);
+        assert!(app.status.contains("已保存"), "{}", app.status);
+        let saved2 = std::fs::read_to_string(&path).unwrap();
+        assert!(saved2.contains("保存期间的新修改"));
+        let history_dir = dir.join("backups").join("history");
+        let history_count = std::fs::read_dir(&history_dir)
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("mm"))
+                    .count()
+            })
+            .unwrap_or(0);
+        assert!(history_count >= 1, "异步保存成功后应记录历史快照（T14）");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t70_异步保存切页后只更新原标签页() {
+        let ctx = Context::default();
+        let dir = t15_dir("t70-save-switch");
+        let path = dir.join("save.mm");
+        write_file_atomic(
+            &path,
+            r#"<map version="1.0.1"><node TEXT="旧"/></map>"#.as_bytes(),
+        )
+        .unwrap();
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.file_path = Some(path.clone());
+        app.map.root.text = "新内容".into();
+        app.touch();
+        let gate = app.async_tasks.set_test_gate();
+        assert!(app.save_document_async(&ctx));
+        // 保存进行中切到新标签页。
+        app.append_fresh_tab(false);
+        app.clear_interaction_transient();
+        gate.release();
+        t70_wait_async(&mut app, &ctx);
+        // 当前活动的新标签页不受影响。
+        assert_eq!(app.map.root.text, "中心主题");
+        assert!(!app.dirty);
+        assert!(app.file_path.is_none());
+        // 原标签页在切换后更新为已保存状态。
+        let doc = &app.tabs.entries[0].doc;
+        assert_eq!(doc.map.root.text, "新内容");
+        assert!(!doc.dirty, "原标签页应标记为已保存");
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("新内容"));
+        assert_eq!(
+            doc.disk_state.as_ref().map(|s| s.hash),
+            Some(content_hash(saved.as_bytes()))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t70_异步保存期间关闭标签页不写回新文档也不写出文件() {
+        let ctx = Context::default();
+        let dir = t15_dir("t70-save-close");
+        let path = dir.join("save.mm");
+        let old_xml = r#"<map version="1.0.1"><node TEXT="旧"/></map>"#.as_bytes();
+        write_file_atomic(&path, old_xml).unwrap();
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.file_path = Some(path.clone());
+        app.map.root.text = "新内容".into();
+        app.touch();
+        let gate = app.async_tasks.set_test_gate();
+        assert!(app.save_document_async(&ctx));
+        app.close_tab_now(0);
+        gate.release();
+        t70_wait_async(&mut app, &ctx);
+        // 新标签页保持空白，未继承已关闭文档的状态。
+        assert_eq!(app.map.root.text, "中心主题");
+        assert!(app.file_path.is_none());
+        assert!(!app.dirty);
+        // 被取消的保存任务在写盘前退出，原文件保持不变。
+        assert_eq!(std::fs::read(&path).unwrap(), old_xml);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t70_异步保存写入失败保持脏状态并提示() {
+        let ctx = Context::default();
+        let dir = t15_dir("t70-save-fail");
+        let missing = dir.join("不存在的目录").join("demo.mm");
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.file_path = Some(missing.clone());
+        app.map.root.text = "待保存内容".into();
+        app.touch();
+        assert!(app.save_document_async(&ctx));
+        t70_wait_async(&mut app, &ctx);
+        assert!(app.dirty, "写入失败后必须保持未保存状态");
+        assert!(app.status.contains("写入失败"), "{}", app.status);
+        assert!(!missing.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t70_异步导出完成后提示且不修改文档_关闭标签页则取消不写文件() {
+        let ctx = Context::default();
+        let dir = t15_dir("t70-export");
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        let before_dirty = app.dirty;
+        let before_rev = app.map_rev;
+        let before_selected = app.selected;
+        // 成功导出：后台生成 Markdown 并写盘，文档状态完全不变。
+        let out = dir.join("out.md");
+        app.start_export_job(
+            ExportDialogState::new(ExportKind::Markdown),
+            out.clone(),
+            None,
+            &ctx,
+        );
+        assert!(app.status.contains("正在导出"), "{}", app.status);
+        t70_wait_async(&mut app, &ctx);
+        let text = std::fs::read_to_string(&out).expect("导出文件应写出");
+        assert!(text.contains("根"), "{text}");
+        assert!(app.status.contains("已导出"), "{}", app.status);
+        assert_eq!(app.dirty, before_dirty);
+        assert_eq!(app.map_rev, before_rev);
+        assert_eq!(app.selected, before_selected);
+        // 关闭标签页取消导出：写盘前检查取消标记，不产生输出文件。
+        let gate = app.async_tasks.set_test_gate();
+        let cancelled = dir.join("cancelled.md");
+        app.start_export_job(
+            ExportDialogState::new(ExportKind::Markdown),
+            cancelled.clone(),
+            None,
+            &ctx,
+        );
+        app.close_tab_now(0);
+        gate.release();
+        t70_wait_async(&mut app, &ctx);
+        assert!(!cancelled.exists(), "已取消的导出不得写出文件");
+        assert_eq!(app.map.root.text, "中心主题", "旧导出任务不得写入新文档");
+        assert!(!app.dirty);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t70_异步分支另存只读当前文档并写出分支() {
+        let ctx = Context::default();
+        let dir = t15_dir("t70-branch");
+        let (mut app, a, _a1) = t55_app_with_map();
+        app.backup_root = Some(dir.join("backups"));
+        let before_rev = app.map_rev;
+        let out = dir.join("branch-async.mm");
+        app.start_branch_export_job(a, out.clone(), &ctx);
+        assert!(app.status.contains("正在另存分支"), "{}", app.status);
+        t70_wait_async(&mut app, &ctx);
+        let bytes = std::fs::read(&out).expect("分支文件应写出");
+        let parsed = mm::parse(&bytes).unwrap();
+        assert_eq!(parsed.root.text, "目标分支");
+        assert_eq!(parsed.root.children.len(), 1);
+        assert!(app.status.contains("已另存分支"), "{}", app.status);
+        assert_eq!(app.map_rev, before_rev, "导出不得修改当前文档");
+        assert_eq!(app.map.root.text, "目标根");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // T70 × T26：分屏窗格下的异步任务归属与取消
+    // -----------------------------------------------------------------------
+
+    /// T70 + T26：分屏下异步打开期间切换焦点窗格，结果只写回发起标签页（现在位于另一窗格），
+    /// 绝不写入焦点窗格的文档。
+    #[test]
+    fn t70_分屏异步打开只写回发起标签页不污染焦点窗格() {
+        let ctx = Context::default();
+        let dir = cross_dir("t70-split-open");
+        let a = write_tab_file(&dir, "a.mm", "A根", &["A一"]);
+        let b = write_tab_file(&dir, "b.mm", "B根", &["B一"]);
+        let c = write_tab_file(&dir, "c.mm", "C根", &["C一"]);
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.tabs.session_path_override = Some(dir.join("session.json"));
+        open_split_pair(&mut app, &ctx, &a, &b);
+        let gate = app.async_tasks.set_test_gate();
+        app.open_path_async(&c, &ctx);
+        assert_eq!(app.tabs.entries.len(), 3, "非空白焦点文档打开应新开标签页");
+        // 新标签页正在加载；此时把焦点切到右侧窗格 B，加载中的标签页变成另一窗格文档。
+        app.focus_pane(PaneSide::Right, &ctx);
+        assert_eq!(app.map.root.text, "B根", "焦点窗格应为 B");
+        assert_eq!(
+            app.split_other_idx(),
+            Some(2),
+            "另一窗格显示加载中的新标签页"
+        );
+        gate.release();
+        t70_wait_async(&mut app, &ctx);
+        // 焦点窗格 B 不受影响；结果写回发起打开的标签页。
+        assert_eq!(app.map.root.text, "B根", "旧任务不得写入焦点窗格文档");
+        assert_eq!(app.file_path.as_deref(), Some(b.as_path()));
+        assert_eq!(app.tabs.entries[0].doc.map.root.text, "A根");
+        let loaded = &app.tabs.entries[2].doc;
+        assert_eq!(loaded.map.root.text, "C根");
+        assert_eq!(loaded.file_path.as_deref(), Some(c.as_path()));
+        assert!(!loaded.dirty);
+        assert!(app.split_enabled(), "分屏状态保持");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T70 + T26：分屏下异步保存期间切换焦点，保存结果只更新原窗格文档与磁盘基线，
+    /// 焦点窗格文档不被误标为已保存。
+    #[test]
+    fn t70_分屏异步保存只更新原窗格文档与磁盘基线() {
+        let ctx = Context::default();
+        let dir = cross_dir("t70-split-save");
+        let a = write_tab_file(&dir, "a.mm", "A根", &["A一"]);
+        let b = write_tab_file(&dir, "b.mm", "B根", &["B一"]);
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.tabs.session_path_override = Some(dir.join("session.json"));
+        open_split_pair(&mut app, &ctx, &a, &b);
+        // 焦点切到右侧 B 并编辑保存。
+        app.focus_pane(PaneSide::Right, &ctx);
+        app.map.root.text = "B改".into();
+        app.touch();
+        let gate = app.async_tasks.set_test_gate();
+        assert!(app.save_document_async(&ctx));
+        assert!(app.status.contains("正在保存"), "{}", app.status);
+        // 保存进行中把焦点切回左侧 A：B 文档变为另一窗格（实时保存在 entries 中）。
+        app.focus_pane(PaneSide::Left, &ctx);
+        assert_eq!(app.split_other_idx(), Some(1));
+        gate.release();
+        t70_wait_async(&mut app, &ctx);
+        // 焦点窗格 A 不受影响。
+        assert_eq!(app.map.root.text, "A根");
+        assert!(!app.dirty, "焦点窗格文档不应被误标为已保存之外的其它状态");
+        // 原窗格 B 文档被标记为已保存，磁盘为发起保存时的快照。
+        let b_doc = &app.tabs.entries[1].doc;
+        assert_eq!(b_doc.map.root.text, "B改");
+        assert!(!b_doc.dirty, "原窗格文档应标记为已保存");
+        let saved = std::fs::read_to_string(&b).unwrap();
+        assert!(saved.contains("B改"), "{saved}");
+        assert_eq!(
+            b_doc.disk_state.as_ref().map(|s| s.hash),
+            Some(content_hash(saved.as_bytes()))
+        );
+        // 切换焦点后原 B 文档的历史快照由后台线程写出（T14）。
+        let history_dir = dir.join("backups").join("history");
+        assert!(history_dir.is_dir(), "异步保存应写入历史快照目录");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T70 + T26：分屏下关闭正在加载的空白标签页会取消任务，旧结果不会写入另一窗格。
+    #[test]
+    fn t70_分屏关闭加载中标签页取消任务且不污染另一窗格() {
+        let ctx = Context::default();
+        let dir = cross_dir("t70-split-close");
+        let a = write_tab_file(&dir, "a.mm", "A根", &["A一"]);
+        let b = write_tab_file(&dir, "b.mm", "B根", &["B一"]);
+        let c = write_tab_file(&dir, "c.mm", "C根", &["C一"]);
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.tabs.session_path_override = Some(dir.join("session.json"));
+        open_split_pair(&mut app, &ctx, &a, &b);
+        let gate = app.async_tasks.set_test_gate();
+        app.open_path_async(&c, &ctx);
+        assert_eq!(app.tabs.entries.len(), 3);
+        app.close_tab_now(2);
+        assert!(
+            !app.async_tasks.has_pending(|kind, _| kind.is_open()),
+            "关闭标签页应取消其后台打开任务"
+        );
+        assert_eq!(app.tabs.entries.len(), 2);
+        gate.release();
+        t70_wait_async(&mut app, &ctx);
+        assert_eq!(app.map.root.text, "A根");
+        assert!(app.split_enabled(), "关闭加载中的新标签页后分屏保持");
+        assert_eq!(app.split_other_idx(), Some(1));
+        assert_eq!(app.tabs.entries[1].doc.map.root.text, "B根");
+        assert!(
+            app.tabs
+                .entries
+                .iter()
+                .all(|entry| entry.doc.map.root.text != "C根"),
+            "已关闭标签页的打开结果不得写入任一窗格"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T70 + T26：分屏下异步导出按窗口发起时的文档生成文件；关闭发起标签页即取消且不写文件，
+    /// 切换焦点后旧任务不再更新当前焦点窗格的状态栏。
+    #[test]
+    fn t70_分屏异步导出不写错文档且关闭原标签页即取消() {
+        let ctx = Context::default();
+        let dir = cross_dir("t70-split-export");
+        let a = write_tab_file(&dir, "a.mm", "A根", &["A一"]);
+        let b = write_tab_file(&dir, "b.mm", "B根", &["B一"]);
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.tabs.session_path_override = Some(dir.join("session.json"));
+        open_split_pair(&mut app, &ctx, &a, &b);
+        // 成功导出：生成焦点窗格 A 的 Markdown；切换焦点后不再用旧任务覆盖 B 的状态栏。
+        let out = dir.join("split-out.md");
+        let gate = app.async_tasks.set_test_gate();
+        app.start_export_job(
+            ExportDialogState::new(ExportKind::Markdown),
+            out.clone(),
+            None,
+            &ctx,
+        );
+        app.focus_pane(PaneSide::Right, &ctx);
+        gate.release();
+        t70_wait_async(&mut app, &ctx);
+        let text = std::fs::read_to_string(&out).expect("导出文件应写出");
+        assert!(text.contains("A根"), "{text}");
+        assert!(!text.contains("B根"), "导出内容应来自发起任务时的文档 A");
+        assert_eq!(app.map.root.text, "B根", "导出不得改动任一窗格文档");
+        assert!(
+            !app.status.contains("已导出"),
+            "旧任务不得改写焦点窗格状态栏"
+        );
+        assert_eq!(app.tabs.entries[0].doc.map.root.text, "A根");
+        assert!(!app.tabs.entries[0].doc.dirty);
+        // 关闭正在导出的另一窗格标签页：任务取消，不写出文件、不污染剩余文档。
+        app.focus_pane(PaneSide::Left, &ctx);
+        let gate = app.async_tasks.set_test_gate();
+        let cancelled = dir.join("split-cancelled.md");
+        app.start_export_job(
+            ExportDialogState::new(ExportKind::Markdown),
+            cancelled.clone(),
+            None,
+            &ctx,
+        );
+        // 焦点切到 B 后，A 成为另一窗格标签页；关闭它应取消其导出任务。
+        app.focus_pane(PaneSide::Right, &ctx);
+        let a_idx = app
+            .tabs
+            .entries
+            .iter()
+            .position(|t| t.doc.map.root.text == "A根")
+            .expect("A 文档应在另一窗格条目中");
+        app.close_tab_now(a_idx);
+        gate.release();
+        t70_wait_async(&mut app, &ctx);
+        assert!(!cancelled.exists(), "已取消的导出不得写出文件");
+        assert_eq!(app.map.root.text, "B根", "关闭另一窗格文档不影响焦点窗格");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

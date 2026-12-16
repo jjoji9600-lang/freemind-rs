@@ -11,6 +11,7 @@
 //!   格式支持：svg / opml / md / html（html 为单文件离线 HTML，含静态大纲与交互导图）
 
 mod app;
+mod async_task;
 mod canvas;
 mod commands;
 mod export;
@@ -31,6 +32,7 @@ mod templates;
 mod text;
 mod theme;
 mod ui;
+mod undo;
 mod zh;
 
 use std::path::{Path, PathBuf};
@@ -57,11 +59,16 @@ pub fn run_desktop() -> eframe::Result<()> {
     #[cfg(feature = "perf")]
     if matches!(
         args.first().map(String::as_str),
-        Some("--perf") | Some("--perf-gui")
+        Some("--perf") | Some("--perf-gui") | Some("--perf-t70")
     ) {
         attach_parent_console();
         if args[0] == "--perf" {
             let code = perf::run_headless(&args[1..]);
+            std::process::exit(code);
+        }
+        if args[0] == "--perf-t70" {
+            // T70：撤销历史新旧对比与异步打开/保存/导出的阻塞耗时基准。
+            let code = perf::run_t70(&args[1..]);
             std::process::exit(code);
         }
         return perf::run_gui(&args[1..]);

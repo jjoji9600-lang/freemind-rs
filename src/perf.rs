@@ -11,6 +11,7 @@
 //! 布局测量使用与内容规模相关的确定性近似文字宽度，不加载系统字体。
 
 use crate::app::{Dragging, FreemindApp};
+use crate::export;
 use crate::layout::{self, LayoutStyle};
 use crate::mm;
 use crate::model::{Node, NodeId};
@@ -541,6 +542,550 @@ impl eframe::App for BenchApp {
             self.warmup_ms.push(frame_ms);
         }
         ctx.request_repaint();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// T70 内存与异步基准（`--perf-t70`）：撤销历史新旧对比 + 打开/保存/导出的界面阻塞耗时
+// ---------------------------------------------------------------------------
+
+fn median(values: &mut [f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    values[values.len() / 2]
+}
+
+fn min_max(values: &[f64]) -> (f64, f64) {
+    if values.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    for &value in values {
+        min = min.min(value);
+        max = max.max(value);
+    }
+    (min, max)
+}
+
+/// T70 基准入口：`--perf-t70 <undo|ops> ...`。
+///
+/// - `undo old|new <wide|deep> <节点数> [--steps 120] [--budget-mib 6144]`：
+///   同进程分别测量旧式整图克隆撤销栈（`Vec<MindMap>`）与新式增量撤销栈（`UndoStack`）
+///   在 120 步编辑下的耗时与工作集峰值；每个样本单独进程，避免互相影响。
+/// - `ops <wide|deep> <节点数> [--reps 3] [--svg]`：
+///   测量打开/保存/（可选）SVG 导出的“同步阻塞”与“异步 UI 阻塞/总耗时”；
+///   异步打开只计提交任务耗时（读文件+解析在工作线程），异步保存/导出的 UI 阻塞含
+///   交给工作线程前的地图快照克隆（这是当前实现仍需在 UI 线程完成的唯一重活）。
+pub fn run_t70(args: &[String]) -> i32 {
+    if args.is_empty() {
+        eprintln!(
+            "用法：freemind-rs --perf-t70 <undo old|new|ops> <wide|deep> <节点数> [--steps N] [--budget-mib N] [--reps N] [--svg]"
+        );
+        return 2;
+    }
+    match args[0].as_str() {
+        "undo" => run_t70_undo(&args[1..]),
+        "ops" => run_t70_ops(&args[1..]),
+        other => {
+            eprintln!("未知 T70 基准模式：{other}（支持 undo、ops）");
+            2
+        }
+    }
+}
+
+/// 解析形状参数（仅 wide/deep；chain 作为失败点诊断不属于 T70 撤销对比）。
+fn t70_parse_shape(text: &str) -> Option<&'static str> {
+    match text {
+        "wide" => Some("wide"),
+        "deep" => Some("deep"),
+        _ => None,
+    }
+}
+
+fn run_t70_undo(args: &[String]) -> i32 {
+    // args: <old|new> <shape> <nodes> [--steps N] [--budget-mib N]
+    if args.len() < 3 {
+        eprintln!("用法：freemind-rs --perf-t70 undo <old|new> <wide|deep> <节点数> [--steps 120] [--budget-mib 6144]");
+        return 2;
+    }
+    let mode = args[0].as_str();
+    if !matches!(mode, "old" | "new") {
+        eprintln!("undo 模式必须是 old 或 new");
+        return 2;
+    }
+    let Some(shape) = t70_parse_shape(&args[1]) else {
+        eprintln!("形状必须是 wide 或 deep");
+        return 2;
+    };
+    let nodes: usize = match args[2].parse() {
+        Ok(value) if value >= 1 => value,
+        _ => {
+            eprintln!("节点数必须是正整数");
+            return 2;
+        }
+    };
+    let mut steps = UNDO_STEPS;
+    let mut budget_mib = DEFAULT_UNDO_BUDGET_MIB;
+    let mut index = 3;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--steps" => {
+                index += 1;
+                match args.get(index).and_then(|v| v.parse::<usize>().ok()) {
+                    Some(value) if value >= 1 => steps = value,
+                    _ => {
+                        eprintln!("--steps 需要正整数");
+                        return 2;
+                    }
+                }
+            }
+            "--budget-mib" => {
+                index += 1;
+                match args.get(index).and_then(|v| v.parse::<u64>().ok()) {
+                    Some(value) => budget_mib = value,
+                    None => {
+                        eprintln!("--budget-mib 需要非负整数；0 表示不限制");
+                        return 2;
+                    }
+                }
+            }
+            other => {
+                eprintln!("未知参数：{other}");
+                return 2;
+            }
+        }
+        index += 1;
+    }
+
+    let xml = generate_tree_xml(shape, nodes);
+    let open_start = Instant::now();
+    let map = match mm::parse(xml.as_bytes()) {
+        Ok(map) => map,
+        Err(error) => {
+            println!("mode=t70-undo kind={mode} shape={shape} nodes={nodes} status=parse_error");
+            println!("error={error}");
+            return 1;
+        }
+    };
+    let open_ms = elapsed_ms(open_start);
+    drop(xml);
+    let mut working = map;
+    let budget_bytes = budget_mib.saturating_mul(1024 * 1024);
+    let before = memory_info();
+    let ws_before = before.map(|(ws, _)| ws);
+    let peak_before = before.map(|(_, peak)| peak);
+
+    let mut undo_old: Vec<crate::model::MindMap> = Vec::with_capacity(UNDO_STEPS);
+    let mut undo_new = crate::undo::UndoStack::new();
+    let undo_start = Instant::now();
+    let mut undo_steps = 0usize;
+    let mut push_total_ms = 0.0f64;
+    for step in 0..steps {
+        if budget_bytes > 0 {
+            if let Some((working_set, _)) = memory_info() {
+                if working_set > budget_bytes {
+                    break;
+                }
+            }
+        }
+        // 与 app.rs 的 push_undo / do_undo 一致：压入的是“编辑前”的当前地图，
+        // 随后修改根文字模拟一次编辑；历史快照不包含搜索折叠覆盖与过滤隐藏。
+        match mode {
+            "old" => {
+                undo_old.push(working.clone());
+                if undo_old.len() > UNDO_STEPS {
+                    undo_old.remove(0);
+                }
+            }
+            _ => {
+                let push_start = Instant::now();
+                undo_new.push_from(&working, &[]);
+                push_total_ms += elapsed_ms(push_start);
+            }
+        }
+        let root = working.root.id;
+        if let Some(node) = working.find_mut(root) {
+            node.text = format!("性能根 目标 撤销 {step}");
+        }
+        undo_steps = step + 1;
+    }
+    let undo_ms = elapsed_ms(undo_start);
+    let after = memory_info();
+    let ws_after = after.map(|(ws, _)| ws);
+    let peak_after = after.map(|(_, peak)| peak);
+    let delta = match (ws_before, ws_after) {
+        (Some(a), Some(b)) => Some(b.saturating_sub(a)),
+        _ => None,
+    };
+
+    // 新实现额外验证一次弹出：返回完整地图并能还原到编辑前内容。
+    let mut pop_ms = None;
+    let mut pop_ok = None;
+    if mode == "new" && undo_steps > 0 {
+        let pop_start = Instant::now();
+        if let Some(popped) = undo_new.pop() {
+            pop_ms = Some(elapsed_ms(pop_start));
+            // 第 k 次压栈保存的是“第 k 次编辑前”的状态：第 0 步是初始根文字，
+            // 第 1 步是“撤销 0”，依此类推；弹出栈顶即最后一次压栈的快照。
+            let expected_text = if undo_steps >= 2 {
+                format!("性能根 目标 撤销 {}", undo_steps - 2)
+            } else {
+                "性能根 目标".to_string()
+            };
+            pop_ok = Some(popped.root.text == expected_text && popped.total_nodes() == nodes);
+        }
+    }
+
+    println!("mode=t70-undo kind={mode} shape={shape} nodes={nodes} status=ok");
+    println!("open_ms={open_ms:.2}");
+    println!(
+        "undo_steps={undo_steps} undo_complete={} undo_ms={undo_ms:.2} avg_step_ms={:.2}",
+        undo_steps == steps,
+        if undo_steps > 0 {
+            undo_ms / undo_steps as f64
+        } else {
+            0.0
+        }
+    );
+    if mode == "new" && undo_steps > 0 {
+        println!(
+            "undo_push_ms={push_total_ms:.2} undo_push_avg_ms={:.2} undo_other_ms={:.2}",
+            push_total_ms / undo_steps as f64,
+            undo_ms - push_total_ms
+        );
+    }
+    println!(
+        "ws_before_mib={} ws_after_mib={} delta_mib={} peak_before_mib={} peak_after_mib={} budget_mib={budget_mib}",
+        mib_text(ws_before),
+        mib_text(ws_after),
+        mib_text(delta),
+        mib_text(peak_before),
+        mib_text(peak_after),
+    );
+    if let Some(ms) = pop_ms {
+        println!(
+            "undo_pop_ms={ms:.2} undo_pop_ok={}",
+            pop_ok.unwrap_or(false)
+        );
+    }
+    if mode == "new" {
+        let (records, chunks, snapshots) = undo_new.storage_stats();
+        println!("undo_records={records} undo_chunks={chunks} undo_snapshots={snapshots}");
+    }
+    0
+}
+
+fn run_t70_ops(args: &[String]) -> i32 {
+    // args: <shape> <nodes> [--reps N] [--svg]
+    if args.len() < 2 {
+        eprintln!("用法：freemind-rs --perf-t70 ops <wide|deep> <节点数> [--reps 3] [--svg]");
+        return 2;
+    }
+    let Some(shape) = t70_parse_shape(&args[0]) else {
+        eprintln!("形状必须是 wide 或 deep");
+        return 2;
+    };
+    let nodes: usize = match args[1].parse() {
+        Ok(value) if value >= 1 => value,
+        _ => {
+            eprintln!("节点数必须是正整数");
+            return 2;
+        }
+    };
+    let mut reps = 3usize;
+    let mut measure_svg = false;
+    let mut index = 2;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--reps" => {
+                index += 1;
+                match args.get(index).and_then(|v| v.parse::<usize>().ok()) {
+                    Some(value) if value >= 1 => reps = value,
+                    _ => {
+                        eprintln!("--reps 需要正整数");
+                        return 2;
+                    }
+                }
+            }
+            "--svg" => measure_svg = true,
+            other => {
+                eprintln!("未知参数：{other}");
+                return 2;
+            }
+        }
+        index += 1;
+    }
+
+    let dir = PathBuf::from("target").join("perf-t70");
+    if let Err(error) = fs::create_dir_all(&dir) {
+        eprintln!("创建 T70 基准目录失败 {}：{error}", dir.display());
+        return 1;
+    }
+    let input = dir.join(format!("ops-{shape}-{nodes}-{}.mm", std::process::id()));
+    let xml = generate_tree_xml(shape, nodes);
+    if let Err(error) = fs::write(&input, &xml) {
+        eprintln!("写入基准树失败 {}：{error}", input.display());
+        return 1;
+    }
+    drop(xml);
+
+    // 1) 同步打开：读文件 + 解析（与 write_file/load_file 原先在 UI 线程做的重活一致）。
+    let mut open_sync = Vec::with_capacity(reps);
+    let mut keep_map = None;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let bytes = match fs::read(&input) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!("读取基准树失败：{error}");
+                return 1;
+            }
+        };
+        let map = match mm::parse(&bytes) {
+            Ok(map) => map,
+            Err(error) => {
+                eprintln!("解析基准树失败：{error}");
+                return 1;
+            }
+        };
+        open_sync.push(elapsed_ms(start));
+        keep_map = Some(map);
+    }
+    let map = keep_map.expect("reps >= 1");
+    let ws_after_open = memory_info().map(|(ws, _)| ws);
+
+    // 2) 异步打开：提交任务耗时（UI 阻塞）与从提交到结果可取回的总耗时。
+    let mut open_submit = Vec::with_capacity(reps);
+    let mut open_total = Vec::with_capacity(reps);
+    for _ in 0..reps {
+        let mut tasks: crate::async_task::AsyncTasks<u64> = crate::async_task::AsyncTasks::new();
+        let worker_path = input.clone();
+        let start = Instant::now();
+        let _job = tasks.spawn(
+            crate::async_task::JobKind::Open {
+                path: input.clone(),
+                created_tab: false,
+                prev_tab_uid: None,
+            },
+            0,
+            0,
+            || {},
+            move |_cancel| {
+                let Ok(bytes) = fs::read(&worker_path) else {
+                    return 0;
+                };
+                match mm::parse(&bytes) {
+                    Ok(map) => map.total_nodes() as u64,
+                    Err(_) => 0,
+                }
+            },
+        );
+        open_submit.push(elapsed_ms(start));
+        let completed = wait_async_tasks(&mut tasks);
+        open_total.push(elapsed_ms(start));
+        if !completed {
+            eprintln!("异步打开任务超时");
+            return 1;
+        }
+    }
+
+    // 3) 保存：快照克隆、序列化、原子写；同步总耗时与异步 UI 阻塞/总耗时对比。
+    let out_dir = dir.join(format!("ops-{shape}-{nodes}-out-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&out_dir);
+    if let Err(error) = fs::create_dir_all(&out_dir) {
+        eprintln!("创建基准输出目录失败：{error}");
+        return 1;
+    }
+    let save_path = out_dir.join("save.mm");
+    let mut clone_ms = Vec::with_capacity(reps);
+    for _ in 0..reps {
+        let start = Instant::now();
+        let snapshot = map.clone();
+        clone_ms.push(elapsed_ms(start));
+        drop(snapshot);
+    }
+    let mut serialize_ms = Vec::with_capacity(reps);
+    let mut serialized = None;
+    for _ in 0..reps {
+        let start = Instant::now();
+        let xml = match mm::to_xml(&map) {
+            Ok(xml) => xml,
+            Err(error) => {
+                eprintln!("序列化失败：{error}");
+                return 1;
+            }
+        };
+        serialize_ms.push(elapsed_ms(start));
+        serialized = Some(xml);
+    }
+    let serialized = serialized.expect("reps >= 1");
+    let mut write_ms = Vec::with_capacity(reps);
+    for _ in 0..reps {
+        let start = Instant::now();
+        if let Err(error) = crate::app::write_file_atomic(&save_path, serialized.as_bytes()) {
+            eprintln!("同步写入失败：{error}");
+            return 1;
+        }
+        write_ms.push(elapsed_ms(start));
+    }
+    let mut save_async_ui = Vec::with_capacity(reps);
+    let mut save_async_total = Vec::with_capacity(reps);
+    for _ in 0..reps {
+        let mut tasks: crate::async_task::AsyncTasks<u64> = crate::async_task::AsyncTasks::new();
+        let worker_path = save_path.clone();
+        let start = Instant::now();
+        // 异步保存仍需要在 UI 线程取地图快照（其余序列化、写盘、历史快照在线程中完成）。
+        let snapshot = map.clone();
+        let _job = tasks.spawn(
+            crate::async_task::JobKind::Save {
+                path: save_path.clone(),
+            },
+            0,
+            0,
+            || {},
+            move |_cancel| {
+                let Ok(xml) = mm::to_xml(&snapshot) else {
+                    return 0;
+                };
+                match crate::app::write_file_atomic(&worker_path, xml.as_bytes()) {
+                    Ok(()) => xml.len() as u64,
+                    Err(_) => 0,
+                }
+            },
+        );
+        save_async_ui.push(elapsed_ms(start));
+        let completed = wait_async_tasks(&mut tasks);
+        save_async_total.push(elapsed_ms(start));
+        if !completed {
+            eprintln!("异步保存任务超时");
+            return 1;
+        }
+    }
+
+    // 4) 可选：SVG 导出（布局测量 + 序列化 + 写盘）同步与异步对比。
+    let mut svg_sync = Vec::new();
+    let mut svg_async_ui = Vec::new();
+    let mut svg_async_total = Vec::new();
+    let mut svg_bytes = 0usize;
+    if measure_svg {
+        let style = LayoutStyle::default();
+        let options = export::ExportOptions::default();
+        let svg_path = out_dir.join("export.svg");
+        for _ in 0..reps {
+            let start = Instant::now();
+            let snapshot = map.clone();
+            let svg = match export::export_svg_with_options(&snapshot, &style, None, &options) {
+                Ok(svg) => svg,
+                Err(error) => {
+                    eprintln!("SVG 导出失败：{error}");
+                    return 1;
+                }
+            };
+            svg_bytes = svg.len();
+            if let Err(error) = crate::app::write_file_atomic(&svg_path, svg.as_bytes()) {
+                eprintln!("SVG 写入失败：{error}");
+                return 1;
+            }
+            svg_sync.push(elapsed_ms(start));
+        }
+        for _ in 0..reps {
+            let mut tasks: crate::async_task::AsyncTasks<u64> =
+                crate::async_task::AsyncTasks::new();
+            let worker_path = svg_path.clone();
+            let start = Instant::now();
+            let snapshot = map.clone();
+            let style = style.clone();
+            let _job = tasks.spawn(
+                crate::async_task::JobKind::Export {
+                    path: svg_path.clone(),
+                },
+                0,
+                0,
+                || {},
+                move |_cancel| {
+                    let Ok(svg) =
+                        export::export_svg_with_options(&snapshot, &style, None, &options)
+                    else {
+                        return 0;
+                    };
+                    match crate::app::write_file_atomic(&worker_path, svg.as_bytes()) {
+                        Ok(()) => svg.len() as u64,
+                        Err(_) => 0,
+                    }
+                },
+            );
+            svg_async_ui.push(elapsed_ms(start));
+            let completed = wait_async_tasks(&mut tasks);
+            svg_async_total.push(elapsed_ms(start));
+            if !completed {
+                eprintln!("异步 SVG 导出任务超时");
+                return 1;
+            }
+        }
+    }
+
+    let after = memory_info();
+    let peak = after.map(|(_, peak)| peak);
+    let ws = after.map(|(ws, _)| ws);
+    let (open_sync_min, open_sync_max) = min_max(&open_sync);
+    let (open_submit_min, open_submit_max) = min_max(&open_submit);
+    let (save_async_ui_min, save_async_ui_max) = min_max(&save_async_ui);
+    println!("mode=t70-ops shape={shape} nodes={nodes} status=ok reps={reps}");
+    println!(
+        "open_sync_ms={:.2} open_sync_min_ms={open_sync_min:.2} open_sync_max_ms={open_sync_max:.2}",
+        median(&mut open_sync)
+    );
+    println!(
+        "open_async_submit_ms={:.2} open_async_submit_min_ms={open_submit_min:.2} open_async_submit_max_ms={open_submit_max:.2} open_async_total_ms={:.2}",
+        median(&mut open_submit),
+        median(&mut open_total)
+    );
+    let clone_med = median(&mut clone_ms);
+    let serialize_med = median(&mut serialize_ms);
+    let write_med = median(&mut write_ms);
+    println!(
+        "save_clone_ms={clone_med:.2} save_serialize_ms={serialize_med:.2} save_write_ms={write_med:.2} save_sync_total_ms={:.2}",
+        clone_med + serialize_med + write_med
+    );
+    println!(
+        "save_async_ui_ms={:.2} save_async_ui_min_ms={save_async_ui_min:.2} save_async_ui_max_ms={save_async_ui_max:.2} save_async_total_ms={:.2}",
+        median(&mut save_async_ui),
+        median(&mut save_async_total)
+    );
+    if measure_svg {
+        let (svg_ui_min, svg_ui_max) = min_max(&svg_async_ui);
+        println!(
+            "svg_bytes={svg_bytes} svg_sync_total_ms={:.2} svg_async_ui_ms={:.2} svg_async_ui_min_ms={svg_ui_min:.2} svg_async_ui_max_ms={svg_ui_max:.2} svg_async_total_ms={:.2}",
+            median(&mut svg_sync),
+            median(&mut svg_async_ui),
+            median(&mut svg_async_total)
+        );
+    }
+    println!(
+        "ws_after_open_mib={} ws_mib={} peak_mib={}",
+        mib_text(ws_after_open),
+        mib_text(ws),
+        mib_text(peak),
+    );
+    let _ = fs::remove_file(&input);
+    let _ = fs::remove_dir_all(&out_dir);
+    0
+}
+
+/// 等待后台任务完成（T70 基准辅助；最多 10 分钟）。
+fn wait_async_tasks<T>(tasks: &mut crate::async_task::AsyncTasks<T>) -> bool {
+    let deadline = Instant::now() + std::time::Duration::from_secs(600);
+    loop {
+        if !tasks.take_finished().is_empty() {
+            return true;
+        }
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
 

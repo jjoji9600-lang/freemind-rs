@@ -1431,6 +1431,24 @@ impl MindMap {
         }
     }
 
+    /// T70：仅复制导图级元数据（版本、未知属性/map 级元素、克隆组关系、下一次节点与克隆组编号），
+    /// 根节点用占位节点代替。
+    ///
+    /// 供增量撤销历史保存每个快照的元数据，避免为历史快照复制整棵节点树；T42 的克隆组
+    /// 属于运行期导图状态，必须随快照一起保存，才能保证撤销/重做后克隆关系与旧快照一致。
+    pub(crate) fn metadata_with_placeholder_root(&self) -> Self {
+        Self {
+            root: Node::new(0, String::new()),
+            version: self.version.clone(),
+            extra_attrs: self.extra_attrs.clone(),
+            extra_xml_before: self.extra_xml_before.clone(),
+            extra_xml_after: self.extra_xml_after.clone(),
+            clone_groups: self.clone_groups.clone(),
+            next_clone_group: self.next_clone_group,
+            next_id: self.next_id,
+        }
+    }
+
     /// 用解析得到的根节点构造地图（会重新校正内部 id 计数器）。
     pub fn from_root(root: Node, version: impl Into<String>) -> Self {
         let mut map = Self {

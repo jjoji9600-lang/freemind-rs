@@ -40,6 +40,8 @@ use std::path::{Path, PathBuf};
 /// 桌面入口：解析命令行参数，执行 CLI 导出/帮助/性能工具，或启动 GUI。
 pub fn run_desktop() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // T70/T73：命令行帮助与性能基准提示按系统语言翻译（缺翻译回退中文；GUI 启动后由界面偏好接管）。
+    i18n::set_current(i18n::system_locale());
 
     // 命令行导出模式（不打开窗口）
     if matches!(args.first().map(String::as_str), Some("--export")) {
@@ -260,6 +262,11 @@ fn print_help() {
          freemind-rs --export html assets/demo.mm demo.html\n  \
          freemind-rs --export png assets/demo.mm demo.png --scale 2 --transparent\n  \
          freemind-rs --export png assets/demo.mm branch.png --branch 2 --current-fold --width 2000\n"
+    );
+    // T70：性能与内存基准用法（随系统语言显示，缺英文资源时回退中文原文）。
+    println!(
+        "{}",
+        crate::i18n::trc("T70 性能与内存基准（需以 --features perf 构建）：\n  freemind-rs --perf-t70 undo old|new <wide|deep> <节点数> [--steps 120] [--budget-mib 6144]\n  freemind-rs --perf-t70 ops <wide|deep> <节点数> [--reps 3] [--svg]\n    比较旧式整图撤销与增量撤销的工作集/耗时；ops 测打开/保存/SVG 导出的同步阻塞与异步 UI 阻塞")
     );
 }
 

@@ -582,7 +582,10 @@ fn min_max(values: &[f64]) -> (f64, f64) {
 pub fn run_t70(args: &[String]) -> i32 {
     if args.is_empty() {
         eprintln!(
-            "用法：freemind-rs --perf-t70 <undo old|new|ops> <wide|deep> <节点数> [--steps N] [--budget-mib N] [--reps N] [--svg]"
+            "{}",
+            crate::ui_fmt!(
+                "用法：freemind-rs --perf-t70 <undo old|new|ops> <wide|deep> <节点数> [--steps N] [--budget-mib N] [--reps N] [--svg]"
+            )
         );
         return 2;
     }
@@ -590,7 +593,10 @@ pub fn run_t70(args: &[String]) -> i32 {
         "undo" => run_t70_undo(&args[1..]),
         "ops" => run_t70_ops(&args[1..]),
         other => {
-            eprintln!("未知 T70 基准模式：{other}（支持 undo、ops）");
+            eprintln!(
+                "{}",
+                crate::ui_fmt!("未知 T70 基准模式：{other}（支持 undo、ops）")
+            );
             2
         }
     }
@@ -608,22 +614,27 @@ fn t70_parse_shape(text: &str) -> Option<&'static str> {
 fn run_t70_undo(args: &[String]) -> i32 {
     // args: <old|new> <shape> <nodes> [--steps N] [--budget-mib N]
     if args.len() < 3 {
-        eprintln!("用法：freemind-rs --perf-t70 undo <old|new> <wide|deep> <节点数> [--steps 120] [--budget-mib 6144]");
+        eprintln!(
+            "{}",
+            crate::ui_fmt!(
+                "用法：freemind-rs --perf-t70 undo <old|new> <wide|deep> <节点数> [--steps 120] [--budget-mib 6144]"
+            )
+        );
         return 2;
     }
     let mode = args[0].as_str();
     if !matches!(mode, "old" | "new") {
-        eprintln!("undo 模式必须是 old 或 new");
+        eprintln!("{}", crate::ui_fmt!("undo 模式必须是 old 或 new"));
         return 2;
     }
     let Some(shape) = t70_parse_shape(&args[1]) else {
-        eprintln!("形状必须是 wide 或 deep");
+        eprintln!("{}", crate::ui_fmt!("形状必须是 wide 或 deep"));
         return 2;
     };
     let nodes: usize = match args[2].parse() {
         Ok(value) if value >= 1 => value,
         _ => {
-            eprintln!("节点数必须是正整数");
+            eprintln!("{}", crate::ui_fmt!("节点数必须是正整数"));
             return 2;
         }
     };
@@ -637,7 +648,7 @@ fn run_t70_undo(args: &[String]) -> i32 {
                 match args.get(index).and_then(|v| v.parse::<usize>().ok()) {
                     Some(value) if value >= 1 => steps = value,
                     _ => {
-                        eprintln!("--steps 需要正整数");
+                        eprintln!("{}", crate::ui_fmt!("--steps 需要正整数"));
                         return 2;
                     }
                 }
@@ -647,13 +658,16 @@ fn run_t70_undo(args: &[String]) -> i32 {
                 match args.get(index).and_then(|v| v.parse::<u64>().ok()) {
                     Some(value) => budget_mib = value,
                     None => {
-                        eprintln!("--budget-mib 需要非负整数；0 表示不限制");
+                        eprintln!(
+                            "{}",
+                            crate::ui_fmt!("--budget-mib 需要非负整数；0 表示不限制")
+                        );
                         return 2;
                     }
                 }
             }
             other => {
-                eprintln!("未知参数：{other}");
+                eprintln!("{}", crate::ui_fmt!("未知参数：{other}"));
                 return 2;
             }
         }
@@ -781,17 +795,22 @@ fn run_t70_undo(args: &[String]) -> i32 {
 fn run_t70_ops(args: &[String]) -> i32 {
     // args: <shape> <nodes> [--reps N] [--svg]
     if args.len() < 2 {
-        eprintln!("用法：freemind-rs --perf-t70 ops <wide|deep> <节点数> [--reps 3] [--svg]");
+        eprintln!(
+            "{}",
+            crate::ui_fmt!(
+                "用法：freemind-rs --perf-t70 ops <wide|deep> <节点数> [--reps 3] [--svg]"
+            )
+        );
         return 2;
     }
     let Some(shape) = t70_parse_shape(&args[0]) else {
-        eprintln!("形状必须是 wide 或 deep");
+        eprintln!("{}", crate::ui_fmt!("形状必须是 wide 或 deep"));
         return 2;
     };
     let nodes: usize = match args[1].parse() {
         Ok(value) if value >= 1 => value,
         _ => {
-            eprintln!("节点数必须是正整数");
+            eprintln!("{}", crate::ui_fmt!("节点数必须是正整数"));
             return 2;
         }
     };
@@ -805,14 +824,14 @@ fn run_t70_ops(args: &[String]) -> i32 {
                 match args.get(index).and_then(|v| v.parse::<usize>().ok()) {
                     Some(value) if value >= 1 => reps = value,
                     _ => {
-                        eprintln!("--reps 需要正整数");
+                        eprintln!("{}", crate::ui_fmt!("--reps 需要正整数"));
                         return 2;
                     }
                 }
             }
             "--svg" => measure_svg = true,
             other => {
-                eprintln!("未知参数：{other}");
+                eprintln!("{}", crate::ui_fmt!("未知参数：{other}"));
                 return 2;
             }
         }
@@ -821,13 +840,19 @@ fn run_t70_ops(args: &[String]) -> i32 {
 
     let dir = PathBuf::from("target").join("perf-t70");
     if let Err(error) = fs::create_dir_all(&dir) {
-        eprintln!("创建 T70 基准目录失败 {}：{error}", dir.display());
+        eprintln!(
+            "{}",
+            crate::ui_fmt!("创建 T70 基准目录失败 {}：{error}", dir.display())
+        );
         return 1;
     }
     let input = dir.join(format!("ops-{shape}-{nodes}-{}.mm", std::process::id()));
     let xml = generate_tree_xml(shape, nodes);
     if let Err(error) = fs::write(&input, &xml) {
-        eprintln!("写入基准树失败 {}：{error}", input.display());
+        eprintln!(
+            "{}",
+            crate::ui_fmt!("写入基准树失败 {}：{error}", input.display())
+        );
         return 1;
     }
     drop(xml);
@@ -840,14 +865,14 @@ fn run_t70_ops(args: &[String]) -> i32 {
         let bytes = match fs::read(&input) {
             Ok(bytes) => bytes,
             Err(error) => {
-                eprintln!("读取基准树失败：{error}");
+                eprintln!("{}", crate::ui_fmt!("读取基准树失败：{error}"));
                 return 1;
             }
         };
         let map = match mm::parse(&bytes) {
             Ok(map) => map,
             Err(error) => {
-                eprintln!("解析基准树失败：{error}");
+                eprintln!("{}", crate::ui_fmt!("解析基准树失败：{error}"));
                 return 1;
             }
         };
@@ -887,7 +912,7 @@ fn run_t70_ops(args: &[String]) -> i32 {
         let completed = wait_async_tasks(&mut tasks);
         open_total.push(elapsed_ms(start));
         if !completed {
-            eprintln!("异步打开任务超时");
+            eprintln!("{}", crate::ui_fmt!("异步打开任务超时"));
             return 1;
         }
     }
@@ -896,7 +921,7 @@ fn run_t70_ops(args: &[String]) -> i32 {
     let out_dir = dir.join(format!("ops-{shape}-{nodes}-out-{}", std::process::id()));
     let _ = fs::remove_dir_all(&out_dir);
     if let Err(error) = fs::create_dir_all(&out_dir) {
-        eprintln!("创建基准输出目录失败：{error}");
+        eprintln!("{}", crate::ui_fmt!("创建基准输出目录失败：{error}"));
         return 1;
     }
     let save_path = out_dir.join("save.mm");
@@ -914,7 +939,7 @@ fn run_t70_ops(args: &[String]) -> i32 {
         let xml = match mm::to_xml(&map) {
             Ok(xml) => xml,
             Err(error) => {
-                eprintln!("序列化失败：{error}");
+                eprintln!("{}", crate::ui_fmt!("序列化失败：{error}"));
                 return 1;
             }
         };
@@ -926,7 +951,7 @@ fn run_t70_ops(args: &[String]) -> i32 {
     for _ in 0..reps {
         let start = Instant::now();
         if let Err(error) = crate::app::write_file_atomic(&save_path, serialized.as_bytes()) {
-            eprintln!("同步写入失败：{error}");
+            eprintln!("{}", crate::ui_fmt!("同步写入失败：{error}"));
             return 1;
         }
         write_ms.push(elapsed_ms(start));
@@ -960,7 +985,7 @@ fn run_t70_ops(args: &[String]) -> i32 {
         let completed = wait_async_tasks(&mut tasks);
         save_async_total.push(elapsed_ms(start));
         if !completed {
-            eprintln!("异步保存任务超时");
+            eprintln!("{}", crate::ui_fmt!("异步保存任务超时"));
             return 1;
         }
     }
@@ -980,13 +1005,13 @@ fn run_t70_ops(args: &[String]) -> i32 {
             let svg = match export::export_svg_with_options(&snapshot, &style, None, &options) {
                 Ok(svg) => svg,
                 Err(error) => {
-                    eprintln!("SVG 导出失败：{error}");
+                    eprintln!("{}", crate::ui_fmt!("SVG 导出失败：{error}"));
                     return 1;
                 }
             };
             svg_bytes = svg.len();
             if let Err(error) = crate::app::write_file_atomic(&svg_path, svg.as_bytes()) {
-                eprintln!("SVG 写入失败：{error}");
+                eprintln!("{}", crate::ui_fmt!("SVG 写入失败：{error}"));
                 return 1;
             }
             svg_sync.push(elapsed_ms(start));
@@ -1021,7 +1046,7 @@ fn run_t70_ops(args: &[String]) -> i32 {
             let completed = wait_async_tasks(&mut tasks);
             svg_async_total.push(elapsed_ms(start));
             if !completed {
-                eprintln!("异步 SVG 导出任务超时");
+                eprintln!("{}", crate::ui_fmt!("异步 SVG 导出任务超时"));
                 return 1;
             }
         }

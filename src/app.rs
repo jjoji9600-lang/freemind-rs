@@ -4634,6 +4634,8 @@ impl FreemindApp {
     /// 每个结果都会核对“标签页仍存在 + 内容版本未变 + 任务未被取消”，
     /// 过期或不匹配的结果只丢弃，绝不写入其它文档或已关闭的文档。
     pub(crate) fn poll_async_tasks(&mut self, ctx: &Context) {
+        // T73：先同步线程本地界面语言（与界面渲染一致），后台任务的回传提示按当前语言翻译。
+        let _ = self.ui_lang();
         let finished = self.async_tasks.take_finished();
         for job in finished {
             let FinishedJob {
@@ -4653,6 +4655,11 @@ impl FreemindApp {
                 JobOutput::Export(result) => self.finish_async_export(tab_uid, &kind, result, ctx),
             }
         }
+    }
+
+    /// T70/T73：把后台任务返回的中文提示/错误按当前界面语言翻译（未登记模板时回退中文原文）。
+    fn async_message(&self, msg: &str) -> String {
+        crate::i18n::translate(self.ui_lang(), msg)
     }
 
     /// 处理异步打开结果：只写回发起任务的标签页；标签页关闭或内容已变化时丢弃。
@@ -4686,7 +4693,7 @@ impl FreemindApp {
             if idx == self.tabs.active {
                 self.set_status(
                     ctx,
-                    format!(
+                    crate::ui_fmt!(
                         "打开 {} 的结果已过期（标签页内容已变化），已丢弃，未覆盖当前文档",
                         path.display()
                     ),
@@ -4746,10 +4753,14 @@ impl FreemindApp {
                 }
                 self.prefs.record_recent(&path);
                 self.tabs.session_dirty = true;
-                let mut msg = format!("已打开 {}", path.display());
-                if other_instance {
-                    msg.push_str("（另一实例正在编辑；保存时将提示冲突）");
-                }
+                let msg = if other_instance {
+                    crate::ui_fmt!(
+                        "已打开 {}（另一实例正在编辑；保存时将提示冲突）",
+                        path.display()
+                    )
+                } else {
+                    crate::ui_fmt!("已打开 {}", path.display())
+                };
                 self.set_status(ctx, msg);
             }
             Err(e) => {
@@ -4760,7 +4771,7 @@ impl FreemindApp {
                         .unwrap_or_else(|| idx.saturating_sub(1));
                     self.drop_fresh_active_tab(fallback);
                 }
-                self.set_status(ctx, e);
+                self.set_status(ctx, self.async_message(&e));
             }
         }
     }
@@ -4805,11 +4816,11 @@ impl FreemindApp {
                         // T41：保存时迁移资源/改写相对路径不代表用户编辑，同步时间基线。
                         self.time_baseline = self.map.clone();
                         self.last_history_rev = self.map_rev;
-                        self.set_status(ctx, format!("已保存 {}", path.display()));
+                        self.set_status(ctx, crate::ui_fmt!("已保存 {}", path.display()));
                     } else {
                         self.set_status(
                             ctx,
-                            format!(
+                            crate::ui_fmt!(
                                 "已写入 {}，但保存期间文档又有修改，仍为未保存状态；请再次保存",
                                 path.display()
                             ),
@@ -4838,7 +4849,7 @@ impl FreemindApp {
             }
             Err(e) => {
                 if is_active && same_path {
-                    self.set_status(ctx, e);
+                    self.set_status(ctx, self.async_message(&e));
                 }
             }
         }
@@ -4854,9 +4865,9 @@ impl FreemindApp {
         ctx: &Context,
     ) {
         let success_msg = match kind {
-            JobKind::Export { path } => format!("已导出 {}", path.display()),
+            JobKind::Export { path } => crate::ui_fmt!("已导出 {}", path.display()),
             JobKind::ExportBranch { path } => {
-                format!("已另存分支：{}（当前文档未改动）", path.display())
+                crate::ui_fmt!("已另存分支：{}（当前文档未改动）", path.display())
             }
             _ => return,
         };
@@ -4868,7 +4879,7 @@ impl FreemindApp {
         }
         match result {
             Ok(()) => self.set_status(ctx, success_msg),
-            Err(e) => self.set_status(ctx, e),
+            Err(e) => self.set_status(ctx, self.async_message(&e)),
         }
     }
 
@@ -4882,7 +4893,7 @@ impl FreemindApp {
     pub(crate) fn open_path_async(&mut self, path: &Path, ctx: &Context) {
         self.clear_import_dialogs(ctx);
         if self.tabs.pending_close.is_some() {
-            self.set_status(ctx, "请先处理标签页关闭确认");
+            self.set_status(ctx, crate::i18n::trc("请先处理标签页关闭确认"));
             return;
         }
         // T12/T25：同路径已在标签页中打开时切换过去，不重复加载。
@@ -4890,7 +4901,10 @@ impl FreemindApp {
             if idx != self.tabs.active {
                 self.switch_tab(idx, ctx);
             }
-            self.set_status(ctx, format!("{} 已打开，沿用当前文档", path.display()));
+            self.set_status(
+                ctx,
+                crate::ui_fmt!("{} 已打开，沿用当前文档", path.display()),
+            );
             return;
         }
         let ext = path
@@ -4959,9 +4973,9 @@ impl FreemindApp {
                 }
             },
         );
-        let mut msg = format!("正在打开 {} …", path.display());
+        let mut msg = crate::ui_fmt!("正在打开 {} …", path.display());
         if let Some(p) = backup {
-            msg.push_str(&format!("（旧内容备份到 {}）", p.display()));
+            msg.push_str(&crate::ui_fmt!("（旧内容备份到 {}）", p.display()));
         }
         self.set_status(ctx, msg);
     }
@@ -5056,11 +5070,11 @@ impl FreemindApp {
             return false;
         }
         if self.pending_save.is_some() {
-            self.set_status(ctx, "请先处理保存风险提示");
+            self.set_status(ctx, crate::i18n::trc("请先处理保存风险提示"));
             return false;
         }
         if self.pending_conflict.is_some() {
-            self.set_status(ctx, "请先处理保存冲突提示");
+            self.set_status(ctx, crate::i18n::trc("请先处理保存冲突提示"));
             return false;
         }
         let Some(path) = self.file_path.clone() else {
@@ -5074,7 +5088,7 @@ impl FreemindApp {
         }
         let uid = self.current_tab_uid();
         if self.async_tasks.has_pending_save(uid) {
-            self.set_status(ctx, "正在保存当前文档，请稍候");
+            self.set_status(ctx, crate::i18n::trc("正在保存当前文档，请稍候"));
             return false;
         }
         if !self.async_save_eligible(&path) {
@@ -5132,7 +5146,7 @@ impl FreemindApp {
                 }
             },
         );
-        self.set_status(ctx, format!("正在保存 {} …", path.display()));
+        self.set_status(ctx, crate::ui_fmt!("正在保存 {} …", path.display()));
     }
 
     pub(crate) fn action_open(&mut self, ctx: &Context) {
@@ -15513,7 +15527,7 @@ fn export_bytes_for(
     let scope = if state.branch_only {
         match selected.filter(|id| map.find(*id).is_some()) {
             Some(id) => ExportScope::Branch(id),
-            None => anyhow::bail!("请先选择要导出的分支节点"),
+            None => anyhow::bail!(crate::i18n::trc("请先选择要导出的分支节点")),
         }
     } else {
         ExportScope::Whole
@@ -37088,6 +37102,14 @@ mod tests {
         app.poll_async_tasks(ctx);
     }
 
+    /// T70 测试用应用：固定简体中文界面并在当前测试线程同步语言，避免 T73 语言状态跨测试串扰。
+    fn t70_app() -> FreemindApp {
+        let mut app = test_app();
+        app.prefs.language = crate::i18n::Language::ZhCn;
+        let _ = app.ui_lang();
+        app
+    }
+
     /// 写一个最小可解析的 `.mm` 测试文件。
     fn t70_write_map(path: &Path, root: &str) {
         let xml = format!(
@@ -37104,7 +37126,7 @@ mod tests {
         let b = dir.join("b.mm");
         t70_write_map(&a, "文件A");
         t70_write_map(&b, "文件B");
-        let mut app = test_app();
+        let mut app = t70_app();
         app.backup_root = Some(dir.join("backups"));
         let gate = app.async_tasks.set_test_gate();
         app.open_path_async(&a, &ctx);
@@ -37138,7 +37160,7 @@ mod tests {
         let dir = t15_dir("t70-open-newtab");
         let a = dir.join("a.mm");
         t70_write_map(&a, "文件A");
-        let mut app = test_app();
+        let mut app = t70_app();
         app.backup_root = Some(dir.join("backups"));
         app.map.root.text = "已有内容".into();
         app.touch();
@@ -37168,7 +37190,7 @@ mod tests {
         let dir = t15_dir("t70-open-close");
         let a = dir.join("a.mm");
         t70_write_map(&a, "文件A");
-        let mut app = test_app();
+        let mut app = t70_app();
         app.backup_root = Some(dir.join("backups"));
         let gate = app.async_tasks.set_test_gate();
         app.open_path_async(&a, &ctx);
@@ -37197,7 +37219,7 @@ mod tests {
         let dir = t15_dir("t70-open-edit");
         let a = dir.join("a.mm");
         t70_write_map(&a, "文件A");
-        let mut app = test_app();
+        let mut app = t70_app();
         app.backup_root = Some(dir.join("backups"));
         let gate = app.async_tasks.set_test_gate();
         app.open_path_async(&a, &ctx);
@@ -37222,7 +37244,7 @@ mod tests {
         let b = dir.join("b.mm");
         t70_write_map(&a, "文件A");
         t70_write_map(&b, "文件B");
-        let mut app = test_app();
+        let mut app = t70_app();
         app.backup_root = Some(dir.join("backups"));
         let gate = app.async_tasks.set_test_gate();
         app.open_path_async(&a, &ctx);
@@ -37240,7 +37262,7 @@ mod tests {
         let ctx = Context::default();
         let dir = t15_dir("t70-open-fail");
         let missing = dir.join("missing.mm");
-        let mut app = test_app();
+        let mut app = t70_app();
         app.backup_root = Some(dir.join("backups"));
         app.map.root.text = "已有内容".into();
         app.touch();
@@ -37263,7 +37285,7 @@ mod tests {
             r#"<map version="1.0.1"><node TEXT="旧"/></map>"#.as_bytes(),
         )
         .unwrap();
-        let mut app = test_app();
+        let mut app = t70_app();
         app.backup_root = Some(dir.join("backups"));
         app.file_path = Some(path.clone());
         app.map.root.text = "第一次保存".into();
@@ -37318,7 +37340,7 @@ mod tests {
             r#"<map version="1.0.1"><node TEXT="旧"/></map>"#.as_bytes(),
         )
         .unwrap();
-        let mut app = test_app();
+        let mut app = t70_app();
         app.backup_root = Some(dir.join("backups"));
         app.file_path = Some(path.clone());
         app.map.root.text = "新内容".into();
@@ -37354,7 +37376,7 @@ mod tests {
         let path = dir.join("save.mm");
         let old_xml = r#"<map version="1.0.1"><node TEXT="旧"/></map>"#.as_bytes();
         write_file_atomic(&path, old_xml).unwrap();
-        let mut app = test_app();
+        let mut app = t70_app();
         app.backup_root = Some(dir.join("backups"));
         app.file_path = Some(path.clone());
         app.map.root.text = "新内容".into();
@@ -37378,7 +37400,7 @@ mod tests {
         let ctx = Context::default();
         let dir = t15_dir("t70-save-fail");
         let missing = dir.join("不存在的目录").join("demo.mm");
-        let mut app = test_app();
+        let mut app = t70_app();
         app.backup_root = Some(dir.join("backups"));
         app.file_path = Some(missing.clone());
         app.map.root.text = "待保存内容".into();
@@ -37395,7 +37417,7 @@ mod tests {
     fn t70_异步导出完成后提示且不修改文档_关闭标签页则取消不写文件() {
         let ctx = Context::default();
         let dir = t15_dir("t70-export");
-        let mut app = test_app();
+        let mut app = t70_app();
         app.backup_root = Some(dir.join("backups"));
         let before_dirty = app.dirty;
         let before_rev = app.map_rev;
@@ -37439,6 +37461,8 @@ mod tests {
         let ctx = Context::default();
         let dir = t15_dir("t70-branch");
         let (mut app, a, _a1) = t55_app_with_map();
+        app.prefs.language = crate::i18n::Language::ZhCn;
+        let _ = app.ui_lang();
         app.backup_root = Some(dir.join("backups"));
         let before_rev = app.map_rev;
         let out = dir.join("branch-async.mm");
@@ -37468,7 +37492,7 @@ mod tests {
         let a = write_tab_file(&dir, "a.mm", "A根", &["A一"]);
         let b = write_tab_file(&dir, "b.mm", "B根", &["B一"]);
         let c = write_tab_file(&dir, "c.mm", "C根", &["C一"]);
-        let mut app = test_app();
+        let mut app = t70_app();
         app.backup_root = Some(dir.join("backups"));
         app.tabs.session_path_override = Some(dir.join("session.json"));
         open_split_pair(&mut app, &ctx, &a, &b);
@@ -37505,7 +37529,7 @@ mod tests {
         let dir = cross_dir("t70-split-save");
         let a = write_tab_file(&dir, "a.mm", "A根", &["A一"]);
         let b = write_tab_file(&dir, "b.mm", "B根", &["B一"]);
-        let mut app = test_app();
+        let mut app = t70_app();
         app.backup_root = Some(dir.join("backups"));
         app.tabs.session_path_override = Some(dir.join("session.json"));
         open_split_pair(&mut app, &ctx, &a, &b);
@@ -37548,7 +37572,7 @@ mod tests {
         let a = write_tab_file(&dir, "a.mm", "A根", &["A一"]);
         let b = write_tab_file(&dir, "b.mm", "B根", &["B一"]);
         let c = write_tab_file(&dir, "c.mm", "C根", &["C一"]);
-        let mut app = test_app();
+        let mut app = t70_app();
         app.backup_root = Some(dir.join("backups"));
         app.tabs.session_path_override = Some(dir.join("session.json"));
         open_split_pair(&mut app, &ctx, &a, &b);
@@ -37585,7 +37609,7 @@ mod tests {
         let dir = cross_dir("t70-split-export");
         let a = write_tab_file(&dir, "a.mm", "A根", &["A一"]);
         let b = write_tab_file(&dir, "b.mm", "B根", &["B一"]);
-        let mut app = test_app();
+        let mut app = t70_app();
         app.backup_root = Some(dir.join("backups"));
         app.tabs.session_path_override = Some(dir.join("session.json"));
         open_split_pair(&mut app, &ctx, &a, &b);
@@ -37634,6 +37658,147 @@ mod tests {
         t70_wait_async(&mut app, &ctx);
         assert!(!cancelled.exists(), "已取消的导出不得写出文件");
         assert_eq!(app.map.root.text, "B根", "关闭另一窗格文档不影响焦点窗格");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // T70 × T73：异步状态/取消/错误提示与 --perf-t70 帮助的多语言接入
+    // -----------------------------------------------------------------------
+
+    /// T70 + T73：英文界面下异步保存/打开/失败提示按登记资源翻译；未登记文本回退中文原文；
+    /// `--perf-t70` 帮助/用法/错误同样走 i18n 资源。
+    #[test]
+    fn t70_英文界面异步状态与性能基准帮助走多语言资源() {
+        use crate::i18n::{tr, translate, UiLocale};
+        // 新增动态模板：进度/过期/再次保存提示
+        assert_eq!(
+            translate(UiLocale::En, "正在打开 demo.mm …"),
+            "Opening demo.mm …"
+        );
+        assert_eq!(
+            translate(UiLocale::En, "正在保存 demo.mm …"),
+            "Saving demo.mm …"
+        );
+        assert_eq!(
+            translate(UiLocale::En, "正在导出 demo.svg …"),
+            "Exporting demo.svg …"
+        );
+        assert_eq!(
+            translate(UiLocale::En, "正在另存分支：demo.mm …"),
+            "Saving branch: demo.mm …"
+        );
+        assert_eq!(
+            translate(
+                UiLocale::En,
+                "打开 demo.mm 的结果已过期（标签页内容已变化），已丢弃，未覆盖当前文档"
+            ),
+            "The open result for demo.mm is stale (the tab changed); discarded without overwriting the current document"
+        );
+        assert_eq!(
+            translate(UiLocale::En, "已写入 demo.mm，但保存期间文档又有修改，仍为未保存状态；请再次保存"),
+            "Wrote demo.mm, but the document changed again during saving and is still unsaved; save again"
+        );
+        // 新增静态资源：取消提示与基准帮助
+        assert_eq!(
+            tr(UiLocale::En, "正在保存当前文档，请稍候"),
+            "Saving the current document, please wait"
+        );
+        assert_eq!(
+            tr(UiLocale::En, "保存已取消，原文件未改动"),
+            "Save canceled; the original file was not changed"
+        );
+        assert_eq!(
+            tr(UiLocale::En, "导出已取消，未写出文件"),
+            "Export canceled; no file was written"
+        );
+        assert_eq!(
+            tr(UiLocale::En, "另存分支已取消，未写出文件"),
+            "Save-branch canceled; no file was written"
+        );
+        assert!(tr(
+            UiLocale::En,
+            "T70 性能与内存基准（需以 --features perf 构建）：\n  freemind-rs --perf-t70 undo old|new <wide|deep> <节点数> [--steps 120] [--budget-mib 6144]\n  freemind-rs --perf-t70 ops <wide|deep> <节点数> [--reps 3] [--svg]\n    比较旧式整图撤销与增量撤销的工作集/耗时；ops 测打开/保存/SVG 导出的同步阻塞与异步 UI 阻塞"
+        )
+        .contains("T70 performance & memory benchmarks"));
+        assert_eq!(
+            tr(UiLocale::En, "形状必须是 wide 或 deep"),
+            "Shape must be wide or deep"
+        );
+        assert_eq!(
+            translate(UiLocale::En, "未知参数：--bogus"),
+            "Unknown option: --bogus"
+        );
+        assert_eq!(
+            translate(UiLocale::En, "未知 T70 基准模式：foo（支持 undo、ops）"),
+            "Unknown T70 benchmark mode: foo (supported: undo, ops)"
+        );
+        // 未登记文本回退中文原文
+        assert_eq!(
+            translate(UiLocale::En, "未登记的异步提示 42"),
+            "未登记的异步提示 42"
+        );
+
+        // 应用层：英文偏好下发起异步保存/打开，完成与失败提示为英文。
+        let ctx = Context::default();
+        let dir = t15_dir("t70-i18n");
+        let saved = dir.join("save.mm");
+        let opened = dir.join("open.mm");
+        write_file_atomic(&saved, br#"<map version="1.0.1"><node TEXT="Old"/></map>"#).unwrap();
+        write_file_atomic(
+            &opened,
+            br#"<map version="1.0.1"><node TEXT="Open Root"/></map>"#,
+        )
+        .unwrap();
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.tabs.session_path_override = Some(dir.join("session.json"));
+        app.prefs.language = crate::i18n::Language::En;
+        assert_eq!(app.ui_lang(), UiLocale::En);
+        app.open_path_with_backup(&saved, &ctx);
+        assert_eq!(app.map.root.text, "Old");
+        app.map.root.text = "Edited".into();
+        app.touch();
+        let gate = app.async_tasks.set_test_gate();
+        assert!(app.save_document_async(&ctx));
+        assert!(
+            app.status.contains("Saving") && app.status.contains("save.mm"),
+            "英文保存中提示：{}",
+            app.status
+        );
+        gate.release();
+        t70_wait_async(&mut app, &ctx);
+        assert!(
+            app.status.contains("Saved") && app.status.contains("save.mm"),
+            "英文保存完成提示：{}",
+            app.status
+        );
+        // 打开失败：错误提示按登记模板翻译
+        let missing = dir.join("missing.mm");
+        app.open_path_async(&missing, &ctx);
+        t70_wait_async(&mut app, &ctx);
+        assert!(
+            app.status.contains("Failed to read file"),
+            "英文打开失败提示：{}",
+            app.status
+        );
+        assert_eq!(app.map.root.text, "Edited", "失败打开不得改动当前文档");
+        // 打开成功：完成提示与进度提示为英文
+        app.open_path_async(&opened, &ctx);
+        assert!(
+            app.status.contains("Opening") && app.status.contains("open.mm"),
+            "英文打开中提示：{}",
+            app.status
+        );
+        t70_wait_async(&mut app, &ctx);
+        assert!(app.map.root.text == "Open Root");
+        assert!(
+            app.status.contains("Opened") && app.status.contains("open.mm"),
+            "英文打开完成提示：{}",
+            app.status
+        );
+        // 切回中文后同一流程恢复中文提示
+        app.prefs.language = crate::i18n::Language::ZhCn;
+        assert_eq!(app.ui_lang(), UiLocale::ZhCn);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

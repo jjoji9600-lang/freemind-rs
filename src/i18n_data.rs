@@ -1410,6 +1410,40 @@ pub(crate) static EN_RESOURCES: &[(&str, &str)] = &[
     ("跨图拖放失败：目标节点不存在；文档未修改", "Cross-map drop failed: target node does not exist; document unchanged"),
     ("跨图拖放失败：目标父节点不存在；文档未修改", "Cross-map drop failed: target parent node does not exist; document unchanged"),
     ("跨图复制失败：目标地图未能插入子树；文档未修改", "Cross-map copy failed: target map could not insert the subtree; document unchanged"),
+    // T70：后台异步加载/保存/导出与 T70 基准帮助（未登记的动态提示回退中文原文）
+    ("正在保存当前文档，请稍候", "Saving the current document, please wait"),
+    ("打开任务已取消", "Open task canceled"),
+    ("保存已取消，原文件未改动", "Save canceled; the original file was not changed"),
+    ("导出已取消，未写出文件", "Export canceled; no file was written"),
+    ("另存分支已取消，未写出文件", "Save-branch canceled; no file was written"),
+    (
+        "T70 性能与内存基准（需以 --features perf 构建）：\n  freemind-rs --perf-t70 undo old|new <wide|deep> <节点数> [--steps 120] [--budget-mib 6144]\n  freemind-rs --perf-t70 ops <wide|deep> <节点数> [--reps 3] [--svg]\n    比较旧式整图撤销与增量撤销的工作集/耗时；ops 测打开/保存/SVG 导出的同步阻塞与异步 UI 阻塞",
+        "T70 performance & memory benchmarks (build with --features perf):\n  freemind-rs --perf-t70 undo old|new <wide|deep> <node count> [--steps 120] [--budget-mib 6144]\n  freemind-rs --perf-t70 ops <wide|deep> <node count> [--reps 3] [--svg]\n    Compare whole-map vs incremental undo working set/time; ops measures blocking of open/save/SVG export vs async UI blocking",
+    ),
+    (
+        "用法：freemind-rs --perf-t70 <undo old|new|ops> <wide|deep> <节点数> [--steps N] [--budget-mib N] [--reps N] [--svg]",
+        "Usage: freemind-rs --perf-t70 <undo old|new|ops> <wide|deep> <node count> [--steps N] [--budget-mib N] [--reps N] [--svg]",
+    ),
+    (
+        "用法：freemind-rs --perf-t70 undo <old|new> <wide|deep> <节点数> [--steps 120] [--budget-mib 6144]",
+        "Usage: freemind-rs --perf-t70 undo <old|new> <wide|deep> <node count> [--steps 120] [--budget-mib 6144]",
+    ),
+    (
+        "用法：freemind-rs --perf-t70 ops <wide|deep> <节点数> [--reps 3] [--svg]",
+        "Usage: freemind-rs --perf-t70 ops <wide|deep> <node count> [--reps 3] [--svg]",
+    ),
+    ("undo 模式必须是 old 或 new", "undo mode must be old or new"),
+    ("形状必须是 wide 或 deep", "Shape must be wide or deep"),
+    ("节点数必须是正整数", "Node count must be a positive integer"),
+    ("--steps 需要正整数", "--steps requires a positive integer"),
+    (
+        "--budget-mib 需要非负整数；0 表示不限制",
+        "--budget-mib requires a non-negative integer; 0 means unlimited",
+    ),
+    ("--reps 需要正整数", "--reps requires a positive integer"),
+    ("异步打开任务超时", "Async open task timed out"),
+    ("异步保存任务超时", "Async save task timed out"),
+    ("异步 SVG 导出任务超时", "Async SVG export task timed out"),
 ];
 
 pub(crate) static EN_TEMPLATES: &[(&str, &str)] = &[
@@ -1757,4 +1791,48 @@ pub(crate) static EN_TEMPLATES: &[(&str, &str)] = &[
     ("修改：{}", "Modified: {}"),
     ("引用：{}", "Reference: {}"),
     ("预览：{}", "Preview: {}"),
+    // T70：异步任务进度/过期/取消与 T70 基准参数提示
+    ("正在打开 {} …", "Opening {} …"),
+    ("正在保存 {} …", "Saving {} …"),
+    ("正在导出 {} …", "Exporting {} …"),
+    ("正在另存分支：{} …", "Saving branch: {} …"),
+    (
+        "打开 {} 的结果已过期（标签页内容已变化），已丢弃，未覆盖当前文档",
+        "The open result for {} is stale (the tab changed); discarded without overwriting the current document",
+    ),
+    (
+        "已写入 {}，但保存期间文档又有修改，仍为未保存状态；请再次保存",
+        "Wrote {}, but the document changed again during saving and is still unsaved; save again",
+    ),
+    ("未知参数：{}", "Unknown option: {}"),
+    (
+        "未知 T70 基准模式：{}（支持 undo、ops）",
+        "Unknown T70 benchmark mode: {} (supported: undo, ops)",
+    ),
+    (
+        "创建 T70 基准目录失败 {}：{}",
+        "Failed to create the T70 benchmark directory {}: {}",
+    ),
+    (
+        "写入基准树失败 {}：{}",
+        "Failed to write the benchmark tree {}: {}",
+    ),
+    (
+        "读取基准树失败：{}",
+        "Failed to read the benchmark tree: {}",
+    ),
+    (
+        "解析基准树失败：{}",
+        "Failed to parse the benchmark tree: {}",
+    ),
+    (
+        "创建基准输出目录失败：{}",
+        "Failed to create the benchmark output directory: {}",
+    ),
+    (
+        "同步写入失败：{}",
+        "Failed to write synchronously: {}",
+    ),
+    ("SVG 导出失败：{}", "SVG export failed: {}"),
+    ("SVG 写入失败：{}", "Failed to write SVG: {}"),
 ];

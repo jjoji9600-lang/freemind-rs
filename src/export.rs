@@ -383,7 +383,9 @@ fn to_svg_document(
     let mut edges = String::new();
     let mut arrows = String::new();
     let mut nodes = String::new();
-    draw_edges(map, layout, &map.root, ox, oy, &mut edges);
+    // T34：导出配色跟随导图主题（经典主题保持旧版白底输出）。
+    let pal = style.map_palette();
+    draw_edges(map, layout, &map.root, ox, oy, &pal, &mut edges);
     draw_arrowlinks(map, layout, ox, oy, &mut arrows);
     map.for_each(|n| {
         if let Some(nb) = layout.boxes.get(&n.id) {
@@ -408,7 +410,14 @@ fn to_svg_document(
         width.ceil(),
         total_h
     ));
-    svg.push_str("<rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>\n");
+    let background = if style.map_theme == theme::MapTheme::Classic {
+        "#ffffff".to_string()
+    } else {
+        theme::to_hex(pal.canvas_bg)
+    };
+    svg.push_str(&format!(
+        "<rect width=\"100%\" height=\"100%\" fill=\"{background}\"/>\n"
+    ));
     svg.push_str("<g font-family=\"DengXian, Microsoft YaHei, PingFang SC, SimHei, Segoe UI, sans-serif\">\n");
     svg.push_str(&edges);
     svg.push_str(&nodes);
@@ -553,7 +562,15 @@ fn cloud_svg(r: Rect, color: Color32, shape: theme::CloudShape) -> String {
     )
 }
 
-fn draw_edges(map: &MindMap, layout: &Layout, node: &Node, ox: f32, oy: f32, out: &mut String) {
+fn draw_edges(
+    map: &MindMap,
+    layout: &Layout,
+    node: &Node,
+    ox: f32,
+    oy: f32,
+    pal: &theme::MapPalette,
+    out: &mut String,
+) {
     let _ = map;
     let nb = match layout.boxes.get(&node.id) {
         Some(b) => b,
@@ -581,7 +598,7 @@ fn draw_edges(map: &MindMap, layout: &Layout, node: &Node, ox: f32, oy: f32, out
         };
         let shape = theme::edge_shape(c);
         if shape != theme::EdgeShape::Hidden {
-            let color = theme::to_hex(theme::edge_color_for(c, cb.branch));
+            let color = theme::to_hex(theme::edge_color_for_palette(c, cb.branch, pal));
             let width = theme::edge_width_for(c);
             let dash = svg_dash_attr(theme::edge_dash(c));
             match shape {
@@ -609,7 +626,7 @@ fn draw_edges(map: &MindMap, layout: &Layout, node: &Node, ox: f32, oy: f32, out
     }
     for c in &node.children {
         if layout.boxes.contains_key(&c.id) {
-            draw_edges(map, layout, c, ox, oy, out);
+            draw_edges(map, layout, c, ox, oy, pal, out);
         }
     }
 }
@@ -672,7 +689,9 @@ fn draw_svg_node(
     base_dir: Option<&Path>,
     out: &mut String,
 ) {
-    let vis = theme::node_visual(node, nb.branch, nb.depth);
+    // T34：SVG 节点配色跟随导图主题。
+    let pal = style.map_palette();
+    let vis = theme::node_visual_with_palette(node, nb.branch, nb.depth, &pal);
     let r = nb.rect;
     let (x, y, w, h) = (r.left() + ox, r.top() + oy, r.width(), r.height());
 
@@ -809,12 +828,12 @@ fn draw_svg_node(
         let cy = r.center().y + oy;
         out.push_str(&format!(
             "<circle cx=\"{cx:.1}\" cy=\"{cy:.1}\" r=\"7\" fill=\"#ffffff\" stroke=\"{}\" stroke-width=\"1.2\"/>\n",
-            theme::to_hex(theme::branch_color(nb.branch))
+            theme::to_hex(pal.branch_color(nb.branch))
         ));
         out.push_str(&format!(
             "<text x=\"{cx:.1}\" y=\"{:.1}\" font-size=\"9\" fill=\"{}\" text-anchor=\"middle\">{}</text>\n",
             cy + 3.2,
-            theme::to_hex(theme::branch_color(nb.branch)),
+            theme::to_hex(pal.branch_color(nb.branch)),
             nb.hidden_children
         ));
     }
@@ -1324,9 +1343,23 @@ fn paint_export_cloud(
     }
 }
 
-/// 画树边（T35：与 SVG 导出/画布相同的端点、形状、虚线、线宽与隐藏规则，浅色主题）。
-fn paint_export_edges(painter: &egui::Painter, map: &MindMap, layout: &Layout, ox: f32, oy: f32) {
-    fn walk(painter: &egui::Painter, node: &Node, layout: &Layout, ox: f32, oy: f32) {
+/// 画树边（T35/T34：与 SVG 导出/画布相同的端点、形状、虚线、线宽与隐藏规则，配色跟随导图主题）。
+fn paint_export_edges(
+    painter: &egui::Painter,
+    map: &MindMap,
+    layout: &Layout,
+    style: &LayoutStyle,
+    ox: f32,
+    oy: f32,
+) {
+    fn walk(
+        painter: &egui::Painter,
+        node: &Node,
+        layout: &Layout,
+        pal: &theme::MapPalette,
+        ox: f32,
+        oy: f32,
+    ) {
         let Some(nb) = layout.boxes.get(&node.id) else {
             return;
         };
@@ -1350,7 +1383,7 @@ fn paint_export_edges(painter: &egui::Painter, map: &MindMap, layout: &Layout, o
                 )
             };
             let width = theme::edge_width_for(c);
-            let stroke = egui::Stroke::new(width, theme::edge_color_for(c, cb.branch));
+            let stroke = egui::Stroke::new(width, theme::edge_color_for_palette(c, cb.branch, pal));
             let pattern = theme::edge_dash(c).pattern();
             let mid = (p2.x - p1.x).abs() * 0.5;
             let s = if cb.side == Side::Left { -1.0 } else { 1.0 };
@@ -1393,11 +1426,11 @@ fn paint_export_edges(painter: &egui::Painter, map: &MindMap, layout: &Layout, o
         }
         for c in &node.children {
             if layout.boxes.contains_key(&c.id) {
-                walk(painter, c, layout, ox, oy);
+                walk(painter, c, layout, pal, ox, oy);
             }
         }
     }
-    walk(painter, &map.root, layout, ox, oy);
+    walk(painter, &map.root, layout, &style.map_palette(), ox, oy);
 }
 
 /// 画箭头链接（`<arrowlink>`）。
@@ -1467,7 +1500,9 @@ fn paint_export_node(
         egui::pos2(r.left() + ox, r.top() + oy),
         egui::pos2(r.right() + ox, r.bottom() + oy),
     );
-    let vis = theme::node_visual(node, nb.branch, nb.depth);
+    // T34：位图导出配色跟随导图主题。
+    let pal = style.map_palette();
+    let vis = theme::node_visual_with_palette(node, nb.branch, nb.depth, &pal);
     let (pad_x, _pad_y) = style.node_pad(node);
     let wrap_w = style.node_wrap_width(node);
 
@@ -1588,17 +1623,13 @@ fn paint_export_node(
             egui::pos2(rect.right() + 9.0, rect.center().y)
         };
         painter.circle_filled(c, 8.0, egui::Color32::WHITE);
-        painter.circle_stroke(
-            c,
-            8.0,
-            egui::Stroke::new(1.2, theme::branch_color(nb.branch)),
-        );
+        painter.circle_stroke(c, 8.0, egui::Stroke::new(1.2, pal.branch_color(nb.branch)));
         painter.text(
             c,
             egui::Align2::CENTER_CENTER,
             nb.hidden_children.to_string(),
             egui::FontId::proportional(9.0),
-            theme::branch_color(nb.branch),
+            pal.branch_color(nb.branch),
         );
     }
 }
@@ -1659,7 +1690,7 @@ fn paint_export_scene(
     base_dir: Option<&Path>,
     geo: &SceneGeometry,
 ) {
-    paint_export_edges(painter, map, layout, geo.ox, geo.oy);
+    paint_export_edges(painter, map, layout, style, geo.ox, geo.oy);
     map.for_each(|node| {
         if let Some(nb) = layout.boxes.get(&node.id) {
             paint_export_node(ctx, painter, node, nb, style, base_dir, geo.ox, geo.oy);
@@ -1830,8 +1861,22 @@ pub fn render_export_bitmap(
     let (w, h) = (out_w as usize, out_h as usize);
     let mut buffer = vec![0u8; w * h * 4];
     if !bitmap.transparent {
-        // 不透明背景：初始白色并保持 alpha = 255（预乘白色就是全 255）
-        buffer.fill(255);
+        // 不透明背景：经典主题保持旧版白底；其它导图主题使用主题画布背景。
+        let bg = if style.map_theme == theme::MapTheme::Classic {
+            egui::Color32::WHITE
+        } else {
+            style.map_palette().canvas_bg
+        };
+        if bg == egui::Color32::WHITE {
+            buffer.fill(255);
+        } else {
+            for px in buffer.chunks_exact_mut(4) {
+                px[0] = bg.r();
+                px[1] = bg.g();
+                px[2] = bg.b();
+                px[3] = 255;
+            }
+        }
     }
     rasterize_primitives(&primitives, ppp_out, &textures, &mut buffer, w, h);
     unpremultiply_rgba(&mut buffer);
@@ -3480,6 +3525,83 @@ mod tests {
         assert!(svg_reopened.contains("stroke-dasharray=\"2 7 7 7\""));
         assert!(svg_reopened.contains("stroke=\"#2e86ab\""));
         assert!(reopened.save_risks().is_empty());
+    }
+
+    #[test]
+    fn t34_导图主题进入svg与位图导出() {
+        use crate::theme::{CustomMapTheme, MapTheme};
+        let mut m = MindMap::with_root_text("根");
+        m.add_child(1, "分支", None).unwrap();
+        // 经典主题：保持旧版白底与经典分支色。
+        let classic_style = LayoutStyle::default();
+        let classic =
+            export_svg_with_options(&m, &classic_style, None, &ExportOptions::legacy()).unwrap();
+        assert!(classic.contains("<rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>"));
+        assert!(classic.contains("#2e86ab"), "经典主题应使用既有分支色");
+
+        // 商务主题：SVG 背景与分支色跟随导图主题。
+        let mut business_style = LayoutStyle {
+            map_theme: MapTheme::Business,
+            ..Default::default()
+        };
+        let business =
+            export_svg_with_options(&m, &business_style, None, &ExportOptions::legacy()).unwrap();
+        assert!(business.contains("fill=\"#f8fafc\""), "商务背景应进入 SVG");
+        assert!(business.contains("#2b6cb0"), "商务分支色应进入 SVG");
+        assert!(!business.contains("#2e86ab"), "不应残留经典分支色");
+
+        // 自定义主题：背景/根节点/主色进入 SVG。
+        business_style.map_theme = MapTheme::Custom;
+        business_style.custom_map_theme = CustomMapTheme {
+            background: "#102030".into(),
+            root_fill: "#405060".into(),
+            accent: "#ff8800".into(),
+        };
+        let custom =
+            export_svg_with_options(&m, &business_style, None, &ExportOptions::legacy()).unwrap();
+        assert!(custom.contains("fill=\"#102030\""), "自定义背景应进入 SVG");
+        assert!(
+            custom.contains("fill=\"#405060\""),
+            "自定义根节点填色应进入 SVG"
+        );
+        assert!(custom.contains("#ff8800"), "自定义主色应进入分支/连线");
+
+        // 位图导出：非透明背景使用导图主题画布色；透明背景保持透明。
+        let bitmap = BitmapOptions {
+            size: BitmapSize::Width(160),
+            transparent: false,
+        };
+        business_style.map_theme = MapTheme::Business;
+        let bytes = export_bitmap_bytes(
+            &m,
+            &business_style,
+            None,
+            &ExportOptions::legacy(),
+            &bitmap,
+            BitmapFormat::Png,
+        )
+        .unwrap();
+        let decoded = image::load_from_memory(&bytes).unwrap().to_rgba8();
+        assert_eq!(
+            decoded.get_pixel(0, 0).0,
+            [0xF8, 0xFA, 0xFC, 255],
+            "商务主题位图背景应为主题画布色"
+        );
+        let transparent = BitmapOptions {
+            size: BitmapSize::Width(160),
+            transparent: true,
+        };
+        let bytes = export_bitmap_bytes(
+            &m,
+            &business_style,
+            None,
+            &ExportOptions::legacy(),
+            &transparent,
+            BitmapFormat::Png,
+        )
+        .unwrap();
+        let decoded = image::load_from_memory(&bytes).unwrap().to_rgba8();
+        assert_eq!(decoded.get_pixel(0, 0).0[3], 0, "透明背景应保持 alpha 0");
     }
 
     /// 判断位图中是否存在满足条件的像素（RGBA 非预乘）。

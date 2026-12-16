@@ -8,6 +8,7 @@
 //! 布局只依赖文本测量结果，不关心具体渲染，方便单元测试。
 
 use crate::model::{MindMap, Node, NodeId};
+use crate::theme::{self, CustomMapTheme, MapPalette, MapTheme};
 use egui::{pos2, vec2, Pos2, Rect, Vec2};
 use std::collections::HashMap;
 
@@ -99,6 +100,10 @@ pub struct LayoutStyle {
     pub max_text_w: Option<f32>,
     /// 布局方向模式
     pub mode: LayoutMode,
+    /// 导图主题（T34）：只影响画布/导出配色，与界面深浅无关
+    pub map_theme: MapTheme,
+    /// 自定义导图主题颜色（仅 `map_theme == Custom` 时生效）
+    pub custom_map_theme: CustomMapTheme,
 }
 
 impl Default for LayoutStyle {
@@ -116,11 +121,17 @@ impl Default for LayoutStyle {
             icon_w: 19.0,
             max_text_w: Some(280.0),
             mode: LayoutMode::MindMap,
+            map_theme: MapTheme::Classic,
+            custom_map_theme: CustomMapTheme::default(),
         }
     }
 }
 
 impl LayoutStyle {
+    /// 当前导图主题的调色板（画布、导出与测试共用；T34）。
+    pub fn map_palette(&self) -> MapPalette {
+        theme::map_palette(self.map_theme, &self.custom_map_theme)
+    }
     /// 根据深度取默认字号。
     pub fn font_size(&self, depth: usize) -> f32 {
         match depth {

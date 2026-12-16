@@ -102,6 +102,346 @@ pub fn branch_color(branch: usize) -> Color32 {
     BRANCH_COLORS[branch % BRANCH_COLORS.len()]
 }
 
+// ---------------------------------------------------------------------------
+// 导图主题（T34）：与界面深浅分离的导图配色
+// ---------------------------------------------------------------------------
+
+/// 导图主题：只决定画布与节点/连线的默认配色，与界面深/浅色（[`ThemeMode`]）互不影响。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MapTheme {
+    /// 经典：浅色纸张 + 八种主分支色（默认，与既有导出/画布一致）
+    #[default]
+    Classic,
+    /// 商务：低饱和蓝灰/青绿，适合汇报与文档
+    Business,
+    /// 彩色：高饱和多色，适合头脑风暴
+    Colorful,
+    /// 打印：白底黑灰，减少彩色墨水
+    Print,
+    /// 自定义：用户指定画布背景、根节点填充与主色（其它分支色由主色派生）
+    Custom,
+}
+
+impl MapTheme {
+    pub const ALL: [MapTheme; 5] = [
+        MapTheme::Classic,
+        MapTheme::Business,
+        MapTheme::Colorful,
+        MapTheme::Print,
+        MapTheme::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MapTheme::Classic => "经典",
+            MapTheme::Business => "商务",
+            MapTheme::Colorful => "彩色",
+            MapTheme::Print => "打印",
+            MapTheme::Custom => "自定义",
+        }
+    }
+
+    /// 持久化用的稳定标识。
+    pub fn id(self) -> &'static str {
+        match self {
+            MapTheme::Classic => "classic",
+            MapTheme::Business => "business",
+            MapTheme::Colorful => "colorful",
+            MapTheme::Print => "print",
+            MapTheme::Custom => "custom",
+        }
+    }
+
+    /// 从偏好文本解析；未知值返回 None（调用方回退默认主题）。
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "classic" => Some(MapTheme::Classic),
+            "business" => Some(MapTheme::Business),
+            "colorful" => Some(MapTheme::Colorful),
+            "print" => Some(MapTheme::Print),
+            "custom" => Some(MapTheme::Custom),
+            _ => None,
+        }
+    }
+
+    /// 主题说明（界面提示）。
+    pub fn description(self) -> &'static str {
+        match self {
+            MapTheme::Classic => "浅色纸张 + 经典八色分支",
+            MapTheme::Business => "低饱和蓝灰/青绿，适合汇报",
+            MapTheme::Colorful => "高饱和多色，适合头脑风暴",
+            MapTheme::Print => "白底黑灰，节省彩色墨水",
+            MapTheme::Custom => "自定义画布背景、根节点填充与主色",
+        }
+    }
+}
+
+/// 自定义导图主题颜色（T34）：背景、根节点填充与主色（`#rrggbb`）。
+///
+/// 保存为用户可编辑的 HEX 文本；非法值在解析调色板时回退为经典主题的默认色。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomMapTheme {
+    pub background: String,
+    pub root_fill: String,
+    pub accent: String,
+}
+
+impl Default for CustomMapTheme {
+    fn default() -> Self {
+        Self {
+            background: "#f5f6f8".to_string(),
+            root_fill: "#2b3a55".to_string(),
+            accent: "#2e86ab".to_string(),
+        }
+    }
+}
+
+impl CustomMapTheme {
+    /// 解析自定义颜色，非法值分别回退到经典主题默认色。
+    pub fn colors(&self) -> (Color32, Color32, Color32) {
+        (
+            parse_hex(&self.background).unwrap_or(CANVAS_BG),
+            parse_hex(&self.root_fill).unwrap_or(ROOT_FILL),
+            parse_hex(&self.accent).unwrap_or(BRANCH_COLORS[0]),
+        )
+    }
+}
+
+/// 一组导图主题解析后的调色板。
+#[derive(Clone, Debug, PartialEq)]
+pub struct MapPalette {
+    /// 画布是否深色（用于折叠标记底色等）
+    pub dark: bool,
+    pub canvas_bg: Color32,
+    pub root_fill: Color32,
+    /// 八个主分支颜色
+    pub branch_colors: [Color32; 8],
+    /// 子节点（深度 >= 2）填充的混合基底与占比
+    pub tint_base: Color32,
+    pub tint_amount: f32,
+}
+
+impl MapPalette {
+    /// 取分支颜色（按分支序号循环）。
+    pub fn branch_color(&self, branch: usize) -> Color32 {
+        self.branch_colors[branch % self.branch_colors.len()]
+    }
+
+    /// 生成深度 >= 2 的默认填充色。
+    pub fn tint_bg(&self, color: Color32) -> Color32 {
+        mix(self.tint_base, color, self.tint_amount)
+    }
+}
+
+/// RGB → HSV（h 0..360，s/v 0..1）。
+fn rgb_to_hsv(c: Color32) -> (f32, f32, f32) {
+    let r = c.r() as f32 / 255.0;
+    let g = c.g() as f32 / 255.0;
+    let b = c.b() as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let h = if d <= f32::EPSILON {
+        0.0
+    } else if (max - r).abs() <= f32::EPSILON {
+        60.0 * (((g - b) / d) % 6.0)
+    } else if (max - g).abs() <= f32::EPSILON {
+        60.0 * (((b - r) / d) + 2.0)
+    } else {
+        60.0 * (((r - g) / d) + 4.0)
+    };
+    let h = if h < 0.0 { h + 360.0 } else { h };
+    let s = if max <= f32::EPSILON { 0.0 } else { d / max };
+    (h, s, max)
+}
+
+/// HSV → RGB。
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> Color32 {
+    let h = h.rem_euclid(360.0);
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = match h as u32 {
+        0..=59 => (c, x, 0.0),
+        60..=119 => (x, c, 0.0),
+        120..=179 => (0.0, c, x),
+        180..=239 => (0.0, x, c),
+        240..=299 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let to_u8 = |f: f32| ((f + m).clamp(0.0, 1.0) * 255.0).round() as u8;
+    Color32::from_rgb(to_u8(r), to_u8(g), to_u8(b))
+}
+
+/// 由主色派生的八种自定义分支颜色：主色本身 + 绕色相环每 45° 的变体。
+fn derive_custom_branches(accent: Color32) -> [Color32; 8] {
+    let (h, s, v) = rgb_to_hsv(accent);
+    let sat = s.clamp(0.42, 0.85);
+    let val = v.clamp(0.55, 0.86);
+    let mut out = [accent; 8];
+    for (i, slot) in out.iter_mut().enumerate().skip(1) {
+        let hue = h + i as f32 * 45.0;
+        // 明度轻微交替，保证相邻分支在灰度/打印时也可区分。
+        let vv = if i % 2 == 0 {
+            (val + 0.08).min(0.92)
+        } else {
+            (val - 0.06).max(0.45)
+        };
+        *slot = hsv_to_rgb(hue, sat, vv);
+    }
+    out
+}
+
+/// 解析导图主题调色板（T34）。不依赖界面深浅模式。
+pub fn map_palette(theme: MapTheme, custom: &CustomMapTheme) -> MapPalette {
+    let light_tint = |amount: f32| MapPalette {
+        dark: false,
+        canvas_bg: CANVAS_BG,
+        root_fill: ROOT_FILL,
+        branch_colors: BRANCH_COLORS,
+        tint_base: Color32::WHITE,
+        tint_amount: amount,
+    };
+    match theme {
+        MapTheme::Classic => light_tint(0.16),
+        MapTheme::Business => MapPalette {
+            dark: false,
+            canvas_bg: Color32::from_rgb(0xF8, 0xFA, 0xFC),
+            root_fill: Color32::from_rgb(0x1E, 0x3A, 0x5F),
+            branch_colors: [
+                Color32::from_rgb(0x2B, 0x6C, 0xB0),
+                Color32::from_rgb(0x0F, 0x76, 0x6E),
+                Color32::from_rgb(0x4C, 0x1D, 0x95),
+                Color32::from_rgb(0xB4, 0x53, 0x09),
+                Color32::from_rgb(0x9F, 0x12, 0x39),
+                Color32::from_rgb(0x47, 0x55, 0x69),
+                Color32::from_rgb(0x0E, 0x74, 0x90),
+                Color32::from_rgb(0x4D, 0x7C, 0x0F),
+            ],
+            tint_base: Color32::WHITE,
+            tint_amount: 0.14,
+        },
+        MapTheme::Colorful => MapPalette {
+            dark: false,
+            canvas_bg: Color32::from_rgb(0xFF, 0xFD, 0xF7),
+            root_fill: Color32::from_rgb(0x43, 0x38, 0xCA),
+            branch_colors: [
+                Color32::from_rgb(0xEF, 0x44, 0x44),
+                Color32::from_rgb(0xF9, 0x73, 0x16),
+                Color32::from_rgb(0xEA, 0xB3, 0x08),
+                Color32::from_rgb(0x22, 0xC5, 0x5E),
+                Color32::from_rgb(0x06, 0xB6, 0xD4),
+                Color32::from_rgb(0x3B, 0x82, 0xF6),
+                Color32::from_rgb(0x8B, 0x5C, 0xF6),
+                Color32::from_rgb(0xEC, 0x48, 0x99),
+            ],
+            tint_base: Color32::WHITE,
+            tint_amount: 0.22,
+        },
+        MapTheme::Print => MapPalette {
+            dark: false,
+            canvas_bg: Color32::WHITE,
+            root_fill: Color32::WHITE,
+            branch_colors: [
+                Color32::from_rgb(0x33, 0x41, 0x55),
+                Color32::from_rgb(0x47, 0x55, 0x69),
+                Color32::from_rgb(0x64, 0x74, 0x8B),
+                Color32::from_rgb(0x1F, 0x29, 0x37),
+                Color32::from_rgb(0x52, 0x52, 0x5B),
+                Color32::from_rgb(0x71, 0x71, 0x7A),
+                Color32::from_rgb(0x3F, 0x3F, 0x46),
+                Color32::from_rgb(0x6B, 0x72, 0x80),
+            ],
+            tint_base: Color32::WHITE,
+            tint_amount: 0.12,
+        },
+        MapTheme::Custom => {
+            let (bg, root, accent) = custom.colors();
+            let dark = !is_light(bg);
+            MapPalette {
+                dark,
+                canvas_bg: bg,
+                root_fill: root,
+                branch_colors: derive_custom_branches(accent),
+                tint_base: if dark {
+                    mix(bg, Color32::WHITE, 0.08)
+                } else {
+                    Color32::WHITE
+                },
+                tint_amount: 0.18,
+            }
+        }
+    }
+}
+
+/// 按导图主题计算节点外观（T34）；与界面深浅无关。
+#[allow(dead_code)] // 供外部/测试直接按主题取节点外观
+pub fn node_visual_map(
+    node: &Node,
+    branch: usize,
+    depth: usize,
+    theme: MapTheme,
+    custom: &CustomMapTheme,
+) -> NodeVisual {
+    let pal = map_palette(theme, custom);
+    node_visual_with_palette(node, branch, depth, &pal)
+}
+
+/// 按给定导图调色板计算节点外观（画布、导出与测试共用）。
+pub fn node_visual_with_palette(
+    node: &Node,
+    branch: usize,
+    depth: usize,
+    pal: &MapPalette,
+) -> NodeVisual {
+    let base = pal.branch_color(branch);
+    let shape = node_shape(node);
+    let default_fill = if depth == 0 {
+        pal.root_fill
+    } else if depth == 1 {
+        base
+    } else {
+        pal.tint_bg(base)
+    };
+    let fill = node
+        .background
+        .as_deref()
+        .and_then(parse_hex)
+        .unwrap_or(default_fill);
+    let text = node
+        .color
+        .as_deref()
+        .and_then(parse_hex)
+        .unwrap_or_else(|| {
+            if shape == NodeShape::Fork {
+                contrast_text(pal.canvas_bg)
+            } else {
+                contrast_text(fill)
+            }
+        });
+    let base_border = if depth <= 1 {
+        Stroke::new(1.0_f32, darken(fill, 0.25))
+    } else {
+        Stroke::new(1.0_f32, with_alpha(base, if pal.dark { 170 } else { 120 }))
+    };
+    let border = Stroke::new(
+        node.border_width
+            .map(|w| w.clamp(0.5, 8.0))
+            .unwrap_or(base_border.width),
+        node.border_color
+            .as_deref()
+            .and_then(parse_hex)
+            .unwrap_or(base_border.color),
+    );
+    NodeVisual {
+        fill,
+        text,
+        border,
+        shape,
+        border_dash: border_dash(node),
+    }
+}
+
 /// 解析 `#rrggbb` / `#rgb` 形式的颜色。
 pub fn parse_hex(s: &str) -> Option<Color32> {
     let s = s.trim().trim_start_matches('#');
@@ -506,11 +846,13 @@ pub fn rounded_rect_points(rect: egui::Rect, radius: f32, steps: usize) -> Vec<e
 }
 
 /// 计算节点最终外观（浅色默认版本，兼容 SVG 导出与旧调用）。
+#[allow(dead_code)] // 兼容旧调用与既有测试（浅色经典主题）
 pub fn node_visual(node: &Node, branch: usize, depth: usize) -> NodeVisual {
     node_visual_themed(node, branch, depth, ThemeMode::Light)
 }
 
 /// 按当前主题计算节点最终外观：优先使用 FreeMind 文件里的颜色设置。
+#[allow(dead_code)] // 兼容旧调用与既有测试（界面深浅驱动的旧语义）
 pub fn node_visual_themed(node: &Node, branch: usize, depth: usize, mode: ThemeMode) -> NodeVisual {
     let base = branch_color(branch);
     let shape = node_shape(node);
@@ -571,12 +913,22 @@ pub fn cloud_color(raw: &str) -> Color32 {
 }
 
 /// 分支连线颜色：优先使用子节点自定义的 `<edge COLOR="..."/>`。
+#[allow(dead_code)] // 兼容旧调用（浅色经典主题）
 pub fn edge_color_for(node: &Node, branch: usize) -> Color32 {
     node.edge
         .as_ref()
         .and_then(|e| e.color.as_deref())
         .and_then(parse_hex)
         .unwrap_or_else(|| with_alpha(branch_color(branch), 210))
+}
+
+/// 按导图主题调色板取分支连线颜色（T34：与界面深浅分离）。
+pub fn edge_color_for_palette(node: &Node, branch: usize, pal: &MapPalette) -> Color32 {
+    node.edge
+        .as_ref()
+        .and_then(|e| e.color.as_deref())
+        .and_then(parse_hex)
+        .unwrap_or_else(|| with_alpha(pal.branch_color(branch), 210))
 }
 
 /// 分支连线宽度：优先使用子节点自定义的 `<edge WIDTH="..."/>`。

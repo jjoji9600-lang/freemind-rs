@@ -25,6 +25,7 @@ mod offline_html;
 mod perf;
 mod platform;
 mod rich;
+mod templates;
 mod text;
 mod theme;
 mod ui;

@@ -20,8 +20,9 @@ use crate::model::{
     FilterCondition, FilterLogic, FilterPreset, MindMap, Node, NodeFont, NodeId, SaveRisk,
     SearchOptions, SearchRange, SearchScope,
 };
+use crate::templates::{self, TemplateKind};
 use crate::text;
-use crate::theme::{self, NodeAppearance, ThemeMode};
+use crate::theme::{self, CustomMapTheme, MapTheme, NodeAppearance, ThemeMode};
 use eframe::egui::{self, Context, Key, Pos2, Rect, Vec2};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -665,7 +666,12 @@ fn pick_directory_dialog() -> Option<PathBuf> {
 /// 持久化偏好与最近打开的文件列表（零额外依赖的轻量纯文本存储）。
 #[derive(Clone, Debug)]
 pub(crate) struct AppPrefs {
+    /// 界面深浅（T34 与导图主题分离；只影响编辑器界面）
     pub(crate) theme: ThemeMode,
+    /// 导图主题（T34）：影响画布/导出的节点与连线配色，不影响界面深浅
+    pub(crate) map_theme: MapTheme,
+    /// 自定义导图主题颜色（T34）
+    pub(crate) custom_map_theme: CustomMapTheme,
     pub(crate) layout_mode: LayoutMode,
     pub(crate) auto_wrap: bool,
     pub(crate) show_outline: bool,
@@ -692,6 +698,8 @@ impl Default for AppPrefs {
     fn default() -> Self {
         Self {
             theme: ThemeMode::Light,
+            map_theme: MapTheme::Classic,
+            custom_map_theme: CustomMapTheme::default(),
             layout_mode: LayoutMode::MindMap,
             auto_wrap: true,
             show_outline: false,
@@ -753,6 +761,26 @@ impl AppPrefs {
                         ThemeMode::Dark
                     } else {
                         ThemeMode::Light
+                    }
+                }
+                "map_theme" => {
+                    if let Some(theme) = MapTheme::from_id(v) {
+                        prefs.map_theme = theme;
+                    }
+                }
+                "map_custom_bg" => {
+                    if let Some(hex) = theme::normalize_color_input(v) {
+                        prefs.custom_map_theme.background = hex;
+                    }
+                }
+                "map_custom_root" => {
+                    if let Some(hex) = theme::normalize_color_input(v) {
+                        prefs.custom_map_theme.root_fill = hex;
+                    }
+                }
+                "map_custom_accent" => {
+                    if let Some(hex) = theme::normalize_color_input(v) {
+                        prefs.custom_map_theme.accent = hex;
                     }
                 }
                 "layout" => {
@@ -833,6 +861,23 @@ impl AppPrefs {
             } else {
                 "light"
             }
+        ));
+        // T34：导图主题与界面深浅分开持久化；自定义颜色规范化保存。
+        out.push_str(&format!("map_theme={}\n", self.map_theme.id()));
+        out.push_str(&format!(
+            "map_custom_bg={}\n",
+            theme::normalize_color_input(&self.custom_map_theme.background)
+                .unwrap_or_else(|| theme::to_hex(theme::CANVAS_BG))
+        ));
+        out.push_str(&format!(
+            "map_custom_root={}\n",
+            theme::normalize_color_input(&self.custom_map_theme.root_fill)
+                .unwrap_or_else(|| theme::to_hex(theme::ROOT_FILL))
+        ));
+        out.push_str(&format!(
+            "map_custom_accent={}\n",
+            theme::normalize_color_input(&self.custom_map_theme.accent)
+                .unwrap_or_else(|| theme::to_hex(theme::BRANCH_COLORS[0]))
         ));
         out.push_str(&format!(
             "layout={}\n",
@@ -1392,6 +1437,8 @@ impl FreemindApp {
         let style = LayoutStyle {
             mode: prefs.layout_mode,
             max_text_w: if prefs.auto_wrap { Some(280.0) } else { None },
+            map_theme: prefs.map_theme,
+            custom_map_theme: prefs.custom_map_theme.clone(),
             ..Default::default()
         };
         Self {
@@ -3119,6 +3166,60 @@ impl FreemindApp {
         }
     }
 
+    /// 切换导图主题（T34）：只改变画布/导出配色，不改文档、不产生撤销、不更新时间戳。
+    ///
+    /// 与界面深浅（`prefs.theme`）完全独立；切换界面主题不会调用本方法。
+    pub(crate) fn set_map_theme(&mut self, ctx: &Context, map_theme: MapTheme) {
+        if self.style.map_theme == map_theme && self.prefs.map_theme == map_theme {
+            return;
+        }
+        self.style.map_theme = map_theme;
+        self.prefs.map_theme = map_theme;
+        self.style.custom_map_theme = self.prefs.custom_map_theme.clone();
+        self.persist_theme_prefs();
+        self.set_status(ctx, format!("已切换导图主题：{}", map_theme.label()));
+        ctx.request_repaint();
+    }
+
+    /// 更新自定义导图主题颜色（T34）；自动选中“自定义”主题。
+    ///
+    /// 仅影响画布/导出配色，不修改文档数据；非法/未变化时不写偏好。
+    pub(crate) fn set_custom_map_colors(
+        &mut self,
+        ctx: &Context,
+        background: egui::Color32,
+        root_fill: egui::Color32,
+        accent: egui::Color32,
+    ) {
+        let next = CustomMapTheme {
+            background: theme::to_hex(background),
+            root_fill: theme::to_hex(root_fill),
+            accent: theme::to_hex(accent),
+        };
+        let next_theme = MapTheme::Custom;
+        if self.prefs.custom_map_theme == next
+            && self.style.custom_map_theme == next
+            && self.style.map_theme == next_theme
+            && self.prefs.map_theme == next_theme
+        {
+            return;
+        }
+        self.style.map_theme = next_theme;
+        self.prefs.map_theme = next_theme;
+        self.style.custom_map_theme = next.clone();
+        self.prefs.custom_map_theme = next;
+        self.persist_theme_prefs();
+        self.set_status(ctx, "已更新自定义导图主题颜色");
+        ctx.request_repaint();
+    }
+
+    /// 持久化主题偏好；单元测试下不写真实用户配置目录（避免测试污染本机偏好）。
+    fn persist_theme_prefs(&self) {
+        if !cfg!(test) {
+            self.prefs.save();
+        }
+    }
+
     pub(crate) fn set_layout_mode(&mut self, ctx: &Context, mode: LayoutMode) {
         if self.style.mode != mode {
             self.style.mode = mode;
@@ -3826,6 +3927,42 @@ impl FreemindApp {
             self.append_fresh_tab(false);
             self.set_status(ctx, "已新建思维导图（新标签页）");
         }
+        self.tabs.session_dirty = true;
+    }
+
+    /// 从内置内容模板新建文档副本（T34：会议 / 项目 / 学习 / SWOT）。
+    ///
+    /// 模板本身是只读定义，每次构建全新导图；用户编辑的是副本，不会改动模板。
+    /// 复用空白未命名标签页或新开标签页，保留其它标签页及其未保存修改；新文档未保存
+    /// （无路径、脏标记为 true），不会写入任何模板文件。
+    pub(crate) fn action_new_from_template(&mut self, kind: TemplateKind, ctx: &Context) {
+        if self.tabs.pending_close.is_some() {
+            self.set_status(ctx, "请先处理标签页关闭确认");
+            return;
+        }
+        self.clear_import_dialogs(ctx);
+        if self.editing.is_some() {
+            self.commit_edit(ctx);
+        }
+        if !self.current_tab_is_pristine_blank() {
+            self.append_fresh_tab(false);
+        }
+        self.reset_transient_state();
+        self.map = templates::build(kind);
+        self.time_baseline = self.map.clone();
+        self.undo.clear();
+        self.redo.clear();
+        self.select_only(self.map.root.id);
+        self.file_path = None;
+        // 模板内容尚未保存到文件，标记为未保存，关闭时会提示保存以免内容丢失。
+        self.dirty = true;
+        self.map_rev = self.map_rev.wrapping_add(1);
+        self.fit_pending = true;
+        self.cached_title.clear();
+        self.set_status(
+            ctx,
+            format!("已从模板新建：{}（副本未保存，可另存为 .mm）", kind.label()),
+        );
         self.tabs.session_dirty = true;
     }
 
@@ -11031,7 +11168,8 @@ impl eframe::App for FreemindApp {
         if self.prefs.show_inspector && !self.png_need_frame {
             self.inspector_panel(ctx);
         }
-        let bg = self.prefs.theme.canvas_bg();
+        // T34：中央区域背景跟随导图主题（与界面深浅分离）。
+        let bg = self.style.map_palette().canvas_bg;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(bg))
             .show(ctx, |ui| {
@@ -13495,6 +13633,180 @@ mod tests {
         app.clear_selection();
         assert_eq!(app.clear_selected_appearance(&ctx), 0);
         assert!(app.undo.is_empty());
+    }
+
+    #[test]
+    fn t34_界面深浅与导图主题分离且自定义主题持久化() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "分支", None).unwrap();
+        let _a1 = app.map.add_child(a, "子节点", None).unwrap();
+        app.map.find_mut(a).unwrap().created = Some("100".into());
+        app.map.find_mut(a).unwrap().modified = Some("200".into());
+        app.time_baseline = app.map.clone();
+        let before = mm::to_xml(&app.map).unwrap();
+        assert!(!app.dirty);
+        assert!(app.undo.is_empty());
+        let classic = app.style.map_palette();
+        // 界面深浅独立：切换界面深浅不改变导图主题调色板。
+        app.prefs.theme = ThemeMode::Dark;
+        assert_eq!(app.style.map_palette(), classic);
+        assert_eq!(app.style.map_theme, MapTheme::Classic);
+        app.prefs.theme = ThemeMode::Light;
+        assert_eq!(app.style.map_palette(), classic);
+
+        // 切换导图主题：不改文档、不产生撤销、不标记脏、不更新时间戳。
+        app.set_map_theme(&ctx, MapTheme::Business);
+        assert_eq!(app.style.map_theme, MapTheme::Business);
+        assert_eq!(app.prefs.map_theme, MapTheme::Business);
+        let business = app.style.map_palette();
+        assert_ne!(business, classic);
+        assert_eq!(
+            business.canvas_bg,
+            egui::Color32::from_rgb(0xF8, 0xFA, 0xFC)
+        );
+        assert_eq!(
+            business.branch_color(0),
+            egui::Color32::from_rgb(0x2B, 0x6C, 0xB0)
+        );
+        assert!(app.undo.is_empty());
+        assert!(!app.dirty);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+        assert_eq!(app.map.find(a).unwrap().modified.as_deref(), Some("200"));
+        // 界面深浅改变后导图主题仍保持不变。
+        app.prefs.theme = ThemeMode::Dark;
+        assert_eq!(app.style.map_palette(), business);
+        app.prefs.theme = ThemeMode::Light;
+        assert_eq!(app.style.map_palette(), business);
+
+        // 只读模式下切换导图主题（视图/偏好）允许，且仍不改文档。
+        app.prefs.read_only = true;
+        app.set_map_theme(&ctx, MapTheme::Print);
+        assert_eq!(app.style.map_theme, MapTheme::Print);
+        assert_eq!(
+            app.style.map_palette().canvas_bg,
+            egui::Color32::WHITE,
+            "打印主题应为白底"
+        );
+        assert!(app.undo.is_empty());
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+        app.prefs.read_only = false;
+
+        // 自定义主题：背景/根节点/主色进入调色板；其余分支色由主色派生且互不相同。
+        app.set_custom_map_colors(
+            &ctx,
+            egui::Color32::from_rgb(0x10, 0x20, 0x30),
+            egui::Color32::from_rgb(0x40, 0x50, 0x60),
+            egui::Color32::from_rgb(0xFF, 0x88, 0x00),
+        );
+        assert_eq!(app.style.map_theme, MapTheme::Custom);
+        assert_eq!(app.prefs.map_theme, MapTheme::Custom);
+        let custom = app.style.map_palette();
+        assert_eq!(custom.canvas_bg, egui::Color32::from_rgb(0x10, 0x20, 0x30));
+        assert_eq!(custom.root_fill, egui::Color32::from_rgb(0x40, 0x50, 0x60));
+        assert_eq!(
+            custom.branch_color(0),
+            egui::Color32::from_rgb(0xFF, 0x88, 0x00)
+        );
+        assert!(custom.dark);
+        for i in 1..8 {
+            assert_ne!(
+                custom.branch_color(i),
+                custom.branch_color(0),
+                "派生分支色应不同"
+            );
+        }
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+        // 偏好往返保留主题与自定义颜色。
+        let text = app.prefs.to_text();
+        let back = AppPrefs::from_text(&text);
+        assert_eq!(back.map_theme, MapTheme::Custom);
+        assert_eq!(back.custom_map_theme, app.prefs.custom_map_theme);
+        assert_eq!(back.custom_map_theme.background, "#102030");
+        assert_eq!(back.custom_map_theme.root_fill, "#405060");
+        assert_eq!(back.custom_map_theme.accent, "#ff8800");
+        assert_eq!(back.theme, ThemeMode::Light);
+
+        // 非法/缺失配置回退默认；合法 RGB/HEX 输入规范化。
+        let bad = AppPrefs::from_text(
+            "map_theme=weird\nmap_custom_bg=not-a-color\nmap_custom_root=#12\nmap_custom_accent=rgb(999,0,0)\n",
+        );
+        assert_eq!(bad.map_theme, MapTheme::Classic);
+        assert_eq!(bad.custom_map_theme, CustomMapTheme::default());
+        let good = AppPrefs::from_text(
+            "map_theme=custom\nmap_custom_bg=rgb(10, 20, 30)\nmap_custom_root=#abc\nmap_custom_accent=#FF8800\ntheme=dark\n",
+        );
+        assert_eq!(good.map_theme, MapTheme::Custom);
+        assert_eq!(good.theme, ThemeMode::Dark);
+        assert_eq!(good.custom_map_theme.background, "#0a141e");
+        assert_eq!(good.custom_map_theme.root_fill, "#aabbcc");
+        assert_eq!(good.custom_map_theme.accent, "#ff8800");
+        // 自定义主题的非法颜色在调色板中回退经典默认，不 panic。
+        let fallback = theme::map_palette(
+            MapTheme::Custom,
+            &CustomMapTheme {
+                background: "not-a-color".into(),
+                root_fill: "not-a-color".into(),
+                accent: "not-a-color".into(),
+            },
+        );
+        assert_eq!(fallback.canvas_bg, theme::CANVAS_BG);
+        assert_eq!(fallback.root_fill, theme::ROOT_FILL);
+        assert_eq!(fallback.branch_color(0), theme::BRANCH_COLORS[0]);
+    }
+
+    #[test]
+    fn t34_从模板新建副本不改模板且保留其它标签页() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        // 当前文档有内容修改，不能被模板覆盖。
+        let own = app.map.add_child(root, "原有事项", None).unwrap();
+        app.map.find_mut(own).unwrap().note = Some("原备注".into());
+        app.dirty = true;
+        // 从会议模板新建：当前不是空白页，应新开标签页。
+        app.action_new_from_template(TemplateKind::Meeting, &ctx);
+        assert_eq!(app.tabs.entries.len(), 2);
+        assert_eq!(app.map.root.text, "会议纪要");
+        assert!(app.dirty, "模板内容未保存，应标记未保存");
+        assert!(app.file_path.is_none());
+        assert!(app.undo.is_empty());
+        assert!(app.status.contains("会议纪要"), "{}", app.status);
+        assert!(app.tabs.entries[0]
+            .doc
+            .map
+            .find(own)
+            .is_some_and(|n| n.note.as_deref() == Some("原备注")));
+        assert_eq!(app.tabs.entries[0].doc.map.root.text, "根");
+        // 编辑当前副本：再建项目模板时不得复用被改过的副本内容。
+        app.map.root.text = "被我改过的会议副本".into();
+        app.action_new_from_template(TemplateKind::Project, &ctx);
+        assert_eq!(app.tabs.entries.len(), 3);
+        assert_eq!(app.map.root.text, "项目计划");
+        assert_eq!(
+            app.tabs.entries[1].doc.map.root.text, "被我改过的会议副本",
+            "上一标签页的编辑应保留"
+        );
+        // 模板定义本身不受用户修改影响（重新构建仍是原始结构）。
+        let fresh = templates::build(TemplateKind::Meeting);
+        assert_eq!(fresh.root.text, "会议纪要");
+        assert!(fresh.root.children.iter().any(|c| c.text == "会议信息"));
+        // 新建后撤销栈为空（模板副本是全新文档）。
+        assert!(app.undo.is_empty());
+        // 空白未命名标签页可直接复用，不额外开标签页。
+        let mut blank = test_app();
+        blank.action_new_from_template(TemplateKind::Swot, &ctx);
+        assert_eq!(blank.tabs.entries.len(), 1);
+        assert_eq!(blank.map.root.text, "SWOT 分析");
+        assert!(blank
+            .map
+            .root
+            .children
+            .iter()
+            .any(|c| c.text.contains("Strengths")));
+        assert!(blank.dirty);
+        assert!(blank.file_path.is_none());
     }
 
     #[test]

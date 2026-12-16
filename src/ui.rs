@@ -8,7 +8,8 @@ use crate::model::{
     node_title_plain, AttributeDuplicatePolicy, ChildSort, FilterColorField, FilterCondition,
     FilterLogic, FilterTimeField, FilterTimeOp, Node, NodeFont, NodeId, SearchRange, SearchScope,
 };
-use crate::theme::{self, ThemeMode};
+use crate::templates::TemplateKind;
+use crate::theme::{self, MapTheme, ThemeMode};
 use eframe::egui::{self, Align2, Color32, Context, Key, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 /// 导出设置窗口里的分支名称摘要：折叠空白并限长。
@@ -560,6 +561,19 @@ impl FreemindApp {
             self.action_new(ctx);
             ui.close_menu();
         }
+        // T34：从内置内容模板新建副本（会议 / 项目 / 学习 / SWOT）。
+        ui.menu_button("从模板新建", |ui| {
+            for kind in TemplateKind::ALL {
+                if ui
+                    .button(kind.label())
+                    .on_hover_text("基于内置模板创建一份新副本，不会修改模板")
+                    .clicked()
+                {
+                    self.action_new_from_template(kind, ctx);
+                    ui.close_menu();
+                }
+            }
+        });
         if ui.button(tr(lang, "打开… (Ctrl+O)")).clicked() {
             self.action_open(ctx);
             ui.close_menu();
@@ -1317,7 +1331,8 @@ impl FreemindApp {
                 ui.close_menu();
             }
         });
-        ui.menu_button(tr(lang, "主题外观"), |ui| {
+        // T34：界面深浅与导图主题分离为两个独立菜单。
+        ui.menu_button("界面深浅", |ui| {
             if ui
                 .selectable_label(self.prefs.theme == ThemeMode::Light, tr(lang, "浅色纸张"))
                 .clicked()
@@ -1332,6 +1347,54 @@ impl FreemindApp {
                 self.set_theme(ctx, ThemeMode::Dark);
                 ui.close_menu();
             }
+        });
+        ui.menu_button("导图主题", |ui| {
+            for theme in MapTheme::ALL {
+                let selected = self.style.map_theme == theme;
+                if ui
+                    .selectable_label(
+                        selected,
+                        format!("{}（{}）", theme.label(), theme.description()),
+                    )
+                    .clicked()
+                {
+                    self.set_map_theme(ctx, theme);
+                    ui.close_menu();
+                }
+            }
+            ui.separator();
+            ui.label(
+                egui::RichText::new("自定义颜色（修改后自动使用“自定义”主题）")
+                    .small()
+                    .color(self.prefs.theme.text_muted()),
+            );
+            let (bg, root, accent) = self.prefs.custom_map_theme.colors();
+            let mut rgb_bg = [bg.r(), bg.g(), bg.b()];
+            let mut rgb_root = [root.r(), root.g(), root.b()];
+            let mut rgb_accent = [accent.r(), accent.g(), accent.b()];
+            let mut changed = false;
+            ui.horizontal(|ui| {
+                ui.label("背景");
+                changed |= egui::color_picker::color_edit_button_srgb(ui, &mut rgb_bg).changed();
+                ui.label("根节点");
+                changed |= egui::color_picker::color_edit_button_srgb(ui, &mut rgb_root).changed();
+                ui.label("主色");
+                changed |=
+                    egui::color_picker::color_edit_button_srgb(ui, &mut rgb_accent).changed();
+            });
+            if changed {
+                self.set_custom_map_colors(
+                    ctx,
+                    Color32::from_rgb(rgb_bg[0], rgb_bg[1], rgb_bg[2]),
+                    Color32::from_rgb(rgb_root[0], rgb_root[1], rgb_root[2]),
+                    Color32::from_rgb(rgb_accent[0], rgb_accent[1], rgb_accent[2]),
+                );
+            }
+            ui.label(
+                egui::RichText::new("导图主题只影响画布与导出配色；界面深浅独立设置")
+                    .small()
+                    .color(self.prefs.theme.text_muted()),
+            );
         });
         let mut wrap = self.prefs.auto_wrap;
         if ui.checkbox(&mut wrap, tr(lang, "长文本自动折行")).changed() {

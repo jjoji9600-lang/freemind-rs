@@ -117,7 +117,8 @@ impl FreemindApp {
             self.ensure_node_visible(id, rect);
         }
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, self.prefs.theme.canvas_bg());
+        // T34：画布背景由导图主题决定，与界面深浅分离。
+        painter.rect_filled(rect, 0.0, self.style.map_palette().canvas_bg);
 
         // 计算缩略图区域（用于阻止主画布抢占缩略图交互）
         let minimap_rect = if self.prefs.show_minimap
@@ -986,6 +987,8 @@ impl FreemindApp {
         canvas: Rect,
         zoom: f32,
     ) {
+        // T34：连线默认颜色跟随导图主题调色板。
+        let pal = self.style.map_palette();
         let Some(pb) = self.layout.boxes.get(&parent.id) else {
             return;
         };
@@ -1014,7 +1017,7 @@ impl FreemindApp {
             let shape = theme::edge_shape(c);
             if shape != theme::EdgeShape::Hidden && segment_visible(p1, p2, width.max(2.0), canvas)
             {
-                let stroke = Stroke::new(width, theme::edge_color_for(c, cb.branch));
+                let stroke = Stroke::new(width, theme::edge_color_for_palette(c, cb.branch, &pal));
                 let mid = (p2.x - p1.x).abs() * 0.5;
                 let s = if cb.side == Side::Left { -1.0 } else { 1.0 };
                 let c1 = pos2(p1.x + s * mid, p1.y);
@@ -1216,7 +1219,8 @@ impl FreemindApp {
     ) {
         let rect = self.view.rect_to_screen(canvas, nb.rect);
         let z = self.view.zoom;
-        let vis = theme::node_visual_themed(node, nb.branch, nb.depth, self.prefs.theme);
+        let pal = self.style.map_palette();
+        let vis = theme::node_visual_with_palette(node, nb.branch, nb.depth, &pal);
 
         // 云框（在节点下层，兼容无 COLOR 属性的 <cloud/>；T35：形状与填色）
         if let Some(cloud_raw) = node.cloud.as_deref() {
@@ -1310,7 +1314,7 @@ impl FreemindApp {
                 pos2(rect.right() + 9.0 * z, rect.center().y)
             };
             let r = (8.0 * z).max(4.0);
-            let fill = if self.prefs.theme.is_dark() {
+            let fill = if pal.dark {
                 Color32::from_rgb(0x1F, 0x24, 0x30)
             } else {
                 Color32::WHITE
@@ -1319,14 +1323,14 @@ impl FreemindApp {
             painter.circle_stroke(
                 c,
                 r,
-                Stroke::new((1.2 * z).max(1.0), theme::branch_color(nb.branch)),
+                Stroke::new((1.2 * z).max(1.0), pal.branch_color(nb.branch)),
             );
             painter.text(
                 c,
                 Align2::CENTER_CENTER,
                 nb.hidden_children.to_string(),
                 FontId::proportional((9.0 * z).max(6.0)),
-                theme::branch_color(nb.branch),
+                pal.branch_color(nb.branch),
             );
         }
 
@@ -1428,8 +1432,9 @@ impl FreemindApp {
             .map(|n| self.style.node_font_size(n, nb.depth))
             .unwrap_or_else(|| self.style.font_size(nb.depth));
         let font_size = quantize(base_font * self.view.zoom).max(8.0);
+        let pal = self.style.map_palette();
         let text_color = node_ref
-            .map(|n| theme::node_visual_themed(n, nb.branch, nb.depth, self.prefs.theme).text)
+            .map(|n| theme::node_visual_with_palette(n, nb.branch, nb.depth, &pal).text)
             .unwrap_or(theme::TEXT_DARK);
         let editor_font = node_ref
             .map(|n| text::node_font_id(font_size, n, text::node_is_bold(n, nb.depth)))
@@ -1537,7 +1542,8 @@ impl FreemindApp {
         };
         let size = nb.rect.size() * self.view.zoom;
         let r = Rect::from_center_size(d.pointer, size);
-        let vis = theme::node_visual_themed(node, nb.branch, nb.depth, self.prefs.theme);
+        let pal = self.style.map_palette();
+        let vis = theme::node_visual_with_palette(node, nb.branch, nb.depth, &pal);
         let radius = match vis.shape {
             theme::NodeShape::Bubble => (r.height() * 0.5).max(2.0),
             _ => (6.0 * self.view.zoom).max(2.0),
@@ -1577,7 +1583,8 @@ impl FreemindApp {
             return;
         }
 
-        let (bg, border) = if self.prefs.theme.is_dark() {
+        let pal = self.style.map_palette();
+        let (bg, border) = if pal.dark {
             (
                 Color32::from_rgba_unmultiplied(0x1E, 0x24, 0x33, 225),
                 Color32::from_rgb(0x47, 0x55, 0x69),
@@ -1624,9 +1631,9 @@ impl FreemindApp {
                 }
             }
             let c = if *id == root_id {
-                self.prefs.theme.root_fill()
+                pal.root_fill
             } else {
-                theme::branch_color(nb.branch)
+                pal.branch_color(nb.branch)
             };
             painter.rect_filled(r, 1.0, c);
         }

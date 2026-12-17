@@ -2,13 +2,37 @@
 
 > 仓库随本次任务提供的配套文档只有 `AGENTS.md` 与 `../freemind-rs-TODO.md`；ROADMAP.md / COMPATIBILITY.md / TEST_PLAN.md / CHANGELOG.md 模板未随附。本文件从 2026-12-15 起按批次记录交接；`COMPATIBILITY.md` 为 T10 补建的兼容矩阵。任务状态以 `../freemind-rs-TODO.md` 为准。
 
+## 2026-12-17 · 版本 0.5.2 准备中（未发布）：T46 展开节点折叠控件修复、版本升级至 0.5.2
+
+> 本地 `main` 为 `eb78791`（包含折叠修复 `f89c303` 与版本升级 `eb78791`），`origin/main` 仍为 `f89c303`（均未推送）；本次只改文档，不改变发布代码、版本或资产。v0.5.2 **尚未打 tag/尚未发布**；当前正式发布仍为 **v0.5.1**（2026-12-16T20:31:51Z，tag 指向 `da4607a`；v0.5.1 资产表、全部 SHA-256 与 v0.5.0 历史保留）；v0.5.2 新资产、校验和与发布验收待发布后更新。
+
+### T46 画布折叠控件修复（`f89c303`）
+
+- commit `f89c303`（`fix(T46): 展开的有子节点也显示画布折叠控件`）：此前画布用 `nb.hidden_children > 0` 判断是否绘制/响应折叠标记，而该字段只对已折叠节点大于 0，导致展开节点没有可点击控件、用户无法在画布上收起节点；现 `FreemindApp::has_fold_control` 在“已折叠且有隐藏子节点”或“展开但仍有未过滤子节点”时都显示控件：展开显示 `−`（点击收起），折叠显示隐藏子节点计数；叶子节点及子节点全被过滤隐藏的节点不显示；新增悬停提示“折叠/展开节点”；命中区域与绘制条件一致。仅改 `src/canvas.rs` + 回归测试 `t46_展开节点也有折叠控件而叶子与过滤后无可见子节点不显示`，无其它行为变化；不改变 `hidden_children` 导出标记、过滤/折叠状态、只读或撤销。
+
+### 版本升级至 0.5.2（`eb78791`，待发布）
+
+- `Cargo.toml`、`android/rust/Cargo.toml` 为 `0.5.2`；`Cargo.lock` 中 `freemind-rs`、`android/rust/Cargo.lock` 中 `freemind-rs` / `freemind-rs-android` 为 `0.5.2`；`android/app/build.gradle` 为 `versionCode 7` / `versionName "0.5.2"`（提交 `eb78791`，仅版本号/锁文件，尚无单独 CI）。
+
+### 测试、CI 与 i18n
+
+- 静态 `#[test]` 472 项（3 ignored；v0.5.1 为 471，新增 1 项 T46 回归测试）；Windows 本机/CI 468 passed、3 ignored（运行 471 项）；Linux Ubuntu 与 macOS CI 467 passed、3 ignored（运行 470 项）；`f89c303` 的 CI run **49961554866**（attempt 1）三平台全部通过（Ubuntu/macOS 467/3、Windows 468/3）；`eb78791` 仅版本号/锁文件、尚无单独 CI，本机英文 locale 468/3。
+- i18n 仍 1876 条（静态 1489 + 模板 387；本次悬停提示复用既有“折叠/展开节点”资源，未新增；v0.5.0 实际 1867 条，旧 1833 已纠正）。
+- 历史 CI：`da4607a` run 49898139558 attempt 1 三平台通过、`808abeb` run 49889660487 attempt 1、`8ff1bcc` run 49881307455、`ec33d2f` run 49875694075 attempt 2（attempt 1 macOS 因 runner 排队 15 分钟取消，基础设施；同提交 Release run 49874608103 成功）、`5b8a9c5` run 49870461025、`78fc9fb` run 49864295200 三平台通过；`593162b` 失败→`95cf252` 修复（当时 macOS 因 runner 排队取消）、`537f912` 失败→`4033b85` 修复、T05 run 49793894294 通过记录保留。
+
+### 状态
+
+- T57/T59/T60/T79/T80/T81 维持 `[x]`（原有限制不变；T81 仅 Windows 安装包范围；v0.5.1 再发布验收记录保留；v0.5.2 再发布/再验收待发布后更新）；T46 已 `[x]` 并补此修复；T73 可选离线拼写检查未实现；T05–T78 既有状态不变；v0.5.1/v0.5.0 历史发布记录保留。
+
 ## 2026-12-17 · 正式发布 v0.5.1（GitHub Release、资产/CI 验收与发布后记录）
+
+> **当前正式发布仍为 v0.5.1；本段为 v0.5.1 发布记录。** v0.5.2 准备状态见顶部章节。
 
 ### 发布结果
 
-- GitHub Release [v0.5.1](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.5.1) 已正式发布（非草稿/非预发布），发布时间 **2026-12-16T20:31:51Z**（北京时间 2026-12-17 04:31:51）；v0.5.1 tag 指向 `da4607a`；当前 `main`/`origin/main` 为 `da4607a`（已推送）；本次发布后文档提交仅改文档，不改变 tag 发布代码 `da4607a`、版本或资产。`v0.5.0` 历史发布记录与资产表保留（tag `ec33d2f`，2026-12-16T18:43:58Z）。
+- GitHub Release [v0.5.1](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.5.1) 已正式发布（非草稿/非预发布），发布时间 **2026-12-16T20:31:51Z**（北京时间 2026-12-17 04:31:51）；v0.5.1 tag 指向 `da4607a`；v0.5.1 发布时 `main`/`origin/main` 为 `da4607a`（已推送）；本次发布后文档提交仅改文档，不改变 tag 发布代码 `da4607a`、版本或资产。`v0.5.0` 历史发布记录与资产表保留（tag `ec33d2f`，2026-12-16T18:43:58Z）。
 - 发布工作流 **run 49896732520（attempt 1）一次成功**：Android、Windows、Linux、macOS 四构建 job 与 Publish GitHub Release 全部成功；Windows/Linux/macOS 便携包 smoke、Verify Windows installer lifecycle、`SHA256SUMS` 生成/校验/上传均成功；**未发生首发失败或移 tag**。
-- 当前 main CI：`da4607a` 的 run **49898139558（attempt 1）三平台全部通过**（Ubuntu/macOS 466 passed、3 ignored，运行 469 项；Windows 467 passed、3 ignored，运行 470 项；Linux：fmt + Clippy + test；Windows/macOS：test）。
+- v0.5.1 tag `da4607a` 的 main CI：run **49898139558（attempt 1）三平台全部通过**（Ubuntu/macOS 466 passed、3 ignored，运行 469 项；Windows 467 passed、3 ignored，运行 470 项；Linux：fmt + Clippy + test；Windows/macOS：test）。
 - 历史 CI：`808abeb` 的 run 49889660487（attempt 1）三平台通过（Ubuntu/macOS 466/3、Windows 467/3）；`8ff1bcc` 的 run 49881307455 三平台通过；`ec33d2f` 的 run 49875694075 attempt 2 三平台通过（attempt 1 的 macOS 因排队 15 分钟无 runner 被系统取消，基础设施；同提交 Release run 49874608103 成功）；`5b8a9c5` run 49870461025、`78fc9fb` run 49864295200 三平台通过；`593162b` 失败→`95cf252` 修复（当时 macOS 因 runner 排队取消）、`537f912` 失败→`4033b85` 修复、T05 run 49793894294 通过记录保留。
 - 测试与资源：静态 `#[test]` 471 项（3 ignored）；Windows 本机/CI 467 passed、3 ignored（运行 470 项）；Linux Ubuntu 与 macOS CI 466 passed、3 ignored（运行 469 项；Ubuntu/macOS 运行 `print_unix::tests::t60_unix_真实命令执行器执行与缺失命令 ... ok`）；本地 fmt/Clippy（Rust 1.100）/英文 locale 通过。i18n 当前 1876 条（静态 1489 + 模板 387；T60 Unix +4 静态/+5 模板）；v0.5.0 实际 1867 条（1485+382）；旧文档 1833 为多行 `(` 元组漏数的行数口径，已纠正；旧 1833 仅作更正说明保留。
 
@@ -32,7 +56,7 @@
 - 版本升级（`3f2ce55`，包含在 v0.5.1 tag `da4607a` 中）：`Cargo.toml`、`android/rust/Cargo.toml` 为 `0.5.1`；`Cargo.lock` 中 `freemind-rs`、`android/rust/Cargo.lock` 中 `freemind-rs` / `freemind-rs-android` 均为 `0.5.1`；`android/app/build.gradle` 为 `versionCode 6` / `versionName "0.5.1"`。
 - **T60 系统打印 `[x]`（带限制）**：Windows 切片（5b8a9c5 起）保留 winspool 枚举设备/默认、页码范围、取消（后台生成/写盘前；提交 OS 后无法取消）、无打印机/设备不存在/提交失败提示、虚拟打印=多页 PDF、ShellExecuteW `"printto"` 交默认 PDF 关联程序；Linux/macOS CUPS（808abeb，新 `src/print_unix.rs` 1182 行 + print.rs/app.rs/ui.rs/lib.rs/i18n_data.rs，无新依赖、未改 Cargo 版本）：`lpstat -a` 枚举队列、`lpstat -d` 默认、`lp -d <queue> -P <pages> -- <tmp.pdf>` 分页提交（PDF 已按用户范围筛选为 1..N；`-P` 限制输出页）；队列名保守白名单、逐项 argv 无 shell；lpstat/lp 缺失、启动失败、非零退出、信号终止、无队列/无默认、无设备/空页数等均有错误提示与 UI CUPS 诊断；临时 PDF 在提交返回后清理；取消仍只保证提交前（T70 契约；交给 lp/OS 后无法取消）；Android/非 Windows 非 Unix 仍仅打印到文件。
 - T60 限制/未验证（保留）：真实物理打印机和真实 CUPS 命令未在本机/CI 实际执行（测试用假执行器；Linux CI 另有 Unix-only 真实 Command 执行器/缺失命令测试）；Windows ShellExecute `printto` 仍未实测；CUPS 同步 `lpstat` 可能阻塞 UI；队列名白名单拒绝非 ASCII/额外标点；CUPS 返回即认为文件已被接收故随后清理临时 PDF；提交 OS 后不可取消；T59 固定全图全部展开、跨页缝可能切开节点、每页 360px 缩略图连续重建、真实鼠标按钮未逐一点击手测（截图/离屏渲染验证）等限制保留；Windows 切片既有临时打印 PDF 留在 `%TEMP%\freemind-rs-print` 不自动清理的记录保留，CUPS 路径在提交返回后清理。
-- 验收：**T79 发布验收、T80 打包验证、T81 安装和升级均保持 `[x]`**（T81 仅 Windows 安装包范围；v0.5.1 已重新发布并完成再发布验收：发布工作流 run 49896732520、当前 main CI run 49898139558 attempt 1、资产大小/SHA-256 与 `SHA256SUMS`/digest 核验、Windows 便携包本地干净中文路径冒烟均通过；v0.5.0 历史资产与验收记录保留）；T57/T59 `[x]`（带限制）；T60 `[x]`（带限制）；T73 可选离线拼写检查未实现；T05–T78 既有状态不变。T79 限制保留：T05（`a59d91f`）FreeMind 1.0.1 原版互操作与 T27 此前原版重开验证、本次未重跑完整原版 GUI 重开、T69/T70 性能沿用此前实测（最终整合后未重跑基准）；不新增 Freeplane 验收声明。
+- 验收：**T79 发布验收、T80 打包验证、T81 安装和升级均保持 `[x]`**（T81 仅 Windows 安装包范围；v0.5.1 已重新发布并完成再发布验收：发布工作流 run 49896732520、v0.5.1 tag `da4607a` 的 main CI run 49898139558 attempt 1、资产大小/SHA-256 与 `SHA256SUMS`/digest 核验、Windows 便携包本地干净中文路径冒烟均通过；v0.5.0 历史资产与验收记录保留）；T57/T59 `[x]`（带限制）；T60 `[x]`（带限制）；T73 可选离线拼写检查未实现；T05–T78 既有状态不变。T79 限制保留：T05（`a59d91f`）FreeMind 1.0.1 原版互操作与 T27 此前原版重开验证、本次未重跑完整原版 GUI 重开、T69/T70 性能沿用此前实测（最终整合后未重跑基准）；不新增 Freeplane 验收声明。
 
 ## 2026-12-17 · 正式发布 v0.5.0（GitHub Release、资产/CI 验收与发布后记录）
 

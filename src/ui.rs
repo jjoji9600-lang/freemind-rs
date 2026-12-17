@@ -169,8 +169,8 @@ enum ColorSubmit {
     Invalid,
 }
 
-/// 样式面板收集的外观修改闭包（同一帧合并为一次 `update_node_look`）。
-type NodeLookChange = Box<dyn FnOnce(&mut Node)>;
+/// 样式面板收集的外观修改闭包（同一帧合并为一次 `update_node_look`；多选时对每个选中节点应用）。
+type NodeLookChange = Box<dyn Fn(&mut Node)>;
 
 /// HEX/RGB 取色输入框（T32）：支持 `#RGB`、`#RRGGBB`、`rgb(r,g,b)`、`rgba(...)`、
 /// `r,g,b` 与 `r g b`。仅在回车或点击“应用”时提交，非法输入不修改节点。
@@ -485,6 +485,28 @@ impl FreemindApp {
                             .find(id)
                             .map(|n| n.icons.clone())
                             .unwrap_or_default();
+                        let selected_snapshot = self.selected_ids();
+                        let selected_count = selected_snapshot.len();
+                        let selected_icon_nodes = selected_snapshot
+                            .iter()
+                            .filter(|id| {
+                                self.map
+                                    .find(**id)
+                                    .map(|n| !n.icons.is_empty())
+                                    .unwrap_or(false)
+                            })
+                            .count();
+                        if selected_count > 1 {
+                            let hint_color = ui.visuals().weak_text_color();
+                            ui.label(
+                                egui::RichText::new(crate::ui_fmt!(
+                                    "已选 {} 个节点：点击图标将批量应用到全部选中节点（主选节点图标高亮）",
+                                    selected_count
+                                ))
+                                .small()
+                                .color(hint_color),
+                            );
+                        }
                         if let Some(code) =
                             icon_palette_ui(
                                 ui,
@@ -497,16 +519,30 @@ impl FreemindApp {
                             self.toggle_node_icon(id, &code, ctx);
                             ui.close_menu();
                         }
-                        if !selected_icons.is_empty() && ui.button(tr(lang, "清除全部图标")).clicked() {
+                        let clear_label = if selected_count > 1 {
+                            crate::ui_fmt!("清除全部图标（{} 个选中）", selected_count)
+                        } else {
+                            tr(lang, "清除全部图标").to_string()
+                        };
+                        if selected_icon_nodes > 0 && ui.button(clear_label).clicked() {
                             self.clear_node_icons(id, ctx);
                             ui.close_menu();
                         }
                         ui.separator();
+                        let import_hover = if selected_count > 1 {
+                            crate::ui_fmt!(
+                                "导入 PNG/JPG/GIF/WebP/BMP 位图图标到地图 icons/（未保存时暂存），并添加到当前选中的 {} 个节点",
+                                selected_count
+                            )
+                        } else {
+                            crate::i18n::trc(
+                                "导入 PNG/JPG/GIF/WebP/BMP 位图图标到地图 icons/（未保存时暂存），并添加到当前节点",
+                            )
+                            .to_string()
+                        };
                         if ui
                             .button(crate::i18n::trc("导入自定义图标…"))
-                            .on_hover_text(
-                                crate::i18n::trc("导入 PNG/JPG/GIF/WebP/BMP 位图图标到地图 icons/（未保存时暂存），并添加到当前节点"),
-                            )
+                            .on_hover_text(import_hover)
                             .clicked()
                         {
                             self.import_custom_icon_dialog(ctx);
@@ -3672,7 +3708,18 @@ impl FreemindApp {
             self.attr_editor.edit_key.clear();
             self.attr_editor.edit_value.clear();
         }
-        let selected_count = self.selected_ids().len();
+        let selected_ids_snapshot = self.selected_ids();
+        let selected_count = selected_ids_snapshot.len();
+        // E-01：多选时图标/外观操作批量应用到全部选中节点；统计含图标的节点数用于标签与按钮。
+        let selected_icon_nodes = selected_ids_snapshot
+            .iter()
+            .filter(|id| {
+                self.map
+                    .find(**id)
+                    .map(|n| !n.icons.is_empty())
+                    .unwrap_or(false)
+            })
+            .count();
         // T37：自定义图标从当前地图目录的 icons/ 读取；未保存文档显示内存暂存。
         let icon_base_dir = self.map_base_dir();
         let custom_icon_usages = icons::collect_custom_icons(&self.map, icon_base_dir.as_deref());
@@ -3758,6 +3805,17 @@ impl FreemindApp {
                             .color(Color32::from_rgb(0xd9, 0x77, 0x06)),
                         );
                     }
+                    // E-01：明确多选时在面板内提示面板回显主选、操作批量应用到全部选中节点。
+                    if selected_count > 1 {
+                        ui.label(
+                            egui::RichText::new(crate::ui_fmt!(
+                                "已选 {} 个节点：外观/图标修改将批量应用到全部选中节点（面板回显主选节点）",
+                                selected_count
+                            ))
+                            .small()
+                            .color(theme::SELECTION),
+                        );
+                    }
                     // T41：显示创建/修改时间（未记录则显示“未记录”，兼容旧时间戳）。
                     ui.label(
                         egui::RichText::new(crate::ui_fmt!(
@@ -3794,6 +3852,15 @@ impl FreemindApp {
 
                     // 图标：已选列表（排序/移除，未知图标原样保留）+ 可检索/排序的图标网格
                     ui.label(egui::RichText::new(crate::i18n::trc("FreeMind 图标")).small().color(muted));
+                    if selected_count > 1 {
+                        ui.label(
+                            egui::RichText::new(crate::i18n::trc(
+                                "主选图标列表；排序/移除会同步到其它选中节点中的同名图标",
+                            ))
+                            .small()
+                            .color(muted),
+                        );
+                    }
                     if let Some(action) =
                         selected_icons_ui(ui, &node.icons, icon_base_dir.as_deref())
                     {
@@ -3825,21 +3892,45 @@ impl FreemindApp {
                             icon_click = Some(code);
                         }
                     });
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let import_hover = if selected_count > 1 {
+                            crate::ui_fmt!(
+                                "导入 PNG/JPG/GIF/WebP/BMP 位图到地图 icons/（未保存时暂存），并添加到当前选中的 {} 个节点；\n拒绝 SVG/脚本与超大/损坏文件；不移动或删除用户原件",
+                                selected_count
+                            )
+                        } else {
+                            crate::i18n::trc(
+                                "导入 PNG/JPG/GIF/WebP/BMP 位图到地图 icons/（未保存时暂存），并添加到当前节点；\n拒绝 SVG/脚本与超大/损坏文件；不移动或删除用户原件",
+                            )
+                            .to_string()
+                        };
                         if ui
                             .small_button(crate::i18n::trc("导入自定义图标…"))
-                            .on_hover_text(
-                                crate::i18n::trc("导入 PNG/JPG/GIF/WebP/BMP 位图到地图 icons/（未保存时暂存），并添加到当前节点；\n拒绝 SVG/脚本与超大/损坏文件；不移动或删除用户原件"),
-                            )
+                            .on_hover_text(import_hover)
                             .clicked()
                         {
                             import_custom_icon = true;
                         }
-                        if !node.icons.is_empty() && ui.small_button(crate::i18n::trc("清除全部图标")).clicked()
-                        {
+                        let has_any_icon = !node.icons.is_empty() || selected_icon_nodes > 0;
+                        let clear_label = if selected_count > 1 {
+                            crate::ui_fmt!("清除全部图标（{} 个选中）", selected_count)
+                        } else {
+                            crate::i18n::trc("清除全部图标").to_string()
+                        };
+                        if has_any_icon && ui.small_button(clear_label).clicked() {
                             icon_clear = true;
                         }
-                        if !node.icons.is_empty() {
+                        if selected_count > 1 {
+                            ui.label(
+                                egui::RichText::new(crate::ui_fmt!(
+                                    "主选 {} 个图标；{} 个选中节点含图标",
+                                    node.icons.len(),
+                                    selected_icon_nodes
+                                ))
+                                .small()
+                                .color(muted),
+                            );
+                        } else if !node.icons.is_empty() {
                             ui.label(
                                 egui::RichText::new(crate::ui_fmt!("已选 {} 个", node.icons.len()))
                                     .small()
@@ -3906,8 +3997,13 @@ impl FreemindApp {
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(crate::i18n::trc("节点外观")).small().color(muted));
+                        let reset_label = if selected_count > 1 {
+                            crate::ui_fmt!("一键重置外观（{} 个选中）", selected_count)
+                        } else {
+                            crate::i18n::trc("一键重置外观").to_string()
+                        };
                         if ui
-                            .small_button(crate::i18n::trc("一键重置外观"))
+                            .small_button(reset_label)
                             .on_hover_text(
                                 crate::i18n::trc("清除字体、文字色、背景、形状、边框、宽度/折行、内边距、云框与连线样式；\n保留文字、链接、备注、属性、图标与箭头"),
                             )
@@ -4092,7 +4188,13 @@ impl FreemindApp {
                         let mut width = node.border_width.unwrap_or(1.0);
                         ui.label(crate::i18n::trc("宽度"));
                         if ui
-                            .add(egui::Slider::new(&mut width, 0.5..=6.0).step_by(0.5))
+                            .add(
+                                egui::Slider::new(&mut width, 0.5..=6.0)
+                                    .step_by(0.5)
+                                    // E-01：已有值/默认值可能不在步长上（如 14.5 字号），
+                                    // 仅在用户编辑时夹取/对齐，避免首帧自动把值写回节点。
+                                    .clamping(egui::SliderClamping::Edits),
+                            )
                             .changed()
                         {
                             look_changes.push(Box::new(move |n: &mut Node| {
@@ -4159,6 +4261,7 @@ impl FreemindApp {
                             .add(
                                 egui::Slider::new(&mut max_w, 60.0..=800.0)
                                     .step_by(10.0)
+                                    .clamping(egui::SliderClamping::Edits)
                                     .suffix(" px"),
                             )
                             .changed()
@@ -4177,7 +4280,11 @@ impl FreemindApp {
                         let (mut pad_x, mut pad_y) = self.style.node_pad(node);
                         ui.label(crate::i18n::trc("内边距 水平"));
                         if ui
-                            .add(egui::Slider::new(&mut pad_x, 0.0..=40.0).step_by(1.0))
+                            .add(
+                                egui::Slider::new(&mut pad_x, 0.0..=40.0)
+                                    .step_by(1.0)
+                                    .clamping(egui::SliderClamping::Edits),
+                            )
                             .changed()
                         {
                             look_changes.push(Box::new(move |n: &mut Node| {
@@ -4186,7 +4293,11 @@ impl FreemindApp {
                         }
                         ui.label(crate::i18n::trc("垂直"));
                         if ui
-                            .add(egui::Slider::new(&mut pad_y, 0.0..=24.0).step_by(1.0))
+                            .add(
+                                egui::Slider::new(&mut pad_y, 0.0..=24.0)
+                                    .step_by(1.0)
+                                    .clamping(egui::SliderClamping::Edits),
+                            )
                             .changed()
                         {
                             look_changes.push(Box::new(move |n: &mut Node| {
@@ -4356,7 +4467,11 @@ impl FreemindApp {
                     ui.horizontal(|ui| {
                         ui.label(crate::i18n::trc("字号"));
                         if ui
-                            .add(egui::Slider::new(&mut size, 9.0..=32.0).step_by(1.0))
+                            .add(
+                                egui::Slider::new(&mut size, 9.0..=32.0)
+                                    .step_by(1.0)
+                                    .clamping(egui::SliderClamping::Edits),
+                            )
                             .changed()
                         {
                             look_changes.push(Box::new(move |n: &mut Node| {
@@ -4406,7 +4521,11 @@ impl FreemindApp {
                                 }));
                             } else {
                                 look_changes.push(Box::new(|n: &mut Node| {
-                                    n.cloud = Some(String::new());
+                                    // E-01 混合状态：只为未开启云框的选中节点补默认云框，
+                                    // 保留其它节点原有云框颜色/形状，避免意外覆盖。
+                                    if n.cloud.is_none() {
+                                        n.cloud = Some(String::new());
+                                    }
                                 }));
                             }
                         }
@@ -4584,7 +4703,11 @@ impl FreemindApp {
                         ui.horizontal(|ui| {
                             ui.label(crate::i18n::trc("线宽"));
                             if ui
-                                .add(egui::Slider::new(&mut width, 1.0..=6.0).step_by(0.5))
+                                .add(
+                                    egui::Slider::new(&mut width, 1.0..=6.0)
+                                        .step_by(0.5)
+                                        .clamping(egui::SliderClamping::Edits),
+                                )
                                 .changed()
                             {
                                 look_changes.push(Box::new(move |n: &mut Node| {
@@ -5089,7 +5212,7 @@ impl FreemindApp {
         }
         if !look_changes.is_empty() {
             self.update_node_look(id, crate::i18n::trc("已更新节点外观"), ctx, |n| {
-                for f in look_changes {
+                for f in &look_changes {
                     f(n);
                 }
             });

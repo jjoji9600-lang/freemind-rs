@@ -1607,6 +1607,16 @@ pub(crate) static EN_RESOURCES: &[(&str, &str)] = &[
     ("已删除属性名及其节点属性", "Attribute name and matching node attributes deleted"),
     ("属性名受注册表限制，未登记的名称不可使用", "Attribute name is restricted by the registry; unregistered names cannot be used"),
     ("属性值不在允许值列表中，未修改", "Attribute value is not in the allowed values list; not modified"),
+    // E-01 多选批量编辑：混合状态与批量操作提示（静态）
+    (
+        "主选图标列表；排序/移除会同步到其它选中节点中的同名图标",
+        "Icon list of the primary node; reordering/removing also affects matching icons on the other selected nodes",
+    ),
+    (
+        "所选节点没有可移动的图标",
+        "No movable icon on the selected nodes",
+    ),
+    ("选中的节点均无图标", "No icons on the selected nodes"),
 ];
 
 pub(crate) static EN_TEMPLATES: &[(&str, &str)] = &[
@@ -2068,5 +2078,94 @@ pub(crate) static EN_TEMPLATES: &[(&str, &str)] = &[
     (
         "CUPS 提交失败（lp {}）：{}",
         "CUPS submission failed (lp {}): {}",
+    ),
+    // E-01 多选批量编辑：批量外观/图标/分支方向/云框提示与面板标签
+    (
+        "已将 {} 个节点移到左侧分支",
+        "Moved {} nodes to the left branch",
+    ),
+    (
+        "已将 {} 个节点移到右侧分支",
+        "Moved {} nodes to the right branch",
+    ),
+    ("已为 {} 个节点移除图标", "Removed icon from {} nodes"),
+    ("已为 {} 个节点添加图标", "Added icon to {} nodes"),
+    ("已从 {} 个节点移除图标", "Removed the icon from {} nodes"),
+    ("已清除 {} 个节点图标", "Cleared icons on {} nodes"),
+    (
+        "已调整 {} 个节点的图标顺序",
+        "Reordered icons on {} nodes",
+    ),
+    (
+        "已导入自定义图标：{}（{}；选中节点均已有此图标）",
+        "Imported custom icon: {} ({}; all selected nodes already have this icon)",
+    ),
+    (
+        "已导入自定义图标：{}（{}）并添加到 {} 个选中节点（可撤销）",
+        "Imported custom icon: {} ({}) and added it to {} selected nodes (undoable)",
+    ),
+    (
+        "已更新 {} 个节点文字色",
+        "Updated text color of {} nodes",
+    ),
+    ("已更新 {} 个节点云框", "Updated cloud of {} nodes"),
+    (
+        "已更新 {} 个节点的字体",
+        "Updated font of {} nodes",
+    ),
+    ("已清除 {} 个节点的字体", "Cleared font of {} nodes"),
+    (
+        "已更新 {} 个节点的连线样式",
+        "Updated edge style of {} nodes",
+    ),
+    (
+        "已清除 {} 个节点的连线样式",
+        "Cleared edge style of {} nodes",
+    ),
+    ("已更新 {} 个节点外观", "Updated appearance of {} nodes"),
+    ("已重置 {} 个节点外观", "Reset appearance of {} nodes"),
+    (
+        "已选 {} 个节点：外观/图标修改将批量应用到全部选中节点（面板回显主选节点）",
+        "{} nodes selected: appearance/icon changes apply to all selected nodes (panel shows the primary node)",
+    ),
+    (
+        "清除全部图标（{} 个选中）",
+        "Clear All Icons ({} selected)",
+    ),
+    (
+        "导入 PNG/JPG/GIF/WebP/BMP 位图到地图 icons/（未保存时暂存），并添加到当前选中的 {} 个节点；\n拒绝 SVG/脚本与超大/损坏文件；不移动或删除用户原件",
+        "Import a PNG/JPG/GIF/WebP/BMP bitmap icon into the map's icons/ (staged until saved) and add it to the {} selected nodes;\nSVG/scripts and oversized/corrupt files are rejected; user files are not moved or deleted",
+    ),
+    (
+        "主选 {} 个图标；{} 个选中节点含图标",
+        "Primary node has {} icons; {} selected nodes have icons",
+    ),
+    (
+        "一键重置外观（{} 个选中）",
+        "Reset Appearance ({} selected)",
+    ),
+    (
+        "已选 {} 个节点：点击图标将批量应用到全部选中节点（主选节点图标高亮）",
+        "{} nodes selected: clicking an icon applies it to all selected nodes (palette highlights the primary node's icons)",
+    ),
+    (
+        "导入 PNG/JPG/GIF/WebP/BMP 位图图标到地图 icons/（未保存时暂存），并添加到当前选中的 {} 个节点",
+        "Import a PNG/JPG/GIF/WebP/BMP bitmap icon into the map's icons/ (staged until saved) and add it to the {} selected nodes",
+    ),
+    (
+        "批量应用到 {} 个选中节点",
+        "Apply to {} selected nodes",
+    ),
+    (
+        "清除节点图标（{} 个选中）",
+        "Clear Node Icons ({} selected)",
+    ),
+    (
+        "移除云框（{} 个选中）",
+        "Remove Cloud ({} selected)",
+    ),
+    (
+        "添加云框（{} 个选中）",
+        "Add Cloud ({} selected)",
     ),
 ];

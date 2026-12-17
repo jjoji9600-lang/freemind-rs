@@ -458,4 +458,85 @@ mod tests {
             "已打开 foo.mm 但未找到节点 ID「ID_x」"
         );
     }
+
+    /// E-01：多选批量编辑静态资源与动态模板英文翻译生效，不重复/不空（资源表全量由 t73_界面资源校验）。
+    #[test]
+    fn t73_e01多选批量编辑英文资源与动态模板() {
+        assert_eq!(
+            tr(
+                UiLocale::En,
+                "主选图标列表；排序/移除会同步到其它选中节点中的同名图标"
+            ),
+            "Icon list of the primary node; reordering/removing also affects matching icons on the other selected nodes"
+        );
+        assert_eq!(
+            tr(UiLocale::En, "所选节点没有可移动的图标"),
+            "No movable icon on the selected nodes"
+        );
+        assert_eq!(
+            tr(UiLocale::En, "选中的节点均无图标"),
+            "No icons on the selected nodes"
+        );
+        let samples = [
+            ("已将 2 个节点移到左侧分支", "Moved 2 nodes to the left branch"),
+            ("已将 2 个节点移到右侧分支", "Moved 2 nodes to the right branch"),
+            ("已为 2 个节点移除图标", "Removed icon from 2 nodes"),
+            ("已为 2 个节点添加图标", "Added icon to 2 nodes"),
+            ("已从 2 个节点移除图标", "Removed the icon from 2 nodes"),
+            ("已清除 2 个节点图标", "Cleared icons on 2 nodes"),
+            ("已调整 2 个节点的图标顺序", "Reordered icons on 2 nodes"),
+            (
+                "已导入自定义图标：badge.png（ok）并添加到 2 个选中节点（可撤销）",
+                "Imported custom icon: badge.png (ok) and added it to 2 selected nodes (undoable)",
+            ),
+            (
+                "已导入自定义图标：badge.png（ok；选中节点均已有此图标）",
+                "Imported custom icon: badge.png (ok; all selected nodes already have this icon)",
+            ),
+            ("已更新 2 个节点文字色", "Updated text color of 2 nodes"),
+            ("已更新 2 个节点云框", "Updated cloud of 2 nodes"),
+            ("已更新 2 个节点的字体", "Updated font of 2 nodes"),
+            ("已清除 2 个节点的字体", "Cleared font of 2 nodes"),
+            ("已更新 2 个节点的连线样式", "Updated edge style of 2 nodes"),
+            ("已清除 2 个节点的连线样式", "Cleared edge style of 2 nodes"),
+            ("已更新 2 个节点外观", "Updated appearance of 2 nodes"),
+            ("已重置 2 个节点外观", "Reset appearance of 2 nodes"),
+            (
+                "已选 2 个节点：外观/图标修改将批量应用到全部选中节点（面板回显主选节点）",
+                "2 nodes selected: appearance/icon changes apply to all selected nodes (panel shows the primary node)",
+            ),
+            ("清除全部图标（2 个选中）", "Clear All Icons (2 selected)"),
+            (
+                "主选 2 个图标；2 个选中节点含图标",
+                "Primary node has 2 icons; 2 selected nodes have icons",
+            ),
+            ("一键重置外观（2 个选中）", "Reset Appearance (2 selected)"),
+            (
+                "已选 2 个节点：点击图标将批量应用到全部选中节点（主选节点图标高亮）",
+                "2 nodes selected: clicking an icon applies it to all selected nodes (palette highlights the primary node's icons)",
+            ),
+            (
+                "导入 PNG/JPG/GIF/WebP/BMP 位图图标到地图 icons/（未保存时暂存），并添加到当前选中的 2 个节点",
+                "Import a PNG/JPG/GIF/WebP/BMP bitmap icon into the map's icons/ (staged until saved) and add it to the 2 selected nodes",
+            ),
+            ("批量应用到 2 个选中节点", "Apply to 2 selected nodes"),
+            ("清除节点图标（2 个选中）", "Clear Node Icons (2 selected)"),
+            ("移除云框（2 个选中）", "Remove Cloud (2 selected)"),
+            ("添加云框（2 个选中）", "Add Cloud (2 selected)"),
+        ];
+        for (zh, en) in samples {
+            assert_eq!(
+                translate(UiLocale::En, zh),
+                en,
+                "E-01 动态模板翻译不匹配：{zh}"
+            );
+            assert_eq!(translate(UiLocale::ZhCn, zh), zh, "中文模式不应翻译");
+        }
+        // 面板导入图标长悬停文本（带换行）也按完整模板翻译
+        let hover_zh = "导入 PNG/JPG/GIF/WebP/BMP 位图到地图 icons/（未保存时暂存），并添加到当前选中的 2 个节点；\n拒绝 SVG/脚本与超大/损坏文件；不移动或删除用户原件";
+        assert_eq!(
+            translate(UiLocale::En, hover_zh),
+            "Import a PNG/JPG/GIF/WebP/BMP bitmap icon into the map's icons/ (staged until saved) and add it to the 2 selected nodes;\nSVG/scripts and oversized/corrupt files are rejected; user files are not moved or deleted"
+        );
+    }
 }

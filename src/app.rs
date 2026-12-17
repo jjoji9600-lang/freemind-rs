@@ -2002,46 +2002,35 @@ pub struct FreemindApp {
     pub(crate) outline_batch_note: String,
 }
 
-/// 节点外观签名（T32/T41）：仅覆盖外观字段，用于判断样式修改是否真实发生。
+/// E-01：批量外观修改的差异收集（不写地图、不克隆子树）。
 ///
-/// 不包含文字、链接、备注、属性、图标、箭头与 CREATED/MODIFIED，避免内容或时间
-/// 变化被误判为外观修改，也避免外观无变化时误触发撤销与时间戳更新。
-fn node_look_signature(n: &Node) -> String {
-    format!(
-        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
-        n.style,
-        n.color,
-        n.background,
-        n.max_width,
-        n.wrap,
-        n.padding_x,
-        n.padding_y,
-        n.border_color,
-        n.border_width,
-        n.border_dash,
-        n.font,
-        n.cloud,
-        n.cloud_shape,
-        n.edge
-    )
-}
-
-/// 节点是否存在可被“一键重置外观”清除的自定义外观字段（T32）。
-fn node_has_custom_appearance(n: &Node) -> bool {
-    n.style.is_some()
-        || n.color.is_some()
-        || n.background.is_some()
-        || n.max_width.is_some()
-        || n.wrap.is_some()
-        || n.padding_x.is_some()
-        || n.padding_y.is_some()
-        || n.border_color.is_some()
-        || n.border_width.is_some()
-        || n.border_dash.is_some()
-        || n.font.is_some()
-        || n.cloud.is_some()
-        || n.cloud_shape.is_some()
-        || n.edge.is_some()
+/// 对每个目标节点取外观快照，在轻量副本上应用闭包，只保留外观确实变化的节点
+/// （按目标顺序）。不触碰文字、链接、备注、属性、图标、箭头与 CREATED/MODIFIED。
+fn collect_appearance_updates(
+    map: &MindMap,
+    targets: &[NodeId],
+    mut f: impl FnMut(&mut Node),
+) -> Vec<(NodeId, NodeAppearance)> {
+    let mut updates = Vec::new();
+    let mut seen: Vec<NodeId> = Vec::new();
+    for &id in targets {
+        if seen.contains(&id) {
+            continue;
+        }
+        seen.push(id);
+        let Some(current) = map.find(id) else {
+            continue;
+        };
+        let before = NodeAppearance::capture(current);
+        let mut preview = Node::new(current.id, current.text.clone());
+        before.apply_to(&mut preview);
+        f(&mut preview);
+        let after = NodeAppearance::capture(&preview);
+        if after != before {
+            updates.push((id, after));
+        }
+    }
+    updates
 }
 
 impl FreemindApp {
@@ -3243,6 +3232,19 @@ impl FreemindApp {
             }
         }
         ids
+    }
+
+    /// E-01：解析样式/图标动作的目标节点。
+    ///
+    /// 当 `id` 属于当前明确多选（2 个及以上）时，动作作用于全部选中节点（主选在前）；
+    /// 否则只作用于 `id`（右键未选中节点时不误改现有选区）。不改写主选/选区顺序。
+    fn action_target_ids(&self, id: NodeId) -> Vec<NodeId> {
+        let selected = self.selected_ids();
+        if selected.len() > 1 && selected.contains(&id) {
+            selected
+        } else {
+            vec![id]
+        }
     }
 
     /// 节点是否在选区内（T08）。
@@ -8519,119 +8521,309 @@ impl FreemindApp {
         self.set_status(ctx, crate::i18n::trc("已按左右均衡分配主分支"));
     }
 
-    /// 设置根节点一级子节点的方向（`left` / `right`）。
+    /// 设置根节点一级子节点的方向（`left` / `right`，E-01 多选批量）。
+    ///
+    /// 目标节点属于明确多选时作用于选区内全部一级节点（非一级/根节点安全跳过），
+    /// 否则只作用于该节点；一次操作最多一条撤销，无变化不写撤销/时间。只读拒绝。
     pub(crate) fn set_branch_side(&mut self, id: NodeId, side: &str, ctx: &Context) {
         if !self.ensure_writable(ctx, crate::i18n::trc("调整分支方向")) {
             return;
         }
-        if self.map.parent_of(id) != Some(self.map.root.id) {
+        let targets = self.action_target_ids(id);
+        let multi = targets.len() > 1;
+        let root = self.map.root.id;
+        let side_text = side.to_string();
+        let mut updates: Vec<(NodeId, String)> = Vec::new();
+        for tid in targets {
+            if self.map.parent_of(tid) != Some(root) {
+                continue;
+            }
+            let Some(n) = self.map.find(tid) else {
+                continue;
+            };
+            if n.position.as_deref() == Some(side) {
+                continue;
+            }
+            updates.push((tid, side_text.clone()));
+        }
+        if updates.is_empty() {
             return;
         }
+        let changed = updates.len();
+        let primary = if updates.iter().any(|(tid, _)| *tid == id) {
+            id
+        } else {
+            updates[0].0
+        };
         self.push_undo();
-        if let Some(n) = self.map.find_mut(id) {
-            n.position = Some(side.to_string());
+        for (tid, pos) in updates {
+            if let Some(n) = self.map.find_mut(tid) {
+                n.position = Some(pos);
+            }
         }
         self.touch();
-        self.ensure_visible_pending = Some(id);
+        self.ensure_visible_pending = Some(primary);
         self.set_status(
             ctx,
-            if side == "left" {
-                crate::i18n::trc("已移到左侧分支")
+            if multi {
+                if side == "left" {
+                    crate::ui_fmt!("已将 {} 个节点移到左侧分支", changed)
+                } else {
+                    crate::ui_fmt!("已将 {} 个节点移到右侧分支", changed)
+                }
+            } else if side == "left" {
+                crate::i18n::trc("已移到左侧分支").to_string()
             } else {
-                crate::i18n::trc("已移到右侧分支")
+                crate::i18n::trc("已移到右侧分支").to_string()
             },
         );
     }
 
-    /// 切换节点的内置图标（T36：按规范标识/别名判断是否已选；未知图标只按原名匹配）。
+    /// 切换节点的内置图标（T36；E-01 多选批量）。
+    ///
+    /// 目标节点属于明确多选时作用于全部选中节点：若全部已含该图标（按规范标识/别名
+    /// 归一化匹配），则从全部节点移除；否则只给缺少该图标的节点添加，使选区结果统一
+    /// 为“全部含此图标”。未知图标仍只按原名精确匹配；一次撤销；只读拒绝。
     pub(crate) fn toggle_node_icon(&mut self, id: NodeId, icon: &str, ctx: &Context) {
         if !self.ensure_writable(ctx, crate::i18n::trc("修改节点图标")) {
             return;
         }
+        let targets = self.action_target_ids(id);
+        let multi = targets.len() > 1;
+        let valid: Vec<NodeId> = targets
+            .iter()
+            .copied()
+            .filter(|tid| self.map.find(*tid).is_some())
+            .collect();
+        if valid.is_empty() {
+            return;
+        }
+        let all_have = valid.iter().all(|tid| {
+            self.map
+                .find(*tid)
+                .map(|n| {
+                    n.icons
+                        .iter()
+                        .any(|code| crate::icons::same_icon(code, icon))
+                })
+                .unwrap_or(false)
+        });
+        let mut updates: Vec<(NodeId, Vec<String>)> = Vec::new();
+        for tid in &valid {
+            let Some(n) = self.map.find(*tid) else {
+                continue;
+            };
+            let mut icons = n.icons.clone();
+            if all_have {
+                if let Some(pos) = icons
+                    .iter()
+                    .position(|code| crate::icons::same_icon(code, icon))
+                {
+                    icons.remove(pos);
+                }
+            } else if !icons.iter().any(|code| crate::icons::same_icon(code, icon)) {
+                icons.push(icon.to_string());
+            }
+            if icons != n.icons {
+                updates.push((*tid, icons));
+            }
+        }
+        if updates.is_empty() {
+            return;
+        }
+        let changed = updates.len();
         self.push_undo();
-        if let Some(n) = self.map.find_mut(id) {
-            if let Some(pos) = n
-                .icons
-                .iter()
-                .position(|x| crate::icons::same_icon(x, icon))
-            {
-                n.icons.remove(pos);
-            } else {
-                n.icons.push(icon.to_string());
+        for (tid, icons) in updates {
+            if let Some(n) = self.map.find_mut(tid) {
+                n.icons = icons;
             }
         }
         self.touch();
-        self.set_status(ctx, crate::i18n::trc("已更新节点图标"));
+        self.set_status(
+            ctx,
+            if multi {
+                if all_have {
+                    crate::ui_fmt!("已为 {} 个节点移除图标", changed)
+                } else {
+                    crate::ui_fmt!("已为 {} 个节点添加图标", changed)
+                }
+            } else {
+                crate::i18n::trc("已更新节点图标").to_string()
+            },
+        );
     }
 
     /// 移除节点上指定下标的图标；其余图标（含未知图标）的名称与相对顺序不变。
-    /// T36/T47：只读模式拒绝写入；下标越界不产生撤销或时间更新。
+    /// T36/T47/E-01：只读拒绝；下标越界不产生撤销或时间更新。明确多选时以传入节点
+    /// 在该下标的图标标识为准，从全部选中节点中移除同名图标（缺失者安全跳过），
+    /// 不会误删其它节点同下标但不同名的图标。
     pub(crate) fn remove_node_icon_at(&mut self, id: NodeId, index: usize, ctx: &Context) {
         if !self.ensure_writable(ctx, crate::i18n::trc("移除节点图标")) {
             return;
         }
-        let valid = self
-            .map
-            .find(id)
-            .map(|n| index < n.icons.len())
-            .unwrap_or(false);
-        if !valid {
+        let targets = self.action_target_ids(id);
+        let multi = targets.len() > 1;
+        let Some(code) = self.map.find(id).and_then(|n| n.icons.get(index).cloned()) else {
+            return;
+        };
+        let mut updates: Vec<(NodeId, Vec<String>)> = Vec::new();
+        for tid in &targets {
+            let Some(n) = self.map.find(*tid) else {
+                continue;
+            };
+            let pos = if multi {
+                if *tid == id {
+                    Some(index)
+                } else {
+                    n.icons
+                        .iter()
+                        .position(|icon| crate::icons::same_icon(icon, &code))
+                }
+            } else {
+                (index < n.icons.len()).then_some(index)
+            };
+            let Some(pos) = pos else {
+                continue;
+            };
+            if pos >= n.icons.len() {
+                continue;
+            }
+            let mut icons = n.icons.clone();
+            icons.remove(pos);
+            updates.push((*tid, icons));
+        }
+        if updates.is_empty() {
             return;
         }
+        let changed = updates.len();
         self.push_undo();
-        if let Some(n) = self.map.find_mut(id) {
-            n.icons.remove(index);
+        for (tid, icons) in updates {
+            if let Some(n) = self.map.find_mut(tid) {
+                n.icons = icons;
+            }
         }
         self.touch();
-        self.set_status(ctx, crate::i18n::trc("已移除节点图标"));
+        self.set_status(
+            ctx,
+            if multi {
+                crate::ui_fmt!("已从 {} 个节点移除图标", changed)
+            } else {
+                crate::i18n::trc("已移除节点图标").to_string()
+            },
+        );
     }
 
     /// 调整节点上图标顺序：`delta` 为 -1 左移、1 右移；未知图标同样参与排序并按原样保留。
-    /// T36/T47：只读模式拒绝写入；越界移动不产生撤销或时间更新。
+    /// T36/T47/E-01：只读拒绝；越界移动不产生撤销或时间更新。明确多选时以传入节点
+    /// 该下标的图标标识为准，在各自包含该图标的选中节点内移动；已到边缘/不含该图标的
+    /// 节点安全跳过。
     pub(crate) fn move_node_icon(&mut self, id: NodeId, index: usize, delta: isize, ctx: &Context) {
         if !self.ensure_writable(ctx, crate::i18n::trc("调整图标顺序")) {
             return;
         }
-        let valid = self.map.find(id).and_then(|n| {
-            let target = index.checked_add_signed(delta)?;
-            (index < n.icons.len() && target < n.icons.len() && target != index)
-                .then_some((index, target))
-        });
-        let Some((from, to)) = valid else {
+        let targets = self.action_target_ids(id);
+        let multi = targets.len() > 1;
+        let Some(code) = self.map.find(id).and_then(|n| n.icons.get(index).cloned()) else {
             return;
         };
+        let mut updates: Vec<(NodeId, Vec<String>)> = Vec::new();
+        for tid in &targets {
+            let Some(n) = self.map.find(*tid) else {
+                continue;
+            };
+            let pos = if multi {
+                if *tid == id {
+                    Some(index)
+                } else {
+                    n.icons
+                        .iter()
+                        .position(|icon| crate::icons::same_icon(icon, &code))
+                }
+            } else {
+                (index < n.icons.len()).then_some(index)
+            };
+            let Some(pos) = pos else {
+                continue;
+            };
+            let Some(target) = pos.checked_add_signed(delta) else {
+                continue;
+            };
+            if pos >= n.icons.len() || target >= n.icons.len() || target == pos {
+                continue;
+            }
+            let mut icons = n.icons.clone();
+            icons.swap(pos, target);
+            updates.push((*tid, icons));
+        }
+        if updates.is_empty() {
+            if multi {
+                self.set_status(ctx, crate::i18n::trc("所选节点没有可移动的图标"));
+            }
+            return;
+        }
+        let changed = updates.len();
         self.push_undo();
-        if let Some(n) = self.map.find_mut(id) {
-            n.icons.swap(from, to);
+        for (tid, icons) in updates {
+            if let Some(n) = self.map.find_mut(tid) {
+                n.icons = icons;
+            }
         }
         self.touch();
-        self.set_status(ctx, crate::i18n::trc("已调整图标顺序"));
+        self.set_status(
+            ctx,
+            if multi {
+                crate::ui_fmt!("已调整 {} 个节点的图标顺序", changed)
+            } else {
+                crate::i18n::trc("已调整图标顺序").to_string()
+            },
+        );
     }
 
-    /// 清除节点上的全部图标（T36/T47：只读拒绝；无图标时不产生撤销/时间更新）。
+    /// 清除节点上的全部图标（T36/T47/E-01：只读拒绝；无图标时不产生撤销/时间更新）。
+    /// 明确多选时清除全部选中节点的图标（已为空的节点跳过），一次撤销。
     pub(crate) fn clear_node_icons(&mut self, id: NodeId, ctx: &Context) {
         if !self.ensure_writable(ctx, crate::i18n::trc("清除节点图标")) {
             return;
         }
-        let has_icons = self
-            .map
-            .find(id)
-            .map(|n| !n.icons.is_empty())
-            .unwrap_or(false);
-        if !has_icons {
+        let targets = self.action_target_ids(id);
+        let multi = targets.len() > 1;
+        let changed: Vec<NodeId> = targets
+            .iter()
+            .copied()
+            .filter(|tid| {
+                self.map
+                    .find(*tid)
+                    .map(|n| !n.icons.is_empty())
+                    .unwrap_or(false)
+            })
+            .collect();
+        if changed.is_empty() {
+            if multi {
+                self.set_status(ctx, crate::i18n::trc("选中的节点均无图标"));
+            }
             return;
         }
+        let count = changed.len();
         self.push_undo();
-        if let Some(n) = self.map.find_mut(id) {
-            n.icons.clear();
+        for tid in changed {
+            if let Some(n) = self.map.find_mut(tid) {
+                n.icons.clear();
+            }
         }
         self.touch();
-        self.set_status(ctx, crate::i18n::trc("已清除节点图标"));
+        self.set_status(
+            ctx,
+            if multi {
+                crate::ui_fmt!("已清除 {} 个节点图标", count)
+            } else {
+                crate::i18n::trc("已清除节点图标").to_string()
+            },
+        );
     }
 
     /// 选择并导入一个用户自定义图标（T37）；通过文件对话框选择位图文件。
     ///
-    /// 只读模式拒绝；取消选择无副作用。
+    /// 只读模式拒绝；取消选择无副作用。明确多选时导入后添加到全部缺少该图标的选中节点。
     pub(crate) fn import_custom_icon_dialog(&mut self, ctx: &Context) {
         if !self.ensure_writable(ctx, crate::i18n::trc("导入自定义图标")) {
             return;
@@ -8645,52 +8837,84 @@ impl FreemindApp {
         self.import_custom_icon_file(&path, ctx);
     }
 
-    /// 导入自定义图标并添加到当前选中节点（T37）。
+    /// 导入自定义图标并添加到当前明确选区的节点（T37；E-01 多选批量）。
     ///
     /// - 已保存文档：校验后复制到 `<地图目录>/icons/`，不改用户原件；
     /// - 未保存文档：暂存内存，保存时写入 `icons/` 并把引用改写为 `user:<文件名>`；
     /// - 同名不同内容自动改名、不覆盖；只接受位图，拒绝 SVG/脚本/超大文件；
-    /// - 只在导入成功且节点尚未有该图标时产生一次撤销并更新 MODIFIED；只读模式拒绝。
+    /// - 只读模式拒绝；明确多选时添加到所有尚未含该图标的选中节点，一次撤销；
+    ///   全部已有或没有选中节点时不产生撤销/时间更新。
     pub(crate) fn import_custom_icon_file(&mut self, path: &Path, ctx: &Context) -> Option<String> {
         if !self.ensure_writable(ctx, crate::i18n::trc("导入自定义图标")) {
             return None;
         }
-        let Some(id) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
+        let targets = self.selected_ids();
+        if targets.is_empty() {
             self.set_status(ctx, crate::i18n::trc("请先选择要添加自定义图标的节点"));
             return None;
-        };
+        }
+        let multi = targets.len() > 1;
         let base = self.map_base_dir();
         match crate::icons::import_custom_icon(base.as_deref(), path) {
             Ok(imported) => {
                 let code = imported.code.clone();
-                let already = self
-                    .map
-                    .find(id)
-                    .map(|n| n.icons.contains(&code))
-                    .unwrap_or(false);
-                if already {
+                let changed: Vec<NodeId> = targets
+                    .iter()
+                    .copied()
+                    .filter(|tid| {
+                        self.map
+                            .find(*tid)
+                            .map(|n| {
+                                !n.icons
+                                    .iter()
+                                    .any(|existing| crate::icons::same_icon(existing, &code))
+                            })
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                if changed.is_empty() {
                     self.set_status(
                         ctx,
-                        crate::ui_fmt!(
-                            "已导入自定义图标：{}（{}；当前节点已有此图标）",
-                            imported.name,
-                            imported.state.label()
-                        ),
+                        if multi {
+                            crate::ui_fmt!(
+                                "已导入自定义图标：{}（{}；选中节点均已有此图标）",
+                                imported.name,
+                                imported.state.label()
+                            )
+                        } else {
+                            crate::ui_fmt!(
+                                "已导入自定义图标：{}（{}；当前节点已有此图标）",
+                                imported.name,
+                                imported.state.label()
+                            )
+                        },
                     );
                     return Some(code);
                 }
+                let count = changed.len();
                 self.push_undo();
-                if let Some(n) = self.map.find_mut(id) {
-                    n.icons.push(code.clone());
+                for tid in changed {
+                    if let Some(n) = self.map.find_mut(tid) {
+                        n.icons.push(code.clone());
+                    }
                 }
                 self.touch();
                 self.set_status(
                     ctx,
-                    crate::ui_fmt!(
-                        "已导入自定义图标：{}（{}）并添加到当前节点（可撤销）",
-                        imported.name,
-                        imported.state.label()
-                    ),
+                    if multi {
+                        crate::ui_fmt!(
+                            "已导入自定义图标：{}（{}）并添加到 {} 个选中节点（可撤销）",
+                            imported.name,
+                            imported.state.label(),
+                            count
+                        )
+                    } else {
+                        crate::ui_fmt!(
+                            "已导入自定义图标：{}（{}）并添加到当前节点（可撤销）",
+                            imported.name,
+                            imported.state.label()
+                        )
+                    },
                 );
                 Some(code)
             }
@@ -8702,26 +8926,37 @@ impl FreemindApp {
     }
 
     /// 设置节点背景色（`None` 恢复主题默认）。T47 只读拒绝；颜色未变化不写撤销/时间。
+    /// E-01：目标节点属于明确多选时作用于全部选中节点，一次撤销。
     pub(crate) fn set_node_background(&mut self, id: NodeId, hex: Option<&str>, ctx: &Context) {
         if !self.ensure_writable(ctx, crate::i18n::trc("修改节点背景")) {
             return;
         }
+        let targets = self.action_target_ids(id);
+        let multi = targets.len() > 1;
         let next = hex.map(str::to_string);
-        let same = self
-            .map
-            .find(id)
-            .map(|n| n.background == next)
-            .unwrap_or(true);
-        if same {
-            self.set_status(ctx, crate::i18n::trc("节点背景色未变化"));
+        let updates = collect_appearance_updates(&self.map, &targets, |n| {
+            n.background = next.clone();
+        });
+        if updates.is_empty() {
+            self.set_status(
+                ctx,
+                if multi {
+                    crate::i18n::trc("所选节点背景色未变化")
+                } else {
+                    crate::i18n::trc("节点背景色未变化")
+                },
+            );
             return;
         }
-        self.push_undo();
-        if let Some(n) = self.map.find_mut(id) {
-            n.background = next;
-        }
-        self.touch();
-        self.set_status(ctx, crate::i18n::trc("已更新节点背景色"));
+        let changed = self.commit_appearance_updates(updates);
+        self.set_status(
+            ctx,
+            if multi {
+                crate::ui_fmt!("已更新 {} 个节点背景色", changed)
+            } else {
+                crate::i18n::trc("已更新节点背景色").to_string()
+            },
+        );
     }
 
     /// 批量设置当前选区所有节点的背景色（`None` 恢复主题默认）；一次撤销记录（T09）。
@@ -8761,210 +8996,285 @@ impl FreemindApp {
     }
 
     /// 设置节点文字色（`None` 自动反色）。T47 只读拒绝；颜色未变化不写撤销/时间。
+    /// E-01：目标节点属于明确多选时作用于全部选中节点，一次撤销。
     #[allow(dead_code)] // 保留给外部/测试直接调用的样式写入入口（实际面板走 update_node_look）
     pub(crate) fn set_node_color(&mut self, id: NodeId, hex: Option<&str>, ctx: &Context) {
         if !self.ensure_writable(ctx, crate::i18n::trc("修改节点文字颜色")) {
             return;
         }
+        let targets = self.action_target_ids(id);
+        let multi = targets.len() > 1;
         let next = hex.map(str::to_string);
-        let same = self.map.find(id).map(|n| n.color == next).unwrap_or(true);
-        if same {
+        let updates = collect_appearance_updates(&self.map, &targets, |n| {
+            n.color = next.clone();
+        });
+        if updates.is_empty() {
             self.set_status(ctx, crate::i18n::trc("节点文字色未变化"));
             return;
         }
-        self.push_undo();
-        if let Some(n) = self.map.find_mut(id) {
-            n.color = next;
-        }
-        self.touch();
-        self.set_status(ctx, crate::i18n::trc("已更新节点文字色"));
+        let changed = self.commit_appearance_updates(updates);
+        self.set_status(
+            ctx,
+            if multi {
+                crate::ui_fmt!("已更新 {} 个节点文字色", changed)
+            } else {
+                crate::i18n::trc("已更新节点文字色").to_string()
+            },
+        );
     }
 
     /// 开关或修改节点云框。T47 只读拒绝；无变化不写撤销/时间。
+    /// E-01：目标节点属于明确多选时作用于全部选中节点（统一为同一云框状态），一次撤销。
     pub(crate) fn set_node_cloud(&mut self, id: NodeId, cloud: Option<String>, ctx: &Context) {
         if !self.ensure_writable(ctx, crate::i18n::trc("修改节点云框")) {
             return;
         }
-        let same = self
-            .map
-            .find(id)
-            .map(|n| n.cloud == cloud && (cloud.is_some() || n.cloud_shape.is_none()))
-            .unwrap_or(true);
-        if same {
-            self.set_status(ctx, crate::i18n::trc("节点云框未变化"));
-            return;
-        }
-        self.push_undo();
-        if let Some(n) = self.map.find_mut(id) {
+        let targets = self.action_target_ids(id);
+        let multi = targets.len() > 1;
+        let updates = collect_appearance_updates(&self.map, &targets, |n| {
             if cloud.is_none() {
                 // 关闭云框时同步清掉形状，避免残留形状在重新开启时意外生效
                 n.cloud_shape = None;
             }
-            n.cloud = cloud;
+            n.cloud = cloud.clone();
+        });
+        if updates.is_empty() {
+            self.set_status(ctx, crate::i18n::trc("节点云框未变化"));
+            return;
         }
-        self.touch();
-        self.set_status(ctx, crate::i18n::trc("已更新节点云框"));
+        let changed = self.commit_appearance_updates(updates);
+        self.set_status(
+            ctx,
+            if multi {
+                crate::ui_fmt!("已更新 {} 个节点云框", changed)
+            } else {
+                crate::i18n::trc("已更新节点云框").to_string()
+            },
+        );
     }
 
     /// 更新节点字体样式（T47 只读拒绝；样式实际未变化时不写撤销/时间）。
+    /// E-01：目标节点属于明确多选时对全部选中节点应用同一闭包，一次撤销。
     #[allow(dead_code)] // 保留给外部/测试直接调用的样式写入入口
     pub(crate) fn update_node_font(
         &mut self,
         id: NodeId,
-        f: impl FnOnce(&mut NodeFont),
+        mut f: impl FnMut(&mut NodeFont),
         ctx: &Context,
     ) {
         if !self.ensure_writable(ctx, crate::i18n::trc("修改节点字体")) {
             return;
         }
-        let Some(current) = self.map.find(id).cloned() else {
-            return;
-        };
-        let before = current.font.clone().unwrap_or_default();
-        let mut next = before.clone();
-        f(&mut next);
-        if next == before {
-            // 字体原本为空且闭包未写入（或写回相同值）：不创建空 <font/>、不写撤销
+        let targets = self.action_target_ids(id);
+        let multi = targets.len() > 1;
+        let updates = collect_appearance_updates(&self.map, &targets, |n| {
+            let mut font = n.font.clone().unwrap_or_default();
+            f(&mut font);
+            n.font = if font.name.is_none() && font.size.is_none() && !font.bold && !font.italic {
+                None
+            } else {
+                Some(font)
+            };
+        });
+        if updates.is_empty() {
             self.set_status(ctx, crate::i18n::trc("节点字体未变化"));
             return;
         }
-        self.push_undo();
-        if let Some(n) = self.map.find_mut(id) {
-            if next.name.is_none() && next.size.is_none() && !next.bold && !next.italic {
-                n.font = None;
+        let changed = self.commit_appearance_updates(updates);
+        self.set_status(
+            ctx,
+            if multi {
+                crate::ui_fmt!("已更新 {} 个节点的字体", changed)
             } else {
-                n.font = Some(next);
-            }
-        }
-        self.touch();
-        self.set_status(ctx, crate::i18n::trc("已更新节点字体"));
+                crate::i18n::trc("已更新节点字体").to_string()
+            },
+        );
     }
 
     /// 重置节点字体样式为默认（T47 只读拒绝；已无字体时不写撤销/时间）。
+    /// E-01：目标节点属于明确多选时重置全部选中节点的字体，一次撤销。
     #[allow(dead_code)] // 保留给外部/测试直接调用的样式写入入口
     pub(crate) fn clear_node_font(&mut self, id: NodeId, ctx: &Context) {
         if !self.ensure_writable(ctx, crate::i18n::trc("清除节点字体")) {
             return;
         }
-        if !self.map.find(id).map(|n| n.font.is_some()).unwrap_or(false) {
+        let targets = self.action_target_ids(id);
+        let multi = targets.len() > 1;
+        let updates = collect_appearance_updates(&self.map, &targets, |n| {
+            n.font = None;
+        });
+        if updates.is_empty() {
             self.set_status(ctx, crate::i18n::trc("节点字体已是默认"));
             return;
         }
-        self.push_undo();
-        if let Some(n) = self.map.find_mut(id) {
-            n.font = None;
-        }
-        self.touch();
-        self.set_status(ctx, crate::i18n::trc("已恢复默认字体"));
+        let changed = self.commit_appearance_updates(updates);
+        self.set_status(
+            ctx,
+            if multi {
+                crate::ui_fmt!("已清除 {} 个节点的字体", changed)
+            } else {
+                crate::i18n::trc("已恢复默认字体").to_string()
+            },
+        );
     }
 
     /// 更新节点连线样式（T47 只读拒绝；样式实际未变化时不写撤销/时间）。
+    /// E-01：目标节点属于明确多选时对全部选中节点应用同一闭包，一次撤销。
     #[allow(dead_code)] // 保留给外部/测试直接调用的样式写入入口
     pub(crate) fn update_node_edge(
         &mut self,
         id: NodeId,
-        f: impl FnOnce(&mut EdgeStyle),
+        mut f: impl FnMut(&mut EdgeStyle),
         ctx: &Context,
     ) {
         if !self.ensure_writable(ctx, crate::i18n::trc("修改分支连线样式")) {
             return;
         }
-        let Some(current) = self.map.find(id).cloned() else {
-            return;
-        };
-        let before = current.edge.clone().unwrap_or_default();
-        let mut next = before.clone();
-        f(&mut next);
-        if next == before {
+        let targets = self.action_target_ids(id);
+        let multi = targets.len() > 1;
+        let updates = collect_appearance_updates(&self.map, &targets, |n| {
+            let mut edge = n.edge.clone().unwrap_or_default();
+            f(&mut edge);
+            n.edge = if edge.color.is_none()
+                && edge.style.is_none()
+                && edge.width.is_none()
+                && edge.dash.is_none()
+            {
+                None
+            } else {
+                Some(edge)
+            };
+        });
+        if updates.is_empty() {
             self.set_status(ctx, crate::i18n::trc("节点连线样式未变化"));
             return;
         }
-        self.push_undo();
-        if let Some(n) = self.map.find_mut(id) {
-            if next.color.is_none()
-                && next.style.is_none()
-                && next.width.is_none()
-                && next.dash.is_none()
-            {
-                n.edge = None;
+        let changed = self.commit_appearance_updates(updates);
+        self.set_status(
+            ctx,
+            if multi {
+                crate::ui_fmt!("已更新 {} 个节点的连线样式", changed)
             } else {
-                n.edge = Some(next);
-            }
-        }
-        self.touch();
-        self.set_status(ctx, crate::i18n::trc("已更新连线样式"));
+                crate::i18n::trc("已更新连线样式").to_string()
+            },
+        );
     }
 
     /// 清除节点连线样式（T47 只读拒绝；已无连线样式时不写撤销/时间）。
+    /// E-01：目标节点属于明确多选时清除全部选中节点的连线样式，一次撤销。
     #[allow(dead_code)] // 保留给外部/测试直接调用的样式写入入口
     pub(crate) fn clear_node_edge(&mut self, id: NodeId, ctx: &Context) {
         if !self.ensure_writable(ctx, crate::i18n::trc("清除分支连线样式")) {
             return;
         }
-        if !self.map.find(id).map(|n| n.edge.is_some()).unwrap_or(false) {
+        let targets = self.action_target_ids(id);
+        let multi = targets.len() > 1;
+        let updates = collect_appearance_updates(&self.map, &targets, |n| {
+            n.edge = None;
+        });
+        if updates.is_empty() {
             self.set_status(ctx, crate::i18n::trc("节点连线样式已是默认"));
             return;
         }
-        self.push_undo();
-        if let Some(n) = self.map.find_mut(id) {
-            n.edge = None;
-        }
-        self.touch();
-        self.set_status(ctx, crate::i18n::trc("已恢复默认连线样式"));
+        let changed = self.commit_appearance_updates(updates);
+        self.set_status(
+            ctx,
+            if multi {
+                crate::ui_fmt!("已清除 {} 个节点的连线样式", changed)
+            } else {
+                crate::i18n::trc("已恢复默认连线样式").to_string()
+            },
+        );
     }
 
-    /// 通用节点外观修改（T32/T35/T47）：合并为一条撤销记录。
+    /// 通用节点外观修改（T32/T35/T47；E-01 多选批量）：合并为一条撤销记录。
     ///
-    /// 只读模式先由 `ensure_writable` 拦截；随后在副本上应用修改并比较外观签名：
-    /// 无真实变化时不写入撤销、不清空重做、不更新 T41 时间戳，也不触发 T23 过滤刷新。
+    /// 只读模式先由 `ensure_writable` 拦截；目标节点属于明确多选时对所有选中节点应用
+    /// 同一闭包（一次撤销/一次 touch）。先在副本上应用修改并比较外观快照：无真实变化时
+    /// 不写入撤销、不清空重做、不更新 T41 时间戳，也不触发 T23 过滤刷新。
     pub(crate) fn update_node_look(
         &mut self,
         id: NodeId,
         msg: &str,
         ctx: &Context,
-        f: impl FnOnce(&mut Node),
+        f: impl FnMut(&mut Node),
     ) {
         if !self.ensure_writable(ctx, crate::i18n::trc("修改节点外观")) {
             return;
         }
-        let Some(current) = self.map.find(id).cloned() else {
-            return;
-        };
-        let before = node_look_signature(&current);
-        let mut preview = current;
-        f(&mut preview);
-        if node_look_signature(&preview) == before {
+        let targets = self.action_target_ids(id);
+        let multi = targets.len() > 1;
+        let updates = collect_appearance_updates(&self.map, &targets, f);
+        if updates.is_empty() {
             self.set_status(ctx, crate::i18n::trc("节点外观未变化"));
             return;
         }
-        self.push_undo();
-        if let Some(n) = self.map.find_mut(id) {
-            *n = preview;
-        }
-        self.touch();
-        self.set_status(ctx, msg);
+        let changed = self.commit_appearance_updates(updates);
+        self.set_status(
+            ctx,
+            if multi {
+                crate::ui_fmt!("已更新 {} 个节点外观", changed)
+            } else {
+                msg.to_string()
+            },
+        );
     }
 
-    /// 一键重置节点外观（T32/T47）：清空颜色、背景、形状、字体、云框、连线、
+    /// 一键重置节点外观（T32/T47；E-01 多选批量）：清空颜色、背景、形状、字体、云框、连线、
     /// 最大宽度/折行、内边距与边框；保留文字、链接、备注、属性、图标与箭头。
-    /// 只读模式拒绝；已是默认外观时不写撤销/时间。
+    /// 只读模式拒绝；已是默认外观时不写撤销/时间。明确多选时作用于全部选中节点，一次撤销。
     pub(crate) fn reset_node_appearance(&mut self, id: NodeId, ctx: &Context) {
         if !self.ensure_writable(ctx, crate::i18n::trc("重置节点外观")) {
             return;
         }
-        let Some(node) = self.map.find(id) else {
-            return;
-        };
-        if !node_has_custom_appearance(node) {
+        let targets = self.action_target_ids(id);
+        let multi = targets.len() > 1;
+        let changed: Vec<NodeId> = targets
+            .iter()
+            .copied()
+            .filter(|tid| {
+                self.map
+                    .find(*tid)
+                    .map(theme::node_has_custom_appearance)
+                    .unwrap_or(false)
+            })
+            .collect();
+        if changed.is_empty() {
             self.set_status(ctx, crate::i18n::trc("节点外观已是默认，无需重置"));
             return;
         }
+        let count = changed.len();
         self.push_undo();
-        if let Some(n) = self.map.find_mut(id) {
-            theme::clear_node_appearance(n);
+        for tid in changed {
+            if let Some(n) = self.map.find_mut(tid) {
+                theme::clear_node_appearance(n);
+            }
         }
         self.touch();
-        self.set_status(ctx, crate::i18n::trc("已重置节点外观"));
+        self.set_status(
+            ctx,
+            if multi {
+                crate::ui_fmt!("已重置 {} 个节点外观", count)
+            } else {
+                crate::i18n::trc("已重置节点外观").to_string()
+            },
+        );
+    }
+
+    /// E-01：按副本差异提交批量外观更新（一次撤销、一次 touch）。
+    fn commit_appearance_updates(&mut self, updates: Vec<(NodeId, NodeAppearance)>) -> usize {
+        let changed = updates.len();
+        if changed == 0 {
+            return 0;
+        }
+        self.push_undo();
+        for (id, appearance) in updates {
+            if let Some(n) = self.map.find_mut(id) {
+                let _ = appearance.apply_to(n);
+            }
+        }
+        self.touch();
+        changed
     }
 
     // -----------------------------------------------------------------------
@@ -18519,6 +18829,1004 @@ mod tests {
         app.commit_edit(&ctx);
         assert_eq!(app.map.find(new_id).unwrap().text, "新子");
         assert_eq!(app.selected_ids(), vec![new_id]);
+    }
+
+    #[test]
+    fn e01_多选外观批量修改保留主选一次撤销且仅更新时间受影响节点() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let c = app.map.add_child(root, "C", None).unwrap();
+        const OLD_CREATED: &str = "1000000000";
+        const OLD_MODIFIED: &str = "1000000000000";
+        for id in [root, a, b, c] {
+            let n = app.map.find_mut(id).unwrap();
+            n.created = Some(OLD_CREATED.into());
+            n.modified = Some(OLD_MODIFIED.into());
+        }
+        // 初始混合外观：A 是气泡，B 只有背景，C 是未选中的对照节点
+        app.map.find_mut(a).unwrap().style = Some("bubble".into());
+        app.map.find_mut(a).unwrap().color = Some("#111111".into());
+        app.map.find_mut(b).unwrap().background = Some("#222222".into());
+        app.map.find_mut(c).unwrap().background = Some("#333333".into());
+        app.time_baseline = app.map.clone();
+
+        // 明确多选：先选 A 再 Ctrl 点选 B，主选为 B
+        app.select_only(a);
+        app.toggle_select_node(b);
+        assert_eq!(app.selected, Some(b));
+        let selected_before = app.selected_ids();
+        assert_eq!(selected_before, vec![b, a]);
+        let undo_before = app.undo.len();
+
+        fn full_look(n: &mut Node) {
+            n.style = Some("bubble".into());
+            n.color = Some("#112233".into());
+            n.background = Some("#eef2ff".into());
+            n.border_color = Some("#ff0000".into());
+            n.border_width = Some(2.0);
+            n.border_dash = Some("DASHES".into());
+            n.max_width = Some(160.0);
+            n.wrap = Some(false);
+            n.padding_x = Some(12.0);
+            n.padding_y = Some(7.0);
+            n.cloud = Some("#60a5fa".into());
+            n.cloud_shape = Some("STAR".into());
+            n.edge = Some(EdgeStyle {
+                color: Some("#00aa00".into()),
+                style: Some("horizontal".into()),
+                width: Some(2.5),
+                dash: Some("DASHES".into()),
+            });
+            let f = n.font.get_or_insert_with(NodeFont::default);
+            f.name = Some("Microsoft YaHei".into());
+            f.size = Some(16.0);
+            f.bold = true;
+            f.italic = true;
+        }
+
+        // 一次面板式外观修改：对全部明确选中节点生效，主选/选区保持，一次撤销
+        let rev_before = app.map_rev;
+        app.dirty = false;
+        app.update_node_look(b, "批量外观", &ctx, full_look);
+        assert_eq!(app.undo.len(), undo_before + 1, "多节点修改只应一条撤销");
+        assert_eq!(
+            app.map_rev,
+            rev_before + 1,
+            "一次批量操作只应触发一次地图版本/缓存失效"
+        );
+        assert!(app.dirty, "有实际修改应置脏");
+        assert_eq!(app.selected, Some(b), "主选节点应保持为 B");
+        assert_eq!(app.selected_ids(), selected_before);
+        for id in [a, b] {
+            let n = app.map.find(id).unwrap();
+            assert_eq!(n.style.as_deref(), Some("bubble"), "节点 {id} 形状");
+            assert_eq!(n.color.as_deref(), Some("#112233"), "节点 {id} 文字色");
+            assert_eq!(n.background.as_deref(), Some("#eef2ff"), "节点 {id} 背景");
+            assert_eq!(n.border_color.as_deref(), Some("#ff0000"));
+            assert_eq!(n.border_width, Some(2.0));
+            assert_eq!(n.border_dash.as_deref(), Some("DASHES"));
+            assert_eq!(n.max_width, Some(160.0));
+            assert_eq!(n.wrap, Some(false));
+            assert_eq!(n.padding_x, Some(12.0));
+            assert_eq!(n.padding_y, Some(7.0));
+            assert_eq!(n.cloud.as_deref(), Some("#60a5fa"));
+            assert_eq!(n.cloud_shape.as_deref(), Some("STAR"));
+            let e = n.edge.as_ref().unwrap();
+            assert_eq!(e.color.as_deref(), Some("#00aa00"));
+            assert_eq!(e.style.as_deref(), Some("horizontal"));
+            assert_eq!(e.width, Some(2.5));
+            assert_eq!(e.dash.as_deref(), Some("DASHES"));
+            let f = n.font.as_ref().unwrap();
+            assert_eq!(f.name.as_deref(), Some("Microsoft YaHei"));
+            assert_eq!(f.size, Some(16.0));
+            assert!(f.bold && f.italic);
+            assert_eq!(n.created.as_deref(), Some(OLD_CREATED));
+            assert_ne!(
+                n.modified.as_deref(),
+                Some(OLD_MODIFIED),
+                "被修改节点应更新 MODIFIED"
+            );
+        }
+        let c_after = app.map.find(c).unwrap();
+        assert_eq!(c_after.style, None, "未选中的 C 不应被批量修改");
+        assert_eq!(c_after.color, None);
+        assert_eq!(c_after.background.as_deref(), Some("#333333"));
+        assert_eq!(c_after.padding_x, None);
+        assert_eq!(c_after.font, None);
+        assert_eq!(c_after.modified.as_deref(), Some(OLD_MODIFIED));
+        assert_eq!(
+            app.map.find(root).unwrap().modified.as_deref(),
+            Some(OLD_MODIFIED),
+            "父节点时间不应被批量修改波及"
+        );
+        assert!(
+            app.status.contains("2"),
+            "多选状态提示应显示数量：{}",
+            app.status
+        );
+
+        // 重复同样外观修改：无变化不写撤销、不改时间、不清空重做
+        let a_mod = app.map.find(a).unwrap().modified.clone();
+        let b_mod = app.map.find(b).unwrap().modified.clone();
+        let undo_after_change = app.undo.len();
+        app.dirty = false;
+        app.update_node_look(b, "重复外观", &ctx, full_look);
+        assert_eq!(app.undo.len(), undo_after_change);
+        assert!(!app.dirty, "无变化不应置脏");
+        assert_eq!(app.map.find(a).unwrap().modified, a_mod);
+        assert_eq!(app.map.find(b).unwrap().modified, b_mod);
+        assert!(app.status.contains("未变化"), "{}", app.status);
+
+        // 撤销恢复全部节点与旧外观/时间；无变化操作不得清空重做栈
+        app.do_undo(&ctx);
+        assert_eq!(app.undo.len(), undo_before);
+        assert_eq!(app.redo.len(), 1);
+        let na = app.map.find(a).unwrap();
+        assert_eq!(na.style.as_deref(), Some("bubble"), "撤销应恢复 A 原形状");
+        assert_eq!(na.color.as_deref(), Some("#111111"));
+        assert_eq!(na.padding_x, None);
+        assert_eq!(na.cloud, None);
+        assert_eq!(na.modified.as_deref(), Some(OLD_MODIFIED));
+        let nb = app.map.find(b).unwrap();
+        assert_eq!(nb.style, None, "撤销应恢复 B 原形状");
+        assert_eq!(nb.background.as_deref(), Some("#222222"));
+        assert_eq!(nb.padding_x, None);
+        assert_eq!(nb.cloud, None);
+        assert_eq!(nb.modified.as_deref(), Some(OLD_MODIFIED));
+        app.update_node_look(b, "无操作", &ctx, |_n| {});
+        assert_eq!(app.redo.len(), 1, "无变化不应清空重做栈");
+        assert_eq!(app.undo.len(), undo_before);
+        app.do_redo(&ctx);
+        assert_eq!(app.map.find(a).unwrap().style.as_deref(), Some("bubble"));
+        assert_eq!(app.map.find(b).unwrap().style.as_deref(), Some("bubble"));
+        assert_eq!(app.map.find(a).unwrap().padding_x, Some(12.0));
+
+        // 字体/连线专项入口：同样对全部选中节点生效，一次撤销
+        let undo_font = app.undo.len();
+        app.update_node_font(
+            b,
+            |f| {
+                f.size = Some(20.0);
+                f.bold = false;
+            },
+            &ctx,
+        );
+        assert_eq!(app.undo.len(), undo_font + 1);
+        for id in [a, b] {
+            let f = app.map.find(id).unwrap().font.clone().unwrap();
+            assert_eq!(f.size, Some(20.0));
+            assert!(!f.bold);
+            assert!(f.italic, "未由闭包修改的斜体应保留");
+            assert_eq!(f.name.as_deref(), Some("Microsoft YaHei"));
+        }
+        assert_eq!(app.map.find(c).unwrap().font, None);
+        let undo_edge = app.undo.len();
+        app.update_node_edge(
+            b,
+            |e| {
+                e.width = Some(4.0);
+                e.dash = Some("DOTS".into());
+            },
+            &ctx,
+        );
+        assert_eq!(app.undo.len(), undo_edge + 1);
+        for id in [a, b] {
+            let e = app.map.find(id).unwrap().edge.clone().unwrap();
+            assert_eq!(e.width, Some(4.0));
+            assert_eq!(e.dash.as_deref(), Some("DOTS"));
+            assert_eq!(e.color.as_deref(), Some("#00aa00"), "未改颜色应保留");
+        }
+        assert_eq!(app.map.find(c).unwrap().edge, None);
+        // 清除字体/连线：多选各一条撤销，可恢复；未选节点不变
+        app.clear_node_font(b, &ctx);
+        assert!(app.map.find(a).unwrap().font.is_none());
+        assert!(app.map.find(b).unwrap().font.is_none());
+        app.do_undo(&ctx);
+        assert_eq!(
+            app.map.find(a).unwrap().font.as_ref().unwrap().size,
+            Some(20.0)
+        );
+        assert_eq!(
+            app.map.find(b).unwrap().font.as_ref().unwrap().size,
+            Some(20.0)
+        );
+        app.clear_node_edge(b, &ctx);
+        assert!(app.map.find(a).unwrap().edge.is_none());
+        assert!(app.map.find(b).unwrap().edge.is_none());
+        app.do_undo(&ctx);
+        assert_eq!(
+            app.map.find(a).unwrap().edge.as_ref().unwrap().width,
+            Some(4.0)
+        );
+        assert_eq!(
+            app.map.find(b).unwrap().edge.as_ref().unwrap().width,
+            Some(4.0)
+        );
+        assert!(app.map.find(c).unwrap().font.is_none());
+        assert!(app.map.find(c).unwrap().edge.is_none());
+    }
+
+    #[test]
+    fn e01_多选背景文字云框与根节点重置混合状态安全() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let c = app.map.add_child(root, "C", None).unwrap();
+        {
+            let n = app.map.find_mut(a).unwrap();
+            n.style = Some("bubble".into());
+            n.cloud = Some("#60a5fa".into());
+            n.cloud_shape = Some("STAR".into());
+            n.attributes = vec![("标签".into(), "保留".into())];
+            n.icons = vec!["idea".into()];
+            n.note = Some("备注".into());
+            n.link = Some("https://example.com/a".into());
+        }
+        {
+            let n = app.map.find_mut(c).unwrap();
+            n.cloud = Some("#fbbf24".into());
+            n.cloud_shape = Some("RECT".into());
+            n.style = Some("fork".into());
+        }
+        app.time_baseline = app.map.clone();
+        app.select_only(a);
+        app.toggle_select_node(b); // 主选 B，选区 [B, A]
+        assert_eq!(app.selected, Some(b));
+        assert_eq!(app.selected_ids().len(), 2);
+
+        // 面板“开启云框”（主选 B 无云框）：只为缺少云框的节点补默认云框，保留 A 的蓝星云框
+        let undo_cloud = app.undo.len();
+        app.update_node_look(b, "开启云框", &ctx, |n| {
+            if n.cloud.is_none() {
+                n.cloud = Some(String::new());
+            }
+        });
+        assert_eq!(app.undo.len(), undo_cloud + 1);
+        assert_eq!(app.map.find(a).unwrap().cloud.as_deref(), Some("#60a5fa"));
+        assert_eq!(
+            app.map.find(a).unwrap().cloud_shape.as_deref(),
+            Some("STAR")
+        );
+        assert_eq!(app.map.find(b).unwrap().cloud.as_deref(), Some(""));
+        assert_eq!(app.map.find(c).unwrap().cloud.as_deref(), Some("#fbbf24"));
+        assert_eq!(
+            app.map.find(c).unwrap().cloud_shape.as_deref(),
+            Some("RECT")
+        );
+        assert_eq!(app.map.find(c).unwrap().modified, None);
+
+        // 面板“关闭云框”（主选 B 已有云框）：全部选中节点统一关闭云框与形状；C 不变
+        app.update_node_look(b, "关闭云框", &ctx, |n| {
+            n.cloud = None;
+            n.cloud_shape = None;
+        });
+        assert_eq!(app.map.find(a).unwrap().cloud, None);
+        assert_eq!(app.map.find(a).unwrap().cloud_shape, None);
+        assert_eq!(app.map.find(b).unwrap().cloud, None);
+        assert_eq!(app.map.find(c).unwrap().cloud.as_deref(), Some("#fbbf24"));
+        assert_eq!(
+            app.map.find(c).unwrap().cloud_shape.as_deref(),
+            Some("RECT")
+        );
+        app.do_undo(&ctx);
+        assert_eq!(app.map.find(a).unwrap().cloud.as_deref(), Some("#60a5fa"));
+        assert_eq!(app.map.find(b).unwrap().cloud.as_deref(), Some(""));
+        app.do_undo(&ctx);
+        assert_eq!(app.map.find(a).unwrap().cloud.as_deref(), Some("#60a5fa"));
+        assert_eq!(app.map.find(b).unwrap().cloud, None);
+
+        // 直接云框设置：统一颜色/关闭均作用于全部选中节点，保留其它节点云框形状
+        let undo_set_cloud = app.undo.len();
+        app.set_node_cloud(a, Some("#123456".into()), &ctx);
+        assert_eq!(app.undo.len(), undo_set_cloud + 1);
+        for id in [a, b] {
+            assert_eq!(app.map.find(id).unwrap().cloud.as_deref(), Some("#123456"));
+        }
+        assert_eq!(
+            app.map.find(a).unwrap().cloud_shape.as_deref(),
+            Some("STAR")
+        );
+        assert_eq!(app.map.find(c).unwrap().cloud.as_deref(), Some("#fbbf24"));
+        app.set_node_cloud(a, None, &ctx);
+        for id in [a, b] {
+            assert_eq!(app.map.find(id).unwrap().cloud, None);
+            assert_eq!(app.map.find(id).unwrap().cloud_shape, None);
+        }
+        assert_eq!(app.map.find(c).unwrap().cloud.as_deref(), Some("#fbbf24"));
+        app.do_undo(&ctx);
+        assert_eq!(app.map.find(a).unwrap().cloud.as_deref(), Some("#123456"));
+        assert_eq!(app.map.find(b).unwrap().cloud.as_deref(), Some("#123456"));
+
+        // 背景色/文字色：批量只改明确选中的 A/B，未选中的 C 不变，一次撤销
+        let undo_bg = app.undo.len();
+        app.set_node_background(a, Some("#abcdef"), &ctx);
+        assert_eq!(app.undo.len(), undo_bg + 1);
+        assert_eq!(
+            app.map.find(a).unwrap().background.as_deref(),
+            Some("#abcdef")
+        );
+        assert_eq!(
+            app.map.find(b).unwrap().background.as_deref(),
+            Some("#abcdef")
+        );
+        assert_eq!(app.map.find(c).unwrap().background, None);
+        assert!(app.status.contains("2"), "{}", app.status);
+        let undo_fg = app.undo.len();
+        app.set_node_color(a, Some("#0f0f0f"), &ctx);
+        assert_eq!(app.undo.len(), undo_fg + 1);
+        assert_eq!(app.map.find(a).unwrap().color.as_deref(), Some("#0f0f0f"));
+        assert_eq!(app.map.find(b).unwrap().color.as_deref(), Some("#0f0f0f"));
+        assert_eq!(app.map.find(c).unwrap().color, None);
+        app.do_undo(&ctx);
+        assert_eq!(app.map.find(a).unwrap().color, None);
+        app.do_undo(&ctx);
+        assert_eq!(app.map.find(a).unwrap().background, None);
+
+        // 一键重置：清空 A/B 全部外观，保留内容/属性/图标/备注/链接；未选 C 不变
+        {
+            let n = app.map.find_mut(b).unwrap();
+            n.style = Some("fork".into());
+            n.background = Some("#fef3c7".into());
+            n.font = Some(NodeFont {
+                name: Some("Arial".into()),
+                size: Some(18.0),
+                bold: true,
+                italic: false,
+            });
+            n.edge = Some(EdgeStyle {
+                color: Some("#ff0000".into()),
+                style: Some("linear".into()),
+                width: Some(2.0),
+                dash: None,
+            });
+        }
+        app.time_baseline = app.map.clone();
+        let undo_reset = app.undo.len();
+        app.reset_node_appearance(a, &ctx);
+        assert_eq!(app.undo.len(), undo_reset + 1);
+        for id in [a, b] {
+            let n = app.map.find(id).unwrap();
+            assert_eq!(n.style, None);
+            assert_eq!(n.background, None);
+            assert_eq!(n.font, None);
+            assert_eq!(n.edge, None);
+            assert_eq!(n.cloud, None);
+            assert_eq!(n.border_color, None);
+        }
+        let a_after_reset = app.map.find(a).unwrap();
+        assert_eq!(a_after_reset.text, "A");
+        assert_eq!(
+            a_after_reset.attributes,
+            vec![("标签".to_string(), "保留".to_string())]
+        );
+        assert_eq!(a_after_reset.icons, vec!["idea".to_string()]);
+        assert_eq!(a_after_reset.note.as_deref(), Some("备注"));
+        assert_eq!(a_after_reset.link.as_deref(), Some("https://example.com/a"));
+        assert_eq!(app.map.find(c).unwrap().style.as_deref(), Some("fork"));
+        assert_eq!(app.map.find(c).unwrap().cloud.as_deref(), Some("#fbbf24"));
+        assert!(app.status.contains("2"), "{}", app.status);
+        app.do_undo(&ctx);
+        assert_eq!(app.map.find(a).unwrap().style.as_deref(), Some("bubble"));
+        assert_eq!(app.map.find(a).unwrap().cloud.as_deref(), Some("#123456"));
+        assert_eq!(app.map.find(b).unwrap().style.as_deref(), Some("fork"));
+        assert_eq!(
+            app.map.find(b).unwrap().font.as_ref().unwrap().size,
+            Some(18.0)
+        );
+        app.reset_node_appearance(a, &ctx);
+        let undo_after_reset = app.undo.len();
+        app.reset_node_appearance(a, &ctx);
+        assert_eq!(
+            app.undo.len(),
+            undo_after_reset,
+            "已默认外观再次重置不写撤销"
+        );
+        app.do_undo(&ctx);
+        assert_eq!(app.map.find(b).unwrap().style.as_deref(), Some("fork"));
+
+        // 选区包含根节点：外观/图标同样批量作用于根与选中子节点；分支方向安全跳过根
+        app.select_only(root);
+        app.toggle_select_node(a); // 主选 A，选区 [A, 根]
+        assert_eq!(app.selected, Some(a));
+        let b_bg_before_root_edit = app.map.find(b).unwrap().background.clone();
+        let undo_root_look = app.undo.len();
+        app.update_node_look(a, "含根外观", &ctx, |n| {
+            n.background = Some("#fde68a".into());
+            n.style = Some("bubble".into());
+        });
+        assert_eq!(app.undo.len(), undo_root_look + 1);
+        assert_eq!(
+            app.map.find(root).unwrap().background.as_deref(),
+            Some("#fde68a")
+        );
+        assert_eq!(app.map.find(root).unwrap().style.as_deref(), Some("bubble"));
+        assert_eq!(
+            app.map.find(a).unwrap().background.as_deref(),
+            Some("#fde68a")
+        );
+        assert_eq!(
+            app.map.find(b).unwrap().background,
+            b_bg_before_root_edit,
+            "未选中的 B 不应被含根选区修改"
+        );
+        app.toggle_node_icon(a, "star", &ctx);
+        assert!(app
+            .map
+            .find(root)
+            .unwrap()
+            .icons
+            .iter()
+            .any(|x| x == "star"));
+        assert!(app.map.find(a).unwrap().icons.iter().any(|x| x == "star"));
+        assert!(!app.map.find(b).unwrap().icons.iter().any(|x| x == "star"));
+        let undo_side = app.undo.len();
+        app.set_branch_side(a, "left", &ctx);
+        assert_eq!(app.undo.len(), undo_side + 1);
+        assert_eq!(app.map.find(a).unwrap().position.as_deref(), Some("left"));
+        assert_eq!(
+            app.map.find(root).unwrap().position,
+            None,
+            "根节点不参与分支方向"
+        );
+        assert_eq!(app.selected, Some(a));
+        // 重置包含根节点的选区：根与 A 清空，B/C 不动
+        app.reset_node_appearance(a, &ctx);
+        assert_eq!(app.map.find(root).unwrap().style, None);
+        assert_eq!(app.map.find(root).unwrap().background, None);
+        assert_eq!(app.map.find(a).unwrap().style, None);
+        assert_eq!(app.map.find(a).unwrap().background, None);
+        assert_eq!(app.map.find(b).unwrap().style.as_deref(), Some("fork"));
+        assert!(app
+            .map
+            .find(root)
+            .unwrap()
+            .icons
+            .iter()
+            .any(|x| x == "star"));
+        assert_eq!(app.selected_ids(), vec![a, root]);
+
+        // 混合层级选区：分支方向只作用于一级子节点，二级节点安全跳过
+        let a1 = app.map.add_child(a, "A1", None).unwrap();
+        app.select_only(a);
+        app.toggle_select_node(a1); // 主选 A1，选区 [A1, A]
+        let undo_level_side = app.undo.len();
+        app.set_branch_side(a, "right", &ctx);
+        assert_eq!(app.undo.len(), undo_level_side + 1);
+        assert_eq!(app.map.find(a).unwrap().position.as_deref(), Some("right"));
+        assert_eq!(
+            app.map.find(a1).unwrap().position,
+            None,
+            "二级节点不改分支方向"
+        );
+        assert_eq!(app.selected, Some(a1), "主选应保持为 A1");
+        assert!(app.status.contains("1"), "{}", app.status);
+    }
+
+    #[test]
+    fn e01_多选图标批量切换移除排序清空与混合列表安全() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let c = app.map.add_child(root, "C", None).unwrap();
+        app.map.find_mut(a).unwrap().icons = vec!["idea".into()];
+        app.map.find_mut(b).unwrap().icons = vec!["star".into(), "custom-other".into()];
+        app.map.find_mut(c).unwrap().icons = vec!["idea".into(), "star".into()];
+        app.select_only(a);
+        app.toggle_select_node(b); // 主选 B，选区 [B, A]
+        app.time_baseline = app.map.clone();
+
+        // 混合状态切换：A 缺 star、B 已有 → 只为缺少者添加，B 顺序不动、C 不变
+        let undo0 = app.undo.len();
+        app.toggle_node_icon(b, "star", &ctx);
+        assert_eq!(app.undo.len(), undo0 + 1);
+        assert_eq!(
+            app.map.find(a).unwrap().icons,
+            vec!["idea".to_string(), "star".to_string()]
+        );
+        assert_eq!(
+            app.map.find(b).unwrap().icons,
+            vec!["star".to_string(), "custom-other".to_string()]
+        );
+        assert_eq!(
+            app.map.find(c).unwrap().icons,
+            vec!["idea".to_string(), "star".to_string()]
+        );
+        assert_eq!(
+            app.map.find(b).unwrap().modified,
+            None,
+            "未变化的 B 不更新时间"
+        );
+        assert!(
+            app.map.find(a).unwrap().modified.is_some(),
+            "实际添加的 A 更新时间"
+        );
+        assert!(app.status.contains("1"), "{}", app.status);
+
+        // 现在两个选中节点都已有 star：再次点击应统一移除（只影响选中节点）
+        let undo1 = app.undo.len();
+        app.toggle_node_icon(b, "star", &ctx);
+        assert_eq!(app.undo.len(), undo1 + 1);
+        assert_eq!(app.map.find(a).unwrap().icons, vec!["idea".to_string()]);
+        assert_eq!(
+            app.map.find(b).unwrap().icons,
+            vec!["custom-other".to_string()]
+        );
+        assert_eq!(
+            app.map.find(c).unwrap().icons,
+            vec!["idea".to_string(), "star".to_string()]
+        );
+        assert!(app.status.contains("2"), "{}", app.status);
+        // 逐步撤销：先恢复添加后的状态，再恢复初始状态
+        app.do_undo(&ctx);
+        assert_eq!(
+            app.map.find(a).unwrap().icons,
+            vec!["idea".to_string(), "star".to_string()]
+        );
+        assert_eq!(
+            app.map.find(b).unwrap().icons,
+            vec!["star".to_string(), "custom-other".to_string()]
+        );
+        app.do_undo(&ctx);
+        assert_eq!(app.map.find(a).unwrap().icons, vec!["idea".to_string()]);
+        assert_eq!(
+            app.map.find(b).unwrap().icons,
+            vec!["star".to_string(), "custom-other".to_string()]
+        );
+
+        // 未知图标只按原名匹配：A 缺 custom-other、B 有 → 添加给 A；再次点击统一移除
+        app.select_only(a);
+        app.toggle_select_node(b);
+        app.time_baseline = app.map.clone();
+        assert_eq!(app.map.find(a).unwrap().icons, vec!["idea".to_string()]);
+        let undo_unknown = app.undo.len();
+        app.toggle_node_icon(b, "custom-other", &ctx);
+        assert_eq!(app.undo.len(), undo_unknown + 1);
+        assert_eq!(
+            app.map.find(a).unwrap().icons,
+            vec!["idea".to_string(), "custom-other".to_string()]
+        );
+        assert_eq!(
+            app.map.find(b).unwrap().icons,
+            vec!["star".to_string(), "custom-other".to_string()]
+        );
+        app.toggle_node_icon(b, "custom-other", &ctx);
+        assert_eq!(app.map.find(b).unwrap().icons, vec!["star".to_string()]);
+        assert_eq!(app.map.find(a).unwrap().icons, vec!["idea".to_string()]);
+        app.do_undo(&ctx);
+        assert_eq!(
+            app.map.find(a).unwrap().icons,
+            vec!["idea".to_string(), "custom-other".to_string()]
+        );
+        app.do_undo(&ctx);
+        assert_eq!(app.map.find(a).unwrap().icons, vec!["idea".to_string()]);
+
+        // 移除/排序按主选节点的图标标识同步到选中节点中同名图标，不误删不同名图标
+        app.map.find_mut(a).unwrap().icons = vec!["idea".into(), "star".into(), "custom-a".into()];
+        app.map.find_mut(b).unwrap().icons = vec!["star".into(), "custom-other".into()];
+        app.map.find_mut(c).unwrap().icons = vec!["star".into()];
+        app.time_baseline = app.map.clone();
+        app.select_only(a);
+        app.toggle_select_node(b);
+        let undo_remove = app.undo.len();
+        app.remove_node_icon_at(a, 1, &ctx);
+        assert_eq!(app.undo.len(), undo_remove + 1);
+        assert_eq!(
+            app.map.find(a).unwrap().icons,
+            vec!["idea".to_string(), "custom-a".to_string()]
+        );
+        assert_eq!(
+            app.map.find(b).unwrap().icons,
+            vec!["custom-other".to_string()],
+            "B 同下标的 star 被移除，custom-other 保留"
+        );
+        assert_eq!(app.map.find(c).unwrap().icons, vec!["star".to_string()]);
+        assert!(app.status.contains("2"), "{}", app.status);
+        app.do_undo(&ctx);
+        assert_eq!(
+            app.map.find(a).unwrap().icons,
+            vec![
+                "idea".to_string(),
+                "star".to_string(),
+                "custom-a".to_string()
+            ]
+        );
+        assert_eq!(
+            app.map.find(b).unwrap().icons,
+            vec!["star".to_string(), "custom-other".to_string()]
+        );
+
+        // 排序：A 的 star 左移；B 的 star 已在最左安全跳过；不存在的 custom-a 在 B 中跳过
+        app.move_node_icon(a, 1, -1, &ctx);
+        assert_eq!(
+            app.map.find(a).unwrap().icons,
+            vec![
+                "star".to_string(),
+                "idea".to_string(),
+                "custom-a".to_string()
+            ]
+        );
+        assert_eq!(
+            app.map.find(b).unwrap().icons,
+            vec!["star".to_string(), "custom-other".to_string()]
+        );
+        assert!(app.status.contains("1"), "{}", app.status);
+        app.do_undo(&ctx);
+        assert_eq!(
+            app.map.find(a).unwrap().icons,
+            vec![
+                "idea".to_string(),
+                "star".to_string(),
+                "custom-a".to_string()
+            ]
+        );
+        // 越界移动（A 的 custom-a 在 B 中不存在）安全跳过；越界下标不产生撤销
+        let undo_oob = app.undo.len();
+        app.move_node_icon(a, 99, -1, &ctx);
+        assert_eq!(app.undo.len(), undo_oob);
+        // 以 B 的 star 为标识移动：B 自身已在最左越界跳过，A 的 star 仍在位置 1 可左移
+        let undo_mixed_move = app.undo.len();
+        app.move_node_icon(b, 0, -1, &ctx);
+        assert_eq!(app.undo.len(), undo_mixed_move + 1);
+        assert_eq!(
+            app.map.find(a).unwrap().icons,
+            vec![
+                "star".to_string(),
+                "idea".to_string(),
+                "custom-a".to_string()
+            ]
+        );
+        assert_eq!(
+            app.map.find(b).unwrap().icons,
+            vec!["star".to_string(), "custom-other".to_string()],
+            "B 在边缘安全跳过"
+        );
+        assert!(app.status.contains("1"), "{}", app.status);
+        app.do_undo(&ctx);
+        assert_eq!(
+            app.map.find(a).unwrap().icons,
+            vec![
+                "idea".to_string(),
+                "star".to_string(),
+                "custom-a".to_string()
+            ]
+        );
+        app.move_node_icon(a, 2, -1, &ctx);
+        assert_eq!(
+            app.map.find(a).unwrap().icons,
+            vec![
+                "idea".to_string(),
+                "custom-a".to_string(),
+                "star".to_string()
+            ]
+        );
+        assert_eq!(
+            app.map.find(b).unwrap().icons,
+            vec!["star".to_string(), "custom-other".to_string()],
+            "B 不含 custom-a 应安全跳过"
+        );
+        assert!(app.status.contains("1"), "{}", app.status);
+        app.do_undo(&ctx);
+
+        // 清空：只清有图标的选中节点，空节点跳过；再次清空不写撤销/不改时间
+        app.map.find_mut(a).unwrap().icons = vec!["idea".into()];
+        app.map.find_mut(b).unwrap().icons.clear();
+        app.map.find_mut(c).unwrap().icons = vec!["star".into()];
+        app.time_baseline = app.map.clone();
+        app.select_only(a);
+        app.toggle_select_node(b);
+        let undo_clear = app.undo.len();
+        app.clear_node_icons(a, &ctx);
+        assert_eq!(app.undo.len(), undo_clear + 1);
+        assert!(app.map.find(a).unwrap().icons.is_empty());
+        assert!(app.map.find(b).unwrap().icons.is_empty());
+        assert_eq!(app.map.find(c).unwrap().icons, vec!["star".to_string()]);
+        assert!(app.status.contains("1"), "{}", app.status);
+        let a_mod = app.map.find(a).unwrap().modified.clone();
+        let undo_after_clear = app.undo.len();
+        app.dirty = false;
+        app.clear_node_icons(a, &ctx);
+        assert_eq!(app.undo.len(), undo_after_clear);
+        assert!(!app.dirty, "无变化清空图标不应置脏");
+        assert_eq!(app.map.find(a).unwrap().modified, a_mod);
+        assert!(app.status.contains("均无图标"), "{}", app.status);
+        app.do_undo(&ctx);
+        assert_eq!(app.map.find(a).unwrap().icons, vec!["idea".to_string()]);
+    }
+
+    #[test]
+    fn e01_多选自定义图标导入只添加到缺失节点且一次撤销() {
+        let ctx = Context::default();
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("e01-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("a");
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = base.join("badge.png");
+        std::fs::write(&src, t37_png_fixture([10, 20, 30], 8)).unwrap();
+
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let c = app.map.add_child(root, "C", None).unwrap();
+        app.file_path = Some(dir.join("map.mm"));
+        app.time_baseline = app.map.clone();
+        app.select_only(a);
+        let code = app
+            .import_custom_icon_file(&src, &ctx)
+            .expect("单节点导入成功");
+        assert_eq!(code, "user:badge.png");
+        assert_eq!(app.map.find(a).unwrap().icons, vec![code.clone()]);
+        assert!(app.map.find(b).unwrap().icons.is_empty());
+
+        // 多选 A/B（主选 B）：B 缺失、A 已有同名同内容图标 → 只添加到 B，一次撤销
+        app.select_only(a);
+        app.toggle_select_node(b);
+        assert_eq!(app.selected, Some(b));
+        let undo_before = app.undo.len();
+        let a_mod_before = app.map.find(a).unwrap().modified.clone();
+        let b_mod_before = app.map.find(b).unwrap().modified.clone();
+        let code2 = app
+            .import_custom_icon_file(&src, &ctx)
+            .expect("批量导入复用同一图标");
+        assert_eq!(code2, code);
+        assert_eq!(app.undo.len(), undo_before + 1, "批量导入只一条撤销");
+        assert_eq!(app.map.find(a).unwrap().icons, vec![code.clone()]);
+        assert_eq!(app.map.find(b).unwrap().icons, vec![code.clone()]);
+        assert!(app.map.find(c).unwrap().icons.is_empty(), "未选中的 C 不变");
+        assert_eq!(
+            app.map.find(a).unwrap().modified,
+            a_mod_before,
+            "已有图标的 A 不改时间"
+        );
+        assert_ne!(
+            app.map.find(b).unwrap().modified,
+            b_mod_before,
+            "新增图标的 B 更新时间"
+        );
+        assert!(app.status.contains("1"), "{}", app.status);
+
+        // 选区均已有此图标：不再写撤销、不改时间，提示已有
+        let undo_all = app.undo.len();
+        let b_mod = app.map.find(b).unwrap().modified.clone();
+        let code3 = app
+            .import_custom_icon_file(&src, &ctx)
+            .expect("重复导入返回同一图标");
+        assert_eq!(code3, code);
+        assert_eq!(app.undo.len(), undo_all);
+        assert_eq!(app.map.find(a).unwrap().icons, vec![code.clone()]);
+        assert_eq!(app.map.find(b).unwrap().icons, vec![code.clone()]);
+        assert_eq!(app.map.find(b).unwrap().modified, b_mod);
+        assert!(app.status.contains("已有此图标"), "{}", app.status);
+        app.do_undo(&ctx);
+        assert!(app.map.find(b).unwrap().icons.is_empty());
+        assert_eq!(app.map.find(a).unwrap().icons, vec![code.clone()]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn e01_多选过滤隐藏节点不被批量修改且匹配与选区即时刷新() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let c = app.map.add_child(root, "C", None).unwrap();
+        app.map.find_mut(a).unwrap().background = Some("#ff0000".into());
+        app.map.find_mut(b).unwrap().background = Some("#ff0000".into());
+        app.map.find_mut(c).unwrap().background = Some("#000000".into());
+        app.time_baseline = app.map.clone();
+        app.select_only(a);
+        app.toggle_select_node(b); // 主选 B，选区 [B, A]
+        app.filter.logic = FilterLogic::And;
+        app.filter.conditions = vec![FilterCondition::Color {
+            field: crate::model::FilterColorField::Background,
+            hex: "#ff0000".into(),
+        }];
+        let count = app.apply_filter(&ctx);
+        assert_eq!(count, 2);
+        assert!(app.filter.active);
+        assert!(!app.map.find(a).unwrap().filter_hidden);
+        assert!(!app.map.find(b).unwrap().filter_hidden);
+        assert!(app.map.find(c).unwrap().filter_hidden, "C 不匹配应隐藏");
+        assert_eq!(app.selected_ids(), vec![b, a], "选区位于匹配结果内应保留");
+        let c_mod_before = app.map.find(c).unwrap().modified.clone();
+        let c_xml_before = {
+            let n = app.map.find(c).unwrap();
+            format!(
+                "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+                n.text, n.background, n.color, n.style, n.icons, n.modified
+            )
+        };
+
+        // 批量外观只作用于选中的 A/B；过滤隐藏的 C 不受影响，匹配保持
+        let undo_look = app.undo.len();
+        app.update_node_look(b, "过滤下批量外观", &ctx, |n| {
+            n.color = Some("#0000ff".into());
+            n.style = Some("bubble".into());
+        });
+        assert_eq!(app.undo.len(), undo_look + 1);
+        assert_eq!(app.map.find(a).unwrap().color.as_deref(), Some("#0000ff"));
+        assert_eq!(app.map.find(b).unwrap().color.as_deref(), Some("#0000ff"));
+        assert_eq!(app.map.find(a).unwrap().style.as_deref(), Some("bubble"));
+        assert_eq!(app.map.find(b).unwrap().style.as_deref(), Some("bubble"));
+        assert_eq!(app.map.find(c).unwrap().color, None);
+        assert_eq!(app.map.find(c).unwrap().style, None);
+        assert_eq!(app.map.find(c).unwrap().modified, c_mod_before);
+        assert!(app.map.find(c).unwrap().filter_hidden);
+        assert_eq!(app.filter.matches.len(), 2);
+        assert!(app.filter.matches.contains(&a) && app.filter.matches.contains(&b));
+
+        // 批量添加图标：选中节点添加，C 不变，过滤匹配仍为 A/B
+        app.toggle_node_icon(b, "idea", &ctx);
+        for id in [a, b] {
+            assert_eq!(app.map.find(id).unwrap().icons, vec!["idea".to_string()]);
+        }
+        assert!(app.map.find(c).unwrap().icons.is_empty());
+        assert!(app.map.find(c).unwrap().filter_hidden);
+
+        // 切换为按图标过滤后，批量移除图标会使 A/B 不再匹配并隐藏，选区被裁剪
+        app.filter.conditions = vec![FilterCondition::Icon {
+            icon: "idea".into(),
+        }];
+        assert_eq!(app.apply_filter(&ctx), 2);
+        assert_eq!(app.selected_ids(), vec![b, a]);
+        app.toggle_node_icon(b, "idea", &ctx);
+        assert!(app.map.find(a).unwrap().icons.is_empty());
+        assert!(app.map.find(b).unwrap().icons.is_empty());
+        assert!(
+            app.filter.matches.is_empty(),
+            "批量移除图标后过滤结果应即时刷新"
+        );
+        assert!(app.map.find(a).unwrap().filter_hidden);
+        assert!(app.map.find(b).unwrap().filter_hidden);
+        assert!(app.selected_ids().is_empty(), "隐藏后的节点应从选区裁剪");
+        assert!(app.map.find(c).unwrap().icons.is_empty());
+        assert_eq!(app.map.find(c).unwrap().modified, c_mod_before);
+        let c_xml_after = {
+            let n = app.map.find(c).unwrap();
+            format!(
+                "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+                n.text, n.background, n.color, n.style, n.icons, n.modified
+            )
+        };
+        assert_eq!(c_xml_after, c_xml_before, "过滤隐藏的 C 文档字段不应变化");
+        assert!(app.map.find(c).unwrap().filter_hidden);
+
+        // 撤销恢复选中节点图标，过滤结果随之重新匹配 A/B（C 仍隐藏）
+        app.do_undo(&ctx);
+        assert_eq!(app.map.find(a).unwrap().icons, vec!["idea".to_string()]);
+        assert_eq!(app.map.find(b).unwrap().icons, vec!["idea".to_string()]);
+        assert!(app.filter.matches.contains(&a) && app.filter.matches.contains(&b));
+        assert_eq!(app.filter.matches.len(), 2);
+        assert!(app.map.find(c).unwrap().filter_hidden);
+        assert_eq!(app.map.find(c).unwrap().modified, c_mod_before);
+    }
+
+    #[test]
+    fn e01_多选只读阻止全部批量样式图标写入与撤销重做但保留选区导出() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        {
+            let n = app.map.find_mut(a).unwrap();
+            n.style = Some("bubble".into());
+            n.background = Some("#eef2ff".into());
+            n.cloud = Some("#60a5fa".into());
+            n.cloud_shape = Some("STAR".into());
+            n.icons = vec!["idea".into(), "star".into()];
+            n.font = Some(NodeFont {
+                name: Some("Arial".into()),
+                size: Some(16.0),
+                bold: true,
+                italic: false,
+            });
+            n.edge = Some(EdgeStyle {
+                color: Some("#00aa00".into()),
+                style: Some("horizontal".into()),
+                width: Some(2.0),
+                dash: Some("DASHES".into()),
+            });
+        }
+        {
+            let n = app.map.find_mut(b).unwrap();
+            n.style = Some("fork".into());
+            n.icons = vec!["idea".into()];
+        }
+        app.time_baseline = app.map.clone();
+        app.select_only(a);
+        app.toggle_select_node(b); // 主选 B，选区 [B, A]
+                                   // 正常状态先留一条撤销记录供只读撤销/重做拦截核对
+        app.update_node_font(a, |f| f.size = Some(15.0), &ctx);
+        assert_eq!(app.undo.len(), 1);
+        let before_xml = mm::to_xml(&app.map).unwrap();
+        let before_undo = app.undo.len();
+        let before_redo = app.redo.len();
+        let before_selected = app.selected_ids();
+        let before_mod_a = app.map.find(a).unwrap().modified.clone();
+        let before_mod_b = app.map.find(b).unwrap().modified.clone();
+        let before_icons_a = app.map.find(a).unwrap().icons.clone();
+        let before_icons_b = app.map.find(b).unwrap().icons.clone();
+
+        app.prefs.read_only = true;
+        app.update_node_look(b, "只读批量外观", &ctx, |n| {
+            n.background = Some("#ff0000".into());
+            n.style = Some("bubble".into());
+            n.padding_x = Some(30.0);
+        });
+        assert!(app.status.contains("只读模式"), "{}", app.status);
+        app.update_node_font(b, |f| f.bold = false, &ctx);
+        app.clear_node_font(b, &ctx);
+        app.update_node_edge(b, |e| e.width = Some(5.0), &ctx);
+        app.clear_node_edge(b, &ctx);
+        app.set_node_background(b, Some("#00ff00"), &ctx);
+        app.set_selected_background(Some("#00ff00"), &ctx);
+        app.set_node_color(b, Some("#00ff00"), &ctx);
+        app.set_node_cloud(b, Some("#123456".into()), &ctx);
+        app.set_node_cloud(b, None, &ctx);
+        app.reset_node_appearance(b, &ctx);
+        app.toggle_node_icon(b, "idea", &ctx);
+        app.remove_node_icon_at(b, 0, &ctx);
+        app.move_node_icon(b, 0, 1, &ctx);
+        app.clear_node_icons(b, &ctx);
+        app.set_branch_side(b, "left", &ctx);
+        assert!(app
+            .import_custom_icon_file(Path::new("target/does-not-exist.png"), &ctx)
+            .is_none());
+        app.do_undo(&ctx);
+        app.do_redo(&ctx);
+
+        assert_eq!(
+            mm::to_xml(&app.map).unwrap(),
+            before_xml,
+            "只读下全部批量样式/图标/云框/连线/分支写入与撤销重做必须被拒绝"
+        );
+        assert_eq!(app.undo.len(), before_undo);
+        assert_eq!(app.redo.len(), before_redo);
+        assert_eq!(app.selected_ids(), before_selected);
+        assert_eq!(app.map.find(a).unwrap().modified, before_mod_a);
+        assert_eq!(app.map.find(b).unwrap().modified, before_mod_b);
+        assert_eq!(app.map.find(a).unwrap().icons, before_icons_a);
+        assert_eq!(app.map.find(b).unwrap().icons, before_icons_b);
+        assert_eq!(app.selected, Some(b), "只读拒绝不应改变主选");
+
+        // 只读仍允许查看/选择与导出（导出保留已保存样式）
+        app.select_only(a);
+        assert_eq!(app.selected, Some(a));
+        let state = ExportDialogState::new(ExportKind::Svg);
+        let svg = String::from_utf8(app.export_dialog_bytes(&state, None).unwrap()).unwrap();
+        assert!(svg.contains("A") && svg.contains("B"));
+        assert!(svg.contains("fill=\"#eef2ff\""));
+        assert!(svg.contains("fill=\"#60a5fa\" fill-opacity=\"0.18\""));
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before_xml);
+
+        // 关闭只读后恢复批量写入：一次撤销同步修改全部选中节点
+        app.prefs.read_only = false;
+        app.select_only(a);
+        app.toggle_select_node(b);
+        let undo_resume = app.undo.len();
+        app.update_node_look(b, "恢复批量", &ctx, |n| {
+            n.background = Some("#abcdef".into());
+        });
+        assert_eq!(app.undo.len(), undo_resume + 1);
+        assert_eq!(
+            app.map.find(a).unwrap().background.as_deref(),
+            Some("#abcdef")
+        );
+        assert_eq!(
+            app.map.find(b).unwrap().background.as_deref(),
+            Some("#abcdef")
+        );
     }
 
     #[test]

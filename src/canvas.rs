@@ -455,6 +455,13 @@ impl FreemindApp {
         // T08/T09：选区在帧开始时取一次，供节点右键菜单的批量入口使用
         let selection_ids = self.selected_ids();
         let selection_count = selection_ids.len();
+        // E-01：多选右键菜单中“清除图标”需在任一选中节点含图标时可用（主选可能为空）。
+        let selection_has_icons = selection_ids.iter().any(|id| {
+            self.map
+                .find(*id)
+                .map(|n| !n.icons.is_empty())
+                .unwrap_or(false)
+        });
         // T37：自定义图标从当前地图目录的 icons/ 加载；未保存文档仅显示内存暂存图标。
         let icon_base_dir = self
             .file_path
@@ -763,6 +770,15 @@ impl FreemindApp {
                     });
                     ui.menu_button(crate::i18n::trc("图标"), |ui| {
                         ui.set_max_width(300.0);
+                        if batch_context {
+                            ui.label(
+                                egui::RichText::new(crate::ui_fmt!(
+                                    "批量应用到 {} 个选中节点",
+                                    selection_count
+                                ))
+                                .small(),
+                            );
+                        }
                         ui.label(egui::RichText::new(crate::i18n::trc("常用")).small());
                         if let Some(code) =
                             crate::ui::icon_row_ui(ui, icons::COMMON, &node_icons, 24.0)
@@ -782,20 +798,32 @@ impl FreemindApp {
                             ui.close_menu();
                         }
                     });
-                    if !node_icons.is_empty()
-                        && ui.button(crate::i18n::trc("清除节点图标")).clicked()
-                    {
+                    let can_clear_icons = if batch_context {
+                        selection_has_icons
+                    } else {
+                        !node_icons.is_empty()
+                    };
+                    let clear_icons_label = if batch_context {
+                        crate::ui_fmt!("清除节点图标（{} 个选中）", selection_count)
+                    } else {
+                        crate::i18n::trc("清除节点图标").to_string()
+                    };
+                    if can_clear_icons && ui.button(clear_icons_label).clicked() {
                         context_action = Some(ContextAction::ClearIcons(nid));
                         ui.close_menu();
                     }
-                    if ui
-                        .button(if node_has_cloud {
-                            crate::i18n::trc("移除云框")
+                    let cloud_label = if batch_context {
+                        if node_has_cloud {
+                            crate::ui_fmt!("移除云框（{} 个选中）", selection_count)
                         } else {
-                            crate::i18n::trc("添加云框")
-                        })
-                        .clicked()
-                    {
+                            crate::ui_fmt!("添加云框（{} 个选中）", selection_count)
+                        }
+                    } else if node_has_cloud {
+                        crate::i18n::trc("移除云框").to_string()
+                    } else {
+                        crate::i18n::trc("添加云框").to_string()
+                    };
+                    if ui.button(cloud_label).clicked() {
                         context_action = Some(ContextAction::ToggleCloud(nid));
                         ui.close_menu();
                     }
@@ -1308,8 +1336,25 @@ impl FreemindApp {
             }
             ContextAction::ToggleCloud(id) => {
                 let has = self.map.find(id).and_then(|n| n.cloud.as_ref()).is_some();
-                let next = if has { None } else { Some(String::new()) };
-                self.set_node_cloud(id, next, ctx);
+                let multi = self.selected_ids().len() > 1 && self.is_multi_selected(id);
+                if has {
+                    // 关闭：选中节点统一移除云框与形状。
+                    self.set_node_cloud(id, None, ctx);
+                } else if multi {
+                    // E-01 混合状态：只为未开启云框的选中节点补默认云框，保留已有云框颜色/形状。
+                    self.update_node_look(
+                        id,
+                        crate::i18n::trc("已更新节点云框"),
+                        ctx,
+                        |n| {
+                            if n.cloud.is_none() {
+                                n.cloud = Some(String::new());
+                            }
+                        },
+                    );
+                } else {
+                    self.set_node_cloud(id, Some(String::new()), ctx);
+                }
             }
             ContextAction::OpenInspector(id) => {
                 self.select_only(id);
@@ -4146,5 +4191,90 @@ mod tests {
         assert!(!out.shapes.is_empty());
         assert!(app.layout.boxes[&a].attr_rect.is_none());
         assert!(app.layout.boxes[&1].attr_rect.is_none());
+    }
+
+    /// E-01：右键菜单的图标/云框/分支方向动作在明确多选时批量作用于选区，
+    /// 右键未选中节点只作用于目标；一次撤销，主选与选区保留。
+    #[test]
+    fn e01_右键图标云框分支批量应用而选区外节点不变() {
+        let ctx = Context::default();
+        let mut map = MindMap::with_root_text("根");
+        let a = map.add_child(1, "A", None).unwrap();
+        let b = map.add_child(1, "B", None).unwrap();
+        let c = map.add_child(1, "C", None).unwrap();
+        {
+            let n = map.find_mut(a).unwrap();
+            n.cloud = Some("#60a5fa".into());
+            n.cloud_shape = Some("STAR".into());
+        }
+        let mut app = test_app(map);
+        app.select_only(a);
+        app.toggle_select_node(b); // 主选 B，选区 [B, A]
+        assert_eq!(app.selected_ids(), vec![b, a]);
+
+        // ToggleIcon：A/B 均缺 star → 两者都添加；未选中的 C 不变；一条撤销
+        let undo0 = app.undo.len();
+        app.apply_context_action(ContextAction::ToggleIcon(b, "star".into()), &ctx);
+        assert_eq!(app.undo.len(), undo0 + 1);
+        assert_eq!(app.map.find(a).unwrap().icons, vec!["star".to_string()]);
+        assert_eq!(app.map.find(b).unwrap().icons, vec!["star".to_string()]);
+        assert!(app.map.find(c).unwrap().icons.is_empty());
+        assert_eq!(app.selected_ids(), vec![b, a]);
+        assert!(app.status.contains("2"), "{}", app.status);
+
+        // ClearIcons：清空 A/B 图标；C 不变；一条撤销
+        let undo1 = app.undo.len();
+        app.apply_context_action(ContextAction::ClearIcons(b), &ctx);
+        assert_eq!(app.undo.len(), undo1 + 1);
+        assert!(app.map.find(a).unwrap().icons.is_empty());
+        assert!(app.map.find(b).unwrap().icons.is_empty());
+        assert!(app.map.find(c).unwrap().icons.is_empty());
+        assert_eq!(app.selected_ids(), vec![b, a]);
+
+        // ToggleCloud（点击 B 无云框）：混合状态只为缺少云框的 B 添加默认云框，
+        // 保留 A 原有蓝色星云框；C 不变；一条撤销
+        let undo2 = app.undo.len();
+        app.apply_context_action(ContextAction::ToggleCloud(b), &ctx);
+        assert_eq!(app.undo.len(), undo2 + 1);
+        assert_eq!(app.map.find(a).unwrap().cloud.as_deref(), Some("#60a5fa"));
+        assert_eq!(
+            app.map.find(a).unwrap().cloud_shape.as_deref(),
+            Some("STAR")
+        );
+        assert_eq!(app.map.find(b).unwrap().cloud.as_deref(), Some(""));
+        assert!(app.map.find(c).unwrap().cloud.is_none());
+        assert!(app.status.contains("1"), "{}", app.status);
+
+        // ToggleCloud（点击 B 已有云框）：选区统一关闭云框与形状；C 不变；一条撤销
+        let undo3 = app.undo.len();
+        app.apply_context_action(ContextAction::ToggleCloud(b), &ctx);
+        assert_eq!(app.undo.len(), undo3 + 1);
+        assert!(app.map.find(a).unwrap().cloud.is_none());
+        assert!(app.map.find(a).unwrap().cloud_shape.is_none());
+        assert!(app.map.find(b).unwrap().cloud.is_none());
+        assert!(app.map.find(c).unwrap().cloud.is_none());
+
+        // 右键未选中的 C：只对 C 生效，不改变原选区 A/B 与主选 B
+        let undo4 = app.undo.len();
+        app.apply_context_action(ContextAction::ToggleCloud(c), &ctx);
+        assert_eq!(app.undo.len(), undo4 + 1);
+        assert_eq!(app.map.find(c).unwrap().cloud.as_deref(), Some(""));
+        assert!(app.map.find(a).unwrap().cloud.is_none());
+        assert!(app.map.find(b).unwrap().cloud.is_none());
+        assert_eq!(app.selected, Some(b));
+        assert_eq!(app.selected_ids(), vec![b, a]);
+
+        // SetSide：点击选中的 B（一级）→ A/B 同为一级均设为左侧；未选中的 C 不变；一条撤销
+        let undo5 = app.undo.len();
+        app.apply_context_action(ContextAction::SetSide(b, "left"), &ctx);
+        assert_eq!(app.undo.len(), undo5 + 1);
+        assert_eq!(app.map.find(a).unwrap().position.as_deref(), Some("left"));
+        assert_eq!(app.map.find(b).unwrap().position.as_deref(), Some("left"));
+        assert_eq!(app.map.find(c).unwrap().position, None);
+        assert_eq!(app.selected_ids(), vec![b, a]);
+        assert!(app.status.contains("2"), "{}", app.status);
+        app.do_undo(&ctx);
+        assert_eq!(app.map.find(a).unwrap().position, None);
+        assert_eq!(app.map.find(b).unwrap().position, None);
     }
 }

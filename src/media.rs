@@ -362,14 +362,25 @@ pub fn rewrite_map_image_srcs(map: &mut MindMap, mapping: &HashMap<String, Strin
 // 路径与引用解析
 // ---------------------------------------------------------------------------
 
-fn percent_decode(s: &str) -> String {
+/// 解码单字节 ASCII 十六进制字符（0-9 / a-f / A-F）。
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 百分号解码（按原始字节处理，避免 `%` 后紧跟多字节 UTF-8 字符时发生非字符边界切片 panic）。
+pub(crate) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
                 i += 3;
                 continue;
             }
@@ -1492,6 +1503,11 @@ fn u32_at(bytes: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
+/// T31 资源 ZIP 解包安全上限：防止恶意 deflate 压缩炸弹耗尽内存。
+const MAX_ZIP_ENTRIES: usize = 10_000;
+const MAX_ZIP_ENTRY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ZIP_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+
 fn zip_read_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     if bytes.len() < 22 {
         return Err("不是有效的 ZIP 文件（过短）".to_string());
@@ -1517,6 +1533,11 @@ fn zip_read_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     if total == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF {
         return Err("暂不支持 ZIP64 压缩包".to_string());
     }
+    if total > MAX_ZIP_ENTRIES {
+        return Err(format!(
+            "ZIP 条目数过多（{total}，超过上限 {MAX_ZIP_ENTRIES}）"
+        ));
+    }
     let cd_end = cd_offset
         .checked_add(cd_size)
         .ok_or_else(|| "ZIP 目录偏移非法".to_string())?;
@@ -1524,8 +1545,12 @@ fn zip_read_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
         return Err("ZIP 中央目录越界".to_string());
     }
     let mut entries = Vec::with_capacity(total);
+    let mut total_uncomp: usize = 0;
     let mut p = cd_offset;
     for _ in 0..total {
+        if p.checked_add(46).is_none_or(|end| end > cd_end) {
+            return Err("ZIP 中央目录项越界".to_string());
+        }
         if u32_at(bytes, p) != Some(0x0201_4b50) {
             return Err("ZIP 中央目录项损坏".to_string());
         }
@@ -1541,30 +1566,66 @@ fn zip_read_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
         if flags & 0x0001 != 0 {
             return Err("不支持加密的 ZIP 压缩包".to_string());
         }
-        let name_bytes = bytes
-            .get(p + 46..p + 46 + name_len)
+        let name_end = p
+            .checked_add(46)
+            .and_then(|v| v.checked_add(name_len))
+            .filter(|&end| end <= cd_end)
             .ok_or("ZIP 条目名称越界")?;
-        let name = String::from_utf8_lossy(name_bytes).into_owned();
-        p += 46 + name_len + extra_len + comment_len;
+        let name = String::from_utf8_lossy(&bytes[p + 46..name_end]).into_owned();
+        let next_p = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+            .filter(|&end| end <= cd_end)
+            .ok_or("ZIP 中央目录项长度越界")?;
+        p = next_p;
+        if uncomp_size > MAX_ZIP_ENTRY_BYTES {
+            return Err(format!(
+                "ZIP 条目 {name} 解压大小超过上限（{uncomp_size} > {MAX_ZIP_ENTRY_BYTES} 字节）"
+            ));
+        }
+        if total_uncomp
+            .checked_add(uncomp_size)
+            .is_none_or(|sum| sum > MAX_ZIP_TOTAL_BYTES)
+        {
+            return Err(format!(
+                "ZIP 解压总大小超过上限（{MAX_ZIP_TOTAL_BYTES} 字节）"
+            ));
+        }
         if u32_at(bytes, local_off) != Some(0x0403_4b50) {
             return Err(format!("ZIP 条目 {name} 的本地文件头损坏"));
         }
         let l_name_len = u16_at(bytes, local_off + 26).ok_or("ZIP 条目损坏")? as usize;
         let l_extra_len = u16_at(bytes, local_off + 28).ok_or("ZIP 条目损坏")? as usize;
         let data_start = local_off
-            .checked_add(30 + l_name_len + l_extra_len)
+            .checked_add(30)
+            .and_then(|v| v.checked_add(l_name_len))
+            .and_then(|v| v.checked_add(l_extra_len))
             .ok_or("ZIP 条目偏移非法")?;
-        let comp = bytes
-            .get(data_start..data_start + comp_size)
+        let data_end = data_start
+            .checked_add(comp_size)
+            .filter(|&end| end <= bytes.len())
             .ok_or_else(|| format!("ZIP 条目 {name} 数据越界"))?;
+        let comp = &bytes[data_start..data_end];
         let data = match method {
-            0 => comp.to_vec(),
+            0 => {
+                if comp_size != uncomp_size {
+                    return Err(format!("ZIP 条目 {name} 存储大小与声明不一致"));
+                }
+                comp.to_vec()
+            }
             8 => {
-                let mut decoder = DeflateDecoder::new(comp);
+                // 限制实际读取字节不超过声明长度（且不超过单条目上限），防止 deflate 压缩炸弹 OOM。
+                let read_cap = (uncomp_size as u64).min(MAX_ZIP_ENTRY_BYTES as u64) + 1;
+                let mut decoder = DeflateDecoder::new(comp).take(read_cap);
                 let mut out = Vec::with_capacity(uncomp_size.min(16 * 1024 * 1024));
                 decoder
                     .read_to_end(&mut out)
                     .map_err(|e| format!("解压 ZIP 条目 {name} 失败：{e}"))?;
+                if out.len() > MAX_ZIP_ENTRY_BYTES {
+                    return Err(format!(
+                        "ZIP 条目 {name} 解压大小超过上限（{MAX_ZIP_ENTRY_BYTES} 字节）"
+                    ));
+                }
                 out
             }
             other => return Err(format!("不支持的 ZIP 压缩方式 {other}（条目 {name}）")),
@@ -1575,6 +1636,7 @@ fn zip_read_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
         if crc32(&data) != crc {
             return Err(format!("ZIP 条目 {name} CRC 校验失败"));
         }
+        total_uncomp += data.len();
         entries.push((name, data));
     }
     Ok(entries)
@@ -2017,5 +2079,43 @@ mod tests {
         let data_start = 30 + name_len + extra_len;
         bad[data_start] ^= 0xFF;
         assert!(zip_read_entries(&bad).is_err());
+    }
+
+    #[test]
+    fn percent_decode面对中文与非法百分号不panic() {
+        assert_eq!(percent_decode("100%测试.png"), "100%测试.png");
+        assert_eq!(percent_decode("图%中%20文%E4%B8%AD.png"), "图%中 文中.png");
+        assert_eq!(percent_decode("%"), "%");
+        assert_eq!(percent_decode("%2"), "%2");
+        assert_eq!(percent_decode("a%ZZb"), "a%ZZb");
+        let resolved = resolve_local_src("100%测试.png", Some(Path::new("D:/docs")));
+        assert!(resolved.is_some());
+    }
+
+    #[test]
+    fn zip解压拦截超限声明与deflate伪造大小炸弹() {
+        // 构造一个实际解压 4096 字节全 0 的 deflate ZIP，再分别篡改中央目录声明大小。
+        let payload = vec![0u8; 4096];
+        let valid = zip_write_entries(&[("bomb.bin".to_string(), payload)]).unwrap();
+        assert_eq!(zip_read_entries(&valid).unwrap().len(), 1);
+
+        // 找到中央目录条目头（0x02014b50）。
+        let cd_pos = valid
+            .windows(4)
+            .position(|w| w == [0x50, 0x4b, 0x01, 0x02])
+            .unwrap();
+
+        // 场景 1：声明的解压大小超过单条目上限（MAX_ZIP_ENTRY_BYTES + 1）。
+        let mut over_limit = valid.clone();
+        let huge = (MAX_ZIP_ENTRY_BYTES as u32) + 1;
+        over_limit[cd_pos + 24..cd_pos + 28].copy_from_slice(&huge.to_le_bytes());
+        let err = zip_read_entries(&over_limit).unwrap_err();
+        assert!(err.contains("超过上限"), "意外错误：{err}");
+
+        // 场景 2：伪造极小声明尺寸（16 字节），实际 deflate 流试图展开 4096 字节。
+        let mut fake_small = valid;
+        fake_small[cd_pos + 24..cd_pos + 28].copy_from_slice(&16u32.to_le_bytes());
+        let err = zip_read_entries(&fake_small).unwrap_err();
+        assert!(err.contains("大小不一致"), "意外错误：{err}");
     }
 }

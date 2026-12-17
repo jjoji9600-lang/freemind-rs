@@ -182,14 +182,7 @@ pub fn open_local_path(path: &Path) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        // 经 cmd 的 start 交给系统按文件关联打开；空字符串参数是 start 的窗口标题占位，
-        // 避免带空格的路径被当作窗口标题。
-        std::process::Command::new("cmd")
-            .args(["/C", "start", ""])
-            .arg(path)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| crate::ui_fmt!("打开本地资源失败：{e}"))
+        open_local_path_windows(path)
     }
     #[cfg(target_os = "macos")]
     {
@@ -206,6 +199,66 @@ pub fn open_local_path(path: &Path) -> Result<(), String> {
             .spawn()
             .map(|_| ())
             .map_err(|e| crate::ui_fmt!("打开本地资源失败：{e}"))
+    }
+}
+
+/// Windows 平台直接通过 `ShellExecuteW("open", path)` 打开本地文件或目录。
+///
+/// 相比 `cmd /C start`，直接调用 Shell API 不会触发 `cmd.exe` 对 `&` / `|` / `^` / `%VAR%`
+/// 等 shell 元字符的二次解析（避免命令注入与含 `&` 目录打不开的问题），也不会闪烁控制台窗口。
+#[cfg(target_os = "windows")]
+fn open_local_path_windows(path: &Path) -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut core::ffi::c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_cmd: i32,
+        ) -> *mut core::ffi::c_void;
+    }
+
+    const SW_SHOWNORMAL: i32 = 1;
+    /// ShellExecuteW 返回值大于 32 才算成功（其余为 SE_ERR_* 错误码）。
+    const SHELL_EXECUTE_OK: isize = 32;
+
+    fn encode_wide_checked(s: &OsStr) -> Result<Vec<u16>, String> {
+        let mut out: Vec<u16> = s.encode_wide().collect();
+        if out.contains(&0) {
+            return Err("路径包含非法 NUL 字符".to_string());
+        }
+        out.push(0);
+        Ok(out)
+    }
+
+    let op = encode_wide_checked(OsStr::new("open"))
+        .map_err(|e| crate::ui_fmt!("打开本地资源失败：{e}"))?;
+    let file = encode_wide_checked(path.as_os_str())
+        .map_err(|e| crate::ui_fmt!("打开本地资源失败：{e}"))?;
+    // SAFETY：`op` 与 `file` 均是以 NUL 结尾的有效 UTF-16 缓冲区，生命周期覆盖整个 FFI 调用。
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = result as isize;
+    if code > SHELL_EXECUTE_OK {
+        Ok(())
+    } else {
+        Err(crate::ui_fmt!(
+            "打开本地资源失败：{}",
+            format!("ShellExecute 错误码 {code}")
+        ))
     }
 }
 

@@ -1462,12 +1462,28 @@ fn custom_icon_cache() -> &'static Mutex<HashMap<String, Option<Arc<LoadedIcon>>
     CUSTOM_ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+const CUSTOM_ICON_CACHE_MAX_ENTRIES: usize = 256;
+
 /// 读取并解码自定义图标；缺失/非法/解码失败返回 None（由调用方回退通用图形）。
+///
+/// 先按文件元信息（路径 + 长度 + 修改时间）查询缓存，仅未命中时才读盘与解码，
+/// 避免画布每帧绘制自定义图标时重复执行同步磁盘 I/O。
 fn load_custom_icon(base_dir: Option<&Path>, code: &str) -> Option<Arc<LoadedIcon>> {
-    let (key, bytes, mime) = if is_pending_icon(code) {
+    enum IconSource {
+        Pending { bytes: Vec<u8>, mime: &'static str },
+        File { path: PathBuf, mime: &'static str },
+    }
+
+    let (key, source) = if is_pending_icon(code) {
         let (bytes, name) = pending_icon_bytes(code)?;
         let key = format!("pending|{code}|{}", bytes.len());
-        (key, bytes, icon_mime(&name))
+        (
+            key,
+            IconSource::Pending {
+                bytes,
+                mime: icon_mime(&name),
+            },
+        )
     } else {
         let name = custom_icon_name(code)?;
         let base = base_dir?;
@@ -1483,14 +1499,26 @@ fn load_custom_icon(base_dir: Option<&Path>, code: &str) -> Option<Arc<LoadedIco
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let key = format!("file|{}|{}|{}", path.display(), meta.len(), mtime);
-        let bytes = std::fs::read(&path).ok()?;
-        (key, bytes, icon_mime(name))
+        (
+            key,
+            IconSource::File {
+                path,
+                mime: icon_mime(name),
+            },
+        )
     };
-    if let Ok(cache) = custom_icon_cache().lock() {
+    {
+        let cache = custom_icon_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = cache.get(&key) {
             return cached.clone();
         }
     }
+    let (bytes, mime) = match source {
+        IconSource::Pending { bytes, mime } => (bytes, mime),
+        IconSource::File { path, mime } => (std::fs::read(&path).ok()?, mime),
+    };
     let decoded = image::load_from_memory(&bytes).ok().and_then(|img| {
         let rgba = img.to_rgba8();
         let (w, h) = rgba.dimensions();
@@ -1513,16 +1541,17 @@ fn load_custom_icon(base_dir: Option<&Path>, code: &str) -> Option<Arc<LoadedIco
             rgba,
         }))
     });
-    if let Ok(mut cache) = custom_icon_cache().lock() {
-        if cache.len() > 256 {
-            cache.clear();
-        }
-        cache.insert(key, decoded.clone());
+    let mut cache = custom_icon_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= CUSTOM_ICON_CACHE_MAX_ENTRIES {
+        cache.clear();
     }
+    cache.insert(key, decoded.clone());
     decoded
 }
 
-/// 为自定义图标准备 egui 纹理（按 Context 临时存储缓存）。
+/// 为自定义图标准备 egui 纹理（按 Context 临时存储缓存，超上限时清空重建以释放 GPU 纹理）。
 fn custom_icon_texture(ctx: &egui::Context, img: &LoadedIcon) -> Option<egui::TextureHandle> {
     let map_id = egui::Id::new("fm_custom_icon_textures");
     let existing: Option<egui::TextureHandle> = ctx.data_mut(|d| {
@@ -1543,8 +1572,14 @@ fn custom_icon_texture(ctx: &egui::Context, img: &LoadedIcon) -> Option<egui::Te
         egui::TextureOptions::LINEAR,
     );
     ctx.data_mut(|d| {
-        d.get_temp_mut_or_insert_with::<HashMap<String, egui::TextureHandle>>(map_id, HashMap::new)
-            .insert(img.key.clone(), handle.clone());
+        let map = d.get_temp_mut_or_insert_with::<HashMap<String, egui::TextureHandle>>(
+            map_id,
+            HashMap::new,
+        );
+        if map.len() >= CUSTOM_ICON_CACHE_MAX_ENTRIES {
+            map.clear();
+        }
+        map.insert(img.key.clone(), handle.clone());
     });
     Some(handle)
 }
@@ -2652,5 +2687,9 @@ mod tests {
             fallback.contains("<polygon"),
             "缺失自定义图标应回退通用矢量图形"
         );
+        // 缓存命中验证：二次加载同一磁盘图标返回相同 Arc，不重复解码。
+        let first = load_custom_icon(Some(&new2), "user:icon.png").unwrap();
+        let second = load_custom_icon(Some(&new2), "user:icon.png").unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
     }
 }

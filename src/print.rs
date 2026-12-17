@@ -787,6 +787,55 @@ fn platform_printer_report() -> PrinterReport {
     }
 }
 
+/// 构造 Windows `ShellExecuteW("printto")` 的打印机参数：拒绝含双引号或控制字符的异常名称，
+/// 避免破坏命令行参数引号边界。
+#[cfg(any(windows, test))]
+fn format_windows_printto_params(device: &str) -> Result<String, String> {
+    if device.trim().is_empty() {
+        return Err("打印设备名称为空".to_string());
+    }
+    if device.chars().any(|c| c == '"' || c.is_control()) {
+        return Err(format!("打印设备名称包含非法字符：{device}"));
+    }
+    Ok(format!("\"{device}\""))
+}
+
+/// 清理 `%TEMP%\freemind-rs-print` 中超过保留期的历史临时 PDF（尽力清理，删除失败不影响当前打印）。
+#[cfg(any(windows, test))]
+fn cleanup_stale_print_pdfs(
+    dir: &std::path::Path,
+    now: std::time::SystemTime,
+    max_age: std::time::Duration,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_pdf = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"));
+        if !is_pdf {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if let Ok(age) = now.duration_since(modified) {
+            if age >= max_age {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
 /// Windows 系统打印：winspool 设备枚举 + ShellExecuteW `printto` 提交。
 ///
 /// 只使用系统 DLL（winspool.drv / shell32.dll），不引入任何新依赖。
@@ -947,9 +996,13 @@ mod windows_print {
     /// `printto`）；某些阅读器可能弹出打印/保存对话框，也可能不支持而返回错误码。
     /// 提交后作业归操作系统/打印驱动管理，应用无法再取消或获知最终纸张结果。
     pub(super) fn submit_pdf(device: &str, pdf: &[u8], job_name: &str) -> Result<(), String> {
+        let param_str = super::format_windows_printto_params(device)?;
         let dir = std::env::temp_dir().join("freemind-rs-print");
         std::fs::create_dir_all(&dir).map_err(|e| format!("创建临时打印目录失败：{e}"))?;
-        let stamp = SystemTime::now()
+        let now = SystemTime::now();
+        // 清理 24 小时前的历史临时打印 PDF，避免临时目录无限堆积（正在被阅读器占用的文件会被安全跳过）。
+        super::cleanup_stale_print_pdfs(&dir, now, std::time::Duration::from_secs(24 * 60 * 60));
+        let stamp = now
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
@@ -970,7 +1023,7 @@ mod windows_print {
         std::fs::write(&path, pdf).map_err(|e| format!("写出临时打印文件失败：{e}"))?;
         let op = wide(OsStr::new("printto"));
         let file = wide(path.as_os_str());
-        let params = wide(OsStr::new(&format!("\"{device}\"")));
+        let params = wide(OsStr::new(&param_str));
         // SAFETY：三个字符串指针均指向以 NUL 结尾的 UTF-16 字符串，生命周期覆盖调用期间。
         let result = unsafe {
             ShellExecuteW(
@@ -1634,5 +1687,35 @@ mod tests {
         }
         // 仅打印到测试输出，作为本机设备枚举证据（--nocapture 可见）。
         eprintln!("本机打印设备：{:?}；默认：{:?}", printers, default);
+    }
+
+    #[test]
+    fn t60_windows打印参数校验与过期临时pdf清理() {
+        assert_eq!(
+            format_windows_printto_params("Microsoft Print to PDF").unwrap(),
+            "\"Microsoft Print to PDF\""
+        );
+        assert!(format_windows_printto_params("   ").is_err());
+        assert!(format_windows_printto_params("Bad\"Printer").is_err());
+        assert!(format_windows_printto_params("Bad\nPrinter").is_err());
+
+        let dir = test_dir("stale-pdf");
+        let pdf_path = dir.join("old-job.pdf");
+        let txt_path = dir.join("keep.txt");
+        std::fs::write(&pdf_path, b"%PDF-1.7").unwrap();
+        std::fs::write(&txt_path, b"keep").unwrap();
+
+        // 当前时间未超过 24 小时：不应删除。
+        let now = std::time::SystemTime::now();
+        cleanup_stale_print_pdfs(&dir, now, std::time::Duration::from_secs(24 * 60 * 60));
+        assert!(pdf_path.exists());
+        assert!(txt_path.exists());
+
+        // 模拟 48 小时后：过期 PDF 应被清理，非 PDF 文件应保留。
+        let future = now + std::time::Duration::from_secs(48 * 60 * 60);
+        cleanup_stale_print_pdfs(&dir, future, std::time::Duration::from_secs(24 * 60 * 60));
+        assert!(!pdf_path.exists(), "过期临时 PDF 应被清理");
+        assert!(txt_path.exists(), "非 PDF 文件不应被清理");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

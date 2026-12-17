@@ -197,8 +197,31 @@ pub fn trc(zh: &'static str) -> &'static str {
     tr(current_locale(), zh)
 }
 
+/// 预编译后的动态翻译模板，避免英文模式下每次调用 `translate` 都重复切分 469 条模板并堆分配。
+struct CompiledTemplate {
+    parts: Vec<&'static str>,
+    english: &'static str,
+}
+
+/// 动态英文模板预编译表（首次使用时构建一次，运行时匹配零模板解析开销）。
+static COMPILED_TEMPLATES: OnceLock<Vec<CompiledTemplate>> = OnceLock::new();
+
+fn compiled_templates() -> &'static [CompiledTemplate] {
+    COMPILED_TEMPLATES
+        .get_or_init(|| {
+            EN_TEMPLATES
+                .iter()
+                .map(|&(pattern, english)| CompiledTemplate {
+                    parts: template_parts(pattern),
+                    english,
+                })
+                .collect()
+        })
+        .as_slice()
+}
+
 /// 把模板按 `{...}` / `{}` 拆成字面量片段；占位符个数为片段数减一。
-fn template_parts(pattern: &str) -> Vec<&str> {
+fn template_parts(pattern: &'static str) -> Vec<&'static str> {
     let mut parts = Vec::new();
     let mut start = 0usize;
     let mut i = 0usize;
@@ -218,9 +241,10 @@ fn template_parts(pattern: &str) -> Vec<&str> {
     parts
 }
 
-/// 用中文模板（占位符视为通配）匹配最终文本，返回按顺序捕获的值。
-fn match_template(pattern: &str, text: &str) -> Option<Vec<String>> {
-    let parts = template_parts(pattern);
+/// 用预编译的中文模板片段匹配最终文本，返回借用自 `text` 的按顺序捕获片段。
+///
+/// 先用首尾固定字面量做 O(1) 剪枝，绝大多数不匹配模板直接跳过，不产生堆分配。
+fn match_compiled<'a>(parts: &[&str], text: &'a str) -> Option<Vec<&'a str>> {
     if parts.len() < 2 {
         return None;
     }
@@ -228,30 +252,30 @@ fn match_template(pattern: &str, text: &str) -> Option<Vec<String>> {
     if !text.starts_with(first) {
         return None;
     }
+    let last = parts[parts.len() - 1];
+    let rest_after_first = text.get(first.len()..)?;
+    if !rest_after_first.ends_with(last) {
+        return None;
+    }
     let mut pos = first.len();
+    let tail_end = text.len() - last.len();
     let mut captures = Vec::with_capacity(parts.len() - 1);
     for literal in &parts[1..parts.len() - 1] {
         if literal.is_empty() {
-            captures.push(String::new());
+            captures.push("");
             continue;
         }
-        let idx = text.get(pos..)?.find(literal)? + pos;
-        captures.push(text.get(pos..idx)?.to_string());
+        let idx = text.get(pos..tail_end)?.find(literal)? + pos;
+        captures.push(text.get(pos..idx)?);
         pos = idx + literal.len();
     }
-    let last = parts[parts.len() - 1];
-    let tail = text.get(pos..)?;
-    if !tail.ends_with(last) {
-        return None;
-    }
-    let end = tail.len() - last.len();
-    captures.push(tail[..end].to_string());
+    captures.push(text.get(pos..tail_end)?);
     Some(captures)
 }
 
 /// 用捕获值顺序填充英文模板中的 `{}`。
-fn render_template(english: &str, captures: &[String]) -> String {
-    let mut out = String::new();
+fn render_template(english: &str, captures: &[&str]) -> String {
+    let mut out = String::with_capacity(english.len() + 16);
     let mut rest = english;
     let mut index = 0usize;
     while let Some(pos) = rest.find("{}") {
@@ -268,7 +292,7 @@ fn render_template(english: &str, captures: &[String]) -> String {
     out
 }
 
-/// 翻译静态或动态文本（动态文本按模板捕获后重排为英文）。
+/// 翻译静态或动态文本（动态文本按预编译模板捕获后重排为英文）。
 ///
 /// 英文资源缺失时回退中文原文，保证任何未翻译内容仍可读；中文模式始终原样返回。
 pub fn translate(lang: UiLocale, zh: &str) -> String {
@@ -278,9 +302,9 @@ pub fn translate(lang: UiLocale, zh: &str) -> String {
     if let Some(english) = lookup_static(zh) {
         return english.to_string();
     }
-    for (pattern, english) in EN_TEMPLATES {
-        if let Some(captures) = match_template(pattern, zh) {
-            return render_template(english, &captures);
+    for tpl in compiled_templates() {
+        if let Some(captures) = match_compiled(&tpl.parts, zh) {
+            return render_template(tpl.english, &captures);
         }
     }
     zh.to_string()
@@ -364,7 +388,7 @@ mod tests {
             assert_eq!(tr(UiLocale::En, zh), *en);
             assert_eq!(tr(UiLocale::ZhCn, zh), *zh);
         }
-        // 动态模板同样无重复、英文非空，且不与静态键冲突
+        // 动态模板同样无重复、英文非空、不与静态键冲突，且英文占位符数不超过中文模板捕获数。
         let mut patterns = std::collections::HashSet::new();
         for (zh, en) in EN_TEMPLATES {
             assert!(patterns.insert(*zh), "模板源文本重复：{zh}");
@@ -372,6 +396,13 @@ mod tests {
             assert!(
                 !seen.contains(*zh),
                 "同一中文文本不应同时出现在静态与模板资源：{zh}"
+            );
+            let zh_slots = template_parts(zh).len().saturating_sub(1);
+            let en_slots = en.matches("{}").count();
+            assert!(zh_slots >= 1, "动态模板必须至少含 1 个占位符：{zh}");
+            assert!(
+                en_slots <= zh_slots,
+                "英文模板占位符数({en_slots})超过中文捕获数({zh_slots})：{zh} => {en}"
             );
         }
     }

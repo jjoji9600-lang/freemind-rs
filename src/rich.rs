@@ -1552,12 +1552,86 @@ pub struct LoadedImage {
     pub mime: String,
 }
 
-type ImageCache = HashMap<String, Result<Arc<LoadedImage>, String>>;
+/// 全局图片与缩略图缓存预算上限，防止长时间浏览多份带图导图时内存无限增长。
+const IMAGE_CACHE_MAX_ENTRIES: usize = 128;
+const IMAGE_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
+const THUMB_CACHE_MAX_ENTRIES: usize = 512;
+const THUMB_CACHE_MAX_BYTES: usize = 96 * 1024 * 1024;
+const RICH_TEX_CACHE_MAX_ENTRIES: usize = 512;
 
-static IMAGE_CACHE: OnceLock<Mutex<ImageCache>> = OnceLock::new();
+/// 单个图片缓存条目：记录最近访问序号、估算内存占用与解码结果。
+struct CachedImageEntry {
+    last_used: u64,
+    bytes: usize,
+    value: Result<Arc<LoadedImage>, String>,
+}
 
-fn image_cache() -> &'static Mutex<ImageCache> {
-    IMAGE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+/// 带最近使用时间与总字节预算的图片缓存（LRU 淘汰）。
+struct BoundedImageCache {
+    entries: HashMap<String, CachedImageEntry>,
+    total_bytes: usize,
+    tick: u64,
+}
+
+impl BoundedImageCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            tick: 0,
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<Result<Arc<LoadedImage>, String>> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = tick;
+        Some(entry.value.clone())
+    }
+
+    fn insert(&mut self, key: String, val: Result<Arc<LoadedImage>, String>) {
+        let bytes = match &val {
+            Ok(img) => img.rgba.len().saturating_add(img.original.len()),
+            Err(_) => 0,
+        };
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        // 单张图本身超过总预算时也允许作为唯一最新项进入，避免同一帧反复解码。
+        while !self.entries.is_empty()
+            && (self.entries.len() >= IMAGE_CACHE_MAX_ENTRIES
+                || self.total_bytes.saturating_add(bytes) > IMAGE_CACHE_MAX_BYTES)
+        {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.insert(
+            key,
+            CachedImageEntry {
+                last_used: self.tick,
+                bytes,
+                value: val,
+            },
+        );
+    }
+}
+
+static IMAGE_CACHE: OnceLock<Mutex<BoundedImageCache>> = OnceLock::new();
+
+fn image_cache() -> &'static Mutex<BoundedImageCache> {
+    IMAGE_CACHE.get_or_init(|| Mutex::new(BoundedImageCache::new()))
 }
 
 fn fnv1a(data: &[u8]) -> u64 {
@@ -1567,25 +1641,6 @@ fn fnv1a(data: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     hash
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = &s[i + 1..i + 3];
-            if let Ok(v) = u8::from_str_radix(hex, 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn mime_from_path(path: &Path) -> String {
@@ -1606,16 +1661,16 @@ fn mime_from_path(path: &Path) -> String {
 }
 
 fn decode_data_uri(uri: &str) -> Result<(Vec<u8>, String), String> {
-    let rest = uri
-        .strip_prefix("data:")
-        .or_else(|| {
-            if uri.len() > 5 && uri[..5].eq_ignore_ascii_case("data:") {
-                Some(&uri[5..])
-            } else {
-                None
-            }
-        })
-        .ok_or_else(|| crate::i18n::trc("data URI 格式错误").to_string())?;
+    // 按字节校验 ASCII 前缀，避免对非 ASCII 字符串做 `uri[..5]` 触发非字符边界 panic。
+    let rest = if uri
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|head| head.eq_ignore_ascii_case(b"data:"))
+    {
+        &uri[5..]
+    } else {
+        return Err(crate::i18n::trc("data URI 格式错误").to_string());
+    };
     let comma = rest
         .find(',')
         .ok_or_else(|| crate::i18n::trc("data URI 缺少逗号").to_string())?;
@@ -1635,15 +1690,22 @@ fn decode_data_uri(uri: &str) -> Result<(Vec<u8>, String), String> {
             .map_err(|e| crate::ui_fmt!("图片 base64 解码失败：{e}"))?;
         Ok((bytes, mime))
     } else {
-        Ok((percent_decode(data).into_bytes(), mime))
+        Ok((crate::media::percent_decode(data).into_bytes(), mime))
     }
 }
 
-/// 把图片引用解析成（缓存键，原始字节，MIME）。
-fn resolved_source(
-    src: &str,
+/// 延迟加载的图片来源：先仅凭元信息生成缓存键，命中缓存时跳过磁盘读取与 base64 解码。
+enum ImageSourceKind<'a> {
+    Pending { bytes: Vec<u8>, mime: String },
+    DataUri { raw: &'a str },
+    LocalFile { path: PathBuf },
+}
+
+/// 只解析缓存键与来源描述，不在查缓存前读取本地文件或解码 base64。
+fn resolve_image_key<'a>(
+    src: &'a str,
     base_dir: Option<&Path>,
-) -> Result<(String, Vec<u8>, String), String> {
+) -> Result<(String, ImageSourceKind<'a>), String> {
     let s = src.trim();
     if s.is_empty() {
         return Err(crate::i18n::trc("图片地址为空").to_string());
@@ -1653,19 +1715,18 @@ fn resolved_source(
         let (bytes, mime) = crate::media::pending_image_bytes(s)
             .ok_or_else(|| crate::ui_fmt!("待保存图片已失效：{s}"))?;
         let key = format!("pending|{}|{:016x}", s, fnv1a(&bytes));
-        return Ok((key, bytes, mime));
+        return Ok((key, ImageSourceKind::Pending { bytes, mime }));
     }
     let lower = s.to_ascii_lowercase();
     if lower.starts_with("data:") {
-        let (bytes, mime) = decode_data_uri(s)?;
         let key = format!("data:{:016x}:{}", fnv1a(s.as_bytes()), s.len());
-        return Ok((key, bytes, mime));
+        return Ok((key, ImageSourceKind::DataUri { raw: s }));
     }
     if lower.starts_with("http://") || lower.starts_with("https://") {
         return Err(crate::ui_fmt!("远程图片未加载：{s}"));
     }
     let path_str = if lower.starts_with("file://") {
-        let mut p = percent_decode(&s[7..]);
+        let mut p = crate::media::percent_decode(&s[7..]);
         // file:///C:/x 与 file://localhost/C:/x
         if let Some(rest) = p.strip_prefix("localhost") {
             p = rest.to_string();
@@ -1680,7 +1741,7 @@ fn resolved_source(
         }
         p
     } else {
-        percent_decode(s)
+        crate::media::percent_decode(s)
     };
     let raw = PathBuf::from(&path_str);
     let path = if raw.is_absolute() {
@@ -1699,22 +1760,29 @@ fn resolved_source(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let key = format!("{}|{}|{}", path.display(), meta.len(), mtime);
-    let bytes =
-        std::fs::read(&path).map_err(|e| crate::ui_fmt!("图片读取失败 {}：{e}", path.display()))?;
-    let mime = mime_from_path(&path);
-    Ok((key, bytes, mime))
+    Ok((key, ImageSourceKind::LocalFile { path }))
 }
 
 fn load_image(src: &str, base_dir: Option<&Path>) -> Result<(String, Arc<LoadedImage>), String> {
-    let (key, bytes, mime) = resolved_source(src, base_dir)?;
+    let (key, source) = resolve_image_key(src, base_dir)?;
     {
         // 图片缓存锁中毒（例如其他线程在持有锁时 panic）时仍复用内部数据，
         // 避免为一张图的缓存状态再次 panic 整个界面。
-        let cache = image_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = image_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = cache.get(&key) {
-            return entry.clone().map(|img| (key, img));
+            return entry.map(|img| (key, img));
         }
     }
+    let (bytes, mime) = match source {
+        ImageSourceKind::Pending { bytes, mime } => (bytes, mime),
+        ImageSourceKind::DataUri { raw } => decode_data_uri(raw)?,
+        ImageSourceKind::LocalFile { path } => {
+            let bytes = std::fs::read(&path)
+                .map_err(|e| crate::ui_fmt!("图片读取失败 {}：{e}", path.display()))?;
+            let mime = mime_from_path(&path);
+            (bytes, mime)
+        }
+    };
     let decoded =
         image::load_from_memory(&bytes).map_err(|e| crate::ui_fmt!("图片解码失败：{e}"))?;
     let rgba = decoded.to_rgba8();
@@ -1822,11 +1890,61 @@ pub struct ThumbImage {
     pub rgba: Vec<u8>,
 }
 
-type ThumbCache = HashMap<String, Arc<ThumbImage>>;
-static THUMB_CACHE: OnceLock<Mutex<ThumbCache>> = OnceLock::new();
+/// 带最近使用时间与字节预算的缩略图缓存（LRU 淘汰）。
+struct BoundedThumbCache {
+    entries: HashMap<String, (u64, usize, Arc<ThumbImage>)>,
+    total_bytes: usize,
+    tick: u64,
+}
 
-fn thumb_cache() -> &'static Mutex<ThumbCache> {
-    THUMB_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+impl BoundedThumbCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            tick: 0,
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<Arc<ThumbImage>> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.entries.get_mut(key)?;
+        entry.0 = tick;
+        Some(entry.2.clone())
+    }
+
+    fn insert(&mut self, key: String, thumb: Arc<ThumbImage>) {
+        let bytes = thumb.rgba.len();
+        if let Some((_, old_bytes, _)) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= THUMB_CACHE_MAX_ENTRIES
+                || self.total_bytes.saturating_add(bytes) > THUMB_CACHE_MAX_BYTES)
+        {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (t, _, _))| *t)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some((_, old_bytes, _)) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.insert(key, (self.tick, bytes, thumb));
+    }
+}
+
+static THUMB_CACHE: OnceLock<Mutex<BoundedThumbCache>> = OnceLock::new();
+
+fn thumb_cache() -> &'static Mutex<BoundedThumbCache> {
+    THUMB_CACHE.get_or_init(|| Mutex::new(BoundedThumbCache::new()))
 }
 
 /// 把所需纹理像素宽度归入固定档位，提升跨帧/跨缩放命中的缓存命中率。
@@ -1850,9 +1968,9 @@ pub fn thumbnail_for(
     let bucket = thumb_bucket(max_px.max(1));
     let thumb_key = format!("{key}|thumb:{bucket}");
     {
-        let cache = thumb_cache().lock().ok()?;
+        let mut cache = thumb_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = cache.get(&thumb_key) {
-            return Some((thumb_key, t.clone()));
+            return Some((thumb_key, t));
         }
     }
     let max_dim = img.width.max(img.height).max(1);
@@ -1879,10 +1997,7 @@ pub fn thumbnail_for(
             rgba: resized.into_raw(),
         })
     };
-    let mut cache = thumb_cache().lock().ok()?;
-    if cache.len() > 1024 {
-        cache.clear();
-    }
+    let mut cache = thumb_cache().lock().unwrap_or_else(|e| e.into_inner());
     cache.insert(thumb_key.clone(), thumb.clone());
     Some((thumb_key, thumb))
 }
@@ -1917,8 +2032,11 @@ fn texture_for(
     let handle = ctx.load_texture(key.clone(), color_image, TextureOptions::LINEAR);
     let tex = CachedTex { handle };
     ctx.data_mut(|d| {
-        d.get_temp_mut_or_insert_with::<TexMap>(id, TexMap::default)
-            .insert(key, tex.clone());
+        let map = d.get_temp_mut_or_insert_with::<TexMap>(id, TexMap::default);
+        if map.len() >= RICH_TEX_CACHE_MAX_ENTRIES {
+            map.clear();
+        }
+        map.insert(key, tex.clone());
     });
     Some(tex)
 }
@@ -3379,5 +3497,53 @@ mod tests {
         let center = images[0].rect.center();
         assert_eq!(image_at_point(&images, center), Some("a.png"));
         assert!(!images[0].rect.contains(pos2(0.0, 0.0)));
+    }
+
+    #[test]
+    fn data_uri非ascii与含百分号中文路径不panic且图片缓存有界淘汰() {
+        // 1. decode_data_uri 接收非 ASCII 字符串不得按非字符边界切片 panic。
+        assert!(decode_data_uri("中文测试.png").is_err());
+        assert!(decode_data_uri("图%测试").is_err());
+        // 2. 含 `%中文` 的图片路径解析不 panic。
+        assert!(load_image("100%测试.png", Some(Path::new("."))).is_err());
+        // 3. BoundedImageCache 超条目上限时淘汰最旧项并保持字节记账一致。
+        let mut cache = BoundedImageCache::new();
+        let make_img = |n: usize| {
+            Arc::new(LoadedImage {
+                width: 1,
+                height: 1,
+                rgba: vec![0u8; n],
+                original: vec![1u8; n],
+                mime: "image/png".to_string(),
+            })
+        };
+        for i in 0..(IMAGE_CACHE_MAX_ENTRIES + 5) {
+            cache.insert(format!("k{i}"), Ok(make_img(8)));
+        }
+        assert_eq!(cache.entries.len(), IMAGE_CACHE_MAX_ENTRIES);
+        assert_eq!(cache.total_bytes, IMAGE_CACHE_MAX_ENTRIES * 16);
+        assert!(cache.get("k0").is_none(), "最旧条目应已被淘汰");
+        assert!(
+            cache
+                .get(&format!("k{}", IMAGE_CACHE_MAX_ENTRIES + 4))
+                .is_some(),
+            "最新条目应仍在缓存中"
+        );
+        // 4. 命中一次后返回同一 Arc（避免重复解码/读盘）。
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::new_rgba8(1, 1)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let tiny_png = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+        );
+        let (k1, img1) = load_image(&tiny_png, None).unwrap();
+        let (k2, img2) = load_image(&tiny_png, None).unwrap();
+        assert_eq!(k1, k2);
+        assert!(Arc::ptr_eq(&img1, &img2));
     }
 }

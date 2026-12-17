@@ -47,14 +47,14 @@
   - 读取 `.mm`（FreeMind 0.8 / 0.9 / 1.0+、Freeplane 生成的文件）
   - 节点属性：`TEXT` `POSITION` `FOLDED` `COLOR` `BACKGROUND_COLOR` `LINK` `STYLE`
   - 子元素：`font` `icon` `cloud` `edge` `richcontent NOTE/NODE` `attribute` `arrowlink`
-  - 未知的 map/node 属性与未知子元素原样保留，加密节点属性保留；其余无法完整保留的内容会在保存前列出并确认
+  - 未知的 map/node 属性与未知子元素原样保留，加密节点属性保留；其余无法完整保留的内容会在保存前列出并确认\n  - 批次 21 扩展兼容（v0.6.0 准备中）：`attribute_registry`/`attribute_layout`、FreeMind `patterns.xml`、ClonePlugin hook、`.mmfilter` 与新增过滤条件；均按下文已列范围与限制支持，不声称全量 FreeMind 兼容
   - 编码自动识别：UTF-8（含 BOM）与 GB18030/GBK 老文件
   - 保存为标准 UTF-8 的 `.mm`，可直接用 FreeMind / Freeplane 打开
 - **高效编辑**
   - 双击 / `F2` 多行编辑（`Shift+Enter` 换行，`Enter` 确认），`Tab` 加子节点，`Enter` 加兄弟节点
   - 快速录入：`Insert` 加子节点、`Shift+Enter` 在上方插入兄弟；选中节点直接键入即开始编辑（追加到原文字末尾，`Esc` 取消且不留空节点）；`F5` 或编辑/右键菜单插入当前 UTC 时间；IME 候选组合/确认期间不触发全局快捷键
   - 层级编辑：插入父节点（编辑菜单 / 右键菜单）、`Alt+←` 升一级、`Alt+→` 降一级；降一级挂到前一个同级节点下，保留子树、顺序、ID 与引用；根节点及无合法目标时菜单项禁用，每次操作单步撤销
-  - 多选：`Ctrl+点击` 增减选中节点，`Shift+点击` 选择同一父节点下的连续兄弟；画布与大纲同步高亮，单击恢复单选。批量改色（背景色，编辑菜单/右键）与批量删除（`Delete`/右键）各只产生一次撤销；批量删除只处理最上层且根节点不删
+  - 多选：`Ctrl+点击` 增减选中节点，`Shift+点击` 选择同一父节点下的连续兄弟；画布与大纲同步高亮，单击恢复单选。批量改色（背景色，编辑菜单/右键）与批量删除（`Delete`/右键）各只产生一次撤销；批量删除只处理最上层且根节点不删；v0.6.0 起外观/图标批量动作作用于全部选中节点（详见下文 P1 多选批量编辑）
   - 框选与范围命令：画布空白处按住 `Shift` 拖动框选（普通空白拖动/中键拖动仍平移；`Ctrl/Cmd`+框选追加到原选区）；编辑菜单「选择」提供全选（`Ctrl+A`）、选同级（全部兄弟）、直接孩子（仅下一层）、整分支（含自身及全部后代）
   - `Alt+↑ / Alt+↓` 上下调整同级节点顺序
   - 删除但保留孩子：`Shift+Delete`、编辑菜单或右键；直接孩子按原顺序提升到原位置（根级孩子继承分支侧），引用受影响时先确认，根节点禁用，一次撤销恢复原树与箭头
@@ -86,7 +86,19 @@
 - **属性、时间与条件过滤（T40/T41/T23）**
   - 自定义属性：键值增删改、调整顺序、同名覆盖或允许重名追加、批量赋值到选区，一次撤销；旧文件重复键保留，保存重开一致
   - 时间记录：显示并读写 FreeMind `CREATED` / `MODIFIED`（通常为 UTC 毫秒，兼容旧秒级）；编辑只更新受影响节点，浏览、搜索、导出与另存迁移不改时间
-  - 条件过滤：图标（指定/任意）、颜色（文字/背景/任一）、创建/修改时间（N 天内/早于 N 天）、自定义属性（键存在或键值相等），支持 AND/OR；预设可保存/加载/删除；应用后仅显示匹配项及祖先，清除后恢复完整视图；过滤只改变视图，批量操作只作用于明确选中的节点，导出包含被过滤隐藏的节点
+  - 条件过滤：图标（指定/任意）、颜色（文字/背景/任一）、创建/修改时间（N 天内/早于 N 天）、自定义属性（键存在或键值相等），支持 AND/OR；预设可保存/加载/删除；应用后仅显示匹配项及祖先，清除后恢复完整视图；过滤只改变视图，批量操作只作用于明确选中的节点，导出包含被过滤隐藏的节点。v0.6.0 起新增文字/属性比较/图标不含、选区快照、单条件/整体 NOT、嵌套 Group、显示后代选项、视图展开与 `.mmfilter` 导入导出，详见下文 P1 过滤补全
+- **FreeMind 1.0.1 P1 差距补全（v0.6.0 准备中，待发布）**
+  - **属性表显示与属性管理器（N-03/N-04）**：画布与 SVG/PNG/JPEG/PDF/打印按同一规则在节点下方显示两列属性表，参与布局高度/边界/视口裁剪；遵循 `attribute_registry` 的 `SHOW_ATTRIBUTES` 显示模式（`extended` 全部[默认]、`selected` 仅 VISIBLE、`hide` 隐藏）及 `attribute_layout` 列宽/字号/默认值，过滤/折叠/缓存一致。读写 `attribute_registry` 与节点 `attribute_layout`，保留未知属性/扩展，旧文件无注册表不新增，并纳入撤销/快照。属性管理器支持显示模式、字号、全局限制属性名、属性名选择/新增、可见性、受限值、允许值、重命名、删除（同步节点同名属性）；全局限制/受限值在属性面板编辑、批量赋值与行内校验生效并提供受限值下拉；右侧面板和“视图”菜单提供“属性表显示”/“属性管理器…”入口，只读禁用。
+    - 限制：属性表画布只读，不支持单元格内联编辑、列宽拖拽、右键菜单；未实现从其它已加载导图导入属性、独立批量赋值对话框、`el__show_icon_for_attributes` 属性提示图标；旧文件越界值不清除、移除允许值不改写已有值；注册表保存遵循 FreeMind 可见/受限过滤规则，其余属性生态细节未覆盖；无真实鼠标手测。
+  - **多选批量编辑（E-01）**：多选（≥2）时外观/图标动作批量作用于全部选中节点，覆盖文字色、背景、形状、边框色/宽/线型、最大宽度/折行、内边距、字体族/字号/粗斜体、云框色/形状、连线色/线型/宽度及一键重置；图标统一切换（全有→全移除，否则仅补缺失）、索引移除/排序同步选区同名图标、清空、自定义图标仅补缺失；根节点参与外观/图标/重置，分支方向仅一级子节点，右键菜单/顶部菜单/面板接入。一次操作只产生一次撤销/touch，无变化不写撤销/不置脏，只读守卫，主选回显与选区顺序保留；T41 仅实际变化节点更新时间；过滤隐藏节点不修改且选区/匹配刷新；混合云框仅补缺失；6 个滑块使用 `SliderClamping::Edits` 防首帧量化回写；选中数文案与 3 静态+28 模板英文资源。
+    - 限制：链接/`LINK`/箭头/备注/富文本/属性/克隆/解除/格式刷来源复制、重命名/富文本编辑仍按主选或单节点；面板只回显主选、不显示混合值“部分”；根节点写 edge 属性但不渲染，分支方向跳过根/非一级；无自动化 UI 交互测试（领域/右键分发/资源/多选截图验证）。
+  - **样式模式 patterns（N-01）**：读写 FreeMind 1.0.1 `patterns.xml` 全部 schema 字段（背景/文字色、样式、文字、字体名称/粗斜体/字号、图标、连线色/线型/宽度、`pattern_child`、`pattern_script`），兼容旧 0.8 结构，严格校验/转义、限制大小/深度/节点数，损坏/未知元素报错且不破坏原库/原文件。应用语义为“不存在不修改、存在无值清除/恢复默认、有值设置”；图标仅缺失追加；保留文字（除非 `pattern_node_text`）、链接、备注/富文本、属性、箭头等；`pattern_child` 递归直接孩子（折叠不递归）；`pattern_script` 仅解析保留、不执行并提示；无变化不写撤销/时间戳/不脏，有变化单条撤销+touch。本应用库为 `<配置目录>/patterns.xml`（含 `prefs.config_path_override` 同目录），缺失且默认路径时只读回退 `~/.freemind/patterns.xml`，本应用库损坏时拒绝应用并提示；管理窗口支持新建/复制/删除/改名/编辑全部字段/保存/重新加载/导入/导出/恢复内置默认，打开屏蔽全局快捷键、关闭不自动保存。18 个命令槽 `ApplyPattern(u8)` 进入统一命令表（可改绑/冲突检测/只读禁用原因），默认快捷键槽 1..9 `Ctrl+Alt+1..9`、槽 10..18 `Ctrl+Shift+Alt+1..9`；编辑菜单“样式模式”子菜单列出库中前 18 个与管理入口。
+    - 限制：FreeMind 1.0.1 schema 不含云框/边框/内边距（仍由 T32/T33 管）；多选时暂只应用主选节点（`apply_pattern_to_targets` 已预留批量）；管理窗口导入/导出文件选择器与按钮点击无真实鼠标手测；只读模式阻止应用样式到文档，但不阻止编辑 `patterns.xml` 偏好文件；内置默认样式集为项目自建示例，不复制 FreeMind GPL 内容；未在真实 FreeMind GUI 做双向手工互操作。
+  - **克隆关系持久化与 FreeMind 兼容保护（N-02）**：按 FreeMind 1.0.1 `ClonePlugin`/`PermanentNodeHookAdapter`/`NodeAdapter` 结构解析/生成 ClonePlugin hook；完整克隆（`CLONE_ITSELF=true`）加载时恢复运行期 CloneGroup（含 clone_id），重开后仍双向同步。保存由克隆组生成兼容 hook，成员即使无原 ID 也分配文件 ID，`CLONE_IDS` 为当前成员；解除/删除成员后剩余 ≥2 成员保留组与 CLONE_ID，组 <2 或冲突解除不再写 hook；签名不含已消费 hook 原文；复制/剪切/普通粘贴/插入导图/克隆镜像/分支另存导出剥离 FreeMind 克隆 hook。
+    - 限制：children-only（`CLONE_ITSELF=false`）、嵌套/重叠、根参与、同节点多 hook/归属冲突、成员缺失/ID 歧义、缺 CLONE_ID、malformed 均不建立同步，原 hook 原文完整保留在 `extra_xml`；加载状态栏持续警告、每次保存进入现有 `save_risks` 确认；`ensure_writable` 对受保护克隆子树（成员/后代/祖先/根）拒绝修改并提示，内联提交及克隆相关命令也拒绝，保存/另存为仍可用（受只读限制）。未运行真实 FreeMind Java/GUI 鼠标手测（依据上游源码与 FreeMind 风格 `.mm` fixture）；children-only/嵌套只保留 hook+提示/确认+保护，不维持同步、未实现分离的 children-only 运行期语义；编辑保护在 app 层选区/内联提交，直接模型 API 或画布拖放/全局替换等未以受保护节点为选区的路径可能绕过，由原样保留 hook+每次保存风险确认兜底，未做真实拖放测试；同步只覆盖内容/外观，不同步折叠/位置/成员时间戳/文件内 ID；未知 hook 扩展按 malformed 保留；T42 旧“仅运行期”限制由本项更新为持久化语义。
+  - **条件过滤补全（V-01）**：新增文字包含/等于/不等于/大于/大于等于/小于/小于等于（`ignore_case`；空“包含”不匹配）、图标不包含（`*`=无图标）、属性不存在、属性比较（与 FreeMind 语义对齐：均可按 int 则整数比较；条件为数值时实际值也必须数值，否则不匹配；“不等于”对非数值也不匹配；其余字符串 UTF-16 顺序，`ignore_case` 近似 Java `compareToIgnoreCase`；属性缺失不匹配）。按当前选区（应用时快照，空选区不匹配，重应用刷新）、单条件 NOT/整体 NOT、嵌套 AND/OR Group；原有图标/颜色/时间/属性存在/相等保留。显示匹配节点的后代（匹配节点后代可见、祖先/根始终显示、无匹配仅根）；展开过滤节点仅视图层运行期 `filter_unfolded`，不改文档 `folded`/内容/脏/撤销/保存 XML，清理/快照/导出/跨图复制清运行期标记；应用/清除过滤不写文档、不产生撤销。预设 JSON 扩展新条件/`negate`/`show_descendants`/`unfold_ancestors`（旧 JSON 缺字段默认 false；未知/错误操作、嵌套 >48、条件 >1024 安全返回 None）；`.mmfilter` 导出/导入 FreeMind 条件元素（`node_contains_condition`、`ignore_case_node_contains_condition`、`node_compare_condition`、`icon_contained_condition`、`icon_not_contained_condition`、`attribute_exists_condition`、`attribute_not_exists_condition`、`attribute_compare_condition`、`negate_condition`、`conjunct_condition`、`disjunct_condition`），纯 ASCII 导出（非 ASCII 数字字符引用）、UTF-8 失败回退 GB18030、多顶层条件按 OR、深层嵌套保留 Group，损坏/未知/超限报错不改当前过滤；面板增加 `.mmfilter` 加载/保存与整体 NOT/显示后代/视图展开复选框、单条件 NOT、新条件按钮/编辑控件、预设摘要。
+    - 限制：嵌套 Group 在面板只读摘要（可整体删除/NOT，不能逐项编辑）；`.mmfilter` 多顶层条件按 OR 映射而非 FreeMind 条件库逐个选用；选区/颜色/时间/任意图标/不含任意图标无法用 `.mmfilter` 表达，导出返回明确错误（这些仅由本应用预设 JSON 持久化）；选区为应用时快照，不随之后改选实时刷新；Java `Double.parseDouble` 特殊语法与完整 Unicode `compareToIgnoreCase` 仅近似；视图展开开启时常规折叠按钮视觉可能暂不变化，需重应用/关闭选项，文档折叠值不改；无真实 GUI 鼠标/截图手测，文件选择器点击流程未自动化。
+  - 详见 [TODO 批次 21](freemind-rs-TODO.md)、[CHANGELOG 批次 21](freemind-rs-plan/CHANGELOG.md)、[COMPATIBILITY](freemind-rs-plan/COMPATIBILITY.md) 与 [TEST_PLAN](freemind-rs-plan/TEST_PLAN.md) 的兼容/测试覆盖与限制，以及 [packaging/README.md](packaging/README.md) 的版本预期说明。
 - **媒体与附件（T29–T31）**
   - 图片入口（T29）：本地选择、拖入、粘贴截图（有文字时优先文本）；未命名文档图片先暂存内存，保存时写入地图同级 `images/` 并改写为相对路径，同名自动加序号不覆盖
   - 显示（T30）：按原图比例适配宽高属性、缩略图分档缓存、放大查看（双击/预览/附件列表）、缺图占位与重新定位；SVG/PNG/JPEG 导出与重开尺寸一致
@@ -104,8 +116,8 @@
   - 限制：附加链接在 FreeMind 1.0.1 重存后会丢失，仅主 `LINK` 保留；外部打开未自动化验证
   - 箭头编辑（T39）：方向（预设/自定义起止箭头）、颜色、形状（CUBIC_CURVE/LINE/FLOW 等）与起止倾斜控制点可编辑回读；保留 `DESTINATION`、未知扩展属性（含 T05 箭头 `ID` 等）；折叠后展开恢复显示；失效目标仍进入 T04 保存风险
   - 限制：画布无箭头/控制点拖拽手柄；部分 `SHAPE` 可能被 FreeMind 忽略
-  - 克隆节点（T42）：`Ctrl+Shift+D` 或菜单/右键创建与普通复制分开的克隆，双向同步子树（含内部链接、箭头与附加链接重映射）；解除克隆后独立；禁止嵌套/重叠克隆；冲突、成员丢失、成环或镜像校验失败时解除关系并保留各成员原数据
-  - 限制：同步关系仅运行期存在，不写入 `.mm`，重开后为独立节点；不同步折叠、位置与成员时间戳；嵌套/重叠克隆不支持
+  - 克隆节点（T42）：`Ctrl+Shift+D` 或菜单/右键创建与普通复制分开的克隆，双向同步子树（含内部链接、箭头与附加链接重映射）；解除克隆后独立；禁止嵌套/重叠克隆；冲突、成员丢失、成环或镜像校验失败时解除关系并保留各成员原数据。v0.6.0 起完整克隆按 FreeMind ClonePlugin hook 持久化，重开后恢复运行期 CloneGroup 并继续双向同步；受保护的不支持类型见下文 P1 克隆持久化限制
+  - 限制：同步仅覆盖内容/外观，不同步折叠、位置、成员时间戳与文件内 ID；嵌套/重叠克隆不支持；运行期旧限制由 v0.6.0 克隆持久化语义更新，children-only/嵌套等不支持类型的保留保护与未验证项见下文 P1 克隆持久化
 - **大纲、层级折叠与专注/只读（T46–T49）**
   - 层级折叠（T46）：展开至 N 层、递归展开当前分支、折叠其他分支、仅显示当前路径、恢复原状态；隐藏节点仍保留在文档中
   - 画布折叠控件（T46 修复，`f89c303`，已随 v0.5.2 发布）：展开但仍有未过滤子节点时显示 `−` 并可点击收起，折叠时显示隐藏子节点数；叶子节点及子节点全被过滤隐藏的节点不显示；悬停提示“折叠/展开节点”，命中区域与绘制条件一致；不改变 `hidden_children` 导出标记、过滤/折叠状态、只读或撤销
@@ -117,7 +129,7 @@
   - 限制：细粒度样式/图标/链接/模板内容操作仍走面板或窗口，未逐一建立命令 ID 与快捷键；macOS 物理修饰键未实机手测
 - **中文交互与多语言（T71/T73）**
   - 中文交互（T71）：IME 候选确认不误提交/取消，编辑焦点释放避免丢字；中文标点避头尾、中英混排与 emoji 字素簇不截断；中文字体首选与回退链并保留默认 emoji 字体；中文路径、GBK 打开与 UTF-8 保存；125/150/200% 缩放下输入/命中已有测试
-  - 多语言（T73）：「视图 → 界面语言」支持跟随系统/简体中文/English 并持久化；共 1876 条英文资源（含 T70 异步状态/`--perf-t70` 提示、T57 PDF 与 T59/T60 打印提示），覆盖主要菜单、面板、弹窗、状态与错误；切换语言只改界面，不改文档、备注、搜索、撤销栈、缓存或快捷键；低层解析/导出错误、内置图标具体名称、模板正文与离线 HTML 内嵌 UI 等仍中文回退可读；可选离线拼写检查未实现
+  - 多语言（T73）：「视图 → 界面语言」支持跟随系统/简体中文/English 并持久化；共 2147 条英文资源（静态 1678 + 模板 469；v0.5.2 为 1876=1489+387，新增 271），覆盖主要菜单、面板、弹窗、状态与错误（含批次 21 属性/多选/patterns/克隆/过滤新增文案）；切换语言只改界面，不改文档、备注、搜索、撤销栈、缓存或快捷键；低层解析/导出错误、内置图标具体名称、模板正文与离线 HTML 内嵌 UI 等仍中文回退可读；可选离线拼写检查未实现
 - **分屏与跨图拖放（T26）**
   - 视图 → 左右分屏（或标签页右键）固定 50/50（中间 6px 缝，无拖动分隔条、无每窗格独立标签栏）；左右各显示一个标签页文档，点击窗格或 `F6` 切换焦点，焦点窗格决定菜单/快捷键/搜索/撤销/保存/关闭/导出作用对象；标签栏切换焦点窗格文档
   - 跨图拖放默认复制整棵子树（源图不变、目标一次撤销）：支持常规落点、多选顶层组与根级落点，源根节点拒绝；新运行期 ID，清除文件内 ID 与箭头链接；图片与自定义图标复制到目标 `images/`、`icons/` 且不覆盖同名，失败整体回滚；不迁移节点 `LINK` 的相对附件
@@ -150,13 +162,15 @@
 
 ## 下载
 
-> **发布状态**：最新正式发布为 **v0.5.2**（非草稿/非预发布；发布时间 2026-12-17T03:47:21Z，北京时间 2026-12-17 11:47:21；[Release v0.5.2](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.5.2)；tag 指向 `74756be`）。发布工作流 run **49969713132**（attempt 1）一次成功：Android、Windows、Linux、macOS 四构建 job 与 Publish GitHub Release 全部成功；Windows/Linux/macOS 便携包 smoke、Verify Windows installer lifecycle、`SHA256SUMS` 生成/校验/上传均成功；未发生首发失败或移 tag。`main`/`origin/main` 为 `74756be`；其 CI run 49970620695（attempt 1）三平台全部通过（macOS 1m54s、Ubuntu 1m20s、Windows 1m44s；Ubuntu/macOS 467 passed、3 ignored，运行 470 项；Windows 468 passed、3 ignored，运行 471 项）。本次发布后文档提交仅改文档，不改变 tag 发布代码 `74756be` 或资产。`v0.5.1`/`v0.5.0` 历史发布记录与资产表保留在下文及历史文档中。
+> **发布状态**：最新正式发布仍为 **v0.5.2**（非草稿/非预发布；发布时间 2026-12-17T03:47:21Z，北京时间 2026-12-17 11:47:21；[Release v0.5.2](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.5.2)；tag 指向 `74756be`；发布工作流 run 49969713132 attempt 1 一次成功；v0.5.2 tag/发布时 main 为 `74756be`；其 CI run 49970620695 attempt 1 三平台通过）。**v0.6.0 准备中、尚未打 tag/尚未发布**：`Cargo.toml`/`android/rust/Cargo.toml` 为 `0.6.0`；`Cargo.lock`/`android/rust/Cargo.lock` 中 `freemind-rs`/`freemind-rs-android` 为 `0.6.0`；Android `versionCode 8` / `versionName "0.6.0"`（`8e2c442`）；本地 `main` 为 `8e2c442`、`origin/main` 仍为 `2e17244`（尚未推送；`origin/main` 含批次 21 五项功能，版本升级与本次文档尚未推送）；本次只改文档，不改变发布代码、版本或资产；v0.6.0 新资产、`SHA256SUMS`、Android APK 版本/名称与最终发布验收待发布后更新。`v0.5.2`/`v0.5.1`/`v0.5.0` 历史发布记录、资产表与全部 SHA-256 保留。
 >
-> **v0.5.2 验收**：资产大小/SHA-256 已与 `SHA256SUMS`、`generate_checksums.py --check`、GitHub API digest 核对一致；Windows 便携包在干净中文路径实际冒烟通过（`--help`、`--export html`、demo/LICENSE/OFL）；Windows zip/Linux tar.gz/macOS zip 均含程序、README（71,908 B）、LICENSE、`demo.mm`、`licenses/OFL-NotoSansSC.txt`；Windows exe/安装包未签名（NotSigned），Android APK 仍 debug 签名且未带 OFL 文件；T81 仍仅 Windows 安装包范围，Linux/macOS 无安装器；Windows 安装生命周期由发布工作流 run 49969713132 的 Verify Windows installer lifecycle 验证通过。测试口径保持静态 472 项 `#[test]`（3 ignored）；Windows 本机/CI 468 passed、3 ignored（运行 471 项）；Linux Ubuntu 与 macOS CI 467 passed、3 ignored（运行 470 项）；i18n 当前 1876 条（静态 1489 + 模板 387；v0.5.0 实际 1867 条 = 1485+382，旧 1833 已纠正）。T46 折叠修复 `f89c303` 已随 v0.5.2 发布；T57/T59/T60 `[x]`（带限制；T60 真实物理打印机/CUPS 实机未测、Windows printto 未实测等限制保留）；T79/T80/T81 保持 `[x]`（T81 仅 Windows 安装包范围；v0.5.2 再发布/验收已更新）；T73 可选离线拼写检查未实现。
+> **v0.6.0 准备状态**：批次 21 五项 FreeMind 1.0.1 P1 功能已合入（N-03/N-04 属性表与属性管理器 `9bb85c8`、E-01 多选批量编辑 `af602cd`、N-01 样式模式 `0785b97`、N-02 克隆持久化与兼容保护 `cf708e9`、V-01 过滤补全 `2e17244`），均标 `[x]` 带限制，详见下文功能列表与 TODO/CHANGELOG。当前测试：静态 `#[test]` 514 项（3 ignored；v0.5.2 为 472，新增 42）；Windows 本机/CI 510 passed、3 ignored（运行 513 项）；Linux Ubuntu 与 macOS CI 509 passed、3 ignored（运行 512 项）；i18n 2147 条（静态 1678 + 模板 469；v0.5.2 为 1876=1489+387，新增 271）。CI：`2e17244` 的 run 49976366508（attempt 1）三平台全部通过；功能集成 CI `9bb85c8` 49973133437、`af602cd` 49973885069、`0785b97` 49974243840、`cf708e9` 49975586176 均三平台通过；`8e2c442` 仅版本号/锁文件、尚无单独 CI（待发布流程）。T57/T59/T60/T79/T80/T81 维持 `[x]`（原限制不变；T81 仅 Windows 安装包范围；v0.6.0 新资产/发布验收待发布后更新）；T46 折叠修复已随 v0.5.2 发布；T73 可选离线拼写检查未实现。
+>
+> **v0.5.2 发布验收（历史，仍为当前正式发布）**：资产大小/SHA-256 已与 `SHA256SUMS`、`generate_checksums.py --check`、GitHub API digest 核对一致；Windows 便携包在干净中文路径实际冒烟通过（`--help`、`--export html`、demo/LICENSE/OFL）；Windows zip/Linux tar.gz/macOS zip 均含程序、README（71,908 B）、LICENSE、`demo.mm`、`licenses/OFL-NotoSansSC.txt`；Windows exe/安装包未签名（NotSigned），Android APK 仍 debug 签名且未带 OFL 文件；T81 仍仅 Windows 安装包范围，Linux/macOS 无安装器；Windows 安装生命周期由发布工作流 run 49969713132 的 Verify Windows installer lifecycle 验证通过。v0.5.2 发布时静态 `#[test]` 472 项（3 ignored）；Windows 468 passed/3 ignored（运行 471 项）；Linux Ubuntu 与 macOS 467 passed/3 ignored（运行 470 项）；i18n 1876 条（静态 1489 + 模板 387；v0.5.0 实际 1867 条，旧 1833 已纠正）。T46 折叠修复 `f89c303` 已随 v0.5.2 发布；T57/T59/T60 `[x]` 带限制；T79/T80/T81 保持 `[x]`（T81 仅 Windows 安装包范围；v0.5.2 再发布/验收已更新）；T73 可选离线拼写检查未实现。
 
-### 当前正式发布：v0.5.2 资产
+### 当前正式发布：v0.5.2 资产（v0.6.0 待发布）
 
-从 [Releases v0.5.2](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.5.2) 下载。实际资产大小与 SHA-256（已核对 `SHA256SUMS`、`generate_checksums.py --check` 与 GitHub API digest 一致；`SHA256SUMS` 为 500 B，SHA-256 `389e2c07835c6662b083f85459fd30a704a8ac5cc735cb96644dd0ad53cf5b6e`）：
+v0.6.0 尚未打 tag/尚未发布，新资产、SHA-256 与发布验收待发布后更新；以下为当前正式发布 v0.5.2 资产。从 [Releases v0.5.2](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.5.2) 下载。实际资产大小与 SHA-256（已核对 `SHA256SUMS`、`generate_checksums.py --check` 与 GitHub API digest 一致；`SHA256SUMS` 为 500 B，SHA-256 `389e2c07835c6662b083f85459fd30a704a8ac5cc735cb96644dd0ad53cf5b6e`）：
 
 | 资产 | 文件 | 大小（字节） | SHA-256 |
 | --- | --- | ---: | --- |
@@ -224,7 +238,7 @@
 
 桌面压缩包内含程序、示例导图 `demo.mm`、README 和 LICENSE；Android 调试 APK 与桌面压缩包由同一个 Release workflow 构建并上传。v0.4.0 不包含 T05 及之后功能，也不含 T57 PDF、Windows 安装包、SHA256SUMS 或字体许可文件。
 
-### Windows 可选按用户安装包（v0.5.2 已发布，仅 Windows；v0.5.1 历史保留）
+### Windows 可选按用户安装包（v0.5.2 已发布，仅 Windows；v0.5.1 历史保留；v0.6.0 待发布）
 
 `freemind-rs-0.5.2-windows-x86_64-setup.exe`（6,152,916 B，SHA-256 `9a2e05ec529943c4d00e78693ed986b3f573807b9767ba0a6aeae5f3b2ac772b`）已随 v0.5.2 发布；v0.5.1 的 `freemind-rs-0.5.1-windows-x86_64-setup.exe`（6,150,521 B）历史保留；Linux/macOS 仍只提供便携包，**不是全平台安装包**。安装包使用 Inno Setup 6.3+ 构建（脚本优先复用已安装版本，否则下载固定 6.7.3 并校验 SHA-256）。行为与限制：
 
@@ -247,7 +261,7 @@ cargo build --release
 
 要求：Rust 1.80+，Windows / Linux / macOS（本仓库主要在 Windows 上验证）；Android 构建见下文。
 
-版本：`Cargo.toml` / `android/rust/Cargo.toml` 为 `0.5.2`，`Cargo.lock` / `android/rust/Cargo.lock` 中 `freemind-rs` / `freemind-rs-android` 为 `0.5.2`，Android `android/app/build.gradle` 为 `versionCode 7` / `versionName "0.5.2"`；v0.5.2 已正式发布（2026-12-17T03:47:21Z，北京时间 2026-12-17 11:47:21，tag 指向 `74756be`；当前 `main`/`origin/main` 为 `74756be`）；v0.5.1/v0.5.0 历史记录保留。
+版本：`Cargo.toml` / `android/rust/Cargo.toml` 为 `0.6.0`，`Cargo.lock` / `android/rust/Cargo.lock` 中 `freemind-rs` / `freemind-rs-android` 为 `0.6.0`，Android `android/app/build.gradle` 为 `versionCode 8` / `versionName "0.6.0"`；v0.6.0 尚未打 tag/未发布；当前正式发布仍为 v0.5.2（2026-12-17T03:47:21Z，tag 指向 `74756be`）；本地 `main` 为 `8e2c442`、`origin/main` 仍为 `2e17244`（尚未推送）；v0.5.2/v0.5.1/v0.5.0 历史记录保留。
 
 ### PDF 导出依赖与随包字体许可（0.5.0 新增）
 
@@ -257,7 +271,7 @@ cargo build --release
 
 ### Android（实验性）
 
-仓库内提供最小 Android 工程壳（`android/`，使用 GameActivity）：Rust 动态库由 `android/rust` 包装层构建（`arm64-v8a` / `x86_64`），Gradle 生成 debug APK，并已在用户 Android 设备上启动。顶部菜单与底部状态栏已加入系统栏/挖孔安全区留白；系统软键盘中文输入与候选选词提交已通过 Android 真机截图确认可用（桌面端仍使用 crates.io winit 0.30.13，不受影响）。触屏画布已接入双指捏合缩放、双指平移，并在触屏状态栏提供 `+` / `-` / `适应` 按钮（桌面缩放交互不变；新触屏缩放尚待真机确认）。Android 文件选择器（SAF）、应用私有存储路径与剪贴板等适配仍在进行；构建步骤、环境要求与已知限制见 [android/README.md](android/README.md)。
+仓库内提供最小 Android 工程壳（`android/`，使用 GameActivity）：Rust 动态库由 `android/rust` 包装层构建（`arm64-v8a` / `x86_64`），Gradle 生成 debug APK，并已在用户 Android 设备上启动。顶部菜单与底部状态栏已加入系统栏/挖孔安全区留白；系统软键盘中文输入与候选选词提交已通过 Android 真机截图确认可用（桌面端仍使用 crates.io winit 0.30.13，不受影响）。触屏画布已接入双指捏合缩放、双指平移，并在触屏状态栏提供 `+` / `-` / `适应` 按钮（桌面缩放交互不变；新触屏缩放尚待真机确认）。Android 文件选择器（SAF）、应用私有存储路径与剪贴板等适配仍在进行；构建步骤、环境要求与已知限制见 [android/README.md](android/README.md)。v0.6.0 已将 Android 工程版本升至 `versionCode 8` / `versionName "0.6.0"`；v0.6.0 APK 版本/名称与发布待发布后更新（当前正式发布仍为 v0.5.2 APK）。
 
 ## 命令行导出
 
@@ -331,20 +345,20 @@ src/
 ├── lib.rs       库入口：共享 GUI 启动、命令行分发与导出选项解析（Android 入口由 android/rust 包装层提供）
 ├── app.rs       应用核心状态、命令、剪贴板、搜索、偏好持久化、标签页/分屏、过滤与文件操作
 ├── canvas.rs    画布渲染（视口裁剪）、三区拖拽、右键菜单、内联编辑、箭头绘制与缩略图
-├── ui.rs        菜单栏、工具栏、搜索条、大纲/备注/属性/过滤/首选项/命令面板等面板与弹窗
-├── model.rs     节点树数据模型与树操作（属性、时间、链接、克隆、过滤、搜索）
-├── mm.rs        FreeMind .mm 的解析与序列化（含扩展字段、图标/时间/链接保留）
+├── ui.rs        菜单栏、工具栏、搜索条、大纲/备注/属性/过滤/首选项/命令面板等面板与弹窗（含属性管理器、样式模式管理窗口、.mmfilter 加载/保存）
+├── model.rs     节点树数据模型与树操作（属性、时间、链接、克隆、过滤、搜索；条件过滤旧类型重导出）
+├── mm.rs        FreeMind .mm 的解析与序列化（含扩展字段、图标/时间/链接保留；属性注册表/attribute_layout 与 ClonePlugin hook 的读写/保留）
 ├── import.rs    OPML 2.0 / Markdown / 剪贴板缩进大纲 / JSON / CSV / TXT / HTML / 目录树 / XMind 只读导入
-├── layout.rs    思维导图与逻辑图布局、增量布局缓存与子树包围盒
+├── layout.rs    思维导图与逻辑图布局、增量布局缓存与子树包围盒（含属性表高度、过滤视图展开）
 ├── theme.rs     界面深浅、导图主题、节点外观与连线/云框样式
 ├── icons.rs     94 个内置图标（FreeMind 1.0.1 的 75 个 + 19 个本地扩展）、自定义图标导入与 SVG 输出
 ├── rich.rs      富文本 HTML 解析/渲染、图片加载缓存与 SVG 输出
 ├── text.rs      跨平台系统字体加载、字体回退链、自动折行与跨帧文字测量缓存
 ├── media.rs     图片/附件资源管理、另存迁移、未引用清理与 ZIP 打包/解包
-├── commands.rs  统一命令表、快捷键解析/冲突检测与命令搜索
-├── templates.rs 内置内容模板（会议/项目/学习/SWOT）
+├── commands.rs  统一命令表、快捷键解析/冲突检测与命令搜索（含 ApplyPattern 槽位）
+├── templates.rs 内置内容模板（会议/项目/学习/SWOT）\n├── attributes.rs N-03/N-04 属性表显示规则、列宽/字号与属性注册表管理\n├── patterns.rs  N-01 样式模式 patterns.xml 解析/保存、校验、应用与命令支持\n├── clone_persist.rs N-02 克隆关系持久化与 FreeMind ClonePlugin hook 兼容保护\n├── filter.rs    V-01 条件过滤条件模型、求值、预设 JSON/.mmfilter 映射
 ├── i18n.rs      界面语言、系统语言检测与缺翻译回退
-├── i18n_data.rs 中英文界面资源（v0.5.1 当前 1876 条 = 静态 1489 + 模板 387；v0.5.0 实际 1867 条）
+├── i18n_data.rs 中英文界面资源（v0.6.0 当前 2147 条 = 静态 1678 + 模板 469；v0.5.2 为 1876=1489+387；v0.5.0 实际 1867 条）
 ├── zh.rs        中文检索辅助（拼音/首字母与简繁归一化）
 ├── async_task.rs T70 后台任务（异步加载/保存/导出/打印预览、取消与代际记录）
 ├── undo.rs      T70 结构共享增量撤销快照（120 步）
@@ -378,7 +392,7 @@ android/         Android Gradle 工程与包装层（GameActivity 壳、manifest
 
 **富文本与图片**：富文本编辑器基于 HTML 标记 + 工具栏（粗体/斜体/下划线/删除线、5 种颜色、局部字体族、链接、有序/无序列表、插入图片、转为纯文本）并提供实时预览；编辑正文时保留原 `<head>` 与 `<body>` 外框，只替换正文，表格与未知片段不静默删除。`<img>` 支持相对路径、绝对路径、`file://` 与 `data:` URI（PNG/JPEG/GIF/WebP/BMP），图片独占一行；远程 `http(s)` 图片不发起网络请求（画布显示占位并保留地址，SVG 保留远程 href）。地图已保存时插入的图片复制到地图同级 `images/` 目录并使用相对路径；未保存地图时先暂存内存/绝对路径，保存时写入 `images/`（同名加序号不覆盖）。纯文本回退 `TEXT` 会同步更新；修改含格式的纯文本备注时会先提示可能丢失格式，再次确认才保存。T28 常驻备注面板保留原备注弹窗，支持简单表格预览，复杂表格只读。
 
-**扩展与运行期关系**：节点主 `LINK` 之外的附加链接保存在 `<freemind-rs-links>` 扩展中，FreeMind 1.0.1 重新保存后会丢失附加链接，仅主 `LINK` 保留；外部打开未做自动化验证。克隆节点的同步关系仅在运行期存在，不写入 `.mm`，保存时每个克隆成员都写出完整独立子树，重开后为独立节点；不同步折叠/位置/成员时间戳，嵌套/重叠克隆不支持。箭头编辑器修改起止箭头、颜色、形状（`CUBIC_CURVE`/`LINE`/`FLOW` 等）与控制点，保留未知扩展属性；部分 `SHAPE` 可能被 FreeMind 忽略，失效目标仍进入 T04 保存风险。
+**扩展与运行期关系**：节点主 `LINK` 之外的附加链接保存在 `<freemind-rs-links>` 扩展中，FreeMind 1.0.1 重新保存后会丢失附加链接，仅主 `LINK` 保留；外部打开未做自动化验证。完整克隆（`CLONE_ITSELF=true`）在 v0.6.0 起由 FreeMind ClonePlugin hook 持久化，重开后恢复 CloneGroup 并继续双向同步；受保护的 children-only/嵌套/重叠/根参与/冲突/缺成员/缺 CLONE_ID/malformed 等不建立同步，原 hook 保留在扩展字段并在加载/保存时警告确认，编辑保护仅覆盖 app 层选区/内联提交等路径；同步只覆盖内容/外观，不同步折叠/位置/成员时间戳/文件内 ID。箭头编辑器修改起止箭头、颜色、形状（`CUBIC_CURVE`/`LINE`/`FLOW` 等）与控制点，保留未知扩展属性；部分 `SHAPE` 可能被 FreeMind 忽略，失效目标仍进入 T04 保存风险。\n\n**v0.6.0 P1 兼容补全与限制（准备中，待发布）**：属性表/属性管理器读写 `attribute_registry` 与 `attribute_layout`，但画布属性表只读且未覆盖全部属性生态；多选批量编辑覆盖外观/图标，链接/箭头/备注/富文本/属性/克隆等仍按主选或单节点；样式模式读写 FreeMind 1.0.1 `patterns.xml`（含旧 0.8），但 schema 不含云框/边框/内边距、多选暂只应用主选、未在真实 FreeMind GUI 双向手工互操作；克隆完整关系经 ClonePlugin hook 持久化，children-only/嵌套等仅保留 hook+警告/确认/保护且不建立同步，编辑保护存在未以受保护节点为选区的路径；过滤补全面板对嵌套 Group 只读摘要、`.mmfilter` 多顶层条件按 OR 映射，且选区/颜色/时间/任意图标/不含任意图标无法由 `.mmfilter` 表达。以上均不声称全量 FreeMind 兼容，真实鼠标/硬件/FreeMind GUI 双向手工互操作限制保留；详见功能列表、[TODO](freemind-rs-TODO.md) 批次 21、[CHANGELOG](freemind-rs-plan/CHANGELOG.md)、[COMPATIBILITY](freemind-rs-plan/COMPATIBILITY.md) 与 [TEST_PLAN](freemind-rs-plan/TEST_PLAN.md)。
 
 ## 测试
 
@@ -386,11 +400,13 @@ android/         Android Gradle 工程与包装层（GameActivity 壳、manifest
 cargo test --locked
 ```
 
-当前 v0.5.2 测试与 CI：静态 `#[test]` 472 项（3 ignored；v0.5.1 为 471，新增 1 项 T46 折叠控件回归测试 `t46_展开节点也有折叠控件而叶子与过滤后无可见子节点不显示`）；**Windows 本机/CI 468 passed、3 ignored（运行 471 项）**；**Linux Ubuntu 与 macOS CI 467 passed、3 ignored（运行 470 项）**（平台专属测试使 Linux/Windows 总数相差 1；v0.5.1 时 Ubuntu/macOS 运行 `print_unix::tests::t60_unix_真实命令执行器执行与缺失命令 ... ok`）；本地 Rust 1.100 英文 locale、fmt/Clippy/diff check 通过；`eb78791` 仅版本号/锁文件、尚无单独 CI（本机英文 locale 468/3）。测试数历史：T78 后 106→111、批次 18 后 168→208、批次 19 至 071d880 为 414、T70 合入（537f912）+25→439、T57 合入（593162b/95cf252）+9→448、T59/T60 合入（5b8a9c5）+13→461（共 464）；v0.5.1 新增 7 项后静态 471 项，Windows 467/3（470 项）、Linux/macOS 466/3（469 项）；v0.5.2 新增 T46 1 项后静态 472 项，Windows 468/3（471 项）、Linux/macOS 467/3（470 项）；i18n 当前 1876 条（静态 1489 + 模板 387；v0.5.0 实际 1867 条=1485+382，旧 1833 为多行 `(` 元组漏数的行数口径，已纠正）。CI：`f89c303` 的 run 49961554866（attempt 1）三平台全部通过（Ubuntu/macOS 467/3、Windows 468/3）；当前 `main` 为 `74756be`，其 CI run 49970620695（attempt 1）三平台全部通过（macOS 1m54s、Ubuntu 1m20s、Windows 1m44s；Ubuntu/macOS 467 passed、3 ignored，运行 470 项；Windows 468 passed、3 ignored，运行 471 项）；历史：`da4607a` 的 run 49898139558 attempt 1、`808abeb` 的 run 49889660487 attempt 1、`8ff1bcc` 的 run 49881307455、`ec33d2f` 的 run 49875694075 attempt 2（attempt 1 macOS 因 runner 排队 15 分钟取消，基础设施；同提交 Release run 49874608103 成功）、`5b8a9c5` run 49870461025、`78fc9fb` run 49864295200 三平台通过；T57 期间 `593162b` 失败→`95cf252` 修复（当时 macOS 因 runner 排队取消）；`537f912` 失败→`4033b85` 修复；T05 run 49793894294 通过。本地 `main`/`origin/main` 为 `74756be`；本次发布后文档提交仅改文档，不改变 tag 发布代码 `74756be` 或资产。v0.5.2 已正式发布（2026-12-17T03:47:21Z，北京时间 2026-12-17 11:47:21；tag 指向 `74756be`；v0.5.1/v0.5.0 历史保留）；发布工作流 run 49969713132（attempt 1）一次成功；未发生首发失败或移 tag。Android：v0.5.2 Android debug APK 为 versionCode 7/versionName 0.5.2，随 v0.5.2 发布（仍 debug 签名且未带 OFL 文件；v0.5.1 APK 为 versionCode 6/versionName 0.5.1，历史保留）；2026-12-16 真机反馈中文软键盘输入与候选提交可用（诊断包 versionCode 2，随后移除诊断浮层）；IME 删除/光标等限制仍待验证。
+当前 v0.6.0 测试与 CI：静态 `#[test]` 514 项（3 ignored；v0.5.2 为 472，新增 42 = 属性 13 + 多选 8 + patterns 8 + 克隆 6 + 过滤 7）；**Windows 本机/CI 510 passed、3 ignored（运行 513 项）**；**Linux Ubuntu 与 macOS CI 509 passed、3 ignored（运行 512 项）**（平台专属测试使 Linux/Windows 运行总数相差 1）；本地 Rust 1.100 英文 locale、`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked` 与 `git diff --check` 通过；`8e2c442` 仅版本号/锁文件、尚无单独 CI（本机英文 locale 510/3）。测试数历史：T78 后 106→111、批次 18 后 168→208、批次 19 至 071d880 为 414、T70 合入（537f912）+25→439、T57 合入（593162b/95cf252）+9→448、T59/T60 合入（5b8a9c5）+13→461（共 464）；v0.5.1 新增 7 项后静态 471 项，Windows 467/3（470 项）、Linux/macOS 466/3（469 项）；v0.5.2 新增 T46 1 项后静态 472 项，Windows 468/3（471 项）、Linux/macOS 467/3（470 项）；v0.6.0 新增 42 项后静态 514 项（Windows 510/3 运行 513 项、Linux/macOS 509/3 运行 512 项）；i18n 当前 2147 条（静态 1678 + 模板 469；v0.5.2 为 1876=1489+387，新增 271；v0.5.0 实际 1867 条=1485+382，旧 1833 为多行 `(` 元组漏数的行数口径，已纠正）。CI：`2e17244` 的 run 49976366508（attempt 1）三平台全部通过（Windows 510/3、Ubuntu/macOS 509/3）；功能集成 CI：`9bb85c8` run 49973133437、`af602cd` run 49973885069、`0785b97` run 49974243840、`cf708e9` run 49975586176 均三平台通过；`8e2c442` 仅版本号/锁文件、尚无单独 CI（待发布流程）。历史：`74756be` CI run 49970620695 attempt 1 三平台通过、v0.5.2 发布工作流 run 49969713132 attempt 1 一次成功；`f89c303` 的 run 49961554866（attempt 1）三平台通过（Ubuntu/macOS 467/3、Windows 468/3）；`da4607a` 的 run 49898139558 attempt 1、`808abeb` 的 run 49889660487 attempt 1、`8ff1bcc` 的 run 49881307455、`ec33d2f` 的 run 49875694075 attempt 2（attempt 1 macOS 因 runner 排队 15 分钟取消，基础设施；同提交 Release run 49874608103 成功）、`5b8a9c5` run 49870461025、`78fc9fb` run 49864295200 三平台通过；T57 期间 `593162b` 失败→`95cf252` 修复；`537f912` 失败→`4033b85` 修复；T05 run 49793894294 通过。本地 `main` 为 `8e2c442`、`origin/main` 仍为 `2e17244`（尚未推送）；本次只改文档，不改变发布代码、版本或资产。当前正式发布仍为 v0.5.2（2026-12-17T03:47:21Z，北京时间 2026-12-17 11:47:21；tag 指向 `74756be`；发布工作流 run 49969713132 attempt 1 一次成功；v0.5.1/v0.5.0 历史保留）；v0.6.0 尚未打 tag/未发布，新资产/校验和/验收待发布后更新。Android：v0.6.0 已将工程版本升至 versionCode 8/versionName 0.6.0，APK 版本/名称与发布待发布后更新；当前正式发布仍为 v0.5.2 APK（versionCode 7/versionName 0.5.2）；2026-12-16 真机反馈中文软键盘输入与候选提交可用（诊断包 versionCode 2，随后移除诊断浮层）；IME 删除/光标等限制仍待验证。
 
 原版 FreeMind 1.0.1 交叉验证（T05）已通过，该提交的 GitHub Actions CI run 49793894294 在 ubuntu / windows / macos 三平台通过；样例来源与结果见 [T05_REAL_FREEMIND.md](freemind-rs-plan/T05_REAL_FREEMIND.md)。
 
 覆盖：树操作（移动/同级排序/子树粘贴/展开祖先/搜索）、层级编辑（插入父节点/升一级/降一级，保留 ID 与引用）、多选（Ctrl/Shift 同父范围）、框选与范围命令（Shift+空白拖动屏幕矩形、缩放平移后命中、Ctrl 追加、全选/选同级/直接孩子/整分支）与批量改色/删除（一次撤销、只删最上层）、批量移动复制（多选整组拖动移动/Ctrl 整组复制、忽略根与祖先去重、按文档顺序、插入共同父节点、循环/非法落点整组拒绝、剪贴板 CRLF 换行归一化、一次撤销）、删除但保留孩子（顺序与位置、引用确认、箭头清理、一次撤销）、复制与排序（纯文字复制、Ctrl+D 快速复制、Ctrl 拖动复制、同级/子节点文字/自然数/日期稳定排序）、拆分与合并（按光标拆分与组合字符/emoji 边界、合并相邻同级、备注预览、引用重映射、拒绝非相邻/多链接）、快速录入（Insert 加子、Shift+Enter 上方兄弟、直接键入与 IME 候选保护、UTC 时间插入、Esc 取消空节点）、查找替换（T06：范围切换与命中计数、单个/全部替换、标题优先、空查询与无变化不改文档、富文本降级确认与标题/备注互不覆盖、`Ctrl+H`/`Ctrl+F` 切换）、高级查找（T22：整图/当前分支含折叠隐藏后代、区分大小写与正则及非法表达式恢复、结果列表顺序与上下跳转、临时展开与折叠恢复、撤销/保存不写入临时展开）、多文档与标签页（T24/T25：标签页状态隔离、标签栏点击/拖动/固定/关闭/新建/恢复、`Ctrl+Tab`/`Ctrl+Shift+Tab`/`Ctrl+W`/`Ctrl+Shift+T`、关闭未保存标签可取消、退出逐个保存、会话 JSON 还原顺序/固定/活动页/缩放平移、重复打开复用、最近与收藏分开保存）、历史版本（全 ID 快照、按来源保留上限与只清理本应用生成文件、按 ID 对比新增/删除/修改/移动、单分支恢复含冲突拒绝与箭头重映射、间隔配置）、`.mm` 解析与往返、ID/LINK/arrowlink 保留、NODE/NOTE 原文保留、未知 map/node XML 与属性、保存风险拦截（取消 / 另存副本 / 明确保存）、GBK 兼容、OPML/Markdown/剪贴板导入、JSON/CSV 导入（字段与顺序、引号换行、错误行号、编码、往返保存）、TXT/结构化 HTML/目录树（T52：缩进层级、编码严格识别与有损导入、HTML 有限结构、目录只读预览/深度/节点上限/跳过循环与符号链接）、XMind 只读导入（T54：JSON/XML 字段映射、多画布、自实现 ZIP/DEFLATE 与上限校验、未支持内容报告、预览确认与取消不改图）、统一导出与高清位图（T55/T56：范围/折叠/备注与备注附录、分支另存 .mm、插入导图只读源与一步撤销、导出设置重置、旧版导出默认语义、离屏 PNG/JPEG 尺寸/透明/编码/超限可行尺寸、窗口大小无关、CLI 选项与分支标识）、双向与逻辑图布局、折行与自定义样式导出、离线 HTML（T58：结构/自包含、恶意内容转义、空标题与深树、错误路径、样本冒烟）、渲染优化（T69：视口裁剪、子树包围盒、树边端点裁剪、缩略图网格去重、增量布局与文字/缩略图跨帧缓存、大纲与独占大纲虚拟化、增量布局与旧全量逐位一致、拖拽落点/框选起点一致性与整帧渲染冒烟）、安全链接校验、撤销栈状态机、原子写与失败/重试路径（关闭取消、保存失败不关闭窗口、切换文件备份、临时文件命名）、草稿恢复（备份扫描/来源区分/按副本恢复/损坏拒绝）、外部修改/删除/第二实例冲突与同路径复用及 `samples/` 样本库往返。样本库说明见 [samples/README.md](samples/README.md)。
+
+批次 21 五项 P1 功能新增 42 项测试并覆盖：属性表布局/显示模式/尺寸截断/导出与 PDF 分页（`attributes` 及 model/mm/layout/canvas/export/export_pdf/app/ui/undo 等 13 项）；多选批量外观/图标、过滤隐藏与选区刷新、根/一级规则、只读/撤销/资源（8 项）；patterns 1.0.1/旧 0.8 解析生成、应用语义、异常文件保护、存储回退、脚本不执行与英文资源（8 项）；克隆持久化 hook 往返、完整克隆重开同步、受保护类型保留/警告/编辑拒绝、复制粘贴剥离（6 项）；V-01 新条件、属性比较、NOT/嵌套、选区、显示后代/视图展开不改文档折叠、预设 JSON/`.mmfilter` 往返与错误处理、面板渲染（7 项）。当前 i18n 2147 条（静态 1678 + 模板 469；v0.5.2 为 1876=1489+387，新增 271）。这些测试未替代真实鼠标/硬件/FreeMind GUI 手工验证，相关限制见上文 P1 功能条目、TODO 批次 21、COMPATIBILITY 与 TEST_PLAN。
 
 自动回归（T78）另覆盖：UTF-8 BOM 与 GB18030 四字节解码、固定种子随机树操作不变量与两次写回解析对照、OPML/Markdown 空标题与转义、SVG 空布局与文本转义、400 层深树导出布局、导出入口错误路径（不支持格式/缺失输入/输出不可写）及每个样本的 OPML/Markdown 冒烟。每批必跑命令、覆盖地图与未验证项见 [TEST_PLAN.md](freemind-rs-plan/TEST_PLAN.md)。
 

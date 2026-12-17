@@ -2,9 +2,45 @@
 
 > 仓库随本次任务提供的配套文档只有 `AGENTS.md` 与 `../freemind-rs-TODO.md`；ROADMAP.md / COMPATIBILITY.md / TEST_PLAN.md / CHANGELOG.md 模板未随附。本文件从 2026-12-15 起按批次记录交接；`COMPATIBILITY.md` 为 T10 补建的兼容矩阵。任务状态以 `../freemind-rs-TODO.md` 为准。
 
-## 2026-12-17 · 版本 0.5.2 准备中（未发布）：T46 展开节点折叠控件修复、版本升级至 0.5.2
+## 2026-12-17 · 正式发布 v0.5.2（GitHub Release、资产/CI 验收与发布后记录）
 
-> 本地 `main` 为 `eb78791`（包含折叠修复 `f89c303` 与版本升级 `eb78791`），`origin/main` 仍为 `f89c303`（均未推送）；本次只改文档，不改变发布代码、版本或资产。v0.5.2 **尚未打 tag/尚未发布**；当前正式发布仍为 **v0.5.1**（2026-12-16T20:31:51Z，tag 指向 `da4607a`；v0.5.1 资产表、全部 SHA-256 与 v0.5.0 历史保留）；v0.5.2 新资产、校验和与发布验收待发布后更新。
+### 发布结果
+
+- GitHub Release [v0.5.2](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.5.2) 已正式发布（非草稿/非预发布），发布时间 **2026-12-17T03:47:21Z**（北京时间 2026-12-17 11:47:21）；v0.5.2 tag 指向 `74756be`。当前正式发布改为 v0.5.2；v0.5.1（tag 指向 `da4607a`，资产表与校验和）和 v0.5.0 历史发布记录保留。
+- 发布工作流 **run 49969713132（attempt 1）一次成功**：Android、Windows、Linux、macOS 四构建 job 与 Publish GitHub Release 全部成功；Windows/Linux/macOS 便携包 smoke、Verify Windows installer lifecycle、`SHA256SUMS` 生成/校验/上传均成功；未发生首发失败或移标签。
+- 当前 `main`/`origin/main` 为 `74756be`；其 CI run **49970620695（attempt 1）三平台全部通过**（macOS 1m54s、Ubuntu 1m20s、Windows 1m44s；Ubuntu/macOS 467 passed/3 ignored，运行 470 项；Windows 468 passed/3 ignored，运行 471 项）。历史 CI：`f89c303` 的 run 49961554866（attempt 1）三平台全部通过（Ubuntu/macOS 467/3、Windows 468/3）；`da4607a` 的 run 49898139558 attempt 1、`808abeb` 的 run 49889660487 attempt 1、`8ff1bcc` 的 run 49881307455、`ec33d2f` 的 run 49875694075 attempt 2（attempt 1 macOS 因 runner 排队 15 分钟取消，基础设施；同提交 Release run 49874608103 成功）、`5b8a9c5` 的 run 49870461025、`78fc9fb` 的 run 49864295200 三平台通过记录保留。
+- 本次发布后文档提交仅改文档，不改变 tag 发布代码 `74756be` 或资产。
+
+### v0.5.2 发布资产（实际下载核验）
+
+| 资产 | 文件 | 大小（字节） | SHA-256 |
+| --- | --- | ---: | --- |
+| Windows x64 便携包 | `freemind-rs-windows-x86_64.zip` | 4,983,358 | `3c743834e8c854961763e42a28870eb6528342ea5ac780829e2ad28e692eb08f` |
+| Windows x64 可选按用户安装包 | `freemind-rs-0.5.2-windows-x86_64-setup.exe` | 6,152,916 | `9a2e05ec529943c4d00e78693ed986b3f573807b9767ba0a6aeae5f3b2ac772b` |
+| Linux x64 便携包 | `freemind-rs-linux-x86_64.tar.gz` | 6,780,326 | `bc970f274888228a16e1805699cefb4b226d8c97def664257320e7d677373fe2` |
+| macOS (Apple Silicon) 便携包 | `freemind-rs-macos-arm64.zip` | 4,893,294 | `6c44b9b65f16c041bbc7b3ac91501090733ac87d4309a241e372c402f7f8f5e8` |
+| Android（调试 APK） | `freemind-rs-0.5.2-android-debug.apk` | 20,960,187 | `77047fc990f4d2148aaec94d1bfa17e50e9776ad9d94ae7097b347ab26fac3c1` |
+| 校验和文件 | `SHA256SUMS` | 500 | `389e2c07835c6662b083f85459fd30a704a8ac5cc735cb96644dd0ad53cf5b6e` |
+
+- 资产已下载核验：大小/SHA-256 与 `SHA256SUMS`、`generate_checksums.py --check`、GitHub API digest 一致；`SHA256SUMS` 500 B，SHA-256 `389e2c07835c6662b083f85459fd30a704a8ac5cc735cb96644dd0ad53cf5b6e`。
+- v0.5.1 实际资产表（5 个资产 + `SHA256SUMS`，完整 SHA-256）与 v0.5.0 历史资产表保留在下文历史章节。
+
+### 内容、验证与发布结果
+
+- Windows zip/Linux tar.gz/macOS zip 均含程序、`README.md`（71,908 B）、`LICENSE`、`demo.mm`、`licenses/OFL-NotoSansSC.txt`；Windows 便携包在干净中文路径实际冒烟通过（`--help`、`--export html`、demo/LICENSE/OFL）；Windows zip 在 CI 干净中文路径 smoke 通过。
+- Windows `freemind-rs.exe` 与安装包均 **未签名（NotSigned）**；Android APK 仍为 **debug 签名**且未带 OFL 许可文件；T81 仍仅 Windows 安装包范围，Linux/macOS 无安装器。
+- Windows 安装生命周期由发布工作流 run 49969713132 的 Verify Windows installer lifecycle 验证成功（安装/可选 `.mm` 关联/升级保留数据/取消关联/卸载清理且用户数据保留）；v0.5.1 发布工作流 run 49896732520 与 v0.5.0 发布工作流 run 49874608103 记录保留。
+
+### 版本、T46 与验收
+
+- 版本升级（`eb78791`，包含在 v0.5.2 tag `74756be` 中）：`Cargo.toml`、`android/rust/Cargo.toml` 为 `0.5.2`；`Cargo.lock` 中 `freemind-rs`、`android/rust/Cargo.lock` 中 `freemind-rs` / `freemind-rs-android` 为 `0.5.2`；`android/app/build.gradle` 为 `versionCode 7` / `versionName "0.5.2"`。
+- T46 折叠修复 `f89c303` 已随 v0.5.2 发布：此前画布用 `nb.hidden_children > 0` 判断是否绘制/响应折叠标记，而该字段只对已折叠节点大于 0，导致展开节点没有可点击控件、无法在画布上收起节点；现 `FreemindApp::has_fold_control` 在“已折叠且有隐藏子节点”或“展开但仍有未过滤子节点”时都显示控件：展开显示 `−`（点击收起），折叠显示隐藏子节点计数；叶子节点及子节点全被过滤隐藏的节点不显示；新增悬停提示“折叠/展开节点”；命中区域与绘制条件一致。仅改 `src/canvas.rs` + 回归测试 `t46_展开节点也有折叠控件而叶子与过滤后无可见子节点不显示`，无其它行为变化；不改变 `hidden_children` 导出标记、过滤/折叠状态、只读或撤销。
+- 测试：静态 `#[test]` 472 项（3 ignored；v0.5.1 为 471，新增 1 项 T46 回归测试）；Windows 本机/CI 468 passed、3 ignored（运行 471 项）；Linux Ubuntu 与 macOS CI 467 passed、3 ignored（运行 470 项）；i18n 仍 1876 条（静态 1489 + 模板 387；本次悬停提示复用既有“折叠/展开节点”资源，未新增；v0.5.0 实际 1867 条，旧 1833 已纠正）。
+- 验收：**T79 发布验收、T80 打包验证、T81 安装和升级均保持 `[x]`**（T81 仅 Windows 安装包范围；v0.5.2 已正式发布并完成再发布验收：发布工作流 run 49969713132 attempt 1 一次成功、当前 main CI run 49970620695 attempt 1 三平台全部通过、资产/校验和核验、Windows 便携包本地干净中文路径冒烟通过；v0.5.1/v0.5.0 历史资产与验收记录保留）；T46 已 `[x]` 并补修复且已随 v0.5.2 发布；T57/T59/T60 维持 `[x]` 带限制；T73 可选离线拼写检查未实现；T05–T78 既有状态不变。
+
+## 2026-12-17 · 版本 0.5.2 发布前准备记录（历史）：T46 展开节点折叠控件修复、版本升级至 0.5.2
+
+> **本段为 v0.5.2 发布前记录（历史；v0.5.2 已于 2026-12-17 正式发布，见顶部章节）。** 本地 `main` 原为 `eb78791`（包含折叠修复 `f89c303` 与版本升级 `eb78791`），`origin/main` 原为 `f89c303`；发布前只改文档，不改变发布代码、版本或资产。发布前 v0.5.2 尚未打 tag/尚未发布；当前正式发布为 v0.5.2（v0.5.1/v0.5.0 历史保留）。
 
 ### T46 画布折叠控件修复（`f89c303`）
 
@@ -26,7 +62,7 @@
 
 ## 2026-12-17 · 正式发布 v0.5.1（GitHub Release、资产/CI 验收与发布后记录）
 
-> **当前正式发布仍为 v0.5.1；本段为 v0.5.1 发布记录。** v0.5.2 准备状态见顶部章节。
+> **本段为 v0.5.1 发布记录（历史）；当前正式发布为 v0.5.2，见顶部章节。** 顶部同时保留 v0.5.2 发布前准备记录（历史）。
 
 ### 发布结果
 
@@ -60,7 +96,7 @@
 
 ## 2026-12-17 · 正式发布 v0.5.0（GitHub Release、资产/CI 验收与发布后记录）
 
-> **本段为 v0.5.0 发布记录（历史；当前正式发布为 v0.5.1，见顶部章节）**。v0.5.1 准备状态见顶部章节；T60 在 v0.5.0 发布时仅有 Windows 切片、当时为 `[~]`，Linux/macOS CUPS 后续于 808abeb 完成并在 v0.5.1 标记 `[x]`；旧文档 i18n 1833 已纠正为 v0.5.0 实际 1867。
+> **本段为 v0.5.0 发布记录（历史；当前正式发布为 v0.5.2，见顶部章节）**。v0.5.1 历史发布记录见上文；T60 在 v0.5.0 发布时仅有 Windows 切片、当时为 `[~]`，Linux/macOS CUPS 后续于 808abeb 完成并在 v0.5.1 标记 `[x]`；旧文档 i18n 1833 已纠正为 v0.5.0 实际 1867。
 
 ### 发布结果
 

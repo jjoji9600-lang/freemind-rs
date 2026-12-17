@@ -1842,7 +1842,7 @@ impl FreemindApp {
             )
             .on_hover_text(tr(
                 lang,
-                crate::i18n::trc("与普通复制分开：克隆与源节点双向同步子树；关系仅当前会话有效"),
+                crate::i18n::trc("与普通复制分开：克隆与源节点双向同步子树；保存时写入 FreeMind 克隆 hook，重开可继续同步"),
             ))
             .clicked()
         {
@@ -5205,7 +5205,7 @@ impl FreemindApp {
                         }
                         ui.label(
                             egui::RichText::new(
-                                crate::i18n::trc("同步关系仅当前会话有效；保存后各成员保留完整数据，重开为独立节点"),
+                                crate::i18n::trc("保存时写入 FreeMind 克隆 hook；重开后恢复同步；解除/删除成员会更新 hook"),
                             )
                             .small()
                             .color(muted),
@@ -5603,6 +5603,9 @@ impl FreemindApp {
                 } else if let Some(notice) = self.clone_notice.clone() {
                     // T42：克隆同步因冲突/失效被解除时的提示（不伪装同步成功）。
                     ui.colored_label(Color32::from_rgb(0xd9, 0x77, 0x06), notice);
+                } else if let Some(warning) = self.map.clone_compat_warning() {
+                    // N-02：children-only/嵌套等无法完整支持的 FreeMind 克隆 hook 保护提示。
+                    ui.colored_label(Color32::from_rgb(0xd9, 0x77, 0x06), warning);
                 } else {
                     // T61：状态栏提示中的快捷键来自命令表当前绑定（平台感知）。
                     let hint = tr_fmt(
@@ -7687,7 +7690,7 @@ impl FreemindApp {
                     ui.label(tr(lang, "链接管理：编辑菜单「链接与导航」或右侧面板「管理链接…」可添加/删除/设为主链接（多链接）并选择目标节点；Ctrl+Shift+←/→ 链接后退/前进"));
                     ui.label(tr(lang, "箭头编辑：右侧面板箭头「改」或编辑菜单「编辑箭头链接…」；可编辑方向（起/终点箭头）、颜色、形状与控制点（倾斜），折叠后展开自动恢复显示，无法解析的目标保留 DESTINATION 并交保存风险提示"));
                     ui.label(tr(lang, "克隆节点：Ctrl+Shift+D 创建与普通复制分开的同步副本，双向同步子树；解除后独立，禁止嵌套/循环；无法兼容时只保留各成员原数据并解除关系"));
-                    ui.label(tr(lang, "边界：多链接的额外链接保存在 freemind-rs 扩展中，FreeMind 1.0 只读取主 LINK；克隆同步关系仅当前会话有效，保存后的每个克隆节点都含完整子树，重开或原版软件中为独立节点"));
+                    ui.label(tr(lang, "边界：多链接的额外链接保存在 freemind-rs 扩展中，FreeMind 1.0 只读取主 LINK；完整克隆保存时写入 FreeMind 克隆 hook（重开可继续同步）；children-only/嵌套克隆保留原 hook 并提示保护"));
                     ui.separator();
                     ui.strong(tr(lang, "导航与视图"));
                     ui.label(tr(lang, "方向键：按方位跳转（自动滚动跟随）；Ctrl+F：查找节点；Ctrl+H：查找与替换"));

@@ -539,4 +539,37 @@ mod tests {
             "Import a PNG/JPG/GIF/WebP/BMP bitmap icon into the map's icons/ (staged until saved) and add it to the 2 selected nodes;\nSVG/scripts and oversized/corrupt files are rejected; user files are not moved or deleted"
         );
     }
+
+    /// N-02：FreeMind 克隆持久化保护提示与保存风险的英文资源。
+    #[test]
+    fn n02_克隆持久化提示英文资源() {
+        assert_eq!(
+            tr(
+                UiLocale::En,
+                "源节点位于或包含不支持的 FreeMind 克隆组（children-only/嵌套），无法创建新克隆"
+            ),
+            "The source node is inside or contains an unsupported FreeMind clone group (children-only/nested); cannot create a new clone"
+        );
+        assert_eq!(
+            tr(
+                UiLocale::En,
+                "该节点属于不支持的 FreeMind 克隆组（children-only/嵌套），无法在 freemind-rs 中解除；请保留原样或在 FreeMind 中处理"
+            ),
+            "This node belongs to an unsupported FreeMind clone group (children-only/nested) and cannot be detached in freemind-rs; keep it as-is or use FreeMind"
+        );
+        assert_eq!(
+            translate(
+                UiLocale::En,
+                "文件包含 1 个无法完整支持的 FreeMind 克隆组（children-only 仅同步子节点）：已原样保留克隆 hook，本应用不会维持其同步；修改后保存将再次提示风险"
+            ),
+            "This file contains 1 FreeMind clone groups that cannot be fully supported (children-only, nested, or invalid): their clone hooks are preserved as-is and this app does not keep them in sync; saving after edits warns again"
+        );
+        assert_eq!(
+            translate(
+                UiLocale::En,
+                "文件含 1 个无法完整支持的 FreeMind 克隆 hook（children-only/嵌套/无效）：原样保留但不会同步；编辑后保存可能影响 FreeMind 克隆关系"
+            ),
+            "1 FreeMind clone hooks cannot be fully supported (children-only, nested, or invalid): preserved as-is but not synchronized; saving after edits may affect FreeMind clone relationships"
+        );
+    }
 }

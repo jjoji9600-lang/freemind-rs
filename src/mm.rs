@@ -225,6 +225,8 @@ pub fn parse(bytes: &[u8]) -> Result<MindMap> {
     map.extra_xml_after = map_extra_after;
     map.attribute_registry = attribute_registry;
     map.resolve_arrowlinks();
+    // N-02：解析 FreeMind 克隆 hook：完整克隆恢复运行期同步，children-only/嵌套等保留原样并保护。
+    map.restore_freemind_clone_hooks();
     Ok(map)
 }
 
@@ -1270,7 +1272,9 @@ pub fn to_xml_with_all_ids(map: &MindMap) -> Result<String> {
 }
 
 fn to_xml_with_ids(map: &MindMap, all_ids: bool) -> Result<String> {
-    let ids = emitted_ids(map, all_ids);
+    let groups = map.persistable_clone_groups();
+    let ids = emitted_ids_with_groups(map, all_ids, &groups);
+    let clone_hooks = clone_hooks_for_groups(&groups, &ids);
 
     let mut out = String::with_capacity(4096);
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -1291,7 +1295,7 @@ fn to_xml_with_ids(map: &MindMap, all_ids: bool) -> Result<String> {
     for raw in &map.extra_xml_before {
         push_raw_xml(&mut out, raw, "  ");
     }
-    write_node(&mut out, &map.root, 1, &ids, true)?;
+    write_node(&mut out, &map.root, 1, &ids, true, &clone_hooks)?;
     for raw in &map.extra_xml_after {
         push_raw_xml(&mut out, raw, "  ");
     }
@@ -1305,6 +1309,17 @@ fn to_xml_with_ids(map: &MindMap, all_ids: bool) -> Result<String> {
 /// 不会为无 ID 且未被引用的节点批量补 ID（T01）。`all_ids` 为真时用于
 /// T14 历史快照，会按遍历顺序为所有节点分配稳定 ID。
 fn emitted_ids(map: &MindMap, all_ids: bool) -> HashMap<NodeId, String> {
+    let groups = map.persistable_clone_groups();
+    emitted_ids_with_groups(map, all_ids, &groups)
+}
+
+/// 同 [`emitted_ids`]，复用已计算的完整克隆组（N-02：克隆成员必须有文件内 ID 才能被
+/// FreeMind hook 的 `CLONE_IDS` 引用）。
+fn emitted_ids_with_groups(
+    map: &MindMap,
+    all_ids: bool,
+    groups: &[crate::model::PersistableCloneGroup],
+) -> HashMap<NodeId, String> {
     let mut referenced: HashSet<NodeId> = HashSet::new();
     map.for_each(|n| {
         for a in &n.arrowlinks {
@@ -1313,10 +1328,17 @@ fn emitted_ids(map: &MindMap, all_ids: bool) -> HashMap<NodeId, String> {
             }
         }
     });
+    let clone_members: HashSet<NodeId> = groups
+        .iter()
+        .flat_map(|g| g.members.iter().copied())
+        .collect();
     let mut used: HashSet<String> = HashSet::new();
     let mut ids: HashMap<NodeId, String> = HashMap::new();
     map.for_each(|n| {
-        let needs = all_ids || n.file_id.is_some() || referenced.contains(&n.id);
+        let needs = all_ids
+            || n.file_id.is_some()
+            || referenced.contains(&n.id)
+            || clone_members.contains(&n.id);
         if !needs {
             return;
         }
@@ -1334,6 +1356,35 @@ fn emitted_ids(map: &MindMap, all_ids: bool) -> HashMap<NodeId, String> {
         ids.insert(n.id, candidate);
     });
     ids
+}
+
+/// 为每个完整克隆组成员生成 FreeMind 兼容的克隆 hook（N-02）。
+fn clone_hooks_for_groups(
+    groups: &[crate::model::PersistableCloneGroup],
+    ids: &HashMap<NodeId, String>,
+) -> HashMap<NodeId, String> {
+    let mut hooks: HashMap<NodeId, String> = HashMap::new();
+    for g in groups {
+        let mut member_ids: Vec<String> = Vec::new();
+        let mut ok = true;
+        for m in &g.members {
+            match ids.get(m) {
+                Some(id) if !id.trim().is_empty() => member_ids.push(id.clone()),
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok || member_ids.len() < 2 {
+            continue;
+        }
+        let hook = crate::clone_persist::format_clone_hook(&g.clone_id, &member_ids);
+        for m in &g.members {
+            hooks.entry(*m).or_insert_with(|| hook.clone());
+        }
+    }
+    hooks
 }
 
 /// 返回所有节点的“运行期 id → 文件内 ID”映射，不修改地图（T14 对比/恢复用）。
@@ -1390,6 +1441,7 @@ fn write_node(
     depth: usize,
     ids: &HashMap<NodeId, String>,
     is_root: bool,
+    clone_hooks: &HashMap<NodeId, String>,
 ) -> Result<()> {
     let indent = "  ".repeat(depth);
     let mut attrs = String::new();
@@ -1489,6 +1541,11 @@ fn write_node(
             indent,
             esc_xml_attr(icon)
         ));
+    }
+
+    // N-02：FreeMind 完整克隆 hook（仅运行期完整克隆组成员；不支持的关系保留在 extra_xml 原样输出）。
+    if let Some(hook) = clone_hooks.get(&n.id) {
+        push_raw_xml(out, hook, &format!("{indent}  "));
     }
 
     // 云框
@@ -1621,7 +1678,7 @@ fn write_node(
     write_extra_xml(out, n, 0, &extra_indent, false);
     // 子节点
     for (i, c) in n.children.iter().enumerate() {
-        write_node(out, c, depth + 1, ids, false)?;
+        write_node(out, c, depth + 1, ids, false, clone_hooks)?;
         write_extra_xml(out, n, i + 1, &extra_indent, false);
     }
     // 子节点被删除后可能留下 after_children 索引超出当前数量的未知元素，统一放到末尾
@@ -2998,5 +3055,76 @@ mod tests {
         assert!(out.contains("<attribute_registry SHOW_ATTRIBUTES=\"hide\"/>"));
         let again = parse(out.as_bytes()).unwrap();
         assert_eq!(again.attribute_registry.show_attributes, "hide");
+    }
+
+    /// N-02：FreeMind 完整克隆 hook 解析/保存往返稳定；children-only 原样保留并提示风险。
+    #[test]
+    fn n02_freemind克隆hook往返解析与保护() {
+        let complete = r##"<?xml version="1.0" encoding="UTF-8"?>
+<map version="1.0.1">
+  <node TEXT="根" ID="ID_ROOT">
+    <node TEXT="节点" ID="ID_A">
+      <hook NAME="accessories/plugins/ClonePlugin.properties">
+        <Parameters CLONE_ID="CLONE_1" CLONE_IDS="ID_A,ID_B," CLONE_ITSELF="true"/>
+      </hook>
+      <node TEXT="子" ID="ID_A1"/>
+    </node>
+    <node TEXT="节点" ID="ID_B">
+      <hook NAME="accessories/plugins/ClonePlugin.properties">
+        <Parameters CLONE_ID="CLONE_1" CLONE_IDS="ID_A,ID_B," CLONE_ITSELF="true"/>
+      </hook>
+      <node TEXT="子" ID="ID_B1"/>
+    </node>
+  </node>
+</map>
+"##;
+        let map = parse(complete.as_bytes()).unwrap();
+        assert_eq!(map.clone_group_count(), 1);
+        assert!(map.save_risks().is_empty());
+        let out = to_xml(&map).unwrap();
+        assert_eq!(
+            out.matches("<hook NAME=\"accessories/plugins/ClonePlugin.properties\">")
+                .count(),
+            2
+        );
+        assert!(out.contains("CLONE_ID=\"CLONE_1\""));
+        assert!(out.contains("CLONE_IDS=\"ID_A,ID_B,\""));
+        assert_eq!(out.matches("CLONE_ITSELF=\"true\"").count(), 2);
+        let again = parse(out.as_bytes()).unwrap();
+        assert_eq!(again.clone_group_count(), 1);
+        assert_eq!(to_xml(&again).unwrap(), out, "克隆 hook 写出应稳定可往返");
+
+        let children_only = r##"<?xml version="1.0" encoding="UTF-8"?>
+<map version="1.0.1">
+  <node TEXT="根" ID="ID_ROOT">
+    <node TEXT="甲" ID="ID_CHILD_A">
+      <hook NAME="accessories/plugins/ClonePlugin.properties">
+        <Parameters CLONE_ID="CLONE_CH" CLONE_IDS="ID_CHILD_A,ID_CHILD_B," CLONE_ITSELF="false"/>
+      </hook>
+    </node>
+    <node TEXT="乙" ID="ID_CHILD_B">
+      <hook NAME="accessories/plugins/ClonePlugin.properties">
+        <Parameters CLONE_ID="CLONE_CH" CLONE_IDS="ID_CHILD_A,ID_CHILD_B," CLONE_ITSELF="false"/>
+      </hook>
+    </node>
+  </node>
+</map>
+"##;
+        let map = parse(children_only.as_bytes()).unwrap();
+        assert_eq!(map.clone_group_count(), 0);
+        assert!(map.has_unsupported_clone_hooks());
+        assert!(map.clone_compat_warning().is_some());
+        assert!(
+            map.save_risks().iter().any(|r| r.what.contains("FreeMind")),
+            "{:?}",
+            map.save_risks()
+        );
+        let out = to_xml(&map).unwrap();
+        assert_eq!(out.matches("ClonePlugin.properties").count(), 2);
+        assert_eq!(out.matches("CLONE_ITSELF=\"false\"").count(), 2);
+        let again = parse(out.as_bytes()).unwrap();
+        assert_eq!(again.clone_group_count(), 0);
+        assert!(again.has_unsupported_clone_hooks());
+        assert_eq!(to_xml(&again).unwrap(), out, "不支持的 hook 应原样往返");
     }
 }

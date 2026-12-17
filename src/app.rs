@@ -2199,6 +2199,20 @@ impl FreemindApp {
         self.status_until = ctx.input(|i| i.time) + 6.0;
     }
 
+    /// N-02：加载到含不支持的 FreeMind 克隆 hook 的文件时，把持久化保护警告附到状态提示。
+    fn with_clone_compat_warning(&self, mut msg: String) -> String {
+        if let Some(warning) = self.map.clone_compat_warning() {
+            let sep = if self.ui_lang() == i18n::UiLocale::En {
+                "; "
+            } else {
+                "；"
+            };
+            msg.push_str(sep);
+            msg.push_str(&warning);
+        }
+        msg
+    }
+
     pub(crate) fn push_undo(&mut self) {
         // T22：撤销快照不应包含搜索临时展开的折叠状态，否则关闭搜索后再撤销
         // 会把临时展开永久带回文档；过滤临时隐藏同理不进入历史。
@@ -2387,14 +2401,48 @@ impl FreemindApp {
 
     /// 只读模式是否阻止本次写操作；阻止时更新状态栏并返回 `false`。
     pub(crate) fn ensure_writable(&mut self, ctx: &Context, what: &str) -> bool {
-        if !self.prefs.read_only {
-            return true;
+        self.ensure_writable_impl(ctx, what, false)
+    }
+
+    /// 保存/另存为/确认保存专用：只读仍拒绝，但不被不支持克隆组的编辑保护拦截
+    ///（保存不修改克隆结构，并通过保存风险提示让用户确认保留原 hook）。
+    fn ensure_writable_for_save(&mut self, ctx: &Context, what: &str) -> bool {
+        self.ensure_writable_impl(ctx, what, true)
+    }
+
+    fn ensure_writable_impl(
+        &mut self,
+        ctx: &Context,
+        what: &str,
+        allow_unsupported_clone: bool,
+    ) -> bool {
+        if self.prefs.read_only {
+            self.set_status(
+                ctx,
+                crate::ui_fmt!("只读模式：已禁止{what}（可在「视图 → 只读模式」关闭）"),
+            );
+            return false;
         }
-        self.set_status(
-            ctx,
-            crate::ui_fmt!("只读模式：已禁止{what}（可在「视图 → 只读模式」关闭）"),
-        );
-        false
+        if !allow_unsupported_clone && self.selection_touches_unsupported_clone() {
+            self.set_status(
+                ctx,
+                crate::i18n::trc(
+                    "当前选区位于或包含受保护的 FreeMind 克隆组（children-only/嵌套/无效），已禁止修改以免破坏克隆关系；可查看、复制、导出或保存时确认风险",
+                ),
+            );
+            return false;
+        }
+        true
+    }
+
+    /// 当前选区是否触及不支持的 FreeMind 克隆保护范围（成员/后代/祖先）。
+    fn selection_touches_unsupported_clone(&self) -> bool {
+        if !self.map.has_unsupported_clone_hooks() {
+            return false;
+        }
+        self.selected_ids()
+            .iter()
+            .any(|id| self.map.unsupported_clone_affects(*id))
     }
 
     /// 切换只读模式（T47）：持久化到偏好；开启时取消进行中的编辑与拖拽，原树不变。
@@ -4853,6 +4901,11 @@ impl FreemindApp {
                 } else {
                     crate::ui_fmt!("已打开 {}", path.display())
                 };
+                let msg = if is_active {
+                    self.with_clone_compat_warning(msg)
+                } else {
+                    msg
+                };
                 self.set_status(ctx, msg);
             }
             Err(e) => {
@@ -5194,7 +5247,7 @@ impl FreemindApp {
     /// 与同步 `save_document` 相同的前置检查（只读、待确认保存/冲突、外部修改、保存风险）
     /// 仍在 UI 线程完成；同一标签页已有保存任务时拒绝重复启动，避免旧结果覆盖新基线。
     pub(crate) fn save_document_async(&mut self, ctx: &Context) -> bool {
-        if !self.ensure_writable(ctx, "保存文档") {
+        if !self.ensure_writable_for_save(ctx, "保存文档") {
             return false;
         }
         if self.pending_save.is_some() {
@@ -5336,6 +5389,7 @@ impl FreemindApp {
             if self.other_instance {
                 msg.push_str("；另一实例正在编辑，保存时将提示冲突");
             }
+            let msg = self.with_clone_compat_warning(msg);
             self.set_status(ctx, msg);
             self.tabs.session_dirty = true;
         } else if !reuse {
@@ -5362,15 +5416,16 @@ impl FreemindApp {
                     self.remember_disk_state(path, &bytes);
                     self.prefs.record_recent(path);
                     if self.other_instance {
-                        self.set_status(
-                            ctx,
-                            crate::ui_fmt!(
-                                "已打开 {}（另一实例正在编辑；保存时将提示冲突）",
-                                path.display()
-                            ),
+                        let msg = crate::ui_fmt!(
+                            "已打开 {}（另一实例正在编辑；保存时将提示冲突）",
+                            path.display()
                         );
+                        let msg = self.with_clone_compat_warning(msg);
+                        self.set_status(ctx, msg);
                     } else {
-                        self.set_status(ctx, crate::ui_fmt!("已打开 {}", path.display()));
+                        let msg = self
+                            .with_clone_compat_warning(crate::ui_fmt!("已打开 {}", path.display()));
+                        self.set_status(ctx, msg);
                     }
                     true
                 }
@@ -5922,7 +5977,7 @@ impl FreemindApp {
 
     /// 保存到当前路径（无路径则弹出另存为），返回是否成功。
     pub(crate) fn save_document(&mut self, ctx: &Context) -> bool {
-        if !self.ensure_writable(ctx, crate::i18n::trc("保存文档")) {
+        if !self.ensure_writable_for_save(ctx, crate::i18n::trc("保存文档")) {
             return false;
         }
         if self.pending_save.is_some() {
@@ -5948,7 +6003,7 @@ impl FreemindApp {
     }
 
     pub(crate) fn save_as(&mut self, ctx: &Context) -> bool {
-        if !self.ensure_writable(ctx, crate::i18n::trc("另存为")) {
+        if !self.ensure_writable_for_save(ctx, crate::i18n::trc("另存为")) {
             return false;
         }
         if self.pending_save.is_some() {
@@ -6019,7 +6074,7 @@ impl FreemindApp {
 
     /// 用户在风险提示中明确选择“仍然保存”：写回目标路径，并清理解析阶段的保留风险。
     pub(crate) fn confirm_pending_save(&mut self, ctx: &Context) -> bool {
-        if !self.ensure_writable(ctx, crate::i18n::trc("确认保存")) {
+        if !self.ensure_writable_for_save(ctx, crate::i18n::trc("确认保存")) {
             return false;
         }
         let Some(pending) = self.pending_save.take() else {
@@ -6981,6 +7036,19 @@ impl FreemindApp {
             m.surrender_focus(editor_id);
         });
         if self.prefs.read_only {
+            return;
+        }
+        if self.map.unsupported_clone_affects(ed.id) {
+            let id = ed.id;
+            if ed.is_new {
+                self.rollback_new_edit(ed);
+            } else {
+                self.set_primary_selection(id);
+            }
+            self.set_status(
+                ctx,
+                crate::i18n::trc("该节点位于不支持的 FreeMind 克隆保护范围，已取消文字修改"),
+            );
             return;
         }
         let new_text = ed.buf.trim_end().to_string();
@@ -8214,13 +8282,17 @@ impl FreemindApp {
             self.set_status(ctx, crate::i18n::trc("请先选择要复制的节点"));
             return;
         }
-        let nodes: Vec<Node> = ids
+        let mut nodes: Vec<Node> = ids
             .iter()
             .filter_map(|id| self.map.find(*id).cloned())
             .collect();
         if nodes.len() != ids.len() {
             self.set_status(ctx, crate::i18n::trc("复制失败：节点已不存在"));
             return;
+        }
+        // N-02：复制/剪切到剪贴板不携带 FreeMind 克隆 hook，避免粘贴后伪造克隆关系。
+        for n in &mut nodes {
+            crate::clone_persist::strip_clone_hooks_from_tree(n);
         }
         let text = self.forest_to_text(&ids);
         self.clipboard = nodes;
@@ -8253,13 +8325,17 @@ impl FreemindApp {
             );
             return;
         }
-        let nodes: Vec<Node> = ids
+        let mut nodes: Vec<Node> = ids
             .iter()
             .filter_map(|id| self.map.find(*id).cloned())
             .collect();
         if nodes.len() != ids.len() {
             self.set_status(ctx, crate::i18n::trc("剪切失败：节点已不存在；未修改文档"));
             return;
+        }
+        // N-02：剪切复制到剪贴板不携带 FreeMind 克隆 hook，粘贴出的副本保持独立。
+        for n in &mut nodes {
+            crate::clone_persist::strip_clone_hooks_from_tree(n);
         }
         let text = self.forest_to_text(&ids);
         let prev_dirty = self.dirty;
@@ -11945,7 +12021,8 @@ impl FreemindApp {
     /// 为主选节点创建克隆兄弟（Ctrl+Shift+D；与普通复制分开）。
     ///
     /// 克隆拥有完整子树与独立 ID，并与源节点双向同步；根节点、已有克隆组内的节点
-    /// 或包含克隆成员的子树会被拒绝且不修改文档。同步关系仅存在于当前会话（T42）。
+    /// 或包含克隆成员的子树会被拒绝且不修改文档。保存 `.mm` 时写入 FreeMind 完整克隆
+    /// hook，重开后可恢复同步（T42 / N-02）。
     pub(crate) fn clone_selected_branch(&mut self, ctx: &Context) {
         if !self.ensure_writable(ctx, crate::i18n::trc("创建克隆节点")) {
             return;
@@ -11967,7 +12044,7 @@ impl FreemindApp {
                 self.ensure_visible_pending = Some(new_id);
                 self.set_status(
                     ctx,
-                    crate::i18n::trc("已创建克隆节点：与源节点双向同步子树；同步关系仅在当前会话有效（保存后各节点保留完整数据，重开为独立节点）"),
+                    crate::i18n::trc("已创建克隆节点：与源节点双向同步子树；保存时写入 FreeMind 克隆 hook，重开或原版软件可继续同步"),
                 );
             }
             Err(msg) => {
@@ -11987,6 +12064,15 @@ impl FreemindApp {
             self.set_status(ctx, crate::i18n::trc("请先选择一个节点"));
             return;
         };
+        if self.map.unsupported_clone_affects(id) {
+            self.set_status(
+                ctx,
+                crate::i18n::trc(
+                    "该节点属于不支持的 FreeMind 克隆组（children-only/嵌套），无法在 freemind-rs 中解除；请保留原样或在 FreeMind 中处理",
+                ),
+            );
+            return;
+        }
         if !self.map.is_clone_member(id) {
             self.set_status(
                 ctx,
@@ -30927,11 +31013,23 @@ mod tests {
         );
         let h_after = history_node_content_hash(&app.map.find(clone).unwrap().clone());
         assert_ne!(h_before, h_after, "克隆同步后的内容变化应反映在历史指纹");
-        // 保存重开：富文本/备注完整保留，重开后不再有运行期克隆关系。
+        // 保存重开：富文本/备注与克隆关系都完整保留，重开后继续同步（N-02）。
         let xml = mm::to_xml(&app.map).unwrap();
         assert!(!xml.contains("freemind-rs-clone"));
-        let reopened = mm::parse(xml.as_bytes()).unwrap();
-        assert_eq!(reopened.clone_group_count(), 0);
+        assert_eq!(
+            xml.matches("<hook NAME=\"accessories/plugins/ClonePlugin.properties\">")
+                .count(),
+            2
+        );
+        let mut reopened = mm::parse(xml.as_bytes()).unwrap();
+        assert_eq!(reopened.clone_group_count(), 1);
+        let reopened_members = reopened
+            .clone_members_of(reopened.root.children[0].id)
+            .expect("重开后应恢复克隆组");
+        assert_eq!(reopened_members.len(), 2);
+        reopened.find_mut(reopened_members[0]).unwrap().text = "重开同步".into();
+        assert!(reopened.sync_clones().is_empty());
+        assert_eq!(reopened.find(reopened_members[1]).unwrap().text, "重开同步");
         let with_rich = reopened
             .root
             .children
@@ -41059,6 +41157,298 @@ mod tests {
         assert!(crate::patterns::manager_is_open(&ctx_en));
         // 清理线程本地语言，避免影响复用同一测试线程的其它用例。
         crate::i18n::set_current(crate::i18n::UiLocale::ZhCn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // N-02：FreeMind 克隆 hook 持久化与兼容保护集成
+    // -----------------------------------------------------------------------
+
+    fn n02_clone_xml(body: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<map version=\"1.0.1\">\n  <node TEXT=\"根\" ID=\"ID_ROOT\">\n{body}  </node>\n</map>\n"
+        )
+    }
+
+    fn n02_three_clone_fixture() -> String {
+        n02_clone_xml(
+            r##"    <node TEXT="节点" ID="ID_A">
+      <hook NAME="accessories/plugins/ClonePlugin.properties">
+        <Parameters CLONE_ID="CLONE_ABC" CLONE_IDS="ID_A,ID_B,ID_C," CLONE_ITSELF="true"/>
+      </hook>
+      <node TEXT="子" ID="ID_A1"/>
+    </node>
+    <node TEXT="节点" ID="ID_B">
+      <hook NAME="accessories/plugins/ClonePlugin.properties">
+        <Parameters CLONE_ID="CLONE_ABC" CLONE_IDS="ID_A,ID_B,ID_C," CLONE_ITSELF="true"/>
+      </hook>
+      <node TEXT="子" ID="ID_B1"/>
+    </node>
+    <node TEXT="节点" ID="ID_C">
+      <hook NAME="accessories/plugins/ClonePlugin.properties">
+        <Parameters CLONE_ID="CLONE_ABC" CLONE_IDS="ID_A,ID_B,ID_C," CLONE_ITSELF="true"/>
+      </hook>
+      <node TEXT="子" ID="ID_C1"/>
+    </node>
+"##,
+        )
+    }
+
+    fn n02_children_only_fixture() -> String {
+        n02_clone_xml(
+            r##"    <node TEXT="甲" ID="ID_CA">
+      <hook NAME="accessories/plugins/ClonePlugin.properties">
+        <Parameters CLONE_ID="CLONE_CH" CLONE_IDS="ID_CA,ID_CB," CLONE_ITSELF="false"/>
+      </hook>
+      <node TEXT="子" ID="ID_CA1"/>
+    </node>
+    <node TEXT="乙" ID="ID_CB">
+      <hook NAME="accessories/plugins/ClonePlugin.properties">
+        <Parameters CLONE_ID="CLONE_CH" CLONE_IDS="ID_CA,ID_CB," CLONE_ITSELF="false"/>
+      </hook>
+    </node>
+    <node TEXT="普通" ID="ID_PLAIN"/>
+"##,
+        )
+    }
+
+    fn n02_edit_text(app: &mut FreemindApp, id: NodeId, ctx: &Context, text: &str) {
+        app.select_only(id);
+        app.start_edit(id, false, app.dirty);
+        if let Some(ed) = app.editing.as_mut() {
+            ed.buf = text.to_string();
+        }
+        app.commit_edit(ctx);
+    }
+
+    #[test]
+    fn n02_打开完整克隆hook恢复同步保存重开与解除删除() {
+        let ctx = Context::default();
+        let dir = tabs_dir("n02-complete");
+        let file = dir.join("clone.mm");
+        write_file_atomic(&file, n02_three_clone_fixture().as_bytes()).unwrap();
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.tabs.session_path_override = Some(dir.join("session.json"));
+        app.open_path_with_backup(&file, &ctx);
+        assert_eq!(app.map.clone_group_count(), 1);
+        assert!(app.map.clone_compat_warning().is_none());
+        let a = app.map.find_by_file_id("ID_A").unwrap();
+        let b = app.map.find_by_file_id("ID_B").unwrap();
+        let c = app.map.find_by_file_id("ID_C").unwrap();
+        assert_eq!(app.map.clone_members_of(a).unwrap(), vec![a, b, c]);
+        // 重开后的完整克隆恢复双向同步：编辑克隆子节点 → 三成员同步
+        let c_child = app.map.find(c).unwrap().children[0].id;
+        n02_edit_text(&mut app, c_child, &ctx, "子改");
+        for id in [a, b, c] {
+            assert_eq!(app.map.find(id).unwrap().children[0].text, "子改");
+        }
+        // 保存写出 3 个兼容 hook（同一 CLONE_ID/CLONE_IDS）
+        assert!(app.save_document(&ctx));
+        assert!(app.pending_save.is_none());
+        assert!(!app.dirty);
+        let disk = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            disk.matches("<hook NAME=\"accessories/plugins/ClonePlugin.properties\">")
+                .count(),
+            3,
+            "{disk}"
+        );
+        assert!(disk.contains("CLONE_ID=\"CLONE_ABC\""), "{disk}");
+        assert!(disk.contains("CLONE_IDS=\"ID_A,ID_B,ID_C,\""), "{disk}");
+        // 新应用实例重开：仍恢复组并双向同步（编辑源根文本 → 克隆同步）
+        let mut app2 = test_app();
+        app2.backup_root = Some(dir.join("backups"));
+        app2.tabs.session_path_override = Some(dir.join("session.json"));
+        app2.open_path_with_backup(&file, &ctx);
+        assert_eq!(app2.map.clone_group_count(), 1);
+        let a2 = app2.map.find_by_file_id("ID_A").unwrap();
+        let b2 = app2.map.find_by_file_id("ID_B").unwrap();
+        let c2 = app2.map.find_by_file_id("ID_C").unwrap();
+        n02_edit_text(&mut app2, a2, &ctx, "源改");
+        assert_eq!(app2.map.find(b2).unwrap().text, "源改");
+        assert_eq!(app2.map.find(c2).unwrap().text, "源改");
+        // 解除一个成员：保存只写剩余 2 个 hook；撤销/重做恢复 3 成员关系与 hook 数据
+        app2.select_only(b2);
+        app2.detach_clone_selected(&ctx);
+        assert_eq!(app2.map.clone_members_of(a2).unwrap(), vec![a2, c2]);
+        assert!(!app2.map.is_clone_member(b2));
+        let det_xml = mm::to_xml(&app2.map).unwrap();
+        assert_eq!(
+            det_xml
+                .matches("<hook NAME=\"accessories/plugins/ClonePlugin.properties\">")
+                .count(),
+            2,
+            "{det_xml}"
+        );
+        assert!(det_xml.contains("CLONE_IDS=\"ID_A,ID_C,\""), "{det_xml}");
+        assert!(!det_xml.contains("ID_B,"), "{det_xml}");
+        app2.do_undo(&ctx);
+        assert_eq!(app2.map.clone_members_of(a2).unwrap(), vec![a2, b2, c2]);
+        let undo_xml = mm::to_xml(&app2.map).unwrap();
+        assert_eq!(
+            undo_xml
+                .matches("<hook NAME=\"accessories/plugins/ClonePlugin.properties\">")
+                .count(),
+            3
+        );
+        assert!(undo_xml.contains("CLONE_ID=\"CLONE_ABC\""));
+        app2.do_redo(&ctx);
+        assert_eq!(app2.map.clone_members_of(a2).unwrap(), vec![a2, c2]);
+        app2.do_undo(&ctx);
+        assert_eq!(app2.map.clone_members_of(a2).unwrap(), vec![a2, b2, c2]);
+        // 普通复制/粘贴克隆成员：副本独立、不写入 hook；原组仍 3 成员
+        app2.select_only(b2);
+        app2.copy_selected(&ctx);
+        app2.select_only(app2.map.root.id);
+        app2.paste_into_selected(&ctx, None);
+        let pasted = app2.selected.expect("粘贴后应选中新节点");
+        assert!(!app2.map.is_clone_member(pasted));
+        assert_eq!(app2.map.clone_members_of(a2).unwrap(), vec![a2, b2, c2]);
+        let paste_xml = mm::to_xml(&app2.map).unwrap();
+        assert_eq!(
+            paste_xml
+                .matches("<hook NAME=\"accessories/plugins/ClonePlugin.properties\">")
+                .count(),
+            3,
+            "粘贴副本不应带克隆 hook：{paste_xml}"
+        );
+        app2.do_undo(&ctx); // 撤销粘贴，回到 3 成员状态
+        assert_eq!(app2.map.clone_members_of(a2).unwrap(), vec![a2, b2, c2]);
+        // 删除一个成员（3→2）：剩余成员继续同步并保留 CLONE_ID，hook 只写剩余 2 个
+        app2.select_only(b2);
+        app2.delete_selected(&ctx);
+        assert_eq!(app2.map.clone_members_of(a2).unwrap(), vec![a2, c2]);
+        assert_eq!(app2.map.clone_group_count(), 1);
+        n02_edit_text(&mut app2, c2, &ctx, "删除后同步");
+        assert_eq!(app2.map.find(a2).unwrap().text, "删除后同步");
+        let del_xml = mm::to_xml(&app2.map).unwrap();
+        assert_eq!(
+            del_xml
+                .matches("<hook NAME=\"accessories/plugins/ClonePlugin.properties\">")
+                .count(),
+            2,
+            "{del_xml}"
+        );
+        assert!(del_xml.contains("CLONE_ID=\"CLONE_ABC\""));
+        assert!(del_xml.contains("CLONE_IDS=\"ID_A,ID_C,\""));
+        let reopened = mm::parse(del_xml.as_bytes()).unwrap();
+        assert_eq!(reopened.clone_group_count(), 1);
+        let ra = reopened.find_by_file_id("ID_A").unwrap();
+        let rc = reopened.find_by_file_id("ID_C").unwrap();
+        assert_eq!(reopened.clone_members_of(ra).unwrap(), vec![ra, rc]);
+        // 撤销“删除后同步”的文字编辑（组仍为 2 成员），再撤销删除恢复 3 成员关系
+        app2.do_undo(&ctx);
+        assert_eq!(app2.map.clone_members_of(a2).unwrap(), vec![a2, c2]);
+        app2.do_undo(&ctx);
+        assert_eq!(app2.map.clone_members_of(a2).unwrap(), vec![a2, b2, c2]);
+        app.reset_transient_state();
+        app2.reset_transient_state();
+        drop(app);
+        drop(app2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn n02_不支持的克隆hook警告保存确认与复制清理() {
+        let ctx = Context::default();
+        let dir = tabs_dir("n02-protect");
+        let file = dir.join("children-only.mm");
+        write_file_atomic(&file, n02_children_only_fixture().as_bytes()).unwrap();
+        let mut app = test_app();
+        app.backup_root = Some(dir.join("backups"));
+        app.tabs.session_path_override = Some(dir.join("session.json"));
+        app.open_path_with_backup(&file, &ctx);
+        assert_eq!(
+            app.map.clone_group_count(),
+            0,
+            "children-only 不建立运行期同步"
+        );
+        assert!(app.map.has_unsupported_clone_hooks());
+        let warning = app.map.clone_compat_warning().expect("应提示保护");
+        assert!(warning.contains("children-only"), "{warning}");
+        assert!(
+            app.status.contains(&warning),
+            "加载时应提示克隆保护：status={} warning={}",
+            app.status,
+            warning
+        );
+        assert!(app
+            .map
+            .save_risks()
+            .iter()
+            .any(|r| r.what.contains("FreeMind")));
+        // 受保护节点/子树不能创建新克隆；解除也有清晰提示
+        let ca = app.map.find_by_file_id("ID_CA").unwrap();
+        app.select_only(ca);
+        app.clone_selected_branch(&ctx);
+        assert_eq!(app.map.clone_group_count(), 0);
+        assert!(app.status.contains("FreeMind"), "{}", app.status);
+        app.select_only(ca);
+        app.detach_clone_selected(&ctx);
+        assert!(app.status.contains("FreeMind"), "{}", app.status);
+        // 普通无关节点仍可编辑，保护记录与警告保留
+        let plain = app.map.find_by_file_id("ID_PLAIN").unwrap();
+        n02_edit_text(&mut app, plain, &ctx, "普通改");
+        assert_eq!(app.map.find(plain).unwrap().text, "普通改");
+        assert!(app.map.clone_compat_warning().is_some());
+        // 保存前必须先确认风险提示；取消不写文件
+        let before_disk = std::fs::read(&file).unwrap();
+        assert!(!app.save_document(&ctx));
+        let pending = app.pending_save.clone().expect("保存应提示克隆 hook 风险");
+        assert!(
+            pending.risks.iter().any(|r| r.what.contains("FreeMind")),
+            "{:?}",
+            pending.risks
+        );
+        app.cancel_pending_save(&ctx);
+        assert!(app.pending_save.is_none());
+        assert_eq!(std::fs::read(&file).unwrap(), before_disk);
+        // 确认保存：写回普通节点修改并原样保留两个 children-only hook
+        assert!(!app.save_document(&ctx));
+        assert!(app.confirm_pending_save(&ctx));
+        assert!(app.pending_save.is_none());
+        let disk = std::fs::read_to_string(&file).unwrap();
+        assert!(disk.contains("普通改"), "{disk}");
+        assert_eq!(
+            disk.matches("<hook NAME=\"accessories/plugins/ClonePlugin.properties\">")
+                .count(),
+            2,
+            "{disk}"
+        );
+        assert_eq!(disk.matches("CLONE_ITSELF=\"false\"").count(), 2);
+        // 保存后风险提示仍在（不会静默变成可同步关系）
+        assert!(app
+            .map
+            .save_risks()
+            .iter()
+            .any(|r| r.what.contains("FreeMind")));
+        // 复制受保护节点到剪贴板/粘贴副本：不携带 ClonePlugin hook
+        app.select_only(ca);
+        app.copy_selected(&ctx);
+        app.select_only(plain);
+        app.paste_into_selected(&ctx, None);
+        let pasted = app.selected.expect("粘贴后应选中副本");
+        assert!(app
+            .map
+            .find(pasted)
+            .unwrap()
+            .extra_xml
+            .iter()
+            .all(|x| !x.raw.contains("ClonePlugin")));
+        let after_paste = mm::to_xml(&app.map).unwrap();
+        assert_eq!(
+            after_paste
+                .matches("<hook NAME=\"accessories/plugins/ClonePlugin.properties\">")
+                .count(),
+            2,
+            "粘贴副本不能保留/伪造克隆 hook：{after_paste}"
+        );
+        // 分支另存不携带克隆 hook
+        let branch = crate::export::branch_to_mm(&app.map, ca).unwrap();
+        assert!(!branch.contains("ClonePlugin"), "{branch}");
+        app.reset_transient_state();
+        drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

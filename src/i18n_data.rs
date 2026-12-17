@@ -991,7 +991,7 @@ pub(crate) static EN_RESOURCES: &[(&str, &str)] = &[
     ("编辑箭头链接…", "Edit Arrow Link…"),
     ("编辑首条箭头的方向、颜色、形状与倾斜控制点", "Edit direction, color, shape and inclination control points of the first arrow"),
     ("创建克隆节点（双向同步） (Ctrl+Shift+D)", "Create Clone Node (two-way sync) (Ctrl+Shift+D)"),
-    ("与普通复制分开：克隆与源节点双向同步子树；关系仅当前会话有效", "Separate from normal copy: the clone and source sync subtrees both ways; the link lasts only for this session"),
+    ("与普通复制分开：克隆与源节点双向同步子树；保存时写入 FreeMind 克隆 hook，重开可继续同步", "Separate from normal copy: the clone and source sync subtrees both ways; saved as a FreeMind clone hook and resumes syncing after reopening"),
     ("解除克隆（转为独立节点）", "Detach Clone (make independent)"),
     ("新建", "New"),
     ("打开…", "Open…"),
@@ -1243,7 +1243,7 @@ pub(crate) static EN_RESOURCES: &[(&str, &str)] = &[
     ("多链接、目标节点选择、复制节点链接、图内/跨图跳转", "Multiple links, target node selection, copy node link, in-map/cross-map jumps"),
     ("解除克隆（转为独立）", "Detach Clone (make independent)"),
     ("解除后该节点成为独立副本；其余成员继续同步", "After detaching, this node becomes an independent copy; other members keep syncing"),
-    ("同步关系仅当前会话有效；保存后各成员保留完整数据，重开为独立节点", "Sync relationships last only for this session; on save each member keeps full data and reopens as an independent node"),
+    ("保存时写入 FreeMind 克隆 hook；重开后恢复同步；解除/删除成员会更新 hook", "Saved as a FreeMind clone hook; syncing resumes after reopening; detaching/deleting members updates the hook"),
     ("确认打开外部资源", "Confirm Opening External Resource"),
     ("即将在系统浏览器中打开以下外部链接：", "The following external link will open in the system browser:"),
     ("即将交给系统默认程序打开以下本地文件/目录：", "The following local file/directory will open with the system default program:"),
@@ -1286,7 +1286,7 @@ pub(crate) static EN_RESOURCES: &[(&str, &str)] = &[
     ("链接管理：编辑菜单「链接与导航」或右侧面板「管理链接…」可添加/删除/设为主链接（多链接）并选择目标节点；Ctrl+Shift+←/→ 链接后退/前进", "Link management: Edit menu “Links & Navigation” or right panel “Manage Links…” adds/deletes/sets primary links (multiple links) and chooses target nodes; Ctrl+Shift+←/→ navigates link back/forward"),
     ("箭头编辑：右侧面板箭头「改」或编辑菜单「编辑箭头链接…」；可编辑方向（起/终点箭头）、颜色、形状与控制点（倾斜），折叠后展开自动恢复显示，无法解析的目标保留 DESTINATION 并交保存风险提示", "Arrow editing: right panel arrow “Edit” or Edit menu “Edit Arrow Link…”; edit direction (start/end arrows), color, shape and control points (inclination); folded arrows restore when expanded; unparseable targets keep DESTINATION and raise a save risk warning"),
     ("克隆节点：Ctrl+Shift+D 创建与普通复制分开的同步副本，双向同步子树；解除后独立，禁止嵌套/循环；无法兼容时只保留各成员原数据并解除关系", "Clone node: Ctrl+Shift+D creates a synced copy separate from normal copy, syncing subtrees both ways; detaching makes it independent; nesting/cycles are rejected; when incompatible, each member's original data is kept and the relationship is removed"),
-    ("边界：多链接的额外链接保存在 freemind-rs 扩展中，FreeMind 1.0 只读取主 LINK；克隆同步关系仅当前会话有效，保存后的每个克隆节点都含完整子树，重开或原版软件中为独立节点", "Limits: extra links are stored in the freemind-rs extension; FreeMind 1.0 reads only the primary LINK; clone sync relationships last only for this session, and after saving each clone node contains a full subtree and reopens as an independent node in the original app"),
+    ("边界：多链接的额外链接保存在 freemind-rs 扩展中，FreeMind 1.0 只读取主 LINK；完整克隆保存时写入 FreeMind 克隆 hook（重开可继续同步）；children-only/嵌套克隆保留原 hook 并提示保护", "Limits: extra links are stored in the freemind-rs extension; FreeMind 1.0 reads only the primary LINK; complete clones are saved as FreeMind clone hooks (syncing resumes after reopening); children-only/nested clones keep their original hooks with protection warnings"),
     ("自定义图标（用户导入）", "Custom Icons (User Imported)"),
     ("自定义图标仅来自用户导入/地图 icons/；许可由用户确认，不内置于项目", "Custom icons come only from user imports/map icons/; licensing is up to the user and none are bundled with the project"),
     ("，缺失回退通用图形", ", missing icons fall back to a generic shape"),
@@ -1342,7 +1342,7 @@ pub(crate) static EN_RESOURCES: &[(&str, &str)] = &[
     ("箭头属性未变化，未修改", "Arrow attributes unchanged; not modified"),
     ("已更新箭头链接（方向/颜色/形状/控制点）", "Updated arrow link (direction/color/shape/control points)"),
     ("创建克隆节点", "Create clone node"),
-    ("已创建克隆节点：与源节点双向同步子树；同步关系仅在当前会话有效（保存后各节点保留完整数据，重开为独立节点）", "Clone node created: subtree syncs both ways with the source; sync relationship lasts only for this session (after saving, each node keeps full data and reopens as an independent node)"),
+    ("已创建克隆节点：与源节点双向同步子树；保存时写入 FreeMind 克隆 hook，重开或原版软件可继续同步", "Clone node created: subtree syncs both ways with the source; saved as a FreeMind clone hook and continues syncing after reopening or in the original app"),
     ("当前节点不是克隆成员（克隆组内后代节点不可单独解除）", "Current node is not a clone member (descendants inside a cloned group cannot be detached separately)"),
     ("已解除克隆关系：该节点成为独立副本，其余成员继续同步", "Clone relationship detached: this node becomes an independent copy; other members keep syncing"),
     ("链接为空", "Link is empty"),
@@ -1677,6 +1677,25 @@ pub(crate) static EN_RESOURCES: &[(&str, &str)] = &[
     ("应用样式模式 16", "Apply Style Pattern 16"),
     ("应用样式模式 17", "Apply Style Pattern 17"),
     ("应用样式模式 18", "Apply Style Pattern 18"),
+    // N-02：FreeMind 克隆持久化与不支持类型保护
+    (
+        "源节点位于或包含不支持的 FreeMind 克隆组（children-only/嵌套），无法创建新克隆",
+        "The source node is inside or contains an unsupported FreeMind clone group (children-only/nested); cannot create a new clone",
+    ),
+    (
+        "该节点属于不支持的 FreeMind 克隆组（children-only/嵌套），无法在 freemind-rs 中解除；请保留原样或在 FreeMind 中处理",
+        "This node belongs to an unsupported FreeMind clone group (children-only/nested) and cannot be detached in freemind-rs; keep it as-is or use FreeMind",
+    ),
+
+    (
+        "当前选区位于或包含受保护的 FreeMind 克隆组（children-only/嵌套/无效），已禁止修改以免破坏克隆关系；可查看、复制、导出或保存时确认风险",
+        "The current selection is inside or contains a protected FreeMind clone group (children-only/nested/invalid); editing is disabled to avoid breaking clone relationships. Viewing, copying, exporting, and saving with confirmation remain available",
+    ),
+    (
+        "该节点位于不支持的 FreeMind 克隆保护范围，已取消文字修改",
+        "This node is inside an unsupported FreeMind clone protection scope; text edit cancelled",
+    ),
+
 ];
 
 pub(crate) static EN_TEMPLATES: &[(&str, &str)] = &[
@@ -2264,4 +2283,14 @@ pub(crate) static EN_TEMPLATES: &[(&str, &str)] = &[
     ("样式模式文件无效：{}（已回退内置默认；原文件未改动）", "Invalid style pattern file: {} (fell back to built-in defaults; the original file was not modified)"),
     ("样式模式文件根元素应为 <patterns>，实际为 <{}>", "Style pattern file root element must be <patterns>, got <{}>"),
     ("连线宽度必须为 thin 或非负整数：{}", "Edge width must be thin or a non-negative integer: {}"),
+    // N-02：FreeMind 克隆 hook 保护提示（英文模板忽略原因捕获，给出固定说明）
+    (
+        "文件包含 {} 个无法完整支持的 FreeMind 克隆组（{}）：已原样保留克隆 hook，本应用不会维持其同步；修改后保存将再次提示风险",
+        "This file contains {} FreeMind clone groups that cannot be fully supported (children-only, nested, or invalid): their clone hooks are preserved as-is and this app does not keep them in sync; saving after edits warns again",
+    ),
+    (
+        "文件含 {} 个无法完整支持的 FreeMind 克隆 hook（children-only/嵌套/无效）：原样保留但不会同步；编辑后保存可能影响 FreeMind 克隆关系",
+        "{} FreeMind clone hooks cannot be fully supported (children-only, nested, or invalid): preserved as-is but not synchronized; saving after edits may affect FreeMind clone relationships",
+    ),
+
 ];

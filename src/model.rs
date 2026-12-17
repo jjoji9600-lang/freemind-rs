@@ -1503,11 +1503,12 @@ impl FilterPreset {
     }
 }
 
-/// 克隆组（T42）：多个成员根节点保持子树内容同步。
+/// 克隆组（T42 / N-02）：多个成员根节点保持完整子树内容同步。
 ///
-/// 只存在于当前会话的运行期模型中，**不写入** `.mm` 文件：每个成员节点都保存完整子树，
-/// 但与 FreeMind/Freeplane 的互操作格式没有“同步关系”字段；保存后重新打开或由原版
-/// 软件读取时各成员是独立节点（见 `clone_node_after` / `sync_clones` 说明）。
+/// 运行期由 `clone_node_after` 或加载 FreeMind 完整克隆 hook 建立；保存 `.mm` 时每个
+/// 成员写出 FreeMind 兼容的 `<hook NAME="accessories/plugins/ClonePlugin.properties">`
+/// （`CLONE_ITSELF="true"` 完整克隆），重开后恢复同步。`clone_id` 对应 hook 的
+/// `CLONE_ID`，在解除/删除成员时保持不变，供剩余成员继续共用。
 #[derive(Clone, Debug, PartialEq)]
 pub struct CloneGroup {
     /// 运行期组编号
@@ -1516,6 +1517,65 @@ pub struct CloneGroup {
     pub members: Vec<NodeId>,
     /// 上次同步完成时各成员子树的规范化签名（与 `members` 同序）
     pub signatures: Vec<String>,
+    /// FreeMind 持久化 `CLONE_ID`（完整克隆组共用）
+    pub clone_id: String,
+}
+
+/// 无法在 freemind-rs 中完整维持的 FreeMind 克隆 hook 原因（N-02）。
+///
+/// 这些关系会保留原始 `<hook>` XML 不被改写，并在加载/保存时提示、保护相关节点；
+/// 不会被静默转换成可编辑的运行期克隆组。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CloneUnsupportedReason {
+    /// `CLONE_ITSELF="false"`（children-only，仅同步子节点）
+    ChildrenOnly,
+    /// 多个克隆组嵌套/子树重叠，或克隆 hook 位于其它克隆成员子树内
+    NestedOrOverlap,
+    /// 根节点参与克隆
+    RootMember,
+    /// 同一节点出现在多个克隆组/多个 hook 中
+    MemberConflict,
+    /// `CLONE_IDS` 引用缺失/重复/无效成员
+    MissingMember,
+    /// 克隆 hook 结构/属性无法识别
+    MalformedHook,
+    /// 缺少 `CLONE_ID` 或 hook 所在节点缺少文件内 ID 等无效关系
+    InvalidHook,
+}
+
+impl CloneUnsupportedReason {
+    /// 中文原因标签（用于中文提示/保存风险说明；英文提示模板使用固定措辞，不拼接这些片段）。
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            CloneUnsupportedReason::ChildrenOnly => "children-only 仅同步子节点",
+            CloneUnsupportedReason::NestedOrOverlap => "嵌套或重叠克隆",
+            CloneUnsupportedReason::RootMember => "根节点参与克隆",
+            CloneUnsupportedReason::MemberConflict => "同一节点属于多个克隆组",
+            CloneUnsupportedReason::MissingMember => "引用的成员缺失或 ID 无效",
+            CloneUnsupportedReason::MalformedHook => "克隆 hook 结构无法识别",
+            CloneUnsupportedReason::InvalidHook => "缺少 CLONE_ID 或节点缺少 ID",
+        }
+    }
+}
+
+/// 文件中原样保留但不被运行期同步的 FreeMind 克隆关系（N-02）。
+///
+/// `hook_nodes` 是仍携带原始 `<hook>` 的节点；`members` 还包含 `CLONE_IDS` 可解析到的
+/// 成员（含 hook 所在节点），用于保护判断与警告计数。原始 XML 保留在节点的 `extra_xml`，
+/// 因此保存不会丢数据；复制/粘贴/分支导出时会被清理。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct UnsupportedCloneHook {
+    pub(crate) hook_nodes: Vec<NodeId>,
+    pub(crate) members: Vec<NodeId>,
+    pub(crate) clone_id: Option<String>,
+    pub(crate) reasons: Vec<CloneUnsupportedReason>,
+}
+
+/// 可写入 FreeMind hook 的完整克隆组（N-02；`mm` 序列化使用）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PersistableCloneGroup {
+    pub(crate) clone_id: String,
+    pub(crate) members: Vec<NodeId>,
 }
 
 /// 整张思维导图。
@@ -1533,8 +1593,10 @@ pub struct MindMap {
     pub extra_xml_after: Vec<String>,
     /// FreeMind 属性注册表（`<attribute_registry>`）
     pub attribute_registry: AttributeRegistry,
-    /// 克隆组（T42；仅运行期关系，不参与序列化）
+    /// 克隆组（T42 / N-02；保存时生成 FreeMind 完整克隆 hook）
     clone_groups: Vec<CloneGroup>,
+    /// 原样保留但不被本应用同步的 FreeMind 克隆 hook（N-02：children-only/嵌套/无效）
+    unsupported_clone_hooks: Vec<UnsupportedCloneHook>,
     /// 下一个克隆组编号
     next_clone_group: u64,
     next_id: NodeId,
@@ -1557,6 +1619,7 @@ impl MindMap {
             extra_xml_after: Vec::new(),
             attribute_registry: AttributeRegistry::default(),
             clone_groups: Vec::new(),
+            unsupported_clone_hooks: Vec::new(),
             next_clone_group: 0,
             next_id: 2,
         };
@@ -1578,6 +1641,7 @@ impl MindMap {
             extra_xml_after: Vec::new(),
             attribute_registry: AttributeRegistry::default(),
             clone_groups: Vec::new(),
+            unsupported_clone_hooks: Vec::new(),
             next_clone_group: 0,
             next_id: 2,
         }
@@ -1597,6 +1661,7 @@ impl MindMap {
             extra_xml_after: self.extra_xml_after.clone(),
             attribute_registry: self.attribute_registry.clone(),
             clone_groups: self.clone_groups.clone(),
+            unsupported_clone_hooks: self.unsupported_clone_hooks.clone(),
             next_clone_group: self.next_clone_group,
             next_id: self.next_id,
         }
@@ -1612,6 +1677,7 @@ impl MindMap {
             extra_xml_after: Vec::new(),
             attribute_registry: AttributeRegistry::default(),
             clone_groups: Vec::new(),
+            unsupported_clone_hooks: Vec::new(),
             next_clone_group: 0,
             next_id: 1,
         };
@@ -1646,6 +1712,14 @@ impl MindMap {
                 }
             }
         });
+        if !self.unsupported_clone_hooks.is_empty() {
+            let count = self.unsupported_clone_hooks.len();
+            let what = crate::ui_fmt!(
+                "文件含 {} 个无法完整支持的 FreeMind 克隆 hook（children-only/嵌套/无效）：原样保留但不会同步；编辑后保存可能影响 FreeMind 克隆关系",
+                count
+            );
+            *merged.entry(what).or_insert(0) += count;
+        }
         let mut list: Vec<SaveRisk> = merged
             .into_iter()
             .map(|(what, count)| SaveRisk { what, count })
@@ -2250,6 +2324,8 @@ impl MindMap {
             n.arrowlinks.clear();
             // 复制出的节点不应再提示原件解析时丢弃的内容
             n.save_risks.clear();
+            // N-02：复制/粘贴/插入/跨图拖放不继承 FreeMind 克隆 hook 或克隆关系。
+            crate::clone_persist::strip_clone_hooks_from_node(n);
             for c in &mut n.children {
                 reassign(c, next);
             }
@@ -2744,6 +2820,470 @@ impl MindMap {
         self.clone_groups.iter().any(|g| g.members.contains(&id))
     }
 
+    /// 是否保留了无法完整支持的 FreeMind 克隆 hook（N-02）。
+    pub(crate) fn has_unsupported_clone_hooks(&self) -> bool {
+        !self.unsupported_clone_hooks.is_empty()
+    }
+
+    /// 不支持克隆 hook 的记录数量（测试与警告用）。
+    #[allow(dead_code)] // 生产警告只显示文案；测试/调试需要数量
+    pub(crate) fn unsupported_clone_hook_count(&self) -> usize {
+        self.unsupported_clone_hooks.len()
+    }
+
+    /// 节点是否与不支持的 FreeMind 克隆关系相关：本身是成员/hook 节点、位于其子树内，
+    /// 或是包含这些成员的祖先（克隆副本/移动/改结构会带上或破坏原关系）。
+    pub(crate) fn unsupported_clone_affects(&self, id: NodeId) -> bool {
+        if self.unsupported_clone_hooks.is_empty() {
+            return false;
+        }
+        for rec in &self.unsupported_clone_hooks {
+            for &m in &rec.members {
+                if m == id || self.is_descendant_of(id, m) || self.is_descendant_of(m, id) {
+                    return true;
+                }
+            }
+            for &h in &rec.hook_nodes {
+                if h == id || self.is_descendant_of(id, h) || self.is_descendant_of(h, id) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// 不支持克隆 hook 的持久化警告（加载/编辑时显示；N-02）。
+    pub(crate) fn clone_compat_warning(&self) -> Option<String> {
+        if self.unsupported_clone_hooks.is_empty() {
+            return None;
+        }
+        let mut labels: Vec<&'static str> = Vec::new();
+        for rec in &self.unsupported_clone_hooks {
+            for reason in &rec.reasons {
+                let label = reason.label();
+                if !labels.contains(&label) {
+                    labels.push(label);
+                }
+            }
+        }
+        let count = self.unsupported_clone_hooks.len();
+        Some(crate::ui_fmt!(
+            "文件包含 {} 个无法完整支持的 FreeMind 克隆组（{}）：已原样保留克隆 hook，本应用不会维持其同步；修改后保存将再次提示风险",
+            count,
+            labels.join("、")
+        ))
+    }
+
+    /// 清理已随节点删除而消失的不支持克隆 hook 记录（保留仍带原始 hook 的节点）。
+    fn prune_unsupported_clone_hooks(&mut self) {
+        if self.unsupported_clone_hooks.is_empty() {
+            return;
+        }
+        let old = std::mem::take(&mut self.unsupported_clone_hooks);
+        for mut rec in old {
+            rec.hook_nodes.retain(|&id| {
+                self.find(id)
+                    .map(|n| {
+                        n.extra_xml
+                            .iter()
+                            .any(|x| crate::clone_persist::is_clone_plugin_hook(&x.raw))
+                    })
+                    .unwrap_or(false)
+            });
+            if !rec.hook_nodes.is_empty() {
+                if rec.members.is_empty() {
+                    rec.members = rec.hook_nodes.clone();
+                }
+                self.unsupported_clone_hooks.push(rec);
+            }
+        }
+    }
+
+    /// 从节点 `extra_xml` 中识别 FreeMind 克隆插件 hook（N-02）。
+    ///
+    /// - 完整克隆（`CLONE_ITSELF="true"`）且成员 ≥2、无根节点、组内与跨组互不嵌套/
+    ///   重叠、没有损坏或归属冲突：消费这些 hook 原文，恢复运行期 `CloneGroup`；
+    /// - children-only、嵌套/重叠、成员缺失、同一节点多个 hook、结构损坏等：不建立
+    ///   运行期同步，原始 hook 留在 `extra_xml` 中原样保存，并记录到
+    ///   `unsupported_clone_hooks`，用于加载/保存提示、复制清理与克隆保护。
+    ///
+    /// 仅在解析 `.mm` 后（运行期克隆组应为空）调用。
+    pub(crate) fn restore_freemind_clone_hooks(&mut self) {
+        use crate::clone_persist::{parse_clone_hook, CloneHookParse, FreeMindCloneHook};
+
+        self.clone_groups.clear();
+        self.unsupported_clone_hooks.clear();
+
+        let mut order: Vec<NodeId> = Vec::new();
+        let mut file_ids: HashMap<String, Vec<NodeId>> = HashMap::new();
+        let mut standards: Vec<(NodeId, usize, FreeMindCloneHook)> = Vec::new();
+        let mut malformed: Vec<(NodeId, usize)> = Vec::new();
+        fn scan(
+            n: &Node,
+            order: &mut Vec<NodeId>,
+            file_ids: &mut HashMap<String, Vec<NodeId>>,
+            standards: &mut Vec<(NodeId, usize, FreeMindCloneHook)>,
+            malformed: &mut Vec<(NodeId, usize)>,
+        ) {
+            order.push(n.id);
+            if let Some(fid) = n
+                .file_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                file_ids.entry(fid.to_string()).or_default().push(n.id);
+            }
+            for (idx, x) in n.extra_xml.iter().enumerate() {
+                match parse_clone_hook(&x.raw) {
+                    CloneHookParse::NotCloneHook => {}
+                    CloneHookParse::Standard(h) => standards.push((n.id, idx, h)),
+                    CloneHookParse::Malformed => malformed.push((n.id, idx)),
+                }
+            }
+            for c in &n.children {
+                scan(c, order, file_ids, standards, malformed);
+            }
+        }
+        scan(
+            &self.root,
+            &mut order,
+            &mut file_ids,
+            &mut standards,
+            &mut malformed,
+        );
+        if standards.is_empty() && malformed.is_empty() {
+            return;
+        }
+        let order_pos: HashMap<NodeId, usize> =
+            order.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+        let mut hook_counts: HashMap<NodeId, usize> = HashMap::new();
+        for (node, _, _) in &standards {
+            *hook_counts.entry(*node).or_insert(0) += 1;
+        }
+        for (node, _) in &malformed {
+            *hook_counts.entry(*node).or_insert(0) += 1;
+        }
+
+        struct Candidate {
+            clone_id: String,
+            hook_entries: Vec<(NodeId, usize)>,
+            hook_nodes: Vec<NodeId>,
+            members: Vec<NodeId>,
+            reasons: Vec<CloneUnsupportedReason>,
+        }
+        let mut candidates: Vec<Candidate> = Vec::new();
+        let mut cand_by_id: HashMap<String, usize> = HashMap::new();
+        let mut singles: Vec<UnsupportedCloneHook> = Vec::new();
+
+        for (node, extra_index, h) in &standards {
+            let mut reasons: Vec<CloneUnsupportedReason> = Vec::new();
+            let mut members: Vec<NodeId> = vec![*node];
+            let own_fid = self
+                .find(*node)
+                .and_then(|n| n.file_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            match own_fid.as_deref() {
+                None => reasons.push(CloneUnsupportedReason::InvalidHook),
+                Some(fid) => {
+                    if file_ids.get(fid).map(|v| v.len()).unwrap_or(0) != 1 {
+                        reasons.push(CloneUnsupportedReason::InvalidHook);
+                    }
+                }
+            }
+            for token in &h.clone_ids {
+                match file_ids.get(token) {
+                    Some(list) if list.len() == 1 => {
+                        let m = list[0];
+                        if !members.contains(&m) {
+                            members.push(m);
+                        }
+                    }
+                    _ => reasons.push(CloneUnsupportedReason::MissingMember),
+                }
+            }
+            if !h.clone_itself {
+                reasons.push(CloneUnsupportedReason::ChildrenOnly);
+            }
+            let Some(clone_id) = h
+                .clone_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            else {
+                if reasons.is_empty() {
+                    reasons.push(CloneUnsupportedReason::InvalidHook);
+                }
+                members.sort_by_key(|id| order_pos.get(id).copied().unwrap_or(usize::MAX));
+                singles.push(UnsupportedCloneHook {
+                    hook_nodes: vec![*node],
+                    members,
+                    clone_id: None,
+                    reasons: dedup_clone_reasons(reasons),
+                });
+                continue;
+            };
+            let idx = match cand_by_id.get(&clone_id) {
+                Some(&i) => i,
+                None => {
+                    let i = candidates.len();
+                    cand_by_id.insert(clone_id.clone(), i);
+                    candidates.push(Candidate {
+                        clone_id,
+                        hook_entries: Vec::new(),
+                        hook_nodes: Vec::new(),
+                        members: Vec::new(),
+                        reasons: Vec::new(),
+                    });
+                    i
+                }
+            };
+            let c = &mut candidates[idx];
+            c.hook_entries.push((*node, *extra_index));
+            if !c.hook_nodes.contains(node) {
+                c.hook_nodes.push(*node);
+            } else {
+                c.reasons.push(CloneUnsupportedReason::MemberConflict);
+            }
+            for m in members {
+                if !c.members.contains(&m) {
+                    c.members.push(m);
+                }
+            }
+            c.reasons.extend(reasons);
+        }
+
+        // 所有克隆插件 hook 所在节点（含 malformed/无 CLONE_ID 的单条），用于发现嵌套。
+        let mut all_hook_nodes: Vec<NodeId> = standards.iter().map(|(n, _, _)| *n).collect();
+        all_hook_nodes.extend(malformed.iter().map(|(n, _)| *n));
+        let mut dedup_hook_nodes: Vec<NodeId> = Vec::new();
+        for n in all_hook_nodes {
+            if !dedup_hook_nodes.contains(&n) {
+                dedup_hook_nodes.push(n);
+            }
+        }
+        let all_hook_nodes = dedup_hook_nodes;
+
+        for c in &mut candidates {
+            for &hn in &c.hook_nodes {
+                if hook_counts.get(&hn).copied().unwrap_or(0) > 1 {
+                    c.reasons.push(CloneUnsupportedReason::MemberConflict);
+                }
+            }
+            for &m in &c.members {
+                if self.is_root(m) {
+                    c.reasons.push(CloneUnsupportedReason::RootMember);
+                }
+            }
+            for a in 0..c.members.len() {
+                for b in (a + 1)..c.members.len() {
+                    let (ma, mb) = (c.members[a], c.members[b]);
+                    if ma == mb || self.is_descendant_of(ma, mb) || self.is_descendant_of(mb, ma) {
+                        c.reasons.push(CloneUnsupportedReason::NestedOrOverlap);
+                    }
+                }
+            }
+            for &hn in &all_hook_nodes {
+                if c.hook_nodes.contains(&hn) {
+                    continue;
+                }
+                for &m in &c.members {
+                    if hn == m || self.is_descendant_of(hn, m) || self.is_descendant_of(m, hn) {
+                        c.reasons.push(CloneUnsupportedReason::NestedOrOverlap);
+                        break;
+                    }
+                }
+            }
+        }
+        for i in 0..candidates.len() {
+            for j in (i + 1)..candidates.len() {
+                let mut conflict = false;
+                for &a in &candidates[i].members {
+                    for &b in &candidates[j].members {
+                        if a == b || self.is_descendant_of(a, b) || self.is_descendant_of(b, a) {
+                            conflict = true;
+                            break;
+                        }
+                    }
+                    if conflict {
+                        break;
+                    }
+                }
+                if !conflict {
+                    'outer: for (ci, other) in [(i, j), (j, i)] {
+                        for &hn in &candidates[ci].hook_nodes {
+                            for &m in &candidates[other].members {
+                                if hn == m
+                                    || self.is_descendant_of(hn, m)
+                                    || self.is_descendant_of(m, hn)
+                                {
+                                    conflict = true;
+                                    break 'outer;
+                                }
+                            }
+                        }
+                    }
+                }
+                if conflict {
+                    candidates[i]
+                        .reasons
+                        .push(CloneUnsupportedReason::NestedOrOverlap);
+                    candidates[j]
+                        .reasons
+                        .push(CloneUnsupportedReason::NestedOrOverlap);
+                }
+            }
+        }
+        for s in &mut singles {
+            if s.hook_nodes
+                .iter()
+                .any(|n| hook_counts.get(n).copied().unwrap_or(0) > 1)
+            {
+                s.reasons.push(CloneUnsupportedReason::MemberConflict);
+                s.reasons = dedup_clone_reasons(std::mem::take(&mut s.reasons));
+            }
+        }
+
+        let mut consumed: Vec<(NodeId, usize)> = Vec::new();
+        for mut c in candidates {
+            c.reasons = dedup_clone_reasons(c.reasons);
+            c.hook_nodes
+                .sort_by_key(|id| order_pos.get(id).copied().unwrap_or(usize::MAX));
+            c.members
+                .sort_by_key(|id| order_pos.get(id).copied().unwrap_or(usize::MAX));
+            if c.reasons.is_empty() && c.members.len() >= 2 && !c.hook_entries.is_empty() {
+                let members = c.members.clone();
+                self.next_clone_group += 1;
+                let group_id = self.next_clone_group;
+                self.clone_groups.push(CloneGroup {
+                    id: group_id,
+                    members,
+                    signatures: Vec::new(),
+                    clone_id: c.clone_id.clone(),
+                });
+                consumed.extend(c.hook_entries.iter().copied());
+            } else {
+                if c.reasons.is_empty() {
+                    c.reasons.push(CloneUnsupportedReason::MissingMember);
+                }
+                self.unsupported_clone_hooks.push(UnsupportedCloneHook {
+                    hook_nodes: c.hook_nodes,
+                    members: c.members,
+                    clone_id: Some(c.clone_id),
+                    reasons: c.reasons,
+                });
+            }
+        }
+        for (node, _extra_index) in malformed {
+            self.unsupported_clone_hooks.push(UnsupportedCloneHook {
+                hook_nodes: vec![node],
+                members: vec![node],
+                clone_id: None,
+                reasons: vec![CloneUnsupportedReason::MalformedHook],
+            });
+        }
+        self.unsupported_clone_hooks.extend(singles);
+
+        consumed.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        for (node, extra_index) in consumed {
+            if let Some(n) = self.find_mut(node) {
+                if extra_index < n.extra_xml.len()
+                    && crate::clone_persist::is_clone_plugin_hook(&n.extra_xml[extra_index].raw)
+                {
+                    n.extra_xml.remove(extra_index);
+                }
+            }
+        }
+        // 签名在移除已消费的克隆 hook 之后再计算：hook 原文不属于节点内容，
+        // 否则首次同步会把“hook 被消费”误判成成员内容变化。
+        let signatures: Vec<Vec<String>> = self
+            .clone_groups
+            .iter()
+            .map(|g| {
+                g.members
+                    .iter()
+                    .map(|m| self.find(*m).map(clone_signature).unwrap_or_default())
+                    .collect()
+            })
+            .collect();
+        for (g, sigs) in self.clone_groups.iter_mut().zip(signatures) {
+            g.signatures = sigs;
+        }
+    }
+
+    /// 可写出 FreeMind 克隆 hook 的完整克隆组（N-02；`mm` 序列化与 `emitted_ids` 使用）。
+    ///
+    /// 运行期组若因直接修改地图而失效（成员缺失、根节点、组内/跨组嵌套等）则不写出 hook，
+    /// 避免保存出破坏 FreeMind 克隆不变量的悬空关系。
+    pub(crate) fn persistable_clone_groups(&self) -> Vec<PersistableCloneGroup> {
+        let mut out: Vec<PersistableCloneGroup> = Vec::new();
+        for g in &self.clone_groups {
+            let clone_id = g.clone_id.trim();
+            if clone_id.is_empty() || g.members.len() < 2 {
+                continue;
+            }
+            let mut members: Vec<NodeId> = Vec::new();
+            let mut ok = true;
+            for &m in &g.members {
+                if self.find(m).is_none() || self.is_root(m) || members.contains(&m) {
+                    ok = false;
+                    break;
+                }
+                members.push(m);
+            }
+            if !ok {
+                continue;
+            }
+            'pair: for a in 0..members.len() {
+                for b in (a + 1)..members.len() {
+                    if self.is_descendant_of(members[a], members[b])
+                        || self.is_descendant_of(members[b], members[a])
+                    {
+                        ok = false;
+                        break 'pair;
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let overlaps = out.iter().any(|og: &PersistableCloneGroup| {
+                og.clone_id == clone_id
+                    || og.members.iter().any(|&a| {
+                        members.iter().any(|&b| {
+                            a == b || self.is_descendant_of(a, b) || self.is_descendant_of(b, a)
+                        })
+                    })
+            });
+            if overlaps {
+                continue;
+            }
+            out.push(PersistableCloneGroup {
+                clone_id: clone_id.to_string(),
+                members,
+            });
+        }
+        out
+    }
+
+    fn next_clone_persist_id(&self, mut n: u64) -> String {
+        loop {
+            let candidate = format!("CLONE_{n}");
+            let used = self.clone_groups.iter().any(|g| g.clone_id == candidate)
+                || self
+                    .unsupported_clone_hooks
+                    .iter()
+                    .any(|u| u.clone_id.as_deref() == Some(candidate.as_str()));
+            if !used {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
     /// 解除指定节点的克隆关系；其余成员继续同步，组内不足两个成员时移除整组。
     /// 只对成员根节点有效；返回是否发生变化。
     pub fn detach_clone(&mut self, id: NodeId) -> bool {
@@ -2772,7 +3312,8 @@ impl MindMap {
     /// 克隆得到源子树的完整独立副本（新的运行期 ID、新的唯一文件内 ID；子树内部
     /// `LINK="#ID"`、额外链接与 `arrowlink` 目标改指副本中的对应节点），并在当前会话
     /// 建立双向同步关系。非根节点且不与已有克隆组发生嵌套/重叠时才会成功；
-    /// 失败不修改任何数据。同步关系不写入 `.mm`（见 [`CloneGroup`]）。
+    /// 失败不修改任何数据。关系保存在运行期 [`CloneGroup`]，保存 `.mm` 时生成
+    /// FreeMind 完整克隆 hook（N-02；`CLONE_ITSELF="true"`）。
     /// 预检源节点能否创建克隆（不修改文档，T42）。
     ///
     /// 根节点、不存在的节点、位于已有克隆组内或包含已有克隆成员的分支都会被拒绝；
@@ -2783,6 +3324,14 @@ impl MindMap {
         }
         if self.find(source).is_none() {
             return Err(crate::i18n::trc("源节点已不存在").into());
+        }
+        // N-02：不支持的 FreeMind 克隆关系（children-only/嵌套/损坏）不能用本应用的
+        // 完整克隆组表达；在相关节点或其祖先/子树内创建新克隆会破坏原关系，明确拒绝。
+        if self.unsupported_clone_affects(source) {
+            return Err(crate::i18n::trc(
+                "源节点位于或包含不支持的 FreeMind 克隆组（children-only/嵌套），无法创建新克隆",
+            )
+            .into());
         }
         // 禁止嵌套/重叠克隆：源节点位于已有克隆组内，或源子树包含已有克隆成员，
         // 都会让两个克隆组互相包含，形成无法安全同步的循环关系。
@@ -2832,12 +3381,14 @@ impl MindMap {
         }
         self.next_clone_group += 1;
         let group_id = self.next_clone_group;
+        let clone_id = self.next_clone_persist_id(group_id);
         let src_sig = self.find(source).map(clone_signature).unwrap_or_default();
         let new_sig = self.find(new_id).map(clone_signature).unwrap_or_default();
         self.clone_groups.push(CloneGroup {
             id: group_id,
             members: vec![source, new_id],
             signatures: vec![src_sig, new_sig],
+            clone_id,
         });
         Ok(new_id)
     }
@@ -2852,9 +3403,37 @@ impl MindMap {
     /// - 多个成员改为不同内容、成员丢失、成员子树重叠/成环、或镜像后校验不一致：
     ///   不猜测、不覆盖，解除克隆组并保留各成员当前数据，同时返回中文提示。
     pub fn sync_clones(&mut self) -> Vec<String> {
+        self.prune_unsupported_clone_hooks();
         let mut notices: Vec<String> = Vec::new();
         if self.clone_groups.is_empty() {
             return notices;
+        }
+        // N-02：先剔除已删除的成员；剩余成员仍 ≥2 时继续同组同步并保留 CLONE_ID
+        //（与 FreeMind ClonePlugin.removeClone 一致，仅剩 <2 个时由下轮解除整组）。
+        let existing: Vec<Vec<bool>> = self
+            .clone_groups
+            .iter()
+            .map(|g| g.members.iter().map(|m| self.find(*m).is_some()).collect())
+            .collect();
+        for (g, flags) in self.clone_groups.iter_mut().zip(existing.iter()) {
+            let alive = flags.iter().filter(|b| **b).count();
+            if alive >= 2 && alive < g.members.len() {
+                let old_members = std::mem::take(&mut g.members);
+                let old_signatures = std::mem::take(&mut g.signatures);
+                let aligned = old_signatures.len() == old_members.len();
+                let mut members = Vec::new();
+                let mut signatures = Vec::new();
+                for (i, (m, keep)) in old_members.into_iter().zip(flags.iter()).enumerate() {
+                    if *keep {
+                        members.push(m);
+                        if aligned {
+                            signatures.push(old_signatures[i].clone());
+                        }
+                    }
+                }
+                g.members = members;
+                g.signatures = signatures;
+            }
         }
         // 第一轮：校验组成员有效性；无效组直接解除（保留当前数据）。
         let mut invalid_reasons: HashMap<usize, String> = HashMap::new();
@@ -3122,6 +3701,13 @@ impl MindMap {
     }
 }
 
+/// 去重并排序克隆不支持原因，保证警告/保存风险文案稳定（N-02）。
+fn dedup_clone_reasons(mut reasons: Vec<CloneUnsupportedReason>) -> Vec<CloneUnsupportedReason> {
+    reasons.sort();
+    reasons.dedup();
+    reasons
+}
+
 /// 克隆镜像所需的路径对应关系与引用映射（T42）。
 struct MirrorData {
     src_by_path: HashMap<Vec<usize>, Node>,
@@ -3138,6 +3724,8 @@ impl MirrorData {
     fn build(&self, path: &[usize], src_n: &Node) -> Node {
         let key = path.to_vec();
         let mut n = src_n.clone();
+        // N-02：镜像副本不携带 FreeMind 克隆 hook 原文（关系由运行期 CloneGroup/保存生成）。
+        crate::clone_persist::strip_clone_hooks_from_node(&mut n);
         if let Some(&id) = self.target_ids.get(&key) {
             n.id = id;
         }
@@ -3267,6 +3855,8 @@ fn build_clone_copy(
         let mut dst = src.clone();
         dst.id = *next_id;
         *next_id += 1;
+        // N-02：克隆副本不携带原始 FreeMind 克隆 hook（避免复制出错误的关系引用）。
+        crate::clone_persist::strip_clone_hooks_from_node(&mut dst);
         // 过滤隐藏是当前文档的临时视图状态，不复制到克隆。
         dst.filter_hidden = false;
         node_map.insert(src.id, dst.id);
@@ -5213,7 +5803,7 @@ mod tests {
     }
 
     #[test]
-    fn t42_克隆同步关系仅运行期保存为完整独立数据() {
+    fn t42_克隆关系持久化并在重开后同步() {
         let mut map = MindMap::with_root_text("根");
         let root = map.root.id;
         let a = map.add_child(root, "源", None).unwrap();
@@ -5223,12 +5813,23 @@ mod tests {
         map.find_mut(a).unwrap().text = "源改".into();
         assert!(map.sync_clones().is_empty());
         assert_eq!(map.find(c).unwrap().text, "源改");
-        // 保存格式不包含克隆关系元数据；两个成员都写出完整子树
+        let clone_id = map.clone_groups[0].clone_id.clone();
+        assert_eq!(clone_id, "CLONE_1");
+        // N-02：保存时写出 FreeMind 完整克隆 hook（每个成员一个，共享 CLONE_ID/CLONE_IDS）
         let xml = crate::mm::to_xml(&map).unwrap();
-        assert!(!xml.contains("clone"));
-        assert!(!xml.contains("克隆"));
+        assert_eq!(
+            xml.matches("<hook NAME=\"accessories/plugins/ClonePlugin.properties\">")
+                .count(),
+            2,
+            "{xml}"
+        );
+        assert_eq!(xml.matches("CLONE_IDS=\"").count(), 2, "{xml}");
+        assert_eq!(xml.matches("CLONE_ITSELF=\"true\"").count(), 2, "{xml}");
+        assert_eq!(xml.matches(&format!("CLONE_ID=\"{clone_id}\"")).count(), 2);
         let mut again = crate::mm::parse(xml.as_bytes()).unwrap();
-        assert_eq!(again.clone_group_count(), 0);
+        assert_eq!(again.clone_group_count(), 1);
+        assert!(again.unsupported_clone_hooks.is_empty());
+        assert_eq!(again.clone_groups[0].clone_id, clone_id);
         let src = again.find_by_file_id("ID_SRC").expect("源节点 ID 保留");
         assert_eq!(again.root.children[0].id, src);
         assert_eq!(again.root.children[0].text, "源改");
@@ -5239,11 +5840,49 @@ mod tests {
         assert_eq!(again.root.children[1].children[0].text, "子");
         assert!(again.root.children[1].file_id.is_some());
         assert_ne!(again.root.children[1].file_id.as_deref(), Some("ID_SRC"));
-        // 重开后各自独立，不再同步
+        assert_eq!(again.clone_members_of(src).unwrap(), vec![src, sib_id]);
+        // 重开后仍双向同步
         again.find_mut(src).unwrap().text = "重开改".into();
         assert!(again.sync_clones().is_empty());
-        assert_eq!(again.find(sib_id).unwrap().text, "源改");
-        assert_eq!(again.find(src).unwrap().text, "重开改");
+        assert_eq!(again.find(sib_id).unwrap().text, "重开改");
+        again.find_mut(sib_id).unwrap().text = "克隆改".into();
+        assert!(again.sync_clones().is_empty());
+        assert_eq!(again.find(src).unwrap().text, "克隆改");
+        // 再次保存保持同一 CLONE_ID 与更新后的成员列表
+        let xml2 = crate::mm::to_xml(&again).unwrap();
+        assert_eq!(xml2.matches(&format!("CLONE_ID=\"{clone_id}\"")).count(), 2);
+        assert_eq!(
+            xml2.matches("<hook NAME=\"accessories/plugins/ClonePlugin.properties\">")
+                .count(),
+            2
+        );
+        let reopened2 = crate::mm::parse(xml2.as_bytes()).unwrap();
+        assert_eq!(reopened2.clone_group_count(), 1);
+        assert_eq!(reopened2.clone_groups[0].clone_id, clone_id);
+
+        // 新建克隆且源节点原本没有文件内 ID：保存时为两个成员补 ID 并写 hook，重开后恢复。
+        let mut fresh = MindMap::with_root_text("新根");
+        let fr = fresh.root.id;
+        let x = fresh.add_child(fr, "新源", None).unwrap();
+        let y = fresh.clone_node_after(x).unwrap();
+        assert!(fresh.find(x).unwrap().file_id.is_none());
+        let xml = crate::mm::to_xml(&fresh).unwrap();
+        assert_eq!(
+            xml.matches("<hook NAME=\"accessories/plugins/ClonePlugin.properties\">")
+                .count(),
+            2,
+            "{xml}"
+        );
+        let mut again = crate::mm::parse(xml.as_bytes()).unwrap();
+        assert_eq!(again.clone_group_count(), 1);
+        let members = again
+            .clone_members_of(again.root.children[0].id)
+            .expect("源节点应恢复为克隆成员");
+        assert_eq!(members.len(), 2);
+        again.find_mut(members[0]).unwrap().text = "新源改".into();
+        assert!(again.sync_clones().is_empty());
+        assert_eq!(again.find(members[1]).unwrap().text, "新源改");
+        assert!(again.find_by_file_id(&format!("ID_{y}")).is_some());
     }
 
     #[test]
@@ -5344,5 +5983,278 @@ mod tests {
         assert_eq!(arrow.start_arrow.as_deref(), Some("Default"));
         assert_eq!(arrow.end_arrow.as_deref(), Some("None"));
         assert!(map.sync_clones().is_empty());
+    }
+
+    const FREEMIND_CLONE_3: &str = r##"<?xml version="1.0" encoding="UTF-8"?>
+<map version="1.0.1">
+  <node TEXT="根" ID="ID_ROOT">
+    <node TEXT="节点" ID="ID_A">
+      <hook NAME="accessories/plugins/ClonePlugin.properties">
+        <Parameters CLONE_ID="CLONE_ABC" CLONE_IDS="ID_A,ID_B,ID_C," CLONE_ITSELF="true"/>
+      </hook>
+      <node TEXT="子" ID="ID_A1"/>
+    </node>
+    <node TEXT="节点" ID="ID_B">
+      <hook NAME="accessories/plugins/ClonePlugin.properties">
+        <Parameters CLONE_ID="CLONE_ABC" CLONE_IDS="ID_A,ID_B,ID_C," CLONE_ITSELF="true"/>
+      </hook>
+      <node TEXT="子" ID="ID_B1"/>
+    </node>
+    <node TEXT="节点" ID="ID_C">
+      <hook NAME="accessories/plugins/ClonePlugin.properties">
+        <Parameters CLONE_ID="CLONE_ABC" CLONE_IDS="ID_A,ID_B,ID_C," CLONE_ITSELF="true"/>
+      </hook>
+      <node TEXT="子" ID="ID_C1"/>
+    </node>
+  </node>
+</map>
+"##;
+
+    #[test]
+    fn t42_克隆hook三成员恢复解除删除与hook维护() {
+        let mut map = crate::mm::parse(FREEMIND_CLONE_3.as_bytes()).unwrap();
+        assert_eq!(map.clone_group_count(), 1);
+        assert!(map.unsupported_clone_hooks.is_empty());
+        let a = map.find_by_file_id("ID_A").unwrap();
+        let b = map.find_by_file_id("ID_B").unwrap();
+        let c = map.find_by_file_id("ID_C").unwrap();
+        assert_eq!(map.clone_members_of(a).unwrap(), vec![a, b, c]);
+        assert_eq!(map.clone_groups[0].clone_id, "CLONE_ABC");
+        // 重开后编辑任一成员子节点 → 三成员同步；修改一个成员根文本 → 全组同步
+        let b_child = map.find(b).unwrap().children[0].id;
+        map.find_mut(b_child).unwrap().text = "子改".into();
+        assert!(map.sync_clones().is_empty());
+        for id in [a, b, c] {
+            assert_eq!(map.find(id).unwrap().children[0].text, "子改");
+        }
+        map.find_mut(b).unwrap().text = "乙改".into();
+        assert!(map.sync_clones().is_empty());
+        assert_eq!(map.find(a).unwrap().text, "乙改");
+        assert_eq!(map.find(c).unwrap().text, "乙改");
+        // 解除一个成员：剩余成员继续同组同步并保留 CLONE_ID；hook 只写剩余成员
+        assert!(map.detach_clone(b));
+        assert_eq!(map.clone_groups[0].clone_id, "CLONE_ABC");
+        assert_eq!(map.clone_members_of(a).unwrap(), vec![a, c]);
+        assert!(map.clone_members_of(b).is_none());
+        map.find_mut(a).unwrap().text = "甲改".into();
+        assert!(map.sync_clones().is_empty());
+        assert_eq!(map.find(c).unwrap().text, "甲改");
+        assert_eq!(map.find(b).unwrap().text, "乙改", "解除的成员不再同步");
+        let xml = crate::mm::to_xml(&map).unwrap();
+        assert_eq!(
+            xml.matches("<hook NAME=\"accessories/plugins/ClonePlugin.properties\">")
+                .count(),
+            2,
+            "{xml}"
+        );
+        assert!(xml.contains("CLONE_ID=\"CLONE_ABC\""), "{xml}");
+        assert!(xml.contains("CLONE_IDS=\"ID_A,ID_C,\""), "{xml}");
+        assert!(
+            !xml.contains("ID_B,"),
+            "解除成员的 ID 不应仍在 CLONE_IDS 中"
+        );
+        let again = crate::mm::parse(xml.as_bytes()).unwrap();
+        assert_eq!(again.clone_group_count(), 1);
+        assert_eq!(again.clone_groups[0].clone_id, "CLONE_ABC");
+        let aa = again.find_by_file_id("ID_A").unwrap();
+        let cc = again.find_by_file_id("ID_C").unwrap();
+        assert_eq!(again.clone_members_of(aa).unwrap(), vec![aa, cc]);
+        assert!(again.find_by_file_id("ID_B").is_some());
+        assert!(!again.is_clone_member(again.find_by_file_id("ID_B").unwrap()));
+
+        // 三成员中直接删除一个成员：sync_clones 保留其余两个成员的组与 CLONE_ID
+        let mut map = crate::mm::parse(FREEMIND_CLONE_3.as_bytes()).unwrap();
+        let a = map.find_by_file_id("ID_A").unwrap();
+        let b = map.find_by_file_id("ID_B").unwrap();
+        let c = map.find_by_file_id("ID_C").unwrap();
+        assert!(map.remove_node(b).is_some());
+        assert!(
+            map.sync_clones().is_empty(),
+            "删除一个成员不应解散剩余 2 成员组"
+        );
+        assert_eq!(map.clone_group_count(), 1);
+        assert_eq!(map.clone_groups[0].clone_id, "CLONE_ABC");
+        assert_eq!(map.clone_members_of(a).unwrap(), vec![a, c]);
+        map.find_mut(c).unwrap().text = "丙改".into();
+        assert!(map.sync_clones().is_empty());
+        assert_eq!(map.find(a).unwrap().text, "丙改");
+        let xml = crate::mm::to_xml(&map).unwrap();
+        assert_eq!(
+            xml.matches("<hook NAME=\"accessories/plugins/ClonePlugin.properties\">")
+                .count(),
+            2
+        );
+        assert!(xml.contains("CLONE_IDS=\"ID_A,ID_C,\""));
+    }
+
+    fn freemind_clone_fixture(body: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<map version=\"1.0.1\">\n  <node TEXT=\"根\" ID=\"ID_ROOT\">\n{body}  </node>\n</map>\n"
+        )
+    }
+
+    #[test]
+    fn t42_不支持的克隆hook保护保存风险复制清理与共存() {
+        // children-only：不建立运行期同步，原 hook 保留，发出警告与保存风险
+        let fixture = freemind_clone_fixture(
+            r##"    <node TEXT="甲" ID="ID_CA">
+      <hook NAME="accessories/plugins/ClonePlugin.properties">
+        <Parameters CLONE_ID="CLONE_CH" CLONE_IDS="ID_CA,ID_CB," CLONE_ITSELF="false"/>
+      </hook>
+      <node TEXT="子" ID="ID_CA1"/>
+    </node>
+    <node TEXT="乙" ID="ID_CB">
+      <hook NAME="accessories/plugins/ClonePlugin.properties">
+        <Parameters CLONE_ID="CLONE_CH" CLONE_IDS="ID_CA,ID_CB," CLONE_ITSELF="false"/>
+      </hook>
+    </node>
+    <node TEXT="普通" ID="ID_PLAIN"/>
+"##,
+        );
+        let map = crate::mm::parse(fixture.as_bytes()).unwrap();
+        assert_eq!(map.clone_group_count(), 0);
+        assert_eq!(map.unsupported_clone_hook_count(), 1);
+        assert!(map.has_unsupported_clone_hooks());
+        assert_eq!(
+            map.unsupported_clone_hooks[0].reasons,
+            vec![CloneUnsupportedReason::ChildrenOnly]
+        );
+        let warning = map.clone_compat_warning().expect("应产生保护警告");
+        assert!(warning.contains("children-only"), "{warning}");
+        let risks = map.save_risks();
+        assert!(
+            risks.iter().any(|r| r.what.contains("FreeMind")),
+            "保存风险应提示不支持的克隆 hook：{risks:?}"
+        );
+        let ca = map.find_by_file_id("ID_CA").unwrap();
+        let plain = map.find_by_file_id("ID_PLAIN").unwrap();
+        assert!(map.unsupported_clone_affects(ca));
+        assert!(map.unsupported_clone_affects(ca_child(&map, ca)));
+        assert!(!map.unsupported_clone_affects(plain));
+        let err = map.can_clone_node(ca).unwrap_err();
+        assert!(err.contains("FreeMind"), "{err}");
+        assert!(map
+            .can_clone_node(ca_child(&map, ca))
+            .unwrap_err()
+            .contains("FreeMind"));
+        // 保存原样保留 hook（包括 CLONE_ITSELF=false）
+        let xml = crate::mm::to_xml(&map).unwrap();
+        assert_eq!(xml.matches("ClonePlugin.properties").count(), 2, "{xml}");
+        assert!(xml.contains("CLONE_ITSELF=\"false\""));
+        let again = crate::mm::parse(xml.as_bytes()).unwrap();
+        assert_eq!(again.clone_group_count(), 0);
+        assert_eq!(again.unsupported_clone_hook_count(), 1);
+        // 复制/分支导出/插入子树不携带克隆 hook（不伪造关系）
+        let copied = map.find(ca).unwrap().clone();
+        let mut target = MindMap::with_root_text("目标");
+        let tid = target.root.id;
+        target.insert_subtree(tid, copied, None).unwrap();
+        assert!(!crate::mm::to_xml(&target).unwrap().contains("ClonePlugin"));
+        let branch = crate::export::branch_to_mm(&map, ca).unwrap();
+        assert!(!branch.contains("ClonePlugin"), "{branch}");
+
+        // 嵌套（outer 成员子树内含 inner 成员）与独立的完整克隆共存：
+        // 嵌套组保留原 hook 并保护，外部完整组仍恢复同步。
+        let nested = freemind_clone_fixture(
+            r##"    <node TEXT="外一" ID="ID_N1">
+      <hook NAME="accessories/plugins/ClonePlugin.properties">
+        <Parameters CLONE_ID="CLONE_OUT" CLONE_IDS="ID_N1,ID_N2," CLONE_ITSELF="true"/>
+      </hook>
+      <node TEXT="内一" ID="ID_I1">
+        <hook NAME="accessories/plugins/ClonePlugin.properties">
+          <Parameters CLONE_ID="CLONE_IN" CLONE_IDS="ID_I1,ID_I2," CLONE_ITSELF="true"/>
+        </hook>
+      </node>
+    </node>
+    <node TEXT="外二" ID="ID_N2">
+      <hook NAME="accessories/plugins/ClonePlugin.properties">
+        <Parameters CLONE_ID="CLONE_OUT" CLONE_IDS="ID_N1,ID_N2," CLONE_ITSELF="true"/>
+      </hook>
+    </node>
+    <node TEXT="内二" ID="ID_I2">
+      <hook NAME="accessories/plugins/ClonePlugin.properties">
+        <Parameters CLONE_ID="CLONE_IN" CLONE_IDS="ID_I1,ID_I2," CLONE_ITSELF="true"/>
+      </hook>
+    </node>
+    <node TEXT="可克隆" ID="ID_S1">
+      <hook NAME="accessories/plugins/ClonePlugin.properties">
+        <Parameters CLONE_ID="CLONE_OK" CLONE_IDS="ID_S1,ID_S2," CLONE_ITSELF="true"/>
+      </hook>
+      <node TEXT="子" ID="ID_S1C"/>
+    </node>
+    <node TEXT="可克隆" ID="ID_S2">
+      <hook NAME="accessories/plugins/ClonePlugin.properties">
+        <Parameters CLONE_ID="CLONE_OK" CLONE_IDS="ID_S1,ID_S2," CLONE_ITSELF="true"/>
+      </hook>
+      <node TEXT="子" ID="ID_S2C"/>
+    </node>
+"##,
+        );
+        let mut map = crate::mm::parse(nested.as_bytes()).unwrap();
+        assert_eq!(map.clone_group_count(), 1, "外部完整组应恢复");
+        assert_eq!(map.unsupported_clone_hook_count(), 2, "嵌套两组被保护");
+        let s1 = map.find_by_file_id("ID_S1").unwrap();
+        let s2 = map.find_by_file_id("ID_S2").unwrap();
+        assert_eq!(map.clone_members_of(s1).unwrap(), vec![s1, s2]);
+        assert_eq!(map.clone_groups[0].clone_id, "CLONE_OK");
+        assert!(map.clone_compat_warning().is_some());
+        assert!(map
+            .unsupported_clone_hooks
+            .iter()
+            .all(|u| u.reasons.contains(&CloneUnsupportedReason::NestedOrOverlap)));
+        // 完整组同步仍工作
+        map.find_mut(s1).unwrap().children[0].text = "子改".into();
+        assert!(map.sync_clones().is_empty());
+        assert_eq!(map.find(s2).unwrap().children[0].text, "子改");
+        let xml = crate::mm::to_xml(&map).unwrap();
+        assert_eq!(
+            xml.matches("<hook NAME=\"accessories/plugins/ClonePlugin.properties\">")
+                .count(),
+            6,
+            "4 个嵌套原始 hook 保留 + 2 个完整组 hook 生成\n{xml}"
+        );
+        let again = crate::mm::parse(xml.as_bytes()).unwrap();
+        assert_eq!(again.clone_group_count(), 1);
+        assert_eq!(again.unsupported_clone_hook_count(), 2);
+
+        // 损坏/缺成员的克隆 hook：原样保留、保护并计入保存风险
+        let bad = freemind_clone_fixture(
+            r##"    <node TEXT="坏" ID="ID_BAD">
+      <hook NAME="accessories/plugins/ClonePlugin.properties">
+        <Parameters CLONE_ID="CLONE_BAD" CLONE_IDS="ID_BAD," CLONE_ITSELF="maybe"/>
+      </hook>
+    </node>
+    <node TEXT="缺" ID="ID_MISS">
+      <hook NAME="accessories/plugins/ClonePlugin.properties">
+        <Parameters CLONE_ID="CLONE_MISS" CLONE_IDS="ID_MISS,ID_NOPE," CLONE_ITSELF="true"/>
+      </hook>
+    </node>
+"##,
+        );
+        let map = crate::mm::parse(bad.as_bytes()).unwrap();
+        assert_eq!(map.clone_group_count(), 0);
+        assert_eq!(map.unsupported_clone_hook_count(), 2);
+        assert!(map
+            .unsupported_clone_hooks
+            .iter()
+            .any(|u| u.reasons.contains(&CloneUnsupportedReason::MalformedHook)));
+        assert!(map
+            .unsupported_clone_hooks
+            .iter()
+            .any(|u| u.reasons.contains(&CloneUnsupportedReason::MissingMember)));
+        let xml = crate::mm::to_xml(&map).unwrap();
+        assert!(xml.contains("CLONE_ITSELF=\"maybe\""), "{xml}");
+        assert!(xml.contains("ID_NOPE,"), "{xml}");
+        let again = crate::mm::parse(xml.as_bytes()).unwrap();
+        assert_eq!(again.clone_group_count(), 0);
+        assert_eq!(again.unsupported_clone_hook_count(), 2);
+        assert!(again
+            .save_risks()
+            .iter()
+            .any(|r| r.what.contains("FreeMind")));
+    }
+
+    fn ca_child(map: &MindMap, id: NodeId) -> NodeId {
+        map.find(id).unwrap().children[0].id
     }
 }

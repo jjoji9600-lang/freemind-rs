@@ -15,6 +15,7 @@ mod app;
 mod async_task;
 mod attributes;
 mod canvas;
+mod clone_persist;
 mod commands;
 mod export;
 mod export_pdf;

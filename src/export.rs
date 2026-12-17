@@ -235,6 +235,8 @@ pub fn branch_map(map: &MindMap, id: NodeId) -> Result<MindMap> {
     retain_internal(&mut root, &ids);
     // 分支根成为新图的根，方位属性不再有意义
     root.position = None;
+    // N-02：分支复制不继承 FreeMind 克隆 hook（其 CLONE_IDS 指向分支外节点，保留会伪造关系）。
+    crate::clone_persist::strip_clone_hooks_from_tree(&mut root);
     Ok(MindMap::from_root(root, map.version.clone()))
 }
 

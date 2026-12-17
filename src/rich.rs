@@ -1708,7 +1708,9 @@ fn resolved_source(
 fn load_image(src: &str, base_dir: Option<&Path>) -> Result<(String, Arc<LoadedImage>), String> {
     let (key, bytes, mime) = resolved_source(src, base_dir)?;
     {
-        let cache = image_cache().lock().unwrap();
+        // 图片缓存锁中毒（例如其他线程在持有锁时 panic）时仍复用内部数据，
+        // 避免为一张图的缓存状态再次 panic 整个界面。
+        let cache = image_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = cache.get(&key) {
             return entry.clone().map(|img| (key, img));
         }
@@ -1724,7 +1726,7 @@ fn load_image(src: &str, base_dir: Option<&Path>) -> Result<(String, Arc<LoadedI
         original: bytes,
         mime,
     });
-    let mut cache = image_cache().lock().unwrap();
+    let mut cache = image_cache().lock().unwrap_or_else(|e| e.into_inner());
     cache.insert(key.clone(), Ok(img.clone()));
     Ok((key, img))
 }

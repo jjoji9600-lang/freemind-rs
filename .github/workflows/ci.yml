@@ -45,5 +45,14 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      # 可选特性默认不参与构建，这里显式检查以免 perf/screenshot 退化。
+      - name: Check optional feature perf
+        if: runner.os == 'Linux'
+        run: cargo check --locked --features perf
+
+      - name: Check optional feature screenshot
+        if: runner.os == 'Linux'
+        run: cargo check --locked --features screenshot
+
       - name: Test
         run: cargo test --locked

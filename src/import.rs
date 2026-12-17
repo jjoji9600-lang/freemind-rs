@@ -3691,15 +3691,29 @@ fn read_zip_directory(data: &[u8]) -> Result<Vec<ZipEntry>> {
         if data[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
             bail!("ZIP 中央目录损坏（条目标记错误）");
         }
-        let flags = read_u16_le(data, pos + 8).unwrap();
-        let method = read_u16_le(data, pos + 10).unwrap();
-        let crc = read_u32_le(data, pos + 16).unwrap();
-        let compressed = read_u32_le(data, pos + 20).unwrap();
-        let uncompressed = read_u32_le(data, pos + 24).unwrap();
-        let name_len = read_u16_le(data, pos + 28).unwrap() as usize;
-        let extra_len = read_u16_le(data, pos + 30).unwrap() as usize;
-        let comment_len = read_u16_le(data, pos + 32).unwrap() as usize;
-        let local_offset = read_u32_le(data, pos + 42).unwrap();
+        // 不依赖上方“条目头 46 字节已完整”的隐式假设：每个字段都显式判缺，
+        // 即使将来调整边界检查，截断输入也只会得到错误而不会 panic。
+        let flags = read_u16_le(data, pos + 8)
+            .ok_or_else(|| anyhow!("ZIP 中央目录损坏（条目字段缺失：flags）"))?;
+        let method = read_u16_le(data, pos + 10)
+            .ok_or_else(|| anyhow!("ZIP 中央目录损坏（条目字段缺失：method）"))?;
+        let crc = read_u32_le(data, pos + 16)
+            .ok_or_else(|| anyhow!("ZIP 中央目录损坏（条目字段缺失：CRC32）"))?;
+        let compressed = read_u32_le(data, pos + 20)
+            .ok_or_else(|| anyhow!("ZIP 中央目录损坏（条目字段缺失：压缩大小）"))?;
+        let uncompressed = read_u32_le(data, pos + 24)
+            .ok_or_else(|| anyhow!("ZIP 中央目录损坏（条目字段缺失：原始大小）"))?;
+        let name_len = read_u16_le(data, pos + 28)
+            .ok_or_else(|| anyhow!("ZIP 中央目录损坏（条目字段缺失：文件名长度）"))?
+            as usize;
+        let extra_len = read_u16_le(data, pos + 30)
+            .ok_or_else(|| anyhow!("ZIP 中央目录损坏（条目字段缺失：扩展字段长度）"))?
+            as usize;
+        let comment_len = read_u16_le(data, pos + 32)
+            .ok_or_else(|| anyhow!("ZIP 中央目录损坏（条目字段缺失：注释长度）"))?
+            as usize;
+        let local_offset = read_u32_le(data, pos + 42)
+            .ok_or_else(|| anyhow!("ZIP 中央目录损坏（条目字段缺失：本地文件头偏移）"))?;
         let header_end = pos + 46 + name_len + extra_len + comment_len;
         if header_end > cd_end {
             bail!("ZIP 中央目录损坏（条目长度越界）");
@@ -5522,5 +5536,45 @@ root,root,2,重,\n";
         let zip = t54_stored_zip("content.xml", &[0xFF, 0xFE, 0x00]);
         let e = xmind_list_sheets(&zip).unwrap_err().to_string();
         assert!(e.contains("不是有效的 UTF-8"), "{e}");
+    }
+
+    #[test]
+    fn t54_截断中央目录不panic() {
+        let json = r#"[{"title":"S","rootTopic":{"title":"R"}}]"#;
+        let zip = t54_stored_zip("content.json", json.as_bytes());
+        let eocd = zip.len() - 22;
+        assert_eq!(&zip[eocd..eocd + 4], &[0x50, 0x4b, 0x05, 0x06]);
+        let cd_offset = read_u32_le(&zip, eocd + 16).unwrap() as usize;
+        let cd_size = read_u32_le(&zip, eocd + 12).unwrap() as usize;
+        assert_eq!(read_u16_le(&zip, eocd + 10), Some(1));
+
+        // 1) 文件尾部被截断（结束记录不完整）与过短文件都只返回错误。
+        let e = xmind_list_sheets(&zip[..zip.len() - 10])
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("ZIP"), "{e}");
+        let e = xmind_list_sheets(&zip[..10]).unwrap_err().to_string();
+        assert!(e.contains("文件过短"), "{e}");
+
+        // 2) 结束记录完整但中央目录只声明 10 字节：条目头越界。
+        let mut short_cd = zip.clone();
+        short_cd[eocd + 12..eocd + 16].copy_from_slice(&10u32.to_le_bytes());
+        let e = xmind_list_sheets(&short_cd).unwrap_err().to_string();
+        assert!(e.contains("ZIP 中央目录损坏（条目头越界）"), "{e}");
+
+        // 3) 中央目录被截掉一截、随后伪造结束记录声称还剩 38 字节：
+        //    在逐个读取字段前就判定条目头越界，不 panic。
+        let mut cut = zip[..eocd - 20].to_vec();
+        let mut new_eocd = zip[eocd..].to_vec();
+        new_eocd[12..16].copy_from_slice(&((cd_size - 20) as u32).to_le_bytes());
+        cut.extend_from_slice(&new_eocd);
+        let e = xmind_list_sheets(&cut).unwrap_err().to_string();
+        assert!(e.contains("ZIP 中央目录损坏（条目头越界）"), "{e}");
+
+        // 4) 中央目录条目头完整但声明了超长文件名：条目长度越界。
+        let mut bad_len = zip.clone();
+        bad_len[cd_offset + 28..cd_offset + 30].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        let e = xmind_list_sheets(&bad_len).unwrap_err().to_string();
+        assert!(e.contains("ZIP 中央目录损坏（条目长度越界）"), "{e}");
     }
 }

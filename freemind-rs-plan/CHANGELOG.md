@@ -2,13 +2,43 @@
 
 > 仓库随本次任务提供的配套文档只有 `AGENTS.md` 与 `../freemind-rs-TODO.md`；ROADMAP.md / COMPATIBILITY.md / TEST_PLAN.md / CHANGELOG.md 模板未随附。本文件从 2026-12-15 起按批次记录交接；`COMPATIBILITY.md` 为 T10 补建的兼容矩阵。任务状态以 `../freemind-rs-TODO.md` 为准。
 
+## 2026-12-17 · v0.6.1 发布准备（批次 22：FreeMind 风格图标选择小窗，未发布）
+
+> **v0.6.1 发布准备中/待发布；本地/远端 `main` 为 `84a049a`，v0.6.1 尚未打 tag/未发布/无资产；当前正式发布仍为 v0.6.0（tag 指向 `f2cb685`，2026-12-17T05:13:38Z，资产/校验和/验收记录保留）。** 本次只改文档，不改变发布代码、版本或资产；v0.6.1 发布时间/资产/校验和/最终发布验收待发布后补。
+
+### 提交与版本
+
+- 提交 `a3e8dc4 feat: 新增 FreeMind 风格图标选择小窗（点选即用、Alt+I 开关）`（基 `f8a57a3`；只改 `src/app.rs`、`src/canvas.rs`（测试构造加字段）、`src/commands.rs`、`src/ui.rs`、`src/i18n_data.rs` 及 Cargo 版本/锁文件、`android/app/build.gradle`）；版本升级 `84a049a release: 升级版本至 0.6.1`。
+- 版本 0.6.1：`Cargo.toml` / `android/rust/Cargo.toml` / 两个 `Cargo.lock` 的 `freemind-rs`、`freemind-rs-android` 为 `0.6.1`；Android `versionCode 9` / `versionName "0.6.1"`（v0.6.0 为 8 / 0.6.0）。
+- 当前 `main`/`origin/main` 为 `84a049a`（已推送）；v0.6.1 尚未打 tag/未发布/无资产；当前正式发布仍为 v0.6.0（tag 指向 `f2cb685`）；v0.6.0/v0.5.2/v0.5.1/v0.5.0 历史发布记录、资产表与全部 SHA-256 保留。
+
+### 功能：FreeMind 风格图标选择小窗（批次 22，`[x]` 带限制，v0.6.1 待发布）
+
+- 参考 FreeMind 1.0.1 `IconSelectionPlugin` + `IconSelectionPopupDialog` 的 “Select Icon...” 小窗与默认 `Alt+I`（上游 `IconSelectionPlugin.properties.properties_key=alt I`）；此前图标入口是顶部「图标」下拉菜单/右侧样式面板内嵌区，点击菜单图标后菜单即关闭、只能重新打开。
+- 顶部「图标」改为开关按钮，点击直接打开/关闭独立图标小窗；新增统一命令 `ShowIconPicker`（显示名“选择图标…”，key `icons.picker`，Category::Edit，Canvas 上下文，默认快捷键 `Alt+I`，命令面板/帮助/快捷键设置可见；不修改文档、不因只读被禁用、默认方案无冲突；再次触发切换小窗）。只读模式可打开查看，实际修改仍由既有守卫拒绝。
+- 独立浮动小窗（egui Window，标题“选择图标 (Alt+I)”）：非模态、可移动、可调整大小、默认位于窗口右上区域；点击图标后不关闭、保持打开、可连续点选多个；带 X 关闭，也可用顶部按钮/`Alt+I` 开关；先收集点击动作、窗口闭包结束后再写地图，避免借用冲突。
+- 小窗复用真实图标选择器 `icon_palette_ui`（支持按标识/名称检索、按分组/标识/名称排序、内置 94 个自绘图标 + 19 个扩展及自定义 `icons/` 图标、已选图标高亮、悬停名称/代码提示、滚动列表）；检索/排序状态用专属 scope（文档 uid 异或常量）与右侧面板隔离；非模态小窗不阻断画布操作，打开状态下可继续改选节点/大纲，下一帧更新当前节点与选区。
+- 点击即增删沿用 E-01 多选批量语义：对明确选区全部选中节点，若全部已含该图标则统一移除、否则只给缺失节点添加；单选作用于当前节点；主选图标高亮；未知图标按原名匹配；一次撤销/touch；无变化不写撤销/不置脏；只读守卫；过滤隐藏节点遵循既有 E-01 守卫与刷新；点击后小窗保持打开。
+- 小窗底部：移除最后图标（主选节点最后一个图标；多选时同步移除各选中节点中同名图标；主选无图标时禁用）、清除全部图标（主选/多选；无图标禁用）、导入自定义图标…（复用既有导入对话框/迁移/多选逻辑；只读禁用；沿用 PNG/JPG/GIF/WebP/BMP 校验、保存迁移与许可说明）、已选数量/多选统计与操作提示；未选择节点时仍可打开并显示引导，不 panic、不自动关闭、不修改文档；只读模式顶部显示提示、操作按钮禁用（调色板点击仍走既有守卫提示）。
+- 保留：右侧样式面板的图标选择器/已选列表/排序移除、右键节点「图标」子菜单不变；顶部旧下拉菜单中的清除全部/导入自定义现在在小窗中提供（右侧面板与右键仍有清除等）；帮助页对应行与 README/README_EN 图标章节同步更新；新增 `FREEMIND_SCREENSHOT_ICON_PICKER=1` 启动钩子（仅 `screenshot` feature 构建生效；正常构建无影响，不写文档）。
+- 限制：没有真实鼠标点击/屏幕截图验证（本机外部截屏脚本未成功；只有无头渲染冒烟和领域测试，需用户实际点测）；未实现 FreeMind 弹窗的方向键选择/Enter 确认/底部实时名称描述条（现有为悬停 tooltip 和检索/排序）；小窗单击后按设计保持打开而非自动关闭；首次默认位置在右上区域，不随选中节点锚定；未加 Esc 关闭/最近使用/收藏；调色板高度仍上限 240 滚动；顶部「图标」下拉菜单被小窗开关取代（清除/导入移入小窗与右侧/右键入口）；v0.6.0 全部既有功能限制保持不变，不声称全量 FreeMind 兼容或真实 GUI/硬件已验证。
+
+### 测试、i18n 与 CI（v0.6.1 准备）
+
+- 测试：静态 `#[test]` 515 项（3 ignored；v0.6.0 为 514，新增 1 项应用测试 `t_icon_picker_小窗命令渲染与只读不改文档`：`Alt+I` 与无默认冲突、非 mutating、命令开关、单选+多选渲染、无选区渲染、只读打开/查看、渲染与开关不改 `map_rev`/undo/dirty/选区、小窗保持打开）；Windows 本机/CI 511 passed/3 ignored（运行 514 项）；Linux Ubuntu 与 macOS CI 510 passed/3 ignored（运行 513 项）；图标点击/移除最后/清空/导入底层语义由既有 T36/T37/E-01 测试覆盖；小窗用 egui 无头帧渲染冒烟；fmt、Clippy（Rust 1.100，`--all-targets -D warnings`）、英文 locale 全量测试、`screenshot` feature 编译与 `git diff --check` 通过。
+- i18n：2156 条（静态 1687 + 模板 469；v0.6.0 为 2147=1678+469，新增 9 静态、0 模板；v0.5.2 为 1876=1489+387）。
+- CI：`main` `84a049a` 的 main CI run 49998695387（attempt 1）Ubuntu/macOS/Windows 三平台全部通过；v0.6.0 相关 CI 49976366508（2e17244）、49982159462（f2cb685）、49983892813（f8a57a3 发布后文档）及 v0.5.2 等历史记录保留。
+- 状态与文档：v0.6.1 准备中/待发布，T36/T37/T40 等既有状态保持，T46 与批次 21 五项 P1 功能 `[x]` 带限制，T57/T59/T60/T79/T80/T81 原限制不变（T81 仅 Windows 安装包范围），T73 可选离线拼写检查未实现；T05–T78 既有状态不变（未做 P2/P3 的 `[?]`/`[~]` 不因本批改动）；v0.6.0/v0.5.2/v0.5.1/v0.5.0 历史发布记录、资产表与全部 SHA-256 保留；v0.6.1 发布时间/资产/校验和/最终发布验收待发布后补；不声称全量 FreeMind 兼容或真实 GUI/硬件已验证。文档同步见 README、TODO、COMPATIBILITY、TEST_PLAN 与 packaging/README。
+
 ## 2026-12-17 · 正式发布 v0.6.0（GitHub Release、批次 21 P1 功能、资产/CI 验收与发布后记录）
+
+> **本段为 v0.6.0 发布记录（当前正式发布仍为 v0.6.0；v0.6.1 发布准备见顶部章节）。**
 
 ### 发布结果
 
 - GitHub Release [v0.6.0](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.6.0) 已正式发布（非草稿/非预发布），发布时间 **2026-12-17T05:13:38Z**（北京时间 2026-12-17 13:13:38）；v0.6.0 tag 指向 `f2cb685`。当前正式发布改为 v0.6.0；v0.5.2（tag `74756be`，资产/校验和表）、v0.5.1 与 v0.5.0 历史发布记录保留。
 - 发布工作流 **run 49980316902 最终成功，但不是一次成功**：attempt 1 时 Android 作业在 `Assemble Android debug APK` 失败（Gradle 配置阶段访问 Maven Central 拉取 `kotlin-stdlib`/`httpmime` 等收到上游 HTTP 429 Too Many Requests）；同一 attempt 的 Linux/Windows/macOS 构建、便携包 smoke、Windows 安装生命周期与上传均成功，Release 未发布、tag 未移动。重跑失败作业（attempt 2）后 Android 构建、APK 上传与 Publish GitHub Release 全部成功，三平台产物与 `SHA256SUMS` 生成/校验/发布通过；Windows 安装生命周期由 attempt 2 在 Publish 前的 Verify Windows installer lifecycle 验证通过。
-- 当前 `main`/`origin/main` 为 `f2cb685`；其 CI run **49982159462（attempt 1）三平台全部通过**（Ubuntu 1m25s、macOS 1m48s、Windows 2m4s；Ubuntu/macOS 509 passed/3 ignored，运行 512 项；Windows 510 passed/3 ignored，运行 513 项）。历史 CI：`2e17244` 的 run 49976366508（attempt 1）三平台通过；功能集成 CI `9bb85c8` 49973133437、`af602cd` 49973885069、`0785b97` 49974243840、`cf708e9` 49975586176 均三平台通过；`74756be` CI run 49970620695 attempt 1、v0.5.2 发布工作流 run 49969713132、`f89c303` CI 49961554866、`da4607a` CI 49898139558 等保留。
+- v0.6.0 发布时 `main`/`origin/main` 为 `f2cb685`；其 CI run **49982159462（attempt 1）三平台全部通过**（Ubuntu 1m25s、macOS 1m48s、Windows 2m4s；Ubuntu/macOS 509 passed/3 ignored，运行 512 项；Windows 510 passed/3 ignored，运行 513 项）。历史 CI：`2e17244` 的 run 49976366508（attempt 1）三平台通过；功能集成 CI `9bb85c8` 49973133437、`af602cd` 49973885069、`0785b97` 49974243840、`cf708e9` 49975586176 均三平台通过；`74756be` CI run 49970620695 attempt 1、v0.5.2 发布工作流 run 49969713132、`f89c303` CI 49961554866、`da4607a` CI 49898139558 等保留。
 - 本次发布后文档提交仅改文档，不改变 tag 发布代码 `f2cb685` 或资产。
 
 ### v0.6.0 发布资产（实际下载核验）
@@ -36,7 +66,7 @@
 - 版本升级（`8e2c442`，包含在 v0.6.0 tag `f2cb685` 中）：`Cargo.toml`、`android/rust/Cargo.toml` 为 `0.6.0`；`Cargo.lock` 中 `freemind-rs`、`android/rust/Cargo.lock` 中 `freemind-rs` / `freemind-rs-android` 为 `0.6.0`；`android/app/build.gradle` 为 `versionCode 8` / `versionName "0.6.0"`；Android debug APK 为 `freemind-rs-0.6.0-android-debug.apk`，随 v0.6.0 发布（仍 debug 签名且未带 OFL）。
 - 批次 21 五项 FreeMind 1.0.1 P1 功能（N-03/N-04 属性表与属性管理器 `9bb85c8`、E-01 多选批量编辑 `af602cd`、N-01 样式模式 `0785b97`、N-02 克隆关系持久化与兼容保护 `cf708e9`、V-01 条件过滤补全 `2e17244`）已随 v0.6.0 发布，均保持 `[x]` 带限制；各项实现细节与限制保留在下方「v0.6.0 发布前准备记录（历史）」、TODO 批次 21、README/COMPATIBILITY/TEST_PLAN。
 - 测试：静态 `#[test]` 514 项（3 ignored；v0.5.2 为 472，新增 42 = 属性 13 + 多选 8 + patterns 8 + 克隆 6 + 过滤 7）；Windows 本机/CI 510 passed、3 ignored（运行 513 项）；Linux Ubuntu 与 macOS CI 509 passed、3 ignored（运行 512 项）；i18n 2147 条（静态 1678 + 模板 469；v0.5.2 为 1876=1489+387，新增 271；v0.5.0 实际 1867 条，旧 1833 已纠正；以源码解析为准）。
-- 验收：**T79 发布验收、T80 打包验证、T81 安装和升级均保持 `[x]`**（T81 仅 Windows 安装包范围；v0.6.0 已正式发布并完成再发布验收：发布工作流 run 49980316902 attempt 1 Android HTTP 429 限流失败、attempt 2 重跑成功；当前 main CI run 49982159462 attempt 1 三平台全部通过；资产/校验和核验、Windows 便携包本地干净中文路径冒烟通过；v0.5.2/v0.5.1/v0.5.0 历史资产与验收记录保留）；T46 与 N-01/N-02/N-03/N-04/E-01/V-01 保持 `[x]` 带限制；T57/T59/T60 `[x]` 带限制；T73 可选离线拼写检查未实现；T05–T78 既有状态不变；无全量 FreeMind 兼容或真实硬件/真实 GUI 已验收声明。文档同步见 [README](../README.md)、[TODO](../freemind-rs-TODO.md)、[COMPATIBILITY](COMPATIBILITY.md)、[TEST_PLAN](TEST_PLAN.md) 与 [packaging/README.md](../packaging/README.md)。
+- 验收：**T79 发布验收、T80 打包验证、T81 安装和升级均保持 `[x]`**（T81 仅 Windows 安装包范围；v0.6.0 已正式发布并完成再发布验收：发布工作流 run 49980316902 attempt 1 Android HTTP 429 限流失败、attempt 2 重跑成功；v0.6.0 发布时 main CI run 49982159462 attempt 1 三平台全部通过；资产/校验和核验、Windows 便携包本地干净中文路径冒烟通过；v0.5.2/v0.5.1/v0.5.0 历史资产与验收记录保留）；T46 与 N-01/N-02/N-03/N-04/E-01/V-01 保持 `[x]` 带限制；T57/T59/T60 `[x]` 带限制；T73 可选离线拼写检查未实现；T05–T78 既有状态不变；无全量 FreeMind 兼容或真实硬件/真实 GUI 已验收声明。文档同步见 [README](../README.md)、[TODO](../freemind-rs-TODO.md)、[COMPATIBILITY](COMPATIBILITY.md)、[TEST_PLAN](TEST_PLAN.md) 与 [packaging/README.md](../packaging/README.md)。
 
 ## 2026-12-17 · v0.6.0 发布前准备记录（历史）：批次 21 P1 功能、版本升级至 0.6.0
 

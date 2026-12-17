@@ -818,7 +818,7 @@ impl FreemindApp {
                 });
 
                 // 折叠标记（在节点边缘外侧，单独响应点击）
-                if nb.hidden_children > 0 {
+                if Self::has_fold_control(node, nb) {
                     let z = view.zoom;
                     let c = if nb.side == Side::Left {
                         pos2(scr.left() - 9.0 * z, scr.center().y)
@@ -829,6 +829,7 @@ impl FreemindApp {
                         Rect::from_center_size(c, vec2(18.0 * z, 18.0 * z).max(vec2(16.0, 16.0)));
                     if ui
                         .interact(mr, Id::new((pane_key, "fold", nid)), Sense::click())
+                        .on_hover_text(crate::i18n::trc("折叠/展开节点"))
                         .clicked()
                     {
                         fold_toggle = Some(nid);
@@ -1424,6 +1425,12 @@ impl FreemindApp {
         }
     }
 
+    /// 节点是否显示折叠/展开控件：已折叠且有隐藏子节点，或展开但仍有可见子节点。
+    /// 过滤隐藏的子节点不算；叶子节点不显示控件。
+    fn has_fold_control(node: &Node, nb: &NodeBox) -> bool {
+        nb.hidden_children > 0 || node.children.iter().any(|c| !c.filter_hidden)
+    }
+
     /// 绘制所有可见节点（视口裁剪；整棵屏幕外子树由 `subtree_bounds` 跳过）。
     fn paint_nodes_rec(&self, painter: &egui::Painter, canvas: Rect, editing_id: Option<NodeId>) {
         let vp = Viewport {
@@ -1667,7 +1674,7 @@ impl FreemindApp {
         }
 
         // 折叠标记
-        if nb.hidden_children > 0 {
+        if Self::has_fold_control(node, nb) {
             let c = if nb.side == Side::Left {
                 pos2(rect.left() - 9.0 * z, rect.center().y)
             } else {
@@ -1685,10 +1692,15 @@ impl FreemindApp {
                 r,
                 Stroke::new((1.2 * z).max(1.0), pal.branch_color(nb.branch)),
             );
+            let label = if nb.hidden_children > 0 {
+                nb.hidden_children.to_string()
+            } else {
+                "−".to_string()
+            };
             painter.text(
                 c,
                 Align2::CENTER_CENTER,
-                nb.hidden_children.to_string(),
+                label,
                 FontId::proportional((9.0 * z).max(6.0)),
                 pal.branch_color(nb.branch),
             );
@@ -2469,6 +2481,60 @@ mod tests {
         let d1 = map.add_child(d, "丁一", None).unwrap();
         map.add_child(d1, "丁一子", None);
         (map, c)
+    }
+
+    /// T46 回归：展开的有子节点节点也必须有折叠控件，否则用户无法在画布上收起节点。
+    #[test]
+    fn t46_展开节点也有折叠控件而叶子与过滤后无可见子节点不显示() {
+        let mut map = MindMap::with_root_text("根");
+        let parent = map.add_child(1, "父", None).unwrap();
+        let child = map.add_child(parent, "子", None).unwrap();
+        let leaf = map.add_child(1, "叶", None).unwrap();
+        let lay = layout::layout(&map, &LayoutStyle::default(), fake_measure);
+        assert!(
+            FreemindApp::has_fold_control(
+                map.find(parent).unwrap(),
+                lay.boxes.get(&parent).unwrap()
+            ),
+            "展开的父节点应显示可点击的收起控件"
+        );
+        assert!(
+            FreemindApp::has_fold_control(map.find(1).unwrap(), lay.boxes.get(&1).unwrap()),
+            "有可见子节点的根节点也应显示折叠控件"
+        );
+        assert!(
+            !FreemindApp::has_fold_control(
+                map.find(child).unwrap(),
+                lay.boxes.get(&child).unwrap()
+            ),
+            "叶子节点不应显示折叠控件"
+        );
+        assert!(
+            !FreemindApp::has_fold_control(map.find(leaf).unwrap(), lay.boxes.get(&leaf).unwrap()),
+            "叶子节点不应显示折叠控件"
+        );
+
+        map.find_mut(parent).unwrap().folded = true;
+        let lay = layout::layout(&map, &LayoutStyle::default(), fake_measure);
+        assert!(
+            FreemindApp::has_fold_control(
+                map.find(parent).unwrap(),
+                lay.boxes.get(&parent).unwrap()
+            ),
+            "折叠后的父节点应保留展开控件"
+        );
+        assert_eq!(lay.boxes.get(&parent).unwrap().hidden_children, 1);
+
+        map.find_mut(parent).unwrap().folded = false;
+        map.find_mut(child).unwrap().filter_hidden = true;
+        let lay = layout::layout(&map, &LayoutStyle::default(), fake_measure);
+        assert!(
+            !FreemindApp::has_fold_control(
+                map.find(parent).unwrap(),
+                lay.boxes.get(&parent).unwrap()
+            ),
+            "所有子节点被过滤隐藏后不应显示折叠控件"
+        );
     }
 
     /// 不做子树剪枝的朴素遍历：所有自身矩形与视口相交的节点（文档顺序、含同级下标）。

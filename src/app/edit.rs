@@ -1616,6 +1616,92 @@ impl FreemindApp {
         );
     }
 
+    /// 从最外层（最深可见层）开始逐层向内收起一层（对齐 FreeMind `FoldOneStage`）。
+    ///
+    /// 每次把当前最深可见层的节点及其更深层折叠，根节点始终展开；多次调用可逐步把
+    /// 整棵树收拢到只剩根节点与一级子节点。只读拒绝；无实际变化时不写撤销/脏标记。
+    pub(crate) fn fold_one_level(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, crate::i18n::trc("逐层收起/展开")) {
+            return;
+        }
+
+        // 当前可见展开树的最大深度；根节点不参与折叠（与 FreeMind 禁止折叠根一致），
+        // 折叠节点视为其所在深度即为最深可见层。
+        fn max_depth(n: &Node, depth: usize, is_root: bool) -> usize {
+            if n.children.is_empty() || (!is_root && n.folded) {
+                return depth;
+            }
+            n.children
+                .iter()
+                .map(|c| max_depth(c, depth + 1, false))
+                .max()
+                .unwrap_or(depth)
+        }
+
+        let depth = max_depth(&self.map.root, 0, true);
+        // FreeMind: foldStageN(root, maxDepth - 1)。根节点层始终展开，所以至少保留
+        // 1 层；最大深度为 0/1 时只会把隐藏的深层节点规范化折叠，不改变可见层级。
+        let levels = depth.saturating_sub(1).max(1);
+        let root_was_folded = self.map.root.folded;
+        let mut candidate = self.map.clone();
+        let changed = candidate.fold_to_level(levels);
+        if changed == 0 && !root_was_folded {
+            self.set_status(ctx, crate::i18n::trc("没有可继续收起的层级"));
+            return;
+        }
+
+        self.push_undo();
+        self.map = candidate;
+        // 全局折叠操作为用户明确动作：清空搜索临时展开备份，避免关闭搜索时旧折叠回写。
+        self.search.fold_backup.clear();
+        self.touch();
+        self.set_status(ctx, crate::i18n::trc("已逐层收起一层"));
+    }
+
+    /// 从最内侧（最浅折叠边界）开始逐层向外展开一层（对齐 FreeMind `UnfoldOneStage`）。
+    ///
+    /// 每次解开最浅的折叠边界并把更深层规范化折叠；根节点始终展开。已无折叠节点时
+    /// 不写撤销/脏标记。
+    pub(crate) fn unfold_one_level(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, crate::i18n::trc("逐层收起/展开")) {
+            return;
+        }
+
+        // 最浅的折叠边界（限有子节点；根节点若被折叠也计入，便于恢复根展开）。
+        fn min_folded_depth(n: &Node, depth: usize) -> Option<usize> {
+            if !n.children.is_empty() && n.folded {
+                return Some(depth);
+            }
+            if n.children.is_empty() {
+                return None;
+            }
+            n.children
+                .iter()
+                .filter_map(|c| min_folded_depth(c, depth + 1))
+                .min()
+        }
+
+        let Some(min_depth) = min_folded_depth(&self.map.root, 0) else {
+            self.set_status(ctx, crate::i18n::trc("已展开全部"));
+            return;
+        };
+        // FreeMind: unfoldStageN(root, minDepth + 1)：解开最浅折叠边界，并把更深层折叠。
+        let levels = min_depth + 1;
+        let root_was_folded = self.map.root.folded;
+        let mut candidate = self.map.clone();
+        let changed = candidate.fold_to_level(levels);
+        if changed == 0 && !root_was_folded {
+            self.set_status(ctx, crate::i18n::trc("已展开全部"));
+            return;
+        }
+
+        self.push_undo();
+        self.map = candidate;
+        self.search.fold_backup.clear();
+        self.touch();
+        self.set_status(ctx, crate::i18n::trc("已逐层展开一层"));
+    }
+
     pub(crate) fn balance_sides(&mut self, ctx: &Context) {
         if !self.ensure_writable(ctx, crate::i18n::trc("均衡分配分支")) {
             return;

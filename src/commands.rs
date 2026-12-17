@@ -129,6 +129,8 @@ pub(crate) enum CommandId {
     DeleteKeepChildren,
     InsertTime,
     ToggleFold,
+    FoldOneLevel,
+    UnfoldOneLevel,
     Cancel,
     MoveUp,
     MoveDown,
@@ -610,6 +612,22 @@ static COMMANDS: &[CommandSpec] = &[
         category: Category::Edit,
         context: CommandContext::Canvas,
         defaults: &["Space"],
+    },
+    CommandSpec {
+        id: CommandId::FoldOneLevel,
+        key: "edit.fold_one_level",
+        label: "逐层收起",
+        category: Category::Edit,
+        context: CommandContext::Canvas,
+        defaults: &[],
+    },
+    CommandSpec {
+        id: CommandId::UnfoldOneLevel,
+        key: "edit.unfold_one_level",
+        label: "逐层展开",
+        category: Category::Edit,
+        context: CommandContext::Canvas,
+        defaults: &[],
     },
     CommandSpec {
         id: CommandId::Cancel,
@@ -1094,6 +1112,8 @@ pub(crate) fn is_mutating(id: CommandId) -> bool {
             | CommandId::DeleteKeepChildren
             | CommandId::InsertTime
             | CommandId::ToggleFold
+            | CommandId::FoldOneLevel
+            | CommandId::UnfoldOneLevel
             | CommandId::MoveUp
             | CommandId::MoveDown
             | CommandId::Promote

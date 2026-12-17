@@ -243,6 +243,8 @@ impl FreemindApp {
             CommandId::DeleteKeepChildren => self.delete_selected_keep_children(ctx),
             CommandId::InsertTime => self.insert_current_time(ctx),
             CommandId::ToggleFold => self.toggle_fold(ctx),
+            CommandId::FoldOneLevel => self.fold_one_level(ctx),
+            CommandId::UnfoldOneLevel => self.unfold_one_level(ctx),
             CommandId::Cancel => {
                 if self.linking_from.take().is_some() {
                     self.set_status(ctx, tr(self.ui_lang(), "已取消创建箭头链接"));

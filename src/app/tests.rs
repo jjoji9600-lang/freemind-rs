@@ -3,6 +3,7 @@
 use super::*;
 
 // 按功能分组的测试子模块（共享辅助函数与核心测试保留在本文件）。
+mod fold_levels;
 mod integrations;
 mod n02_clone_persist;
 mod t24_t25;

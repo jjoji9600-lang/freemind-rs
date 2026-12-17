@@ -638,6 +638,26 @@ impl FreemindApp {
                         self.fit_pending = true;
                     }
                     if ui
+                        .button(tr(lang, "逐层收起"))
+                        .on_hover_text(tr(
+                            lang,
+                            "从最外层开始逐层向内收起一层；多次点击直到只剩根节点展开",
+                        ))
+                        .clicked()
+                    {
+                        self.fold_one_level(ctx);
+                    }
+                    if ui
+                        .button(tr(lang, "逐层展开"))
+                        .on_hover_text(tr(
+                            lang,
+                            "从最内侧开始逐层向外展开一层；多次点击可逐层展开整张导图",
+                        ))
+                        .clicked()
+                    {
+                        self.unfold_one_level(ctx);
+                    }
+                    if ui
                         .selectable_label(self.search.open, tr(lang, "🔍 搜索"))
                         .on_hover_text(tr_fmt(
                             lang,
@@ -2327,6 +2347,28 @@ impl FreemindApp {
         }
         if ui.button(tr(lang, "展开全部")).clicked() {
             self.set_all_folded(false, ctx);
+            ui.close_menu();
+        }
+        if ui
+            .button(tr(lang, "逐层收起"))
+            .on_hover_text(tr(
+                lang,
+                "从最外层开始逐层向内收起一层；多次点击直到只剩根节点展开",
+            ))
+            .clicked()
+        {
+            self.fold_one_level(ctx);
+            ui.close_menu();
+        }
+        if ui
+            .button(tr(lang, "逐层展开"))
+            .on_hover_text(tr(
+                lang,
+                "从最内侧开始逐层向外展开一层；多次点击可逐层展开整张导图",
+            ))
+            .clicked()
+        {
+            self.unfold_one_level(ctx);
             ui.close_menu();
         }
         if ui.button(tr(lang, "左右均衡分配")).clicked() {

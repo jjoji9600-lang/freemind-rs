@@ -47,7 +47,8 @@
   - 读取 `.mm`（FreeMind 0.8 / 0.9 / 1.0+、Freeplane 生成的文件）
   - 节点属性：`TEXT` `POSITION` `FOLDED` `COLOR` `BACKGROUND_COLOR` `LINK` `STYLE`
   - 子元素：`font` `icon` `cloud` `edge` `richcontent NOTE/NODE` `attribute` `arrowlink`
-  - 未知的 map/node 属性与未知子元素原样保留，加密节点属性保留；其余无法完整保留的内容会在保存前列出并确认\n  - 批次 21 扩展兼容（v0.6.0 准备中）：`attribute_registry`/`attribute_layout`、FreeMind `patterns.xml`、ClonePlugin hook、`.mmfilter` 与新增过滤条件；均按下文已列范围与限制支持，不声称全量 FreeMind 兼容
+  - 未知的 map/node 属性与未知子元素原样保留，加密节点属性保留；其余无法完整保留的内容会在保存前列出并确认
+  - 批次 21 扩展兼容（v0.6.0 已发布）：`attribute_registry`/`attribute_layout`、FreeMind `patterns.xml`、ClonePlugin hook、`.mmfilter` 与新增过滤条件；均按下文已列范围与限制支持，不声称全量 FreeMind 兼容
   - 编码自动识别：UTF-8（含 BOM）与 GB18030/GBK 老文件
   - 保存为标准 UTF-8 的 `.mm`，可直接用 FreeMind / Freeplane 打开
 - **高效编辑**
@@ -87,7 +88,7 @@
   - 自定义属性：键值增删改、调整顺序、同名覆盖或允许重名追加、批量赋值到选区，一次撤销；旧文件重复键保留，保存重开一致
   - 时间记录：显示并读写 FreeMind `CREATED` / `MODIFIED`（通常为 UTC 毫秒，兼容旧秒级）；编辑只更新受影响节点，浏览、搜索、导出与另存迁移不改时间
   - 条件过滤：图标（指定/任意）、颜色（文字/背景/任一）、创建/修改时间（N 天内/早于 N 天）、自定义属性（键存在或键值相等），支持 AND/OR；预设可保存/加载/删除；应用后仅显示匹配项及祖先，清除后恢复完整视图；过滤只改变视图，批量操作只作用于明确选中的节点，导出包含被过滤隐藏的节点。v0.6.0 起新增文字/属性比较/图标不含、选区快照、单条件/整体 NOT、嵌套 Group、显示后代选项、视图展开与 `.mmfilter` 导入导出，详见下文 P1 过滤补全
-- **FreeMind 1.0.1 P1 差距补全（v0.6.0 准备中，待发布）**
+- **FreeMind 1.0.1 P1 差距补全（v0.6.0 已发布）**
   - **属性表显示与属性管理器（N-03/N-04）**：画布与 SVG/PNG/JPEG/PDF/打印按同一规则在节点下方显示两列属性表，参与布局高度/边界/视口裁剪；遵循 `attribute_registry` 的 `SHOW_ATTRIBUTES` 显示模式（`extended` 全部[默认]、`selected` 仅 VISIBLE、`hide` 隐藏）及 `attribute_layout` 列宽/字号/默认值，过滤/折叠/缓存一致。读写 `attribute_registry` 与节点 `attribute_layout`，保留未知属性/扩展，旧文件无注册表不新增，并纳入撤销/快照。属性管理器支持显示模式、字号、全局限制属性名、属性名选择/新增、可见性、受限值、允许值、重命名、删除（同步节点同名属性）；全局限制/受限值在属性面板编辑、批量赋值与行内校验生效并提供受限值下拉；右侧面板和“视图”菜单提供“属性表显示”/“属性管理器…”入口，只读禁用。
     - 限制：属性表画布只读，不支持单元格内联编辑、列宽拖拽、右键菜单；未实现从其它已加载导图导入属性、独立批量赋值对话框、`el__show_icon_for_attributes` 属性提示图标；旧文件越界值不清除、移除允许值不改写已有值；注册表保存遵循 FreeMind 可见/受限过滤规则，其余属性生态细节未覆盖；无真实鼠标手测。
   - **多选批量编辑（E-01）**：多选（≥2）时外观/图标动作批量作用于全部选中节点，覆盖文字色、背景、形状、边框色/宽/线型、最大宽度/折行、内边距、字体族/字号/粗斜体、云框色/形状、连线色/线型/宽度及一键重置；图标统一切换（全有→全移除，否则仅补缺失）、索引移除/排序同步选区同名图标、清空、自定义图标仅补缺失；根节点参与外观/图标/重置，分支方向仅一级子节点，右键菜单/顶部菜单/面板接入。一次操作只产生一次撤销/touch，无变化不写撤销/不置脏，只读守卫，主选回显与选区顺序保留；T41 仅实际变化节点更新时间；过滤隐藏节点不修改且选区/匹配刷新；混合云框仅补缺失；6 个滑块使用 `SliderClamping::Edits` 防首帧量化回写；选中数文案与 3 静态+28 模板英文资源。
@@ -162,15 +163,34 @@
 
 ## 下载
 
-> **发布状态**：最新正式发布仍为 **v0.5.2**（非草稿/非预发布；发布时间 2026-12-17T03:47:21Z，北京时间 2026-12-17 11:47:21；[Release v0.5.2](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.5.2)；tag 指向 `74756be`；发布工作流 run 49969713132 attempt 1 一次成功；v0.5.2 tag/发布时 main 为 `74756be`；其 CI run 49970620695 attempt 1 三平台通过）。**v0.6.0 准备中、尚未打 tag/尚未发布**：`Cargo.toml`/`android/rust/Cargo.toml` 为 `0.6.0`；`Cargo.lock`/`android/rust/Cargo.lock` 中 `freemind-rs`/`freemind-rs-android` 为 `0.6.0`；Android `versionCode 8` / `versionName "0.6.0"`（`8e2c442`）；本地 `main` 为 `8e2c442`、`origin/main` 仍为 `2e17244`（尚未推送；`origin/main` 含批次 21 五项功能，版本升级与本次文档尚未推送）；本次只改文档，不改变发布代码、版本或资产；v0.6.0 新资产、`SHA256SUMS`、Android APK 版本/名称与最终发布验收待发布后更新。`v0.5.2`/`v0.5.1`/`v0.5.0` 历史发布记录、资产表与全部 SHA-256 保留。
+> **发布状态**：最新正式发布为 **v0.6.0**（非草稿/非预发布；发布时间 2026-12-17T05:13:38Z，北京时间 2026-12-17 13:13:38；[Release v0.6.0](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.6.0)；tag 指向 `f2cb685`）。发布工作流 run **49980316902** 最终成功，但**不是一次成功**：attempt 1 时 Android 作业在 `Assemble Android debug APK` 失败（Gradle 配置阶段访问 Maven Central 拉取 `kotlin-stdlib`/`httpmime` 等收到上游 HTTP 429 Too Many Requests；同一 attempt 的 Linux/Windows/macOS 构建、便携包冒烟、Windows 安装生命周期与上传均成功，Release 未发布、tag 未移动）；重跑失败作业（attempt 2）后 Android 构建、APK 上传与 Publish GitHub Release 全部成功，三平台产物与 `SHA256SUMS` 生成/校验/发布通过。`main`/`origin/main` 为 `f2cb685`；其 CI run 49982159462（attempt 1）三平台全部通过（Ubuntu 1m25s、macOS 1m48s、Windows 2m4s；Ubuntu/macOS 509 passed/3 ignored，运行 512 项；Windows 510 passed/3 ignored，运行 513 项）。本次发布后文档提交仅改文档，不改变 tag 发布代码 `f2cb685` 或资产。`v0.5.2`/`v0.5.1`/`v0.5.0` 历史发布记录、资产表与全部 SHA-256 保留。
 >
-> **v0.6.0 准备状态**：批次 21 五项 FreeMind 1.0.1 P1 功能已合入（N-03/N-04 属性表与属性管理器 `9bb85c8`、E-01 多选批量编辑 `af602cd`、N-01 样式模式 `0785b97`、N-02 克隆持久化与兼容保护 `cf708e9`、V-01 过滤补全 `2e17244`），均标 `[x]` 带限制，详见下文功能列表与 TODO/CHANGELOG。当前测试：静态 `#[test]` 514 项（3 ignored；v0.5.2 为 472，新增 42）；Windows 本机/CI 510 passed、3 ignored（运行 513 项）；Linux Ubuntu 与 macOS CI 509 passed、3 ignored（运行 512 项）；i18n 2147 条（静态 1678 + 模板 469；v0.5.2 为 1876=1489+387，新增 271）。CI：`2e17244` 的 run 49976366508（attempt 1）三平台全部通过；功能集成 CI `9bb85c8` 49973133437、`af602cd` 49973885069、`0785b97` 49974243840、`cf708e9` 49975586176 均三平台通过；`8e2c442` 仅版本号/锁文件、尚无单独 CI（待发布流程）。T57/T59/T60/T79/T80/T81 维持 `[x]`（原限制不变；T81 仅 Windows 安装包范围；v0.6.0 新资产/发布验收待发布后更新）；T46 折叠修复已随 v0.5.2 发布；T73 可选离线拼写检查未实现。
+> **v0.6.0 验收**：资产大小/SHA-256 已与 `SHA256SUMS`、`generate_checksums.py --check`、GitHub API digest 核对一致；Windows 便携包在干净中文路径实际冒烟通过（`--help`、`--export html`、demo/LICENSE/OFL 存在）；Windows zip/Linux tar.gz/macOS zip 均含程序、README（88,884 B）、LICENSE、`demo.mm`、`licenses/OFL-NotoSansSC.txt`；Windows exe/安装包未签名（NotSigned），Android APK 仍 debug 签名且未带 OFL 文件；T81 仍仅 Windows 安装包范围，Linux/macOS 无安装器；Windows 安装生命周期由 run 49980316902 attempt 2 的 Verify Windows installer lifecycle 在 Publish 前验证通过。测试口径保持静态 514 项 `#[test]`（3 ignored）；Windows 本机/CI 510 passed、3 ignored（运行 513 项）；Linux Ubuntu 与 macOS CI 509 passed、3 ignored（运行 512 项）；i18n 当前 2147 条（静态 1678 + 模板 469；v0.5.2 为 1876=1489+387；v0.5.0 实际 1867 条，旧 1833 已纠正）。T46 与 N-01/N-02/N-03/N-04/E-01/V-01 均 `[x]` 带限制；T57/T59/T60/T79/T80/T81 保持 `[x]`（T81 仅 Windows 安装包范围；v0.6.0 再发布/再验收已更新）；T73 可选离线拼写检查未实现；相关限制与未验证项见下文及待验证记录。
 >
-> **v0.5.2 发布验收（历史，仍为当前正式发布）**：资产大小/SHA-256 已与 `SHA256SUMS`、`generate_checksums.py --check`、GitHub API digest 核对一致；Windows 便携包在干净中文路径实际冒烟通过（`--help`、`--export html`、demo/LICENSE/OFL）；Windows zip/Linux tar.gz/macOS zip 均含程序、README（71,908 B）、LICENSE、`demo.mm`、`licenses/OFL-NotoSansSC.txt`；Windows exe/安装包未签名（NotSigned），Android APK 仍 debug 签名且未带 OFL 文件；T81 仍仅 Windows 安装包范围，Linux/macOS 无安装器；Windows 安装生命周期由发布工作流 run 49969713132 的 Verify Windows installer lifecycle 验证通过。v0.5.2 发布时静态 `#[test]` 472 项（3 ignored）；Windows 468 passed/3 ignored（运行 471 项）；Linux Ubuntu 与 macOS 467 passed/3 ignored（运行 470 项）；i18n 1876 条（静态 1489 + 模板 387；v0.5.0 实际 1867 条，旧 1833 已纠正）。T46 折叠修复 `f89c303` 已随 v0.5.2 发布；T57/T59/T60 `[x]` 带限制；T79/T80/T81 保持 `[x]`（T81 仅 Windows 安装包范围；v0.5.2 再发布/验收已更新）；T73 可选离线拼写检查未实现。
+> **v0.5.2 发布验收（历史）**：资产大小/SHA-256 已与 `SHA256SUMS`、`generate_checksums.py --check`、GitHub API digest 核对一致；Windows 便携包在干净中文路径实际冒烟通过（`--help`、`--export html`、demo/LICENSE/OFL）；Windows zip/Linux tar.gz/macOS zip 均含程序、README（71,908 B）、LICENSE、`demo.mm`、`licenses/OFL-NotoSansSC.txt`；Windows exe/安装包未签名（NotSigned），Android APK 仍 debug 签名且未带 OFL 文件；T81 仍仅 Windows 安装包范围，Linux/macOS 无安装器；Windows 安装生命周期由发布工作流 run 49969713132 的 Verify Windows installer lifecycle 验证通过。v0.5.2 发布时静态 `#[test]` 472 项（3 ignored）；Windows 468 passed/3 ignored（运行 471 项）；Linux Ubuntu 与 macOS 467 passed/3 ignored（运行 470 项）；i18n 1876 条（静态 1489 + 模板 387；v0.5.0 实际 1867 条，旧 1833 已纠正）。T46 折叠修复 `f89c303` 已随 v0.5.2 发布；T57/T59/T60 `[x]` 带限制；T79/T80/T81 保持 `[x]`（T81 仅 Windows 安装包范围；v0.5.2 再发布/验收已更新）；T73 可选离线拼写检查未实现。
 
-### 当前正式发布：v0.5.2 资产（v0.6.0 待发布）
+### 当前正式发布：v0.6.0 资产
 
-v0.6.0 尚未打 tag/尚未发布，新资产、SHA-256 与发布验收待发布后更新；以下为当前正式发布 v0.5.2 资产。从 [Releases v0.5.2](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.5.2) 下载。实际资产大小与 SHA-256（已核对 `SHA256SUMS`、`generate_checksums.py --check` 与 GitHub API digest 一致；`SHA256SUMS` 为 500 B，SHA-256 `389e2c07835c6662b083f85459fd30a704a8ac5cc735cb96644dd0ad53cf5b6e`）：
+从 [Releases v0.6.0](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.6.0) 下载。实际资产大小与 SHA-256（已核对 `SHA256SUMS`、`generate_checksums.py --check` 与 GitHub API digest 一致；`SHA256SUMS` 为 500 B，SHA-256 `059a808e820e7df3c87024fe578b9d571d6bad2e8d887f86e0bb009b227743df`）：
+
+| 资产 | 文件 | 大小（字节） | SHA-256 |
+| --- | --- | ---: | --- |
+| Windows x64 便携包 | `freemind-rs-windows-x86_64.zip` | 5,081,759 | `eae67aa20b25df3889e50b96ab5b162babacb36493993b2e7fd3d1e8b4eb3a72` |
+| Windows x64 可选按用户安装包 | `freemind-rs-0.6.0-windows-x86_64-setup.exe` | 6,216,181 | `4e8e7b84f2f022293b48ccbb3f5bb873036b95d8305c9e1331da0aea069cbf82` |
+| Linux x64 便携包 | `freemind-rs-linux-x86_64.tar.gz` | 6,892,652 | `b8f946c2c4ec8a4d061796b5c1c67e6129df0e919f672b60427b396f54d31dc8` |
+| macOS (Apple Silicon) 便携包 | `freemind-rs-macos-arm64.zip` | 4,986,486 | `82229a32e8eec48f3b3463c3db03cbd5d1ca73bbd073f5b07fdb24cbe216f8b9` |
+| Android（调试 APK） | `freemind-rs-0.6.0-android-debug.apk` | 21,376,139 | `1b7d6effc2f8b72e94575380fb37bbcf057b3e5fc18ef51ac15414fd3bddec5e` |
+| 校验和文件 | `SHA256SUMS` | 500 | `059a808e820e7df3c87024fe578b9d571d6bad2e8d887f86e0bb009b227743df` |
+
+- Windows 便携包、Windows 安装包、Linux 便携包、macOS 便携包均含程序、`README.md`（88,884 B）、`LICENSE`、`demo.mm` 与 `licenses/OFL-NotoSansSC.txt`；Windows 便携包在干净中文路径实际冒烟通过（`--help`、`--export html`、demo/LICENSE/OFL 存在）；Android APK 仍为 **debug 签名**且**未带 OFL 许可文件**。
+- Windows `freemind-rs.exe` 与安装包均**未签名（NotSigned）**，首次运行/安装可能出现 SmartScreen 提示；macOS 便携包未签名（首次运行前按需执行 `xattr -dr com.apple.quarantine freemind-rs`）。
+- 发布工作流 run 49980316902：attempt 1 时 Android 作业在 `Assemble Android debug APK` 失败（Gradle 配置阶段访问 Maven Central 拉取 `kotlin-stdlib`/`httpmime` 等收到上游 HTTP 429 Too Many Requests；同 attempt 的 Linux/Windows/macOS 构建、便携包冒烟、Windows 安装生命周期与上传均成功，Release 未发布、tag 未移动）；重跑失败作业（attempt 2）后 Android 构建、APK 上传与 Publish GitHub Release 全部成功，三平台产物与 `SHA256SUMS` 生成/校验/发布通过——**不是首次一次成功**。Windows 安装生命周期由 attempt 2 在 Publish 前的 Verify Windows installer lifecycle 验证成功；Linux/macOS 无安装器，T81 仅 Windows 安装包范围。
+- 校验：`sha256sum -c SHA256SUMS` / `shasum -a 256 -c SHA256SUMS`，或 `python packaging/generate_checksums.py <资产目录> --check`。
+- 详细验收记录、历史本地验证与限制见 [CHANGELOG.md](freemind-rs-plan/CHANGELOG.md)、[TEST_PLAN.md](freemind-rs-plan/TEST_PLAN.md) 与 [packaging/README.md](packaging/README.md)。
+
+### 历史发布：v0.5.2 资产（2026-12-17T03:47:21Z，tag 74756be）
+
+以下为 v0.5.2 历史发布资产。从 [Releases v0.5.2](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.5.2) 下载。实际资产大小与 SHA-256（已核对 `SHA256SUMS`、`generate_checksums.py --check` 与 GitHub API digest 一致；`SHA256SUMS` 为 500 B，SHA-256 `389e2c07835c6662b083f85459fd30a704a8ac5cc735cb96644dd0ad53cf5b6e`）：
 
 | 资产 | 文件 | 大小（字节） | SHA-256 |
 | --- | --- | ---: | --- |
@@ -238,15 +258,15 @@ v0.6.0 尚未打 tag/尚未发布，新资产、SHA-256 与发布验收待发布
 
 桌面压缩包内含程序、示例导图 `demo.mm`、README 和 LICENSE；Android 调试 APK 与桌面压缩包由同一个 Release workflow 构建并上传。v0.4.0 不包含 T05 及之后功能，也不含 T57 PDF、Windows 安装包、SHA256SUMS 或字体许可文件。
 
-### Windows 可选按用户安装包（v0.5.2 已发布，仅 Windows；v0.5.1 历史保留；v0.6.0 待发布）
+### Windows 可选按用户安装包（v0.6.0 已发布，仅 Windows；v0.5.2/v0.5.1 历史保留）
 
-`freemind-rs-0.5.2-windows-x86_64-setup.exe`（6,152,916 B，SHA-256 `9a2e05ec529943c4d00e78693ed986b3f573807b9767ba0a6aeae5f3b2ac772b`）已随 v0.5.2 发布；v0.5.1 的 `freemind-rs-0.5.1-windows-x86_64-setup.exe`（6,150,521 B）历史保留；Linux/macOS 仍只提供便携包，**不是全平台安装包**。安装包使用 Inno Setup 6.3+ 构建（脚本优先复用已安装版本，否则下载固定 6.7.3 并校验 SHA-256）。行为与限制：
+`freemind-rs-0.6.0-windows-x86_64-setup.exe`（6,216,181 B，SHA-256 `4e8e7b84f2f022293b48ccbb3f5bb873036b95d8305c9e1331da0aea069cbf82`）已随 v0.6.0 发布；v0.5.2 的 `freemind-rs-0.5.2-windows-x86_64-setup.exe`（6,152,916 B）与 v0.5.1 的 `freemind-rs-0.5.1-windows-x86_64-setup.exe`（6,150,521 B）历史保留；Linux/macOS 仍只提供便携包，**不是全平台安装包**。安装包使用 Inno Setup 6.3+ 构建（脚本优先复用已安装版本，否则下载固定 6.7.3 并校验 SHA-256）。行为与限制：
 
 - 按当前用户安装到 `%LOCALAPPDATA%\Programs\freemind-rs`，仅写 HKCU，不请求管理员权限。
 - 桌面快捷方式与 `.mm` 关联默认都不勾选；勾选 `.mm` 关联时，仅在系统无默认 `.mm` 程序时设为默认，否则只登记“打开方式”，不覆盖既有默认程序；升级时可取消关联。
 - 升级保留 `AppId`、安装目录、用户偏好（`%APPDATA%\freemind-rs`）与用户地图；卸载只移除程序文件、自身快捷方式和关联登记，不删除用户偏好或地图。
 - 安装向导为英文、任务描述为中文。`freemind-rs.exe` 与安装包均**未签名**（可能出现 SmartScreen 提示）；Android APK 仍为 debug 签名。
-- CI run 49969713132（v0.5.2 发布工作流，attempt 1）的 Verify Windows installer lifecycle 通过（安装/可选 `.mm` 关联/升级保留数据/取消关联/卸载清理且用户数据保留）；v0.5.1 发布工作流 run 49896732520 与 v0.5.0 发布工作流 run 49874608103 同样通过该验证（历史）；本地曾完成 6 步安装/关联/升级到测试版本 99.0.0/取消关联/卸载验证，另一次本机完整生命周期因 SmartScreen 交互提示中断（已清理、无安装）。Windows 安装包 6,152,916 B / SHA-256 `9a2e05ec529943c4d00e78693ed986b3f573807b9767ba0a6aeae5f3b2ac772b`；Linux/macOS 安装包未做；Android APK 内未带字体许可文件。脚本与说明见 [packaging/README.md](packaging/README.md)。T81 仅以 Windows 安装包范围记为 `[x]`，T79/T81 限制见验收记录。
+- CI run 49980316902（v0.6.0 发布工作流）attempt 2 的 Verify Windows installer lifecycle 在 Publish 前通过（安装/可选 `.mm` 关联/升级保留数据/取消关联/卸载清理且用户数据保留；attempt 1 Android 因 Maven Central HTTP 429 失败，同 attempt 三平台便携包 smoke/Windows 生命周期/上传成功但未发布 Release/未移 tag，重跑失败作业 attempt 2 后 Android 与 Publish 成功）；v0.5.2 发布工作流 run 49969713132、v0.5.1 run 49896732520、v0.5.0 run 49874608103 历史验证保留；本地曾完成 6 步安装/关联/升级到测试版本 99.0.0/取消关联/卸载验证，另一次本机完整生命周期因 SmartScreen 交互提示中断（已清理、无安装）。Windows 安装包 6,216,181 B / SHA-256 `4e8e7b84f2f022293b48ccbb3f5bb873036b95d8305c9e1331da0aea069cbf82`；Linux/macOS 安装包未做。
 
 ## 构建与运行
 
@@ -261,17 +281,17 @@ cargo build --release
 
 要求：Rust 1.80+，Windows / Linux / macOS（本仓库主要在 Windows 上验证）；Android 构建见下文。
 
-版本：`Cargo.toml` / `android/rust/Cargo.toml` 为 `0.6.0`，`Cargo.lock` / `android/rust/Cargo.lock` 中 `freemind-rs` / `freemind-rs-android` 为 `0.6.0`，Android `android/app/build.gradle` 为 `versionCode 8` / `versionName "0.6.0"`；v0.6.0 尚未打 tag/未发布；当前正式发布仍为 v0.5.2（2026-12-17T03:47:21Z，tag 指向 `74756be`）；本地 `main` 为 `8e2c442`、`origin/main` 仍为 `2e17244`（尚未推送）；v0.5.2/v0.5.1/v0.5.0 历史记录保留。
+版本：`Cargo.toml` / `android/rust/Cargo.toml` 为 `0.6.0`，`Cargo.lock` / `android/rust/Cargo.lock` 中 `freemind-rs` / `freemind-rs-android` 为 `0.6.0`，Android `android/app/build.gradle` 为 `versionCode 8` / `versionName "0.6.0"`；v0.6.0 已正式发布（2026-12-17T05:13:38Z，北京时间 2026-12-17 13:13:38，tag 指向 `f2cb685`；当前 `main`/`origin/main` 为 `f2cb685`）；v0.5.2/v0.5.1/v0.5.0 历史记录与资产表保留。
 
 ### PDF 导出依赖与随包字体许可（0.5.0 新增）
 
 - T57 新增纯 Rust 依赖：`pdf-writer 0.16.0`、`ttf-parser 0.25.1`、`subsetter 0.2.6`（关闭 `variable-fonts`，仅 TrueType `glyf` 路径），传递依赖 `ryu 1.0.23`；均为 MIT OR Apache-2.0，无新增系统库；release 二进制约增加 1.64MB。
 - 随包字体：`assets/fonts/NotoSansSC-Regular-gb2312.ttf.gz`（Noto Sans SC Regular，GB2312 全部汉字 + Latin 常用区，gzip TTF，1,512,149 字节；SIL OFL 1.1），许可文本为 `assets/fonts/OFL-NotoSansSC.txt`；运行时按导出用字二次子集化后嵌入。
-- 三平台便携包与 Windows 安装包已随 v0.5.2 附带 `licenses/OFL-NotoSansSC.txt`（v0.5.1/v0.5.0 同样附带）；Android APK 内未带该许可文件，是已知限制。
+- 三平台便携包与 Windows 安装包已随 v0.6.0 附带 `licenses/OFL-NotoSansSC.txt`（v0.5.2/v0.5.1/v0.5.0 同样附带）；Android APK 内未带该许可文件，是已知限制。
 
 ### Android（实验性）
 
-仓库内提供最小 Android 工程壳（`android/`，使用 GameActivity）：Rust 动态库由 `android/rust` 包装层构建（`arm64-v8a` / `x86_64`），Gradle 生成 debug APK，并已在用户 Android 设备上启动。顶部菜单与底部状态栏已加入系统栏/挖孔安全区留白；系统软键盘中文输入与候选选词提交已通过 Android 真机截图确认可用（桌面端仍使用 crates.io winit 0.30.13，不受影响）。触屏画布已接入双指捏合缩放、双指平移，并在触屏状态栏提供 `+` / `-` / `适应` 按钮（桌面缩放交互不变；新触屏缩放尚待真机确认）。Android 文件选择器（SAF）、应用私有存储路径与剪贴板等适配仍在进行；构建步骤、环境要求与已知限制见 [android/README.md](android/README.md)。v0.6.0 已将 Android 工程版本升至 `versionCode 8` / `versionName "0.6.0"`；v0.6.0 APK 版本/名称与发布待发布后更新（当前正式发布仍为 v0.5.2 APK）。
+仓库内提供最小 Android 工程壳（`android/`，使用 GameActivity）：Rust 动态库由 `android/rust` 包装层构建（`arm64-v8a` / `x86_64`），Gradle 生成 debug APK，并已在用户 Android 设备上启动。顶部菜单与底部状态栏已加入系统栏/挖孔安全区留白；系统软键盘中文输入与候选选词提交已通过 Android 真机截图确认可用（桌面端仍使用 crates.io winit 0.30.13，不受影响）。触屏画布已接入双指捏合缩放、双指平移，并在触屏状态栏提供 `+` / `-` / `适应` 按钮（桌面缩放交互不变；新触屏缩放尚待真机确认）。Android 文件选择器（SAF）、应用私有存储路径与剪贴板等适配仍在进行；构建步骤、环境要求与已知限制见 [android/README.md](android/README.md)。v0.6.0 Android debug APK 为 `versionCode 8` / `versionName "0.6.0"`，已随 v0.6.0 发布（仍为 debug 签名且未带 OFL 文件；v0.5.2 APK 的 versionCode 7/versionName 0.5.2 历史保留）。
 
 ## 命令行导出
 
@@ -356,7 +376,11 @@ src/
 ├── text.rs      跨平台系统字体加载、字体回退链、自动折行与跨帧文字测量缓存
 ├── media.rs     图片/附件资源管理、另存迁移、未引用清理与 ZIP 打包/解包
 ├── commands.rs  统一命令表、快捷键解析/冲突检测与命令搜索（含 ApplyPattern 槽位）
-├── templates.rs 内置内容模板（会议/项目/学习/SWOT）\n├── attributes.rs N-03/N-04 属性表显示规则、列宽/字号与属性注册表管理\n├── patterns.rs  N-01 样式模式 patterns.xml 解析/保存、校验、应用与命令支持\n├── clone_persist.rs N-02 克隆关系持久化与 FreeMind ClonePlugin hook 兼容保护\n├── filter.rs    V-01 条件过滤条件模型、求值、预设 JSON/.mmfilter 映射
+├── templates.rs 内置内容模板（会议/项目/学习/SWOT）
+├── attributes.rs N-03/N-04 属性表显示规则、列宽/字号与属性注册表管理
+├── patterns.rs  N-01 样式模式 patterns.xml 解析/保存、校验、应用与命令支持
+├── clone_persist.rs N-02 克隆关系持久化与 FreeMind ClonePlugin hook 兼容保护
+├── filter.rs    V-01 条件过滤条件模型、求值、预设 JSON/.mmfilter 映射
 ├── i18n.rs      界面语言、系统语言检测与缺翻译回退
 ├── i18n_data.rs 中英文界面资源（v0.6.0 当前 2147 条 = 静态 1678 + 模板 469；v0.5.2 为 1876=1489+387；v0.5.0 实际 1867 条）
 ├── zh.rs        中文检索辅助（拼音/首字母与简繁归一化）
@@ -392,7 +416,9 @@ android/         Android Gradle 工程与包装层（GameActivity 壳、manifest
 
 **富文本与图片**：富文本编辑器基于 HTML 标记 + 工具栏（粗体/斜体/下划线/删除线、5 种颜色、局部字体族、链接、有序/无序列表、插入图片、转为纯文本）并提供实时预览；编辑正文时保留原 `<head>` 与 `<body>` 外框，只替换正文，表格与未知片段不静默删除。`<img>` 支持相对路径、绝对路径、`file://` 与 `data:` URI（PNG/JPEG/GIF/WebP/BMP），图片独占一行；远程 `http(s)` 图片不发起网络请求（画布显示占位并保留地址，SVG 保留远程 href）。地图已保存时插入的图片复制到地图同级 `images/` 目录并使用相对路径；未保存地图时先暂存内存/绝对路径，保存时写入 `images/`（同名加序号不覆盖）。纯文本回退 `TEXT` 会同步更新；修改含格式的纯文本备注时会先提示可能丢失格式，再次确认才保存。T28 常驻备注面板保留原备注弹窗，支持简单表格预览，复杂表格只读。
 
-**扩展与运行期关系**：节点主 `LINK` 之外的附加链接保存在 `<freemind-rs-links>` 扩展中，FreeMind 1.0.1 重新保存后会丢失附加链接，仅主 `LINK` 保留；外部打开未做自动化验证。完整克隆（`CLONE_ITSELF=true`）在 v0.6.0 起由 FreeMind ClonePlugin hook 持久化，重开后恢复 CloneGroup 并继续双向同步；受保护的 children-only/嵌套/重叠/根参与/冲突/缺成员/缺 CLONE_ID/malformed 等不建立同步，原 hook 保留在扩展字段并在加载/保存时警告确认，编辑保护仅覆盖 app 层选区/内联提交等路径；同步只覆盖内容/外观，不同步折叠/位置/成员时间戳/文件内 ID。箭头编辑器修改起止箭头、颜色、形状（`CUBIC_CURVE`/`LINE`/`FLOW` 等）与控制点，保留未知扩展属性；部分 `SHAPE` 可能被 FreeMind 忽略，失效目标仍进入 T04 保存风险。\n\n**v0.6.0 P1 兼容补全与限制（准备中，待发布）**：属性表/属性管理器读写 `attribute_registry` 与 `attribute_layout`，但画布属性表只读且未覆盖全部属性生态；多选批量编辑覆盖外观/图标，链接/箭头/备注/富文本/属性/克隆等仍按主选或单节点；样式模式读写 FreeMind 1.0.1 `patterns.xml`（含旧 0.8），但 schema 不含云框/边框/内边距、多选暂只应用主选、未在真实 FreeMind GUI 双向手工互操作；克隆完整关系经 ClonePlugin hook 持久化，children-only/嵌套等仅保留 hook+警告/确认/保护且不建立同步，编辑保护存在未以受保护节点为选区的路径；过滤补全面板对嵌套 Group 只读摘要、`.mmfilter` 多顶层条件按 OR 映射，且选区/颜色/时间/任意图标/不含任意图标无法由 `.mmfilter` 表达。以上均不声称全量 FreeMind 兼容，真实鼠标/硬件/FreeMind GUI 双向手工互操作限制保留；详见功能列表、[TODO](freemind-rs-TODO.md) 批次 21、[CHANGELOG](freemind-rs-plan/CHANGELOG.md)、[COMPATIBILITY](freemind-rs-plan/COMPATIBILITY.md) 与 [TEST_PLAN](freemind-rs-plan/TEST_PLAN.md)。
+**扩展与运行期关系**：节点主 `LINK` 之外的附加链接保存在 `<freemind-rs-links>` 扩展中，FreeMind 1.0.1 重新保存后会丢失附加链接，仅主 `LINK` 保留；外部打开未做自动化验证。完整克隆（`CLONE_ITSELF=true`）在 v0.6.0 起由 FreeMind ClonePlugin hook 持久化，重开后恢复 CloneGroup 并继续双向同步；受保护的 children-only/嵌套/重叠/根参与/冲突/缺成员/缺 CLONE_ID/malformed 等不建立同步，原 hook 保留在扩展字段并在加载/保存时警告确认，编辑保护仅覆盖 app 层选区/内联提交等路径；同步只覆盖内容/外观，不同步折叠/位置/成员时间戳/文件内 ID。箭头编辑器修改起止箭头、颜色、形状（`CUBIC_CURVE`/`LINE`/`FLOW` 等）与控制点，保留未知扩展属性；部分 `SHAPE` 可能被 FreeMind 忽略，失效目标仍进入 T04 保存风险。
+
+**v0.6.0 P1 兼容补全与限制（已发布）**：属性表/属性管理器读写 `attribute_registry` 与 `attribute_layout`，但画布属性表只读且未覆盖全部属性生态；多选批量编辑覆盖外观/图标，链接/箭头/备注/富文本/属性/克隆等仍按主选或单节点；样式模式读写 FreeMind 1.0.1 `patterns.xml`（含旧 0.8），但 schema 不含云框/边框/内边距、多选暂只应用主选、未在真实 FreeMind GUI 双向手工互操作；克隆完整关系经 ClonePlugin hook 持久化，children-only/嵌套等仅保留 hook+警告/确认/保护且不建立同步，编辑保护存在未以受保护节点为选区的路径；过滤补全面板对嵌套 Group 只读摘要、`.mmfilter` 多顶层条件按 OR 映射，且选区/颜色/时间/任意图标/不含任意图标无法由 `.mmfilter` 表达。以上均不声称全量 FreeMind 兼容，真实鼠标/硬件/FreeMind GUI 双向手工互操作限制保留；详见功能列表、[TODO](freemind-rs-TODO.md) 批次 21、[CHANGELOG](freemind-rs-plan/CHANGELOG.md)、[COMPATIBILITY](freemind-rs-plan/COMPATIBILITY.md) 与 [TEST_PLAN](freemind-rs-plan/TEST_PLAN.md)。
 
 ## 测试
 
@@ -400,7 +426,7 @@ android/         Android Gradle 工程与包装层（GameActivity 壳、manifest
 cargo test --locked
 ```
 
-当前 v0.6.0 测试与 CI：静态 `#[test]` 514 项（3 ignored；v0.5.2 为 472，新增 42 = 属性 13 + 多选 8 + patterns 8 + 克隆 6 + 过滤 7）；**Windows 本机/CI 510 passed、3 ignored（运行 513 项）**；**Linux Ubuntu 与 macOS CI 509 passed、3 ignored（运行 512 项）**（平台专属测试使 Linux/Windows 运行总数相差 1）；本地 Rust 1.100 英文 locale、`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked` 与 `git diff --check` 通过；`8e2c442` 仅版本号/锁文件、尚无单独 CI（本机英文 locale 510/3）。测试数历史：T78 后 106→111、批次 18 后 168→208、批次 19 至 071d880 为 414、T70 合入（537f912）+25→439、T57 合入（593162b/95cf252）+9→448、T59/T60 合入（5b8a9c5）+13→461（共 464）；v0.5.1 新增 7 项后静态 471 项，Windows 467/3（470 项）、Linux/macOS 466/3（469 项）；v0.5.2 新增 T46 1 项后静态 472 项，Windows 468/3（471 项）、Linux/macOS 467/3（470 项）；v0.6.0 新增 42 项后静态 514 项（Windows 510/3 运行 513 项、Linux/macOS 509/3 运行 512 项）；i18n 当前 2147 条（静态 1678 + 模板 469；v0.5.2 为 1876=1489+387，新增 271；v0.5.0 实际 1867 条=1485+382，旧 1833 为多行 `(` 元组漏数的行数口径，已纠正）。CI：`2e17244` 的 run 49976366508（attempt 1）三平台全部通过（Windows 510/3、Ubuntu/macOS 509/3）；功能集成 CI：`9bb85c8` run 49973133437、`af602cd` run 49973885069、`0785b97` run 49974243840、`cf708e9` run 49975586176 均三平台通过；`8e2c442` 仅版本号/锁文件、尚无单独 CI（待发布流程）。历史：`74756be` CI run 49970620695 attempt 1 三平台通过、v0.5.2 发布工作流 run 49969713132 attempt 1 一次成功；`f89c303` 的 run 49961554866（attempt 1）三平台通过（Ubuntu/macOS 467/3、Windows 468/3）；`da4607a` 的 run 49898139558 attempt 1、`808abeb` 的 run 49889660487 attempt 1、`8ff1bcc` 的 run 49881307455、`ec33d2f` 的 run 49875694075 attempt 2（attempt 1 macOS 因 runner 排队 15 分钟取消，基础设施；同提交 Release run 49874608103 成功）、`5b8a9c5` run 49870461025、`78fc9fb` run 49864295200 三平台通过；T57 期间 `593162b` 失败→`95cf252` 修复；`537f912` 失败→`4033b85` 修复；T05 run 49793894294 通过。本地 `main` 为 `8e2c442`、`origin/main` 仍为 `2e17244`（尚未推送）；本次只改文档，不改变发布代码、版本或资产。当前正式发布仍为 v0.5.2（2026-12-17T03:47:21Z，北京时间 2026-12-17 11:47:21；tag 指向 `74756be`；发布工作流 run 49969713132 attempt 1 一次成功；v0.5.1/v0.5.0 历史保留）；v0.6.0 尚未打 tag/未发布，新资产/校验和/验收待发布后更新。Android：v0.6.0 已将工程版本升至 versionCode 8/versionName 0.6.0，APK 版本/名称与发布待发布后更新；当前正式发布仍为 v0.5.2 APK（versionCode 7/versionName 0.5.2）；2026-12-16 真机反馈中文软键盘输入与候选提交可用（诊断包 versionCode 2，随后移除诊断浮层）；IME 删除/光标等限制仍待验证。
+当前 v0.6.0 测试与 CI：静态 `#[test]` 514 项（3 ignored；v0.5.2 为 472，新增 42 = 属性 13 + 多选 8 + patterns 8 + 克隆 6 + 过滤 7）；**Windows 本机/CI 510 passed、3 ignored（运行 513 项）**；**Linux Ubuntu 与 macOS CI 509 passed、3 ignored（运行 512 项）**（平台专属测试使 Linux/Windows 运行总数相差 1）；本地 Rust 1.100 英文 locale、`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked` 与 `git diff --check` 通过；`8e2c442` 仅版本号/锁文件、尚无单独 CI（本机英文 locale 510/3）。测试数历史：T78 后 106→111、批次 18 后 168→208、批次 19 至 071d880 为 414、T70 合入（537f912）+25→439、T57 合入（593162b/95cf252）+9→448、T59/T60 合入（5b8a9c5）+13→461（共 464）；v0.5.1 新增 7 项后静态 471 项，Windows 467/3（470 项）、Linux/macOS 466/3（469 项）；v0.5.2 新增 T46 1 项后静态 472 项，Windows 468/3（471 项）、Linux/macOS 467/3（470 项）；v0.6.0 新增 42 项后静态 514 项（Windows 510/3 运行 513 项、Linux/macOS 509/3 运行 512 项）；i18n 当前 2147 条（静态 1678 + 模板 469；v0.5.2 为 1876=1489+387，新增 271；v0.5.0 实际 1867 条=1485+382，旧 1833 为多行 `(` 元组漏数的行数口径，已纠正）。CI：当前 `main`/`origin/main` 为 `f2cb685`，其 CI run 49982159462（attempt 1）三平台全部通过（Ubuntu 1m25s、macOS 1m48s、Windows 2m4s；Ubuntu/macOS 509/3、Windows 510/3）；功能集成 CI：`9bb85c8` run 49973133437、`af602cd` run 49973885069、`0785b97` run 49974243840、`cf708e9` run 49975586176 均三平台通过；`2e17244` 的 run 49976366508（attempt 1）三平台通过；`8e2c442` 仅版本号/锁文件、尚无单独 CI（待发布流程）。历史：`74756be` CI run 49970620695 attempt 1 三平台通过、v0.5.2 发布工作流 run 49969713132 attempt 1 一次成功；`f89c303` 的 run 49961554866（attempt 1）三平台通过（Ubuntu/macOS 467/3、Windows 468/3）；`da4607a` 的 run 49898139558 attempt 1、`808abeb` 的 run 49889660487 attempt 1、`8ff1bcc` 的 run 49881307455、`ec33d2f` 的 run 49875694075 attempt 2（attempt 1 macOS 因 runner 排队 15 分钟取消，基础设施；同提交 Release run 49874608103 成功）、`5b8a9c5` run 49870461025、`78fc9fb` run 49864295200 三平台通过；T57 期间 `593162b` 失败→`95cf252` 修复；`537f912` 失败→`4033b85` 修复；T05 run 49793894294 通过。本地 `main`/`origin/main` 为 `f2cb685`；本次发布后文档提交仅改文档，不改变 tag 发布代码 `f2cb685` 或资产。v0.6.0 已正式发布（2026-12-17T05:13:38Z，北京时间 2026-12-17 13:13:38；tag 指向 `f2cb685`；v0.5.2/v0.5.1/v0.5.0 历史保留）；发布工作流 run 49980316902 最终成功但不是一次成功：attempt 1 时 Android 在 `Assemble Android debug APK` 因 Gradle 配置阶段访问 Maven Central 拉取 `kotlin-stdlib`/`httpmime` 等收到 HTTP 429 Too Many Requests 失败（同 attempt Linux/Windows/macOS 构建、便携包 smoke、Windows 安装生命周期与上传成功，Release 未发布、tag 未移动）；重跑失败作业 attempt 2 后 Android 构建/APK 上传与 Publish GitHub Release 全部成功，三平台产物与 `SHA256SUMS` 生成/校验/发布通过；Windows 安装生命周期由 attempt 2 Publish 前 Verify Windows installer lifecycle 验证通过。Android：v0.6.0 Android debug APK 为 versionCode 8/versionName 0.6.0，已随 v0.6.0 发布（仍 debug 签名且未带 OFL 文件；v0.5.2 APK 为 versionCode 7/versionName 0.5.2，历史保留）；2026-12-16 真机反馈中文软键盘输入与候选提交可用（诊断包 versionCode 2，随后移除诊断浮层）；IME 删除/光标等限制仍待验证。
 
 原版 FreeMind 1.0.1 交叉验证（T05）已通过，该提交的 GitHub Actions CI run 49793894294 在 ubuntu / windows / macos 三平台通过；样例来源与结果见 [T05_REAL_FREEMIND.md](freemind-rs-plan/T05_REAL_FREEMIND.md)。
 
@@ -420,4 +446,4 @@ T57、T59/T60 与发布验收另覆盖：T57 矢量 PDF（单页、文字 ToUnic
 
 本项目代码采用 [MIT](LICENSE) © 2026 jjoji9600-lang。
 
-T57 随包字体 Noto Sans SC Regular GB2312 子集采用 **SIL OFL 1.1**（原文见 `assets/fonts/OFL-NotoSansSC.txt`）；三平台便携包与 Windows 安装包已随 v0.5.2 附带 `licenses/OFL-NotoSansSC.txt`（v0.5.1/v0.5.0 同样附带），Android APK 内未带该许可文件。T57 新增的 `pdf-writer`、`ttf-parser`、`subsetter` 及传递依赖 `ryu` 均为 MIT OR Apache-2.0。字体与依赖详情见上文「PDF 导出依赖与随包字体许可」及 [assets/fonts/README.md](assets/fonts/README.md)。
+T57 随包字体 Noto Sans SC Regular GB2312 子集采用 **SIL OFL 1.1**（原文见 `assets/fonts/OFL-NotoSansSC.txt`）；三平台便携包与 Windows 安装包已随 v0.6.0 附带 `licenses/OFL-NotoSansSC.txt`（v0.5.2/v0.5.1/v0.5.0 同样附带），Android APK 内未带该许可文件。T57 新增的 `pdf-writer`、`ttf-parser`、`subsetter` 及传递依赖 `ryu` 均为 MIT OR Apache-2.0。字体与依赖详情见上文「PDF 导出依赖与随包字体许可」及 [assets/fonts/README.md](assets/fonts/README.md)。

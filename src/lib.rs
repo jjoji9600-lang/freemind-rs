@@ -19,6 +19,7 @@ mod clone_persist;
 mod commands;
 mod export;
 mod export_pdf;
+mod filter;
 mod i18n;
 mod i18n_data;
 mod icons;

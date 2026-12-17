@@ -13,8 +13,9 @@
 //! - 对外 `pop()` 返回完整 `MindMap`，语义与原整图快照一致（包括 `next_id`、版本、未知
 //!   map 级元素，以及 T22 的“搜索临时展开不进入历史、过滤隐藏标记清除”约定）。
 //!
-//! 说明：节点比较忽略 `filter_hidden`（快照始终保存为 `false`，与 `clear_filter_visibility`
-//! 后的整图克隆一致）；`folded` 使用调用方传入的搜索折叠覆盖值，从而不必为快照克隆整棵地图。
+//! 说明：节点比较忽略 `filter_hidden` / `filter_unfolded`（快照始终保存为 `false`，与
+//! `clear_filter_visibility` 后的整图克隆一致）；`folded` 使用调用方传入的搜索折叠覆盖值，
+//! 从而不必为快照克隆整棵地图。
 
 use crate::model::{MindMap, Node, NodeId};
 use std::collections::{HashMap, VecDeque};
@@ -145,7 +146,8 @@ impl UndoStack {
     ///
     /// - `map`：当前地图的只读引用；
     /// - `search_folds`：T22 搜索临时展开的覆盖值 `(节点 id, 原折叠状态)`，历史快照按它保存
-    ///   `folded`，保证搜索临时展开不进入撤销历史；过滤隐藏标记 `filter_hidden` 一律不保存。
+    ///   `folded`，保证搜索临时展开不进入历史；过滤视图标记 `filter_hidden` /
+    ///   `filter_unfolded` 一律不保存。
     ///
     /// 超过 120 条时淘汰最旧快照并归还其独占存储。
     pub(crate) fn push_from(&mut self, map: &MindMap, search_folds: &[(NodeId, bool)]) {
@@ -500,6 +502,7 @@ fn clone_node_without_children(node: &Node) -> Node {
         created: node.created.clone(),
         modified: node.modified.clone(),
         filter_hidden: false,
+        filter_unfolded: false,
         position: node.position.clone(),
         color: node.color.clone(),
         background: node.background.clone(),
@@ -531,7 +534,8 @@ fn clone_node_without_children(node: &Node) -> Node {
     }
 }
 
-/// 节点自身内容比较（不含 `children` 与 `filter_hidden`）；`folded` 使用覆盖后的有效值。
+/// 节点自身内容比较（不含 `children`、`filter_hidden` 与 `filter_unfolded`）；
+/// `folded` 使用覆盖后的有效值（过滤视图展开不进入快照）。
 ///
 /// 与 `Node` 的全部内容字段逐项比较，保证“内容相同即共享存储”不会漏掉任何会影响
 /// 撤销/重做结果的字段（备注、富文本、属性、箭头、未知元素、保存风险等）。
@@ -663,16 +667,19 @@ mod tests {
         }
         assert_eq!(len_check, 120);
         assert_eq!(first_text, "根 10");
-        // 折叠覆盖与过滤隐藏：搜索临时展开（folded 覆盖为 true）进入历史，filter_hidden 被清除。
+        // 折叠覆盖与过滤视图：搜索临时展开（folded 覆盖为 true）进入历史，
+        // filter_hidden/filter_unfolded 被清除。
         let a = map.root.children[0].id;
         map.find_mut(a).unwrap().folded = false;
         map.find_mut(a).unwrap().filter_hidden = true;
+        map.find_mut(a).unwrap().filter_unfolded = true;
         let mut with_folds = UndoStack::new();
         with_folds.push_from(&map, &[(a, true)]);
         let snap = with_folds.last().unwrap();
         let node = snap.find(a).unwrap();
         assert!(node.folded, "搜索折叠覆盖值应写入历史快照");
         assert!(!node.filter_hidden, "过滤临时隐藏标记不应进入历史");
+        assert!(!node.filter_unfolded, "过滤临时展开标记不应进入历史");
         // 清空后存储完全归还。
         stack.clear();
         assert!(stack.is_empty());

@@ -323,6 +323,14 @@ pub(crate) struct FilterState {
     pub(crate) matches: Vec<NodeId>,
     /// 预设名称输入框
     pub(crate) preset_name: String,
+    /// 整体取反（NOT 整个 AND/OR 结果；V-01）
+    pub(crate) negate: bool,
+    /// 同时显示匹配节点的后代（V-01，FreeMind Show Descendants）
+    pub(crate) show_descendants: bool,
+    /// 过滤视图临时展开过滤祖先/过滤节点（V-01；仅视图，不改文档折叠）
+    pub(crate) unfold_ancestors: bool,
+    /// 最近一次应用过滤时的选区快照（供“当前选区/选中节点”条件使用；V-01）
+    pub(crate) selection: Vec<NodeId>,
 }
 
 /// 有损保存待确认状态：保存前展示风险，默认不覆盖原文件。
@@ -2897,7 +2905,7 @@ impl FreemindApp {
                 return;
             }
             out.push((n.id, depth));
-            if !n.folded {
+            if !n.is_folded_for_view() {
                 for c in &n.children {
                     rec(c, depth + 1, out);
                 }
@@ -12354,11 +12362,21 @@ impl FreemindApp {
             return 0;
         }
         let now = Self::current_utc_millis();
-        let matches = self
-            .map
-            .filter_matches(&self.filter.conditions, self.filter.logic, now);
+        // V-01：选区条件在应用过滤时记录当时的选区快照，之后重算保持稳定。
+        self.filter.selection = self.selected_ids();
+        let matches = self.map.filter_matches_with_options(
+            &self.filter.conditions,
+            self.filter.logic,
+            self.filter.negate,
+            now,
+            &self.filter.selection,
+        );
         let count = matches.len();
-        let visible = self.map.apply_filter_visibility(&matches);
+        let visible = self.map.apply_filter_visibility_with_options(
+            &matches,
+            self.filter.show_descendants,
+            self.filter.unfold_ancestors,
+        );
         self.filter.matches = matches;
         self.filter.active = true;
         self.map_rev += 1;
@@ -12381,6 +12399,7 @@ impl FreemindApp {
         let had_hidden = self.map.clear_filter_visibility();
         self.filter.active = false;
         self.filter.matches.clear();
+        self.filter.selection.clear();
         if had_active || had_hidden {
             self.map_rev += 1;
             self.fit_pending = true;
@@ -12435,7 +12454,10 @@ impl FreemindApp {
             self.set_status(ctx, crate::i18n::trc("没有可保存的过滤条件"));
             return false;
         }
-        let preset = FilterPreset::new(name, self.filter.logic, self.filter.conditions.clone());
+        let mut preset = FilterPreset::new(name, self.filter.logic, self.filter.conditions.clone());
+        preset.negate = self.filter.negate;
+        preset.show_descendants = self.filter.show_descendants;
+        preset.unfold_ancestors = self.filter.unfold_ancestors;
         let replaced = self.prefs.upsert_filter_preset(preset);
         self.prefs.save();
         self.set_status(
@@ -12468,6 +12490,9 @@ impl FreemindApp {
         self.filter.logic = preset.logic;
         self.filter.conditions = preset.conditions;
         self.filter.preset_name = preset.name.clone();
+        self.filter.negate = preset.negate;
+        self.filter.show_descendants = preset.show_descendants;
+        self.filter.unfold_ancestors = preset.unfold_ancestors;
         let count = self.apply_filter(ctx);
         self.set_status(
             ctx,
@@ -12487,6 +12512,128 @@ impl FreemindApp {
         self.prefs.save();
         self.set_status(ctx, crate::ui_fmt!("已删除过滤预设「{name}」"));
         true
+    }
+
+    /// 加载 FreeMind 1.0.1 `.mmfilter` 文件到当前过滤条件并立即应用（V-01）。
+    ///
+    /// 文件按 UTF-8 读取，非法时回退 GB18030（FreeMind 的 FileWriter 使用平台默认编码）。
+    /// 解析失败不修改当前过滤/文档；成功时选区/颜色/时间无法由 FreeMind 条件表达，
+    /// 因此不会出现；多个顶层条件按 OR 载入（见 [`crate::filter::parse_mmfilter`]）。
+    pub(crate) fn load_filter_mmfilter_file(&mut self, path: &Path, ctx: &Context) -> bool {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.set_status(
+                    ctx,
+                    crate::ui_fmt!("加载 .mmfilter 失败：读取文件失败：{e}"),
+                );
+                return false;
+            }
+        };
+        let text = match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(e) => encoding_rs::GB18030.decode(&e.into_bytes()).0.into_owned(),
+        };
+        let (logic, conditions, negate) = match crate::filter::parse_mmfilter(&text) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                self.set_status(
+                    ctx,
+                    crate::ui_fmt!(
+                        "加载 .mmfilter 失败：{e}",
+                        e = crate::i18n::tt(&e.to_string())
+                    ),
+                );
+                return false;
+            }
+        };
+        self.filter.logic = logic;
+        self.filter.conditions = conditions;
+        self.filter.negate = negate;
+        self.filter.show_descendants = false;
+        self.filter.unfold_ancestors = false;
+        self.filter.preset_name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let count = self.apply_filter(ctx);
+        let terms = self.filter.conditions.len();
+        self.set_status(
+            ctx,
+            crate::ui_fmt!(
+                "已加载 .mmfilter：{count} 个匹配节点，{terms} 项条件",
+                count = count,
+                terms = terms
+            ),
+        );
+        true
+    }
+
+    /// 把当前过滤条件导出为 FreeMind `.mmfilter` 文件（V-01）；失败不写文件。
+    pub(crate) fn save_filter_mmfilter_file(&mut self, path: &Path, ctx: &Context) -> bool {
+        if self.filter.conditions.is_empty() {
+            self.set_status(ctx, crate::i18n::trc("没有可导出的过滤条件"));
+            return false;
+        }
+        let text = match crate::filter::to_mmfilter(
+            &self.filter.conditions,
+            self.filter.logic,
+            self.filter.negate,
+        ) {
+            Ok(text) => text,
+            Err(e) => {
+                self.set_status(
+                    ctx,
+                    crate::ui_fmt!(
+                        "导出 .mmfilter 失败：{e}",
+                        e = crate::i18n::tt(&e.to_string())
+                    ),
+                );
+                return false;
+            }
+        };
+        match write_file_atomic(path, text.as_bytes()) {
+            Ok(()) => {
+                self.set_status(ctx, crate::ui_fmt!("已导出 .mmfilter：{}", path.display()));
+                true
+            }
+            Err(e) => {
+                self.set_status(
+                    ctx,
+                    crate::ui_fmt!("导出 .mmfilter 失败：写入文件失败：{e}"),
+                );
+                false
+            }
+        }
+    }
+
+    /// UI：选择 `.mmfilter` 文件并加载（V-01）。
+    pub(crate) fn load_filter_mmfilter_dialog(&mut self, ctx: &Context) {
+        if let Some(path) = crate::platform::pick_file(
+            crate::i18n::trc("FreeMind 过滤条件 (.mmfilter)"),
+            &["mmfilter"],
+        ) {
+            self.load_filter_mmfilter_file(&path, ctx);
+        }
+    }
+
+    /// UI：选择保存位置并导出当前过滤条件为 `.mmfilter`（V-01）。
+    pub(crate) fn save_filter_mmfilter_dialog(&mut self, ctx: &Context) {
+        let Some(path) = crate::platform::save_file(
+            crate::i18n::trc("FreeMind 过滤条件 (.mmfilter)"),
+            &["mmfilter"],
+            "filter.mmfilter",
+            None,
+        ) else {
+            return;
+        };
+        let path = if path.extension().is_none() {
+            path.with_extension("mmfilter")
+        } else {
+            path
+        };
+        self.save_filter_mmfilter_file(&path, ctx);
     }
 
     /// 过滤生效时仅保留匹配节点中的选区；主选不在匹配中则改选其它匹配或清空。
@@ -12561,10 +12708,18 @@ impl FreemindApp {
     fn reapply_filter_visibility(&mut self) {
         if self.filter.active && !self.filter.conditions.is_empty() {
             let now = Self::current_utc_millis();
-            let matches = self
-                .map
-                .filter_matches(&self.filter.conditions, self.filter.logic, now);
-            self.map.apply_filter_visibility(&matches);
+            let matches = self.map.filter_matches_with_options(
+                &self.filter.conditions,
+                self.filter.logic,
+                self.filter.negate,
+                now,
+                &self.filter.selection,
+            );
+            self.map.apply_filter_visibility_with_options(
+                &matches,
+                self.filter.show_descendants,
+                self.filter.unfold_ancestors,
+            );
             self.filter.matches = matches;
         } else {
             let _ = self.map.clear_filter_visibility();
@@ -12589,6 +12744,10 @@ impl FreemindApp {
         self.filter.conditions.clear();
         self.filter.matches.clear();
         self.filter.preset_name.clear();
+        self.filter.negate = false;
+        self.filter.show_descendants = false;
+        self.filter.unfold_ancestors = false;
+        self.filter.selection.clear();
     }
 
     /// 生成“全部替换”计划：只包含实际发生变化的字段，并统计会丢失格式的
@@ -16547,6 +16706,7 @@ pub(crate) fn drag_group_in_doc(
 /// 清除复制子树内所有节点的 T23 过滤隐藏标记（视图状态不跨文档复制）。
 fn clear_filter_hidden_in_subtree(node: &mut Node) {
     node.filter_hidden = false;
+    node.filter_unfolded = false;
     for child in &mut node.children {
         clear_filter_hidden_in_subtree(child);
     }
@@ -41450,5 +41610,221 @@ mod tests {
         app.reset_transient_state();
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// V-01：应用层选区过滤、显示后代、视图展开、预设选项与 .mmfilter 不修改文档/折叠/撤销。
+    #[test]
+    fn v01_选区显示后代展开与mmfilter不改文档状态() {
+        use crate::filter::FilterCompareOp;
+
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "Target", None).unwrap();
+        let a1 = app.map.add_child(a, "Child One", None).unwrap();
+        let a2 = app.map.add_child(a, "Child Two", None).unwrap();
+        let b = app.map.add_child(root, "Other", None).unwrap();
+        app.select_only(a1);
+        app.toggle_select_node(b);
+        let before_xml = mm::to_xml(&app.map).unwrap();
+        assert!(!app.dirty && app.undo.is_empty());
+
+        // Selected：仅匹配“应用过滤时”的选区快照；祖先仅为显示可见
+        let expected_selection = app.selected_ids();
+        app.filter.logic = FilterLogic::And;
+        app.filter.conditions = vec![FilterCondition::Selected];
+        assert_eq!(app.apply_filter(&ctx), 2);
+        assert_eq!(app.filter.matches, vec![a1, b]);
+        assert_eq!(app.filter.selection, expected_selection);
+        assert_eq!(app.map.visible_nodes(), 4, "根、祖先 A、选区 A1/B 可见");
+        assert!(app.map.find(a2).unwrap().filter_hidden);
+        assert!(!app.dirty, "应用过滤不改脏标记");
+        assert!(app.undo.is_empty(), "应用过滤不产生撤销");
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before_xml);
+        app.clear_filter(&ctx);
+        assert!(!app.filter.active && app.filter.selection.is_empty());
+        assert!(!app.map.find(a2).unwrap().filter_hidden);
+
+        // 显示后代 + 视图展开：折叠状态与文档内容保持不变，但布局/大纲可见
+        app.map.find_mut(root).unwrap().folded = true;
+        app.map.find_mut(a).unwrap().folded = true;
+        let xml_before_view = mm::to_xml(&app.map).unwrap();
+        app.filter.conditions = vec![FilterCondition::Text {
+            op: FilterCompareOp::Contains,
+            value: "Target".into(),
+            ignore_case: false,
+        }];
+        app.filter.logic = FilterLogic::And;
+        app.filter.negate = false;
+        app.filter.show_descendants = true;
+        app.filter.unfold_ancestors = true;
+        assert_eq!(app.apply_filter(&ctx), 1);
+        assert_eq!(app.filter.matches, vec![a]);
+        assert_eq!(app.map.visible_nodes(), 4, "匹配 A 及其后代 A1/A2 可见");
+        assert!(app.map.find(b).unwrap().filter_hidden);
+        assert!(app.map.root.folded && app.map.find(a).unwrap().folded);
+        assert!(app.map.root.filter_unfolded && app.map.find(a).unwrap().filter_unfolded);
+        assert!(!app.map.find(a1).unwrap().filter_unfolded);
+        let outline_ids: Vec<NodeId> = app
+            .outline_visible_ids()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(outline_ids, vec![root, a, a1, a2]);
+        let lay = crate::layout::layout(&app.map, &app.style, |_, _| egui::vec2(80.0, 24.0));
+        assert!(lay.boxes.contains_key(&a1), "视图展开后布局包含匹配后代");
+        assert!(!app.dirty && app.undo.is_empty());
+        assert_eq!(mm::to_xml(&app.map).unwrap(), xml_before_view);
+
+        // 预设选项往返到应用状态：整体 NOT / 显示后代 / 视图展开
+        app.clear_filter(&ctx);
+        let mut preset = FilterPreset::new(
+            "V01 选项",
+            FilterLogic::And,
+            vec![FilterCondition::Text {
+                op: FilterCompareOp::Contains,
+                value: "Target".into(),
+                ignore_case: false,
+            }],
+        );
+        preset.negate = true;
+        preset.show_descendants = true;
+        preset.unfold_ancestors = true;
+        app.prefs.filter_presets = vec![preset];
+        assert!(app.load_filter_preset("V01 选项", &ctx));
+        assert!(app.filter.active);
+        assert!(app.filter.negate && app.filter.show_descendants && app.filter.unfold_ancestors);
+        assert_eq!(
+            app.filter.matches,
+            vec![root, a1, a2, b],
+            "整体 NOT 排除唯一匹配 A"
+        );
+        assert_eq!(
+            app.map.visible_nodes(),
+            5,
+            "根为匹配项且开启显示后代，整图可见"
+        );
+        assert!(app.map.root.folded && app.map.find(a).unwrap().folded);
+        assert!(!app.dirty && app.undo.is_empty());
+        app.clear_filter(&ctx);
+
+        // .mmfilter 文件保存/加载；加载后文档状态、折叠与撤销栈不变
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("v01-filter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        app.filter.logic = FilterLogic::Or;
+        app.filter.conditions = vec![
+            FilterCondition::Text {
+                op: FilterCompareOp::Contains,
+                value: "Child".into(),
+                ignore_case: false,
+            },
+            FilterCondition::AttributeNotExists { key: "x".into() },
+        ];
+        app.filter.negate = true;
+        let path = dir.join("preset.mmfilter");
+        assert!(app.save_filter_mmfilter_file(&path, &ctx));
+        let xml = std::fs::read_to_string(&path).unwrap();
+        assert!(xml.is_ascii());
+        assert!(xml.contains("<filter_conditions>"));
+        assert!(xml.contains("<negate_condition>"));
+        let saved_conditions = app.filter.conditions.clone();
+        app.filter.conditions = vec![FilterCondition::Selected];
+        app.filter.logic = FilterLogic::And;
+        app.filter.negate = false;
+        let xml_before_load = mm::to_xml(&app.map).unwrap();
+        assert!(app.load_filter_mmfilter_file(&path, &ctx));
+        assert_eq!(app.filter.logic, FilterLogic::Or);
+        assert_eq!(app.filter.conditions, saved_conditions);
+        assert!(app.filter.negate);
+        assert!(app.filter.active);
+        assert!(!app.filter.show_descendants && !app.filter.unfold_ancestors);
+        assert!(app.map.root.folded && app.map.find(a).unwrap().folded);
+        assert!(!app.dirty && app.undo.is_empty());
+        assert_eq!(mm::to_xml(&app.map).unwrap(), xml_before_load);
+
+        // 损坏文件不修改当前过滤；不支持的条件导出失败且不写文件
+        let bad = dir.join("bad.mmfilter");
+        std::fs::write(&bad, "<filter_conditions><unknown/></filter_conditions>").unwrap();
+        let before_conditions = app.filter.conditions.clone();
+        let before_logic = app.filter.logic;
+        let before_negate = app.filter.negate;
+        assert!(!app.load_filter_mmfilter_file(&bad, &ctx));
+        assert_eq!(app.filter.conditions, before_conditions);
+        assert_eq!(app.filter.logic, before_logic);
+        assert_eq!(app.filter.negate, before_negate);
+        assert!(app.status.contains("加载 .mmfilter 失败"));
+        app.filter.conditions = vec![FilterCondition::Selected];
+        let unsupported = dir.join("unsupported.mmfilter");
+        assert!(!app.save_filter_mmfilter_file(&unsupported, &ctx));
+        assert!(!unsupported.exists());
+        assert!(app.status.contains("导出 .mmfilter 失败"));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// V-01：过滤面板新条件/NOT/选项/.mmfilter 按钮渲染冒烟（无头、不 panic、窗口不关闭）。
+    #[test]
+    fn v01_过滤窗口新条件与选项渲染冒烟() {
+        use crate::filter::FilterCompareOp;
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.filter.open = true;
+        app.filter.negate = true;
+        app.filter.show_descendants = true;
+        app.filter.unfold_ancestors = true;
+        app.filter.conditions = vec![
+            FilterCondition::Text {
+                op: FilterCompareOp::Contains,
+                value: "value".into(),
+                ignore_case: true,
+            },
+            FilterCondition::IconNotContained { icon: "*".into() },
+            FilterCondition::AttributeNotExists { key: "k".into() },
+            FilterCondition::AttributeCompare {
+                key: "n".into(),
+                op: FilterCompareOp::Gt,
+                value: "2".into(),
+                ignore_case: true,
+            },
+            FilterCondition::Selected,
+            FilterCondition::Not(Box::new(FilterCondition::Group {
+                logic: FilterLogic::And,
+                conditions: vec![
+                    FilterCondition::Text {
+                        op: FilterCompareOp::Eq,
+                        value: "x".into(),
+                        ignore_case: false,
+                    },
+                    FilterCondition::IconNotContained {
+                        icon: "idea".into(),
+                    },
+                ],
+            })),
+            FilterCondition::Group {
+                logic: FilterLogic::Or,
+                conditions: vec![
+                    FilterCondition::Attribute {
+                        key: "k".into(),
+                        value: None,
+                    },
+                    FilterCondition::AttributeNotExists { key: "y".into() },
+                ],
+            },
+            FilterCondition::Not(Box::new(FilterCondition::Text {
+                op: FilterCompareOp::Ne,
+                value: "z".into(),
+                ignore_case: false,
+            })),
+        ];
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.filter_window(ctx);
+        });
+        assert!(app.filter.open, "仅渲染不应关闭过滤窗口");
+        assert!(app.filter.negate && app.filter.show_descendants && app.filter.unfold_ancestors);
+        assert_eq!(app.filter.conditions.len(), 8);
     }
 }

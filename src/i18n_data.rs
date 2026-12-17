@@ -1695,7 +1695,140 @@ pub(crate) static EN_RESOURCES: &[(&str, &str)] = &[
         "该节点位于不支持的 FreeMind 克隆保护范围，已取消文字修改",
         "This node is inside an unsupported FreeMind clone protection scope; text edit cancelled",
     ),
-
+    // V-01 条件过滤补全（文字/图标不含/属性不存在/属性比较/选区/NOT/显示后代/视图展开/.mmfilter）
+    ("包含", "Contains"),
+    ("等于", "Equals"),
+    ("不等于", "Not equal to"),
+    ("大于", "Greater than"),
+    ("大于等于", "Greater than or equal to"),
+    ("小于", "Less than"),
+    ("小于等于", "Less than or equal to"),
+    ("图标不含", "Icon not contained"),
+    ("属性不存在", "Attribute missing"),
+    ("属性比较", "Attribute compare"),
+    ("选区", "Selection"),
+    ("组合", "Group"),
+    ("当前选区/选中节点", "Current selection/selected nodes"),
+    ("（忽略大小写）", " (ignore case)"),
+    ("不含任意图标", "Contains no icons"),
+    ("任意图标（无图标）", "Any icon (no icons)"),
+    ("操作", "Operator"),
+    ("忽略大小写", "Ignore case"),
+    ("比较值（数值按数值比较）", "Comparison value (numeric values compare numerically)"),
+    ("文字内容（“包含”为空时不匹配）", "Text value (empty “Contains” never matches)"),
+    ("取反该条件（NOT）", "Negate this condition (NOT)"),
+    ("NOT：对子条件取反", "NOT: negate the inner condition"),
+    ("NOT：取反整个过滤结果", "NOT: negate the whole filter result"),
+    (
+        "对 AND/OR 组合后的整体结果取反；单个条件取反请用条件行的 NOT",
+        "Negate the whole AND/OR result; use the row NOT button to negate one condition",
+    ),
+    ("显示匹配项的后代", "Show descendants of matches"),
+    (
+        "匹配节点的后代也显示（FreeMind Show Descendants）；祖先仍显示",
+        "Descendants of matched nodes are shown too (FreeMind Show Descendants); ancestors remain visible",
+    ),
+    ("展开过滤节点（仅视图）", "Unfold filtered nodes (view only)"),
+    (
+        "在视图层临时展开过滤祖先/匹配节点；不修改文档折叠、脏标记或撤销栈",
+        "Temporarily unfold filtered ancestors/matches in the view only; does not change document folding, dirty state or undo stack",
+    ),
+    (
+        "按图标、颜色、时间、属性、文字或当前选区筛选；支持单个/整体 NOT、显示后代与视图展开。",
+        "Filter by icon, color, time, attribute, text or current selection; supports per-condition/whole NOT, showing descendants and view-only unfolding.",
+    ),
+    ("＋ 文字条件", "+ Text condition"),
+    ("＋ 图标不含", "+ Exclude icon"),
+    ("＋ 属性不存在", "+ Attribute missing"),
+    ("＋ 属性比较", "+ Attribute compare"),
+    ("＋ 选区条件", "+ Selection condition"),
+    (
+        "仅匹配当前选区/选中节点（应用过滤时记录当前选区；空选区不匹配）",
+        "Matches only the current selection/selected nodes (recorded when applying; an empty selection matches nothing)",
+    ),
+    ("加载 .mmfilter…", "Load .mmfilter…"),
+    ("保存 .mmfilter…", "Save .mmfilter…"),
+    (
+        "加载 FreeMind 1.0.1 条件过滤文件；损坏文件不修改当前过滤",
+        "Load a FreeMind 1.0.1 filter file; a malformed file leaves the current filter unchanged",
+    ),
+    (
+        "导出当前条件为 FreeMind .mmfilter（不含选区/颜色/时间条件）",
+        "Export the current conditions as a FreeMind .mmfilter (selection/color/time conditions are not included)",
+    ),
+    (
+        "FreeMind .mmfilter 仅含文字/图标/属性与 AND-OR/NOT；选区、颜色、时间请用本应用预设。",
+        "FreeMind .mmfilter supports text/icon/attribute conditions and AND-OR/NOT only; use app presets for selection/color/time conditions.",
+    ),
+    ("FreeMind 过滤条件 (.mmfilter)", "FreeMind Filter Conditions (.mmfilter)"),
+    ("没有可导出的过滤条件", "No filter conditions to export"),
+    (
+        "“任意图标”条件无法导出为 .mmfilter（FreeMind 需要指定图标）",
+        "“Any icon” condition cannot be exported to .mmfilter (FreeMind requires a specific icon)",
+    ),
+    (
+        "“不含任意图标”条件无法导出为 .mmfilter（FreeMind 需要指定图标）",
+        "“No icons” condition cannot be exported to .mmfilter (FreeMind requires a specific icon)",
+    ),
+    (
+        "“当前选区/选中节点”条件依赖运行期选区，无法导出为 .mmfilter",
+        "“Current selection/selected nodes” depends on the runtime selection and cannot be exported to .mmfilter",
+    ),
+    (
+        "不是 FreeMind .mmfilter 文件：根元素应为 filter_conditions",
+        "Not a FreeMind .mmfilter file: root element must be filter_conditions",
+    ),
+    ("过滤条件嵌套过深", "Filter conditions are nested too deeply"),
+    ("过滤条件数量过多", "Too many filter conditions"),
+    ("过滤文件 XML 存在未闭合元素", "Filter file XML has an unclosed element"),
+    ("过滤文件 XML 结束标签不匹配", "Filter file XML end tag does not match"),
+    ("过滤文件 XML 嵌套过深", "Filter file XML is nested too deeply"),
+    ("过滤文件包含多个根元素", "Filter file contains multiple root elements"),
+    ("过滤文件条件数量过多", "Filter file has too many conditions"),
+    ("过滤文件为空", "Filter file is empty"),
+    ("过滤文件中没有条件", "Filter file contains no conditions"),
+    (
+        "时间条件无法导出为 .mmfilter（请保存为本应用预设）",
+        "Time conditions cannot be exported to .mmfilter (save as an app preset instead)",
+    ),
+    ("属性比较操作无法导出", "Attribute comparison operation cannot be exported"),
+    (
+        "属性比较条件缺少属性名或操作不受支持，无法导出为 .mmfilter",
+        "Attribute compare condition is missing an attribute name or uses an unsupported operation and cannot be exported to .mmfilter",
+    ),
+    (
+        "属性不存在条件缺少属性名，无法导出为 .mmfilter",
+        "Attribute-not-exists condition is missing an attribute name and cannot be exported to .mmfilter",
+    ),
+    (
+        "属性条件缺少属性名，无法导出为 .mmfilter",
+        "Attribute condition is missing an attribute name and cannot be exported to .mmfilter",
+    ),
+    ("文字比较操作无法导出", "Text comparison operation cannot be exported"),
+    (
+        "颜色条件无法导出为 .mmfilter（请保存为本应用预设）",
+        "Color conditions cannot be exported to .mmfilter (save as an app preset instead)",
+    ),
+    (
+        "attribute_compare_condition 的比较结果无效",
+        "Invalid comparation_result in attribute_compare_condition",
+    ),
+    (
+        "negate_condition 缺少被取反的条件",
+        "negate_condition is missing the condition to negate",
+    ),
+    (
+        "node_compare_condition 的比较结果无效",
+        "Invalid comparation_result in node_compare_condition",
+    ),
+    (
+        "node_compare_condition 的 comparation_result 无效",
+        "Invalid comparation_result in node_compare_condition",
+    ),
+    (
+        "attribute_compare_condition 的 comparation_result 无效",
+        "Invalid comparation_result in attribute_compare_condition",
+    ),
 ];
 
 pub(crate) static EN_TEMPLATES: &[(&str, &str)] = &[
@@ -2292,5 +2425,42 @@ pub(crate) static EN_TEMPLATES: &[(&str, &str)] = &[
         "文件含 {} 个无法完整支持的 FreeMind 克隆 hook（children-only/嵌套/无效）：原样保留但不会同步；编辑后保存可能影响 FreeMind 克隆关系",
         "{} FreeMind clone hooks cannot be fully supported (children-only, nested, or invalid): preserved as-is but not synchronized; saving after edits may affect FreeMind clone relationships",
     ),
-
+    // V-01 条件过滤补全
+    ("文字 {} {}", "Text {} {}"),
+    ("不含图标 {}", "Without icon {}"),
+    ("属性 {} 不存在", "Attribute {} does not exist"),
+    ("属性 {} {} {}", "Attribute {} {} {}"),
+    ("NOT ({})", "NOT ({})"),
+    (
+        "组合条件（{} · {} 项，只读；可删除或 NOT 整个组合）",
+        "Combined condition ({} · {} items; read-only; delete or NOT the whole group)",
+    ),
+    (
+        "已加载 .mmfilter：{count} 个匹配节点，{terms} 项条件",
+        "Loaded .mmfilter: {} matching nodes, {} conditions",
+    ),
+    (
+        "加载 .mmfilter 失败：读取文件失败：{e}",
+        "Failed to load .mmfilter: file read failed: {}",
+    ),
+    ("加载 .mmfilter 失败：{e}", "Failed to load .mmfilter: {}"),
+    ("导出 .mmfilter 失败：{e}", "Failed to export .mmfilter: {}"),
+    (
+        "导出 .mmfilter 失败：写入文件失败：{e}",
+        "Failed to export .mmfilter: file write failed: {}",
+    ),
+    ("已导出 .mmfilter：{}", "Exported .mmfilter: {}"),
+    (
+        "不支持的 FreeMind 过滤条件元素：{other}",
+        "Unsupported FreeMind filter condition element: {}",
+    ),
+    ("读取 XML 属性失败：{e}", "Failed to read XML attribute: {}"),
+    (
+        "过滤文件 XML 解析失败：{e}",
+        "Failed to parse filter file XML: {}",
+    ),
+    (
+        "条件 <{}> 缺少属性 {key}",
+        "Condition <{}> is missing attribute {}",
+    ),
 ];

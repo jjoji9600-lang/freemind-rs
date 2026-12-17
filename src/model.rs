@@ -760,6 +760,8 @@ pub struct Node {
     pub modified: Option<String>,
     /// 条件过滤视图的临时隐藏标记（不写入文件、不参与时间/内容比较；T23）
     pub(crate) filter_hidden: bool,
+    /// 条件过滤视图的临时展开标记（V-01；不写入文件、不改文档 folded、不参与时间/内容比较）
+    pub(crate) filter_unfolded: bool,
     /// 根节点子节点的分支方向：`left` / `right`（`POSITION`）
     pub position: Option<String>,
     /// 文字颜色 `COLOR`
@@ -830,6 +832,7 @@ impl Node {
             created: None,
             modified: None,
             filter_hidden: false,
+            filter_unfolded: false,
             position: None,
             color: None,
             background: None,
@@ -1120,6 +1123,12 @@ pub fn parse_node_timestamp(raw: &str) -> Option<i64> {
 }
 
 impl Node {
+    /// 视图显示时的有效折叠状态：条件过滤可临时展开过滤节点/祖先（V-01），
+    /// 只影响画布、布局与大纲显示，不修改文档的 `folded` 字段。
+    pub(crate) fn is_folded_for_view(&self) -> bool {
+        self.folded && !self.filter_unfolded
+    }
+
     /// 节点创建时间的 UTC 毫秒值；未记录或无法解析返回 `None`（T41）。
     #[allow(dead_code)] // T41 模型读取接口（过滤/测试使用）
     pub fn created_millis(&self) -> Option<i64> {
@@ -1167,341 +1176,10 @@ impl Node {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 条件过滤（T23）
-// ---------------------------------------------------------------------------
-
-/// 条件组合逻辑（T23）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum FilterLogic {
-    /// 所有条件都满足（AND）
-    #[default]
-    And,
-    /// 任一条件满足（OR）
-    Or,
-}
-
-impl FilterLogic {
-    /// 界面显示与预设序列化用的短标签。
-    pub fn label(self) -> &'static str {
-        match self {
-            FilterLogic::And => "AND",
-            FilterLogic::Or => "OR",
-        }
-    }
-}
-
-/// 颜色条件针对的字段（T23）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum FilterColorField {
-    /// 节点文字颜色 `COLOR`
-    #[default]
-    Text,
-    /// 节点背景色 `BACKGROUND_COLOR`
-    Background,
-    /// 文字色或背景色任一匹配
-    Any,
-}
-
-impl FilterColorField {
-    /// 界面显示与预设序列化用的标签。
-    pub fn label(self) -> &'static str {
-        match self {
-            FilterColorField::Text => crate::i18n::trc("文字色"),
-            FilterColorField::Background => crate::i18n::trc("背景色"),
-            FilterColorField::Any => crate::i18n::trc("文字或背景色"),
-        }
-    }
-}
-
-/// 时间条件针对的时间字段（T23/T41）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum FilterTimeField {
-    /// 创建时间 `CREATED`
-    Created,
-    /// 修改时间 `MODIFIED`
-    #[default]
-    Modified,
-}
-
-impl FilterTimeField {
-    /// 界面显示与预设序列化用的标签。
-    pub fn label(self) -> &'static str {
-        match self {
-            FilterTimeField::Created => crate::i18n::trc("创建时间"),
-            FilterTimeField::Modified => crate::i18n::trc("修改时间"),
-        }
-    }
-}
-
-/// 相对当前时间的比较方式（T23）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum FilterTimeOp {
-    /// 最近 `days` 天内（时间戳不早于当前时间减 `days` 天）
-    #[default]
-    WithinDays,
-    /// 早于 `days` 天前（时间戳早于当前时间减 `days` 天）
-    OlderThanDays,
-}
-
-impl FilterTimeOp {
-    /// 界面显示与预设序列化用的标签。
-    pub fn label(self) -> &'static str {
-        match self {
-            FilterTimeOp::WithinDays => crate::i18n::trc("最近 N 天内"),
-            FilterTimeOp::OlderThanDays => crate::i18n::trc("早于 N 天前"),
-        }
-    }
-}
-
-/// 单个条件过滤的条件（T23）：图标、颜色、时间、属性。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum FilterCondition {
-    /// 含指定内置图标；`*` 表示任意图标
-    Icon { icon: String },
-    /// 文字色/背景色匹配指定值（比较忽略大小写与首尾空白）
-    Color {
-        field: FilterColorField,
-        hex: String,
-    },
-    /// 相对当前时间的创建/修改时间条件
-    Time {
-        field: FilterTimeField,
-        op: FilterTimeOp,
-        days: u32,
-    },
-    /// 含指定属性键；`value` 为 `Some` 时要求值完全相等，`None` 仅要求键存在
-    Attribute { key: String, value: Option<String> },
-}
-
-impl FilterCondition {
-    /// 条件类型的中文名（UI/状态提示）。
-    pub fn kind_label(&self) -> &'static str {
-        match self {
-            FilterCondition::Icon { .. } => crate::i18n::trc("图标"),
-            FilterCondition::Color { .. } => crate::i18n::trc("颜色"),
-            FilterCondition::Time { .. } => crate::i18n::trc("时间"),
-            FilterCondition::Attribute { .. } => crate::i18n::trc("属性"),
-        }
-    }
-
-    /// 判断节点是否满足本条件；`now_ms` 为当前 UTC 毫秒（便于测试注入）。
-    pub fn matches(&self, node: &Node, now_ms: i64) -> bool {
-        match self {
-            FilterCondition::Icon { icon } => {
-                let icon = icon.trim();
-                if icon == "*" {
-                    !node.icons.is_empty()
-                } else if icon.is_empty() {
-                    false
-                } else {
-                    node.icons.iter().any(|code| code == icon)
-                }
-            }
-            FilterCondition::Color { field, hex } => {
-                let target = hex.trim();
-                if target.is_empty() {
-                    return false;
-                }
-                let matches = |value: &Option<String>| {
-                    value
-                        .as_deref()
-                        .map(|v| v.trim().eq_ignore_ascii_case(target))
-                        .unwrap_or(false)
-                };
-                match field {
-                    FilterColorField::Text => matches(&node.color),
-                    FilterColorField::Background => matches(&node.background),
-                    FilterColorField::Any => matches(&node.color) || matches(&node.background),
-                }
-            }
-            FilterCondition::Time { field, op, days } => {
-                let raw = match field {
-                    FilterTimeField::Created => node.created.as_deref(),
-                    FilterTimeField::Modified => node.modified.as_deref(),
-                };
-                let Some(stamp) = raw.and_then(parse_node_timestamp) else {
-                    return false;
-                };
-                let window = i64::from(*days).saturating_mul(86_400_000);
-                let threshold = now_ms.saturating_sub(window);
-                match op {
-                    FilterTimeOp::WithinDays => stamp >= threshold,
-                    FilterTimeOp::OlderThanDays => stamp < threshold,
-                }
-            }
-            FilterCondition::Attribute { key, value } => {
-                let key = key.trim();
-                if key.is_empty() {
-                    return false;
-                }
-                node.attributes.iter().any(|(k, v)| {
-                    k == key && value.as_deref().map(|want| v == want).unwrap_or(true)
-                })
-            }
-        }
-    }
-
-    /// 一行中文摘要（预设列表/状态显示）。
-    pub fn summary(&self) -> String {
-        match self {
-            FilterCondition::Icon { icon } => {
-                if icon.trim() == "*" {
-                    crate::i18n::trc("含任意图标").to_string()
-                } else {
-                    crate::ui_fmt!("图标 = {}", icon.trim())
-                }
-            }
-            FilterCondition::Color { field, hex } => {
-                crate::ui_fmt!("{} = {}", field.label(), hex.trim())
-            }
-            FilterCondition::Time { field, op, days } => {
-                format!(
-                    "{} {}",
-                    field.label(),
-                    op.label().replace('N', &days.to_string())
-                )
-            }
-            FilterCondition::Attribute { key, value } => match value {
-                Some(v) => crate::ui_fmt!("属性 {} = {v}", key.trim()),
-                None => crate::ui_fmt!("存在属性 {}", key.trim()),
-            },
-        }
-    }
-}
-
-/// 保存的过滤预设（T23）；JSON 单行用于偏好文件持久化。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FilterPreset {
-    pub name: String,
-    pub logic: FilterLogic,
-    pub conditions: Vec<FilterCondition>,
-}
-
-impl FilterPreset {
-    /// 构造一个预设。
-    pub fn new(
-        name: impl Into<String>,
-        logic: FilterLogic,
-        conditions: Vec<FilterCondition>,
-    ) -> Self {
-        Self {
-            name: name.into(),
-            logic,
-            conditions,
-        }
-    }
-
-    /// 序列化为单行 JSON（不包含换行；供偏好 `filter_preset=` 行使用；T23）。
-    pub fn to_json(&self) -> String {
-        let conditions: Vec<serde_json::Value> = self
-            .conditions
-            .iter()
-            .map(|condition| match condition {
-                FilterCondition::Icon { icon } => {
-                    serde_json::json!({"kind": "icon", "icon": icon})
-                }
-                FilterCondition::Color { field, hex } => {
-                    let field = match field {
-                        FilterColorField::Text => "text",
-                        FilterColorField::Background => "background",
-                        FilterColorField::Any => "any",
-                    };
-                    serde_json::json!({"kind": "color", "field": field, "hex": hex})
-                }
-                FilterCondition::Time { field, op, days } => {
-                    let field = match field {
-                        FilterTimeField::Created => "created",
-                        FilterTimeField::Modified => "modified",
-                    };
-                    let op = match op {
-                        FilterTimeOp::WithinDays => "within",
-                        FilterTimeOp::OlderThanDays => "older",
-                    };
-                    serde_json::json!({"kind": "time", "field": field, "op": op, "days": days})
-                }
-                FilterCondition::Attribute { key, value } => {
-                    serde_json::json!({"kind": "attr", "key": key, "value": value})
-                }
-            })
-            .collect();
-        serde_json::json!({
-            "name": self.name,
-            "logic": match self.logic {
-                FilterLogic::And => "and",
-                FilterLogic::Or => "or",
-            },
-            "conditions": conditions,
-        })
-        .to_string()
-    }
-
-    /// 从单行 JSON 解析预设；格式错误或字段缺失返回 `None`（不 panic，T23）。
-    pub fn from_json(text: &str) -> Option<Self> {
-        let value: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
-        let object = value.as_object()?;
-        let name = object.get("name")?.as_str()?.trim().to_string();
-        if name.is_empty() {
-            return None;
-        }
-        let logic = match object.get("logic").and_then(|v| v.as_str()) {
-            Some("or") => FilterLogic::Or,
-            Some("and") | None => FilterLogic::And,
-            _ => return None,
-        };
-        let raw_conditions = object.get("conditions")?.as_array()?;
-        let mut conditions = Vec::with_capacity(raw_conditions.len());
-        for item in raw_conditions {
-            let obj = item.as_object()?;
-            let condition = match obj.get("kind")?.as_str()? {
-                "icon" => FilterCondition::Icon {
-                    icon: obj.get("icon")?.as_str()?.to_string(),
-                },
-                "color" => {
-                    let field = match obj.get("field")?.as_str()? {
-                        "text" => FilterColorField::Text,
-                        "background" => FilterColorField::Background,
-                        "any" => FilterColorField::Any,
-                        _ => return None,
-                    };
-                    FilterCondition::Color {
-                        field,
-                        hex: obj.get("hex")?.as_str()?.to_string(),
-                    }
-                }
-                "time" => {
-                    let field = match obj.get("field")?.as_str()? {
-                        "created" => FilterTimeField::Created,
-                        "modified" => FilterTimeField::Modified,
-                        _ => return None,
-                    };
-                    let op = match obj.get("op")?.as_str()? {
-                        "within" => FilterTimeOp::WithinDays,
-                        "older" => FilterTimeOp::OlderThanDays,
-                        _ => return None,
-                    };
-                    let days = obj.get("days")?.as_u64()?.min(u64::from(u32::MAX)) as u32;
-                    FilterCondition::Time { field, op, days }
-                }
-                "attr" => {
-                    let key = obj.get("key")?.as_str()?.to_string();
-                    let value = match obj.get("value") {
-                        None | Some(serde_json::Value::Null) => None,
-                        Some(v) => Some(v.as_str()?.to_string()),
-                    };
-                    FilterCondition::Attribute { key, value }
-                }
-                _ => return None,
-            };
-            conditions.push(condition);
-        }
-        Some(FilterPreset {
-            name,
-            logic,
-            conditions,
-        })
-    }
-}
+/// 条件过滤（T23/V-01）：类型、匹配与预设实现集中在 `filter` 模块。
+pub use crate::filter::{
+    FilterColorField, FilterCondition, FilterLogic, FilterPreset, FilterTimeField, FilterTimeOp,
+};
 
 /// 克隆组（T42 / N-02）：多个成员根节点保持完整子树内容同步。
 ///
@@ -1769,7 +1447,7 @@ impl MindMap {
             if n.filter_hidden {
                 return 0;
             }
-            if n.folded {
+            if n.is_folded_for_view() {
                 1
             } else {
                 1 + n.children.iter().map(count).sum::<usize>()
@@ -2621,73 +2299,6 @@ impl MindMap {
         } else {
             Vec::new()
         }
-    }
-
-    /// 计算满足条件过滤的节点 id（先序文档顺序；T23）。
-    ///
-    /// - `logic = And`：所有条件都满足；`Or`：任一条件满足；
-    /// - 条件为空返回空列表（由调用方提示添加条件）；
-    /// - 只读取节点内容/时间/属性，不修改地图，也不受折叠或过滤隐藏标记影响。
-    pub fn filter_matches(
-        &self,
-        conditions: &[FilterCondition],
-        logic: FilterLogic,
-        now_ms: i64,
-    ) -> Vec<NodeId> {
-        if conditions.is_empty() {
-            return Vec::new();
-        }
-        let mut matches = Vec::new();
-        self.for_each(|node| {
-            let hit = match logic {
-                FilterLogic::And => conditions.iter().all(|c| c.matches(node, now_ms)),
-                FilterLogic::Or => conditions.iter().any(|c| c.matches(node, now_ms)),
-            };
-            if hit {
-                matches.push(node.id);
-            }
-        });
-        matches
-    }
-
-    /// 应用过滤视图可见性（T23）：仅匹配节点及其全部祖先可见，其余节点临时隐藏。
-    ///
-    /// 根节点始终可见；无匹配时只保留根节点。仅设置运行期 `filter_hidden` 临时标记，
-    /// 不修改文档内容、时间戳、折叠或撤销栈。返回可见节点数。
-    pub fn apply_filter_visibility(&mut self, matches: &[NodeId]) -> usize {
-        let matched: HashSet<NodeId> = matches.iter().copied().collect();
-        fn rec(node: &mut Node, matched: &HashSet<NodeId>, is_root: bool) -> (bool, usize) {
-            let mut has_match = matched.contains(&node.id);
-            let mut visible = 0usize;
-            for child in &mut node.children {
-                let (child_has, child_visible) = rec(child, matched, false);
-                if child_has {
-                    has_match = true;
-                    visible += child_visible;
-                }
-            }
-            node.filter_hidden = !has_match && !is_root;
-            if !node.filter_hidden {
-                visible += 1;
-            }
-            (has_match, visible)
-        }
-        rec(&mut self.root, &matched, true).1
-    }
-
-    /// 清除所有条件过滤临时隐藏标记；返回此前是否存在隐藏节点（T23）。
-    pub fn clear_filter_visibility(&mut self) -> bool {
-        fn rec(node: &mut Node) -> bool {
-            let mut had = node.filter_hidden;
-            node.filter_hidden = false;
-            for child in &mut node.children {
-                if rec(child) {
-                    had = true;
-                }
-            }
-            had
-        }
-        rec(&mut self.root)
     }
 
     /// 把单个节点及其子树格式化为缩进大纲文本（用于同步写入系统剪贴板）。

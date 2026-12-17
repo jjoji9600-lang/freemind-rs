@@ -5,6 +5,7 @@ use crate::app::{
     LinkOpenKind, LinkTarget, TextImportKind,
 };
 use crate::commands::{self, CommandId};
+use crate::filter::FilterCompareOp;
 use crate::i18n::{tr, Language, UiLocale};
 use crate::icons;
 use crate::layout::LayoutMode;
@@ -143,6 +144,251 @@ enum FilterPanelAction {
     SavePreset(String),
     LoadPreset(String),
     DeletePreset(String),
+    LoadMmfilter,
+    SaveMmfilter,
+}
+
+/// V-01：条件字段编辑区（顶层条件与 NOT 包裹的简单条件共用；Group 只读摘要）。
+fn filter_condition_editor_ui(
+    ui: &mut Ui,
+    condition: &mut FilterCondition,
+    index: usize,
+    depth: usize,
+) {
+    match condition {
+        FilterCondition::Icon { icon } => {
+            let selected = if icon.trim() == "*" {
+                crate::i18n::trc("任意图标").to_string()
+            } else if icon.trim().is_empty() {
+                crate::i18n::trc("选择图标…").to_string()
+            } else {
+                icon.clone()
+            };
+            egui::ComboBox::from_id_salt(("filter_icon", index, depth))
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(icon, "*".to_string(), crate::i18n::trc("任意图标"));
+                    for def in icons::CATALOG {
+                        ui.selectable_value(
+                            icon,
+                            def.code.to_string(),
+                            format!("{} ({})", def.label, def.code),
+                        );
+                    }
+                });
+        }
+        FilterCondition::IconNotContained { icon } => {
+            let selected = if icon.trim() == "*" {
+                crate::i18n::trc("任意图标（无图标）").to_string()
+            } else if icon.trim().is_empty() {
+                crate::i18n::trc("选择图标…").to_string()
+            } else {
+                icon.clone()
+            };
+            egui::ComboBox::from_id_salt(("filter_icon_not", index, depth))
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        icon,
+                        "*".to_string(),
+                        crate::i18n::trc("任意图标（无图标）"),
+                    );
+                    for def in icons::CATALOG {
+                        ui.selectable_value(
+                            icon,
+                            def.code.to_string(),
+                            format!("{} ({})", def.label, def.code),
+                        );
+                    }
+                });
+        }
+        FilterCondition::Color { field, hex } => {
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt(("filter_color_field", index, depth))
+                    .selected_text(field.label())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            field,
+                            FilterColorField::Text,
+                            crate::i18n::trc("文字色"),
+                        );
+                        ui.selectable_value(
+                            field,
+                            FilterColorField::Background,
+                            crate::i18n::trc("背景色"),
+                        );
+                        ui.selectable_value(
+                            field,
+                            FilterColorField::Any,
+                            crate::i18n::trc("文字或背景色"),
+                        );
+                    });
+                ui.add(
+                    egui::TextEdit::singleline(hex)
+                        .desired_width(120.0)
+                        .hint_text(crate::i18n::trc("#ff0000 或颜色名")),
+                );
+            });
+        }
+        FilterCondition::Time { field, op, days } => {
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt(("filter_time_field", index, depth))
+                    .selected_text(field.label())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            field,
+                            FilterTimeField::Modified,
+                            crate::i18n::trc("修改时间"),
+                        );
+                        ui.selectable_value(
+                            field,
+                            FilterTimeField::Created,
+                            crate::i18n::trc("创建时间"),
+                        );
+                    });
+                egui::ComboBox::from_id_salt(("filter_time_op", index, depth))
+                    .selected_text(op.label())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            op,
+                            FilterTimeOp::WithinDays,
+                            crate::i18n::trc("最近 N 天内"),
+                        );
+                        ui.selectable_value(
+                            op,
+                            FilterTimeOp::OlderThanDays,
+                            crate::i18n::trc("早于 N 天前"),
+                        );
+                    });
+                ui.add(
+                    egui::DragValue::new(days)
+                        .range(0..=36500)
+                        .suffix(crate::i18n::trc(" 天")),
+                );
+            });
+        }
+        FilterCondition::Attribute { key, value } => {
+            ui.horizontal(|ui| {
+                ui.label(crate::i18n::trc("键"));
+                ui.add(
+                    egui::TextEdit::singleline(key)
+                        .desired_width(90.0)
+                        .hint_text(crate::i18n::trc("属性名")),
+                );
+                ui.label(crate::i18n::trc("值"));
+                let mut text = value.clone().unwrap_or_default();
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut text)
+                        .desired_width(100.0)
+                        .hint_text(crate::i18n::trc("留空=仅要求存在")),
+                );
+                if resp.changed() {
+                    *value = if text.is_empty() { None } else { Some(text) };
+                }
+            });
+        }
+        FilterCondition::Text {
+            op,
+            value,
+            ignore_case,
+        } => {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(crate::i18n::trc("操作"));
+                egui::ComboBox::from_id_salt(("filter_text_op", index, depth))
+                    .selected_text(op.label())
+                    .show_ui(ui, |ui| {
+                        for candidate in FilterCompareOp::TEXT_ALL {
+                            ui.selectable_value(op, candidate, candidate.label());
+                        }
+                    });
+                ui.label(crate::i18n::trc("值"));
+                ui.add(
+                    egui::TextEdit::singleline(value)
+                        .desired_width(140.0)
+                        .hint_text(crate::i18n::trc("文字内容（“包含”为空时不匹配）")),
+                );
+                ui.checkbox(ignore_case, crate::i18n::trc("忽略大小写"));
+            });
+        }
+        FilterCondition::AttributeNotExists { key } => {
+            ui.horizontal(|ui| {
+                ui.label(crate::i18n::trc("键"));
+                ui.add(
+                    egui::TextEdit::singleline(key)
+                        .desired_width(120.0)
+                        .hint_text(crate::i18n::trc("属性名")),
+                );
+            });
+        }
+        FilterCondition::AttributeCompare {
+            key,
+            op,
+            value,
+            ignore_case,
+        } => {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(crate::i18n::trc("键"));
+                ui.add(
+                    egui::TextEdit::singleline(key)
+                        .desired_width(80.0)
+                        .hint_text(crate::i18n::trc("属性名")),
+                );
+                egui::ComboBox::from_id_salt(("filter_attr_op", index, depth))
+                    .selected_text(op.label())
+                    .show_ui(ui, |ui| {
+                        for candidate in FilterCompareOp::ATTRIBUTE_ALL {
+                            ui.selectable_value(op, candidate, candidate.label());
+                        }
+                    });
+                ui.label(crate::i18n::trc("值"));
+                ui.add(
+                    egui::TextEdit::singleline(value)
+                        .desired_width(100.0)
+                        .hint_text(crate::i18n::trc("比较值（数值按数值比较）")),
+                );
+                ui.checkbox(ignore_case, crate::i18n::trc("忽略大小写"));
+            });
+        }
+        FilterCondition::Selected => {
+            ui.label(crate::i18n::trc(
+                "仅匹配当前选区/选中节点（应用过滤时记录当前选区；空选区不匹配）",
+            ));
+        }
+        FilterCondition::Not(inner) => {
+            ui.label(crate::i18n::trc("NOT：对子条件取反"));
+            match inner.as_mut() {
+                FilterCondition::Group { logic, conditions } => {
+                    filter_group_summary_ui(ui, *logic, conditions, depth + 1);
+                }
+                other => filter_condition_editor_ui(ui, other, index, depth + 1),
+            }
+        }
+        FilterCondition::Group { logic, conditions } => {
+            filter_group_summary_ui(ui, *logic, conditions, depth + 1);
+        }
+    }
+}
+
+/// V-01：嵌套组合条件摘要（来自 .mmfilter 或条件取反；当前只读，可删除或整体 NOT）。
+fn filter_group_summary_ui(
+    ui: &mut Ui,
+    logic: FilterLogic,
+    conditions: &[FilterCondition],
+    depth: usize,
+) {
+    ui.label(crate::ui_fmt!(
+        "组合条件（{} · {} 项，只读；可删除或 NOT 整个组合）",
+        logic.label(),
+        conditions.len()
+    ));
+    for (index, condition) in conditions.iter().enumerate() {
+        ui.label(format!(
+            "{}{}. {}",
+            "  ".repeat(depth),
+            index + 1,
+            condition.summary()
+        ));
+    }
 }
 
 /// 样式面板字体预设（T32）。`None` 表示跟随系统默认字体。
@@ -2651,7 +2897,7 @@ impl FreemindApp {
             .show(ctx, |ui| {
                 ui.label(
                     egui::RichText::new(
-                        crate::i18n::trc("按图标、颜色、时间或属性筛选；应用后仅显示匹配项及其祖先，清除后恢复完整视图。"),
+                        crate::i18n::trc("按图标、颜色、时间、属性、文字或当前选区筛选；支持单个/整体 NOT、显示后代与视图展开。"),
                     )
                     .small()
                     .color(muted),
@@ -2665,16 +2911,54 @@ impl FreemindApp {
                     );
                     ui.selectable_value(&mut self.filter.logic, FilterLogic::Or, crate::i18n::trc("OR（任一满足）"));
                 });
+                ui.checkbox(
+                    &mut self.filter.negate,
+                    crate::i18n::trc("NOT：取反整个过滤结果"),
+                )
+                .on_hover_text(crate::i18n::trc(
+                    "对 AND/OR 组合后的整体结果取反；单个条件取反请用条件行的 NOT",
+                ));
+                ui.checkbox(
+                    &mut self.filter.show_descendants,
+                    crate::i18n::trc("显示匹配项的后代"),
+                )
+                .on_hover_text(crate::i18n::trc(
+                    "匹配节点的后代也显示（FreeMind Show Descendants）；祖先仍显示",
+                ));
+                ui.checkbox(
+                    &mut self.filter.unfold_ancestors,
+                    crate::i18n::trc("展开过滤节点（仅视图）"),
+                )
+                .on_hover_text(crate::i18n::trc(
+                    "在视图层临时展开过滤祖先/匹配节点；不修改文档折叠、脏标记或撤销栈",
+                ));
                 ui.separator();
                 ui.label(
                     egui::RichText::new(crate::ui_fmt!("条件（{} 项）", self.filter.conditions.len()))
                         .strong(),
                 );
                 let mut remove_index: Option<usize> = None;
+                let mut toggle_not_index: Option<usize> = None;
                 for (i, condition) in self.filter.conditions.iter_mut().enumerate() {
                     ui.group(|ui| {
                         ui.horizontal(|ui| {
-                            ui.label(format!("{} · {}", i + 1, condition.kind_label()));
+                            let is_not = matches!(condition, FilterCondition::Not(_));
+                            if ui
+                                .selectable_label(is_not, "NOT")
+                                .on_hover_text(crate::i18n::trc("取反该条件（NOT）"))
+                                .clicked()
+                            {
+                                toggle_not_index = Some(i);
+                            }
+                            if let FilterCondition::Not(inner) = &*condition {
+                                ui.label(format!(
+                                    "{} · NOT · {}",
+                                    i + 1,
+                                    inner.kind_label()
+                                ));
+                            } else {
+                                ui.label(format!("{} · {}", i + 1, condition.kind_label()));
+                            }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -2684,7 +2968,17 @@ impl FreemindApp {
                                 },
                             );
                         });
-                        match condition {
+                        if matches!(
+                            condition,
+                            FilterCondition::Text { .. }
+                                | FilterCondition::IconNotContained { .. }
+                                | FilterCondition::AttributeNotExists { .. }
+                                | FilterCondition::AttributeCompare { .. }
+                                | FilterCondition::Selected
+                        ) {
+                            filter_condition_editor_ui(ui, condition, i, 0);
+                        } else {
+                            match condition {
                             FilterCondition::Icon { icon } => {
                                 let selected = if icon.trim() == "*" {
                                     crate::i18n::trc("任意图标").to_string()
@@ -2791,12 +3085,36 @@ impl FreemindApp {
                                     }
                                 });
                             }
+                            FilterCondition::Not(inner) => {
+                                ui.label(crate::i18n::trc("NOT：对子条件取反"));
+                                match inner.as_mut() {
+                                    FilterCondition::Group { logic, conditions } => {
+                                        filter_group_summary_ui(ui, *logic, conditions, 1);
+                                    }
+                                    other => filter_condition_editor_ui(ui, other, i, 1),
+                                }
+                            }
+                            FilterCondition::Group { logic, conditions } => {
+                                filter_group_summary_ui(ui, *logic, conditions, 1);
+                            }
+                            _ => {}
+                        }
                         }
                     });
                 }
                 if let Some(index) = remove_index {
                     if index < self.filter.conditions.len() {
                         self.filter.conditions.remove(index);
+                    }
+                }
+                if let Some(index) = toggle_not_index {
+                    if let Some(slot) = self.filter.conditions.get_mut(index) {
+                        let current =
+                            std::mem::replace(slot, FilterCondition::Selected);
+                        *slot = match current {
+                            FilterCondition::Not(inner) => *inner,
+                            other => FilterCondition::Not(Box::new(other)),
+                        };
                     }
                 }
                 ui.horizontal_wrapped(|ui| {
@@ -2823,6 +3141,37 @@ impl FreemindApp {
                             key: String::new(),
                             value: None,
                         });
+                    }
+                    if ui.button(crate::i18n::trc("＋ 文字条件")).clicked() {
+                        self.filter.conditions.push(FilterCondition::Text {
+                            op: FilterCompareOp::Contains,
+                            value: String::new(),
+                            ignore_case: false,
+                        });
+                    }
+                    if ui.button(crate::i18n::trc("＋ 图标不含")).clicked() {
+                        self.filter.conditions
+                            .push(FilterCondition::IconNotContained {
+                                icon: "idea".to_string(),
+                            });
+                    }
+                    if ui.button(crate::i18n::trc("＋ 属性不存在")).clicked() {
+                        self.filter.conditions
+                            .push(FilterCondition::AttributeNotExists {
+                                key: String::new(),
+                            });
+                    }
+                    if ui.button(crate::i18n::trc("＋ 属性比较")).clicked() {
+                        self.filter.conditions
+                            .push(FilterCondition::AttributeCompare {
+                                key: String::new(),
+                                op: FilterCompareOp::Eq,
+                                value: String::new(),
+                                ignore_case: false,
+                            });
+                    }
+                    if ui.button(crate::i18n::trc("＋ 选区条件")).clicked() {
+                        self.filter.conditions.push(FilterCondition::Selected);
                     }
                 });
                 ui.separator();
@@ -2861,6 +3210,34 @@ impl FreemindApp {
                 };
                 ui.label(egui::RichText::new(status).small().color(muted));
                 ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button(crate::i18n::trc("加载 .mmfilter…"))
+                        .on_hover_text(crate::i18n::trc(
+                            "加载 FreeMind 1.0.1 条件过滤文件；损坏文件不修改当前过滤",
+                        ))
+                        .clicked()
+                    {
+                        action = Some(FilterPanelAction::LoadMmfilter);
+                    }
+                    if ui
+                        .button(crate::i18n::trc("保存 .mmfilter…"))
+                        .on_hover_text(crate::i18n::trc(
+                            "导出当前条件为 FreeMind .mmfilter（不含选区/颜色/时间条件）",
+                        ))
+                        .clicked()
+                    {
+                        action = Some(FilterPanelAction::SaveMmfilter);
+                    }
+                    ui.label(
+                        egui::RichText::new(crate::i18n::trc(
+                            "FreeMind .mmfilter 仅含文字/图标/属性与 AND-OR/NOT；选区、颜色、时间请用本应用预设。",
+                        ))
+                        .small()
+                        .color(muted),
+                    );
+                });
+                ui.separator();
                 ui.label(egui::RichText::new(crate::i18n::trc("保存预设")).strong());
                 ui.horizontal(|ui| {
                     ui.add(
@@ -2887,10 +3264,23 @@ impl FreemindApp {
                         .map(|preset| {
                             let summary: Vec<String> =
                                 preset.conditions.iter().map(|c| c.summary()).collect();
+                            let mut flags = String::new();
+                            if preset.negate {
+                                flags.push_str("NOT ");
+                            }
+                            if preset.show_descendants {
+                                flags.push_str(crate::i18n::trc("显示匹配项的后代"));
+                                flags.push(' ');
+                            }
+                            if preset.unfold_ancestors {
+                                flags.push_str(crate::i18n::trc("展开过滤节点（仅视图）"));
+                                flags.push(' ');
+                            }
                             (
                                 preset.name.clone(),
                                 format!(
-                                    "{} · {} · {}",
+                                    "{}{} · {} · {}",
+                                    flags,
                                     preset.logic.label(),
                                     preset.conditions.len(),
                                     summary.join("；")
@@ -2928,6 +3318,12 @@ impl FreemindApp {
             }
             Some(FilterPanelAction::DeletePreset(name)) => {
                 self.delete_filter_preset(&name, ctx);
+            }
+            Some(FilterPanelAction::LoadMmfilter) => {
+                self.load_filter_mmfilter_dialog(ctx);
+            }
+            Some(FilterPanelAction::SaveMmfilter) => {
+                self.save_filter_mmfilter_dialog(ctx);
             }
             None => {}
         }
@@ -3449,7 +3845,7 @@ impl FreemindApp {
                         let has_visible_children = node.children.iter().any(|c| !c.filter_hidden);
                         if has_visible_children {
                             // 使用 +/- 文本而非撞字体缺字的三角符号，折叠状态与画布/侧栏同步。
-                            let arrow = if node.folded { "+" } else { "-" };
+                            let arrow = if node.is_folded_for_view() { "+" } else { "-" };
                             if ui
                                 .small_button(arrow)
                                 .on_hover_text(crate::i18n::trc("折叠/展开（与画布同步）"))
@@ -9683,10 +10079,10 @@ fn collect_outline_rows(node: &Node, depth: u32, rows: &mut Vec<OutlineRow>) {
         id: node.id,
         depth,
         has_children: has_visible_children,
-        folded: node.folded,
+        folded: node.is_folded_for_view(),
         label,
     });
-    if !node.folded {
+    if !node.is_folded_for_view() {
         for c in &node.children {
             // T23：条件过滤隐藏的子树不显示在大纲中。
             if c.filter_hidden {

@@ -1409,7 +1409,7 @@ impl FreemindApp {
         let Some(pb) = self.layout.boxes.get(&parent.id) else {
             return;
         };
-        if parent.folded || parent.children.is_empty() {
+        if parent.is_folded_for_view() || parent.children.is_empty() {
             return;
         }
         // 描边宽度随缩放增大，子树裁剪余量按最大边宽（theme 中上限 8.0）计算。
@@ -1481,7 +1481,7 @@ impl FreemindApp {
                     }
                 }
             }
-            if !c.folded && vp.intersects(cb.subtree_bounds) {
+            if !c.is_folded_for_view() && vp.intersects(cb.subtree_bounds) {
                 self.collect_edges_rec(shapes, c, canvas, zoom);
             }
         }
@@ -2220,7 +2220,7 @@ fn visit_visible_nodes<'a, F>(
     if vp.intersects(nb.rect) || nb.attr_rect.map(|ar| vp.intersects(ar)).unwrap_or(false) {
         f(node, nb, index);
     }
-    if node.folded {
+    if node.is_folded_for_view() {
         return;
     }
     for (i, c) in node.children.iter().enumerate() {
@@ -2691,7 +2691,7 @@ mod tests {
         {
             out.push((node.id, index));
         }
-        if node.folded {
+        if node.is_folded_for_view() {
             return;
         }
         for (i, c) in node.children.iter().enumerate() {

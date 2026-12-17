@@ -759,7 +759,7 @@ impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
             attr: attr_size_for(n, self.registry),
         };
         self.sizes.insert(n.id, metrics);
-        if n.folded {
+        if n.is_folded_for_view() {
             return;
         }
         for c in &n.children {
@@ -774,7 +774,7 @@ impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
     fn calc_block(&mut self, n: &Node) {
         let own_h = self.sizes[&n.id].outer_h();
         // T23：过滤隐藏的兄弟不占据高度，也不产生间距。
-        if n.folded || !n.children.iter().any(|c| !c.filter_hidden) {
+        if n.is_folded_for_view() || !n.children.iter().any(|c| !c.filter_hidden) {
             self.block_h.insert(n.id, own_h);
             return;
         }
@@ -799,7 +799,7 @@ impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
         let metrics = self.sizes[&root.id];
         let (rect, attr_rect) = node_rects(0.0, 0.0, &metrics);
         let outer_w = metrics.outer_w();
-        let hidden = if root.folded {
+        let hidden = if root.is_folded_for_view() {
             root.children.iter().filter(|c| !c.filter_hidden).count()
         } else {
             0
@@ -816,7 +816,7 @@ impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
                 subtree_bounds: attr_rect.map(|ar| rect.union(ar)).unwrap_or(rect),
             },
         );
-        if root.folded {
+        if root.is_folded_for_view() {
             return;
         }
 
@@ -901,7 +901,7 @@ impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
         let metrics = self.sizes[&n.id];
         let (rect, attr_rect) = node_rects(cx, cy, &metrics);
         let outer_w = metrics.outer_w();
-        let hidden = if n.folded {
+        let hidden = if n.is_folded_for_view() {
             n.children.iter().filter(|c| !c.filter_hidden).count()
         } else {
             0
@@ -919,7 +919,7 @@ impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
             },
         );
         let mut subtree = attr_rect.map(|ar| rect.union(ar)).unwrap_or(rect);
-        if n.folded || !n.children.iter().any(|c| !c.filter_hidden) {
+        if n.is_folded_for_view() || !n.children.iter().any(|c| !c.filter_hidden) {
             return subtree;
         }
 
@@ -987,7 +987,7 @@ impl<K: Fn(&Node, f32) -> MeasureKey, M: Fn(&Node, f32) -> Vec2> CachedBuilder<'
             bubble_size.y + attr_size.map(|a| a.y).unwrap_or(0.0),
         );
         let (block_h, subtree_len) =
-            if node.folded || !node.children.iter().any(|c| !c.filter_hidden) {
+            if node.is_folded_for_view() || !node.children.iter().any(|c| !c.filter_hidden) {
                 (own_size.y, 1u32)
             } else {
                 // 累加顺序与旧实现 calc_block 完全一致：先间隔、再加子块高度，最后与自身高度取大。
@@ -1027,12 +1027,12 @@ impl<K: Fn(&Node, f32) -> MeasureKey, M: Fn(&Node, f32) -> Vec2> CachedBuilder<'
         };
         let (rect, attr_rect) = node_rects(0.0, 0.0, &metrics);
         let outer_w = m.own_size.x;
-        let hidden = if root.folded {
+        let hidden = if root.is_folded_for_view() {
             root.children.iter().filter(|c| !c.filter_hidden).count()
         } else {
             0
         };
-        if root.folded {
+        if root.is_folded_for_view() {
             boxes.insert(
                 root.id,
                 NodeBox {
@@ -1168,13 +1168,13 @@ impl<K: Fn(&Node, f32) -> MeasureKey, M: Fn(&Node, f32) -> Vec2> CachedBuilder<'
             attr: m.attr_size,
         };
         let (rect, attr_rect) = node_rects(cx, cy, &metrics);
-        let hidden = if node.folded {
+        let hidden = if node.is_folded_for_view() {
             node.children.iter().filter(|c| !c.filter_hidden).count()
         } else {
             0
         };
         let mut subtree = attr_rect.map(|ar| rect.union(ar)).unwrap_or(rect);
-        if !node.folded && node.children.iter().any(|c| !c.filter_hidden) {
+        if !node.is_folded_for_view() && node.children.iter().any(|c| !c.filter_hidden) {
             let block_top = cy - m.block_h / 2.0;
             let mut y = block_top;
             let mut cidx = idx + 1;

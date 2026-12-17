@@ -1193,6 +1193,7 @@ fn draw_node(
     node: &Node,
     nb: &NodeBox,
     style: &LayoutStyle,
+    registry: &crate::model::AttributeRegistry,
     ox: f32,
     oy: f32,
     base_dir: Option<&Path>,
@@ -1347,6 +1348,71 @@ fn draw_node(
             pal.branch_color(nb.branch),
         );
     }
+
+    // N-03：节点下方属性表（与画布/SVG/PNG 一致）
+    if let Some(attr_rect) = nb.attr_rect {
+        draw_attribute_table(canvas, node, attr_rect, registry, ox, oy, &pal);
+    }
+}
+
+/// 绘制节点属性表（N-03 PDF 矢量绘制：单元格底色/边框为矢量，文字可选中复制）。
+#[allow(clippy::too_many_arguments)]
+fn draw_attribute_table(
+    canvas: &mut PdfCanvas,
+    node: &Node,
+    attr_rect: Rect,
+    registry: &crate::model::AttributeRegistry,
+    ox: f32,
+    oy: f32,
+    pal: &crate::theme::MapPalette,
+) {
+    let Some(metrics) = crate::attributes::table_metrics(node, registry) else {
+        return;
+    };
+    let rows = crate::attributes::visible_attributes(node, registry);
+    let colors = crate::attributes::table_colors(pal);
+    let x = attr_rect.left() + ox;
+    let y = attr_rect.top() + oy;
+    let w = attr_rect.width();
+    let h = attr_rect.height();
+    let col0 = metrics.col_widths[0];
+    let row_h = metrics.row_height;
+    for (i, (name, value)) in rows.iter().enumerate() {
+        let top = y + i as f32 * row_h;
+        canvas.fill_color(if i % 2 == 0 {
+            colors.cell
+        } else {
+            colors.cell_alt
+        });
+        canvas.rect_path(x, top, w, row_h);
+        canvas.fill_path();
+        canvas.stroke_line(x + col0, top, x + col0, top + row_h, colors.border, 1.0);
+        canvas.stroke_line(x, top + row_h, x + w, top + row_h, colors.border, 1.0);
+        let baseline = top + row_h / 2.0 + metrics.font_size * 0.35;
+        for (ci, cell) in [(0usize, *name), (1usize, *value)] {
+            let cell_x = if ci == 0 { x } else { x + col0 };
+            let fitted =
+                crate::attributes::fit_cell_text(cell, metrics.font_size, metrics.col_widths[ci]);
+            if fitted.is_empty() {
+                continue;
+            }
+            canvas.draw_text(
+                cell_x + crate::attributes::ATTR_CELL_PAD_X,
+                baseline,
+                metrics.font_size,
+                colors.text,
+                false,
+                false,
+                TextAlign::Left,
+                &fitted,
+            );
+        }
+    }
+    canvas.rect_path(x, y, w, h);
+    canvas.stroke_color(colors.border);
+    canvas.line_width(1.0);
+    canvas.set_dash(&[], false);
+    canvas.stroke_path();
 }
 
 /// 富文本行：逐段写出文字并补下划线/删除线；返回结束 y（逻辑单位）。
@@ -1945,7 +2011,16 @@ pub(crate) fn export_pdf_bytes(
     draw_edges(&mut canvas, map, layout, style, ox, oy);
     map.for_each(|node| {
         if let Some(nb) = layout.boxes.get(&node.id) {
-            draw_node(&mut canvas, node, nb, style, ox, oy, base_dir);
+            draw_node(
+                &mut canvas,
+                node,
+                nb,
+                style,
+                &map.attribute_registry,
+                ox,
+                oy,
+                base_dir,
+            );
         }
     });
     draw_arrowlinks(&mut canvas, map, layout, ox, oy);
@@ -2034,7 +2109,16 @@ pub(crate) fn export_print_pages_bytes(
         draw_edges(&mut canvas, map, layout, style, ox, oy);
         map.for_each(|node| {
             if let Some(nb) = layout.boxes.get(&node.id) {
-                draw_node(&mut canvas, node, nb, style, ox, oy, base_dir);
+                draw_node(
+                    &mut canvas,
+                    node,
+                    nb,
+                    style,
+                    &map.attribute_registry,
+                    ox,
+                    oy,
+                    base_dir,
+                );
             }
         });
         draw_arrowlinks(&mut canvas, map, layout, ox, oy);

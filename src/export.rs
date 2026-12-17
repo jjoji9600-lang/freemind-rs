@@ -411,7 +411,16 @@ fn to_svg_document(
     draw_arrowlinks(map, layout, ox, oy, &mut arrows);
     map.for_each(|n| {
         if let Some(nb) = layout.boxes.get(&n.id) {
-            draw_svg_node(n, nb, style, ox, oy, base_dir, &mut nodes);
+            draw_svg_node(
+                n,
+                nb,
+                style,
+                &map.attribute_registry,
+                ox,
+                oy,
+                base_dir,
+                &mut nodes,
+            );
         }
     });
 
@@ -730,10 +739,12 @@ fn push_svg_arrowhead(out: &mut String, tip: (f32, f32), dir: (f32, f32), hex: &
     ));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_svg_node(
     node: &Node,
     nb: &crate::layout::NodeBox,
     style: &LayoutStyle,
+    registry: &crate::model::AttributeRegistry,
     ox: f32,
     oy: f32,
     base_dir: Option<&Path>,
@@ -888,6 +899,78 @@ fn draw_svg_node(
             nb.hidden_children
         ));
     }
+
+    // N-03：节点下方属性表（与画布/位图/PDF 共用同一显示规则与尺寸）
+    if let Some(attr_rect) = nb.attr_rect {
+        draw_svg_attribute_table(node, attr_rect, registry, ox, oy, &pal, out);
+    }
+}
+
+/// 生成节点属性表的 SVG 片段（N-03）。
+#[allow(clippy::too_many_arguments)]
+fn draw_svg_attribute_table(
+    node: &Node,
+    attr_rect: Rect,
+    registry: &crate::model::AttributeRegistry,
+    ox: f32,
+    oy: f32,
+    pal: &theme::MapPalette,
+    out: &mut String,
+) {
+    let Some(metrics) = crate::attributes::table_metrics(node, registry) else {
+        return;
+    };
+    let rows = crate::attributes::visible_attributes(node, registry);
+    let colors = crate::attributes::table_colors(pal);
+    let x = attr_rect.left() + ox;
+    let y = attr_rect.top() + oy;
+    let w = attr_rect.width();
+    let h = attr_rect.height();
+    let col0 = metrics.col_widths[0];
+    let row_h = metrics.row_height;
+    let border_hex = theme::to_hex(colors.border);
+    let text_hex = theme::to_hex(colors.text);
+    for (i, (name, value)) in rows.iter().enumerate() {
+        let top = y + i as f32 * row_h;
+        let bg = theme::to_hex(if i % 2 == 0 {
+            colors.cell
+        } else {
+            colors.cell_alt
+        });
+        out.push_str(&format!(
+            "<rect x=\"{x:.1}\" y=\"{top:.1}\" width=\"{w:.1}\" height=\"{row_h:.1}\" fill=\"{bg}\"/>\n"
+        ));
+        out.push_str(&format!(
+            "<line x1=\"{:.1}\" y1=\"{top:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"{border_hex}\" stroke-width=\"1\"/>\n",
+            x + col0,
+            x + col0,
+            top + row_h
+        ));
+        out.push_str(&format!(
+            "<line x1=\"{x:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"{border_hex}\" stroke-width=\"1\"/>\n",
+            top + row_h,
+            x + w,
+            top + row_h
+        ));
+        let baseline = top + row_h / 2.0 + metrics.font_size * 0.35;
+        for (ci, cell) in [(0usize, *name), (1usize, *value)] {
+            let cell_x = if ci == 0 { x } else { x + col0 };
+            let fitted =
+                crate::attributes::fit_cell_text(cell, metrics.font_size, metrics.col_widths[ci]);
+            if fitted.is_empty() {
+                continue;
+            }
+            out.push_str(&format!(
+                "<text x=\"{:.1}\" y=\"{baseline:.1}\" font-size=\"{:.1}\" fill=\"{text_hex}\" text-anchor=\"start\">{}</text>\n",
+                cell_x + crate::attributes::ATTR_CELL_PAD_X,
+                metrics.font_size,
+                esc_xml(&fitted)
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "<rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" fill=\"none\" stroke=\"{border_hex}\" stroke-width=\"1\"/>\n"
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -1599,6 +1682,7 @@ fn paint_export_node(
     node: &Node,
     nb: &crate::layout::NodeBox,
     style: &LayoutStyle,
+    registry: &crate::model::AttributeRegistry,
     base_dir: Option<&Path>,
     ox: f32,
     oy: f32,
@@ -1751,6 +1835,89 @@ fn paint_export_node(
             pal.branch_color(nb.branch),
         );
     }
+
+    // N-03：节点下方属性表（与画布/SVG/PDF 共用排版与配色）
+    if let Some(attr_rect) = nb.attr_rect {
+        paint_export_attribute_table(painter, node, attr_rect, registry, ox, oy, &pal);
+    }
+}
+
+/// 在离屏 Painter 上绘制节点属性表（N-03 位图导出，与画布/SVG/PDF 一致）。
+#[allow(clippy::too_many_arguments)]
+fn paint_export_attribute_table(
+    painter: &egui::Painter,
+    node: &Node,
+    attr_rect: Rect,
+    registry: &crate::model::AttributeRegistry,
+    ox: f32,
+    oy: f32,
+    pal: &theme::MapPalette,
+) {
+    let Some(metrics) = crate::attributes::table_metrics(node, registry) else {
+        return;
+    };
+    let rows = crate::attributes::visible_attributes(node, registry);
+    let colors = crate::attributes::table_colors(pal);
+    let rect = Rect::from_min_max(
+        egui::pos2(attr_rect.left() + ox, attr_rect.top() + oy),
+        egui::pos2(attr_rect.right() + ox, attr_rect.bottom() + oy),
+    );
+    let row_h = metrics.row_height;
+    let col0 = metrics.col_widths[0];
+    let border = egui::Stroke::new(1.0_f32, colors.border);
+    for (i, (name, value)) in rows.iter().enumerate() {
+        let top = rect.top() + i as f32 * row_h;
+        let row_rect = egui::Rect::from_min_max(
+            egui::pos2(rect.left(), top),
+            egui::pos2(rect.right(), top + row_h),
+        );
+        painter.rect_filled(
+            row_rect,
+            0.0,
+            if i % 2 == 0 {
+                colors.cell
+            } else {
+                colors.cell_alt
+            },
+        );
+        let x_sep = rect.left() + col0;
+        painter.line_segment(
+            [egui::pos2(x_sep, top), egui::pos2(x_sep, row_rect.bottom())],
+            border,
+        );
+        painter.line_segment(
+            [
+                egui::pos2(rect.left(), row_rect.bottom()),
+                egui::pos2(rect.right(), row_rect.bottom()),
+            ],
+            border,
+        );
+        for (ci, text) in [(0usize, *name), (1usize, *value)] {
+            let cell_left = if ci == 0 { rect.left() } else { x_sep };
+            let cell_rect = egui::Rect::from_min_max(
+                egui::pos2(cell_left, top),
+                egui::pos2(cell_left + metrics.col_widths[ci], row_rect.bottom()),
+            );
+            let fitted =
+                crate::attributes::fit_cell_text(text, metrics.font_size, metrics.col_widths[ci]);
+            if fitted.is_empty() {
+                continue;
+            }
+            let galley = painter.layout_no_wrap(
+                fitted,
+                egui::FontId::proportional(metrics.font_size),
+                colors.text,
+            );
+            let pos = egui::pos2(
+                cell_left + crate::attributes::ATTR_CELL_PAD_X,
+                row_rect.center().y - galley.size().y / 2.0,
+            );
+            painter
+                .with_clip_rect(cell_rect.shrink(1.0))
+                .galley(pos, galley, colors.text);
+        }
+    }
+    painter.rect_stroke(rect, 0.0, border, egui::StrokeKind::Inside);
 }
 
 /// 画备注附录（标题、分隔线与全部条目；行模型与 SVG 附录共用）。
@@ -1821,7 +1988,17 @@ fn paint_export_scene(
     paint_export_edges(painter, map, layout, style, geo.ox, geo.oy);
     map.for_each(|node| {
         if let Some(nb) = layout.boxes.get(&node.id) {
-            paint_export_node(ctx, painter, node, nb, style, base_dir, geo.ox, geo.oy);
+            paint_export_node(
+                ctx,
+                painter,
+                node,
+                nb,
+                style,
+                &map.attribute_registry,
+                base_dir,
+                geo.ox,
+                geo.oy,
+            );
         }
     });
     paint_export_arrowlinks(painter, map, layout, geo.ox, geo.oy);

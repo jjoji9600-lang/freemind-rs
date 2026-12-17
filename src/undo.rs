@@ -522,6 +522,7 @@ fn clone_node_without_children(node: &Node) -> Node {
         note_html: node.note_html.clone(),
         rich_html: node.rich_html.clone(),
         attributes: node.attributes.clone(),
+        attribute_layout: node.attribute_layout.clone(),
         arrowlinks: node.arrowlinks.clone(),
         file_id: node.file_id.clone(),
         extra_attrs: node.extra_attrs.clone(),
@@ -562,6 +563,7 @@ fn same_content(prev: &Node, cur: &Node, effective_folded: bool) -> bool {
         && prev.note_html == cur.note_html
         && prev.rich_html == cur.rich_html
         && prev.attributes == cur.attributes
+        && prev.attribute_layout == cur.attribute_layout
         && prev.arrowlinks == cur.arrowlinks
         && prev.file_id == cur.file_id
         && prev.extra_attrs == cur.extra_attrs

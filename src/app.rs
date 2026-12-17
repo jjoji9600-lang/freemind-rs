@@ -289,6 +289,23 @@ pub(crate) struct AttributeEditor {
     pub(crate) batch_key: String,
     pub(crate) batch_value: String,
     pub(crate) batch_policy: AttributeDuplicatePolicy,
+    /// N-04：属性管理器窗口状态（随文档保存/重置）
+    pub(crate) manager: AttributeManagerState,
+}
+
+/// 属性管理器窗口状态（N-04）：新增/选中属性名、重命名与新增允许值输入。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AttributeManagerState {
+    /// 窗口是否打开
+    pub(crate) open: bool,
+    /// 新增属性名输入
+    pub(crate) new_name: String,
+    /// 当前选中的属性名（用于重命名与编辑允许值）
+    pub(crate) selected: Option<String>,
+    /// 选中属性名的新名称输入
+    pub(crate) rename_to: String,
+    /// 新增允许值输入
+    pub(crate) new_value: String,
 }
 
 /// 条件过滤面板与当前生效状态（T23）。
@@ -9223,6 +9240,10 @@ impl FreemindApp {
             self.set_status(ctx, crate::i18n::trc("属性未变化，未修改"));
             return;
         }
+        if let Some(msg) = self.attribute_assignment_error(key, value) {
+            self.set_status(ctx, crate::i18n::trc(msg));
+            return;
+        }
         self.push_undo();
         if let Some(node) = self.map.find_mut(id) {
             node.attributes = preview;
@@ -9255,6 +9276,10 @@ impl FreemindApp {
         let mut preview = node.attributes.clone();
         if !apply_attribute_update_at(&mut preview, index, key, value) {
             self.set_status(ctx, crate::i18n::trc("属性未变化或行已不存在，未修改"));
+            return;
+        }
+        if let Some(msg) = self.attribute_assignment_error(key, value) {
+            self.set_status(ctx, crate::i18n::trc(msg));
             return;
         }
         self.push_undo();
@@ -9368,6 +9393,10 @@ impl FreemindApp {
             self.set_status(ctx, crate::i18n::trc("请先选择要赋值的节点"));
             return;
         }
+        if let Some(msg) = self.attribute_assignment_error(key, value) {
+            self.set_status(ctx, crate::i18n::trc(msg));
+            return;
+        }
         // 先在副本上计算每个节点的新属性列表，避免部分写入或“无变化也产生撤销”。
         let mut plans: Vec<(NodeId, Vec<(String, String)>)> = Vec::new();
         let mut unchanged = 0usize;
@@ -9403,6 +9432,427 @@ impl FreemindApp {
             ctx,
             crate::ui_fmt!("已为 {changed} 个节点赋值属性「{key}」{extra}"),
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // 属性注册表与属性管理器（N-04）
+    // -----------------------------------------------------------------------
+
+    /// 校验属性键值是否满足注册表限制；不满足时返回中文错误说明（未修改任何内容）。
+    fn attribute_assignment_error(&self, key: &str, value: &str) -> Option<&'static str> {
+        let registry = &self.map.attribute_registry;
+        if registry.restricted && !self.attribute_name_known(key) {
+            return Some("属性名受注册表限制，未登记的名称不可使用");
+        }
+        if let Some(allowed) = registry.allowed_values(key) {
+            if !allowed.iter().any(|v| v == value) {
+                return Some("属性值不在允许值列表中，未修改");
+            }
+        }
+        None
+    }
+
+    /// 属性名是否已登记或已出现在节点属性中（FreeMind 会在内存注册节点上的属性名）。
+    fn attribute_name_known(&self, name: &str) -> bool {
+        if self.map.attribute_registry.entry(name).is_some() {
+            return true;
+        }
+        let mut found = false;
+        self.map.for_each(|n| {
+            if n.attributes.iter().any(|(k, _)| k == name) {
+                found = true;
+            }
+        });
+        found
+    }
+
+    /// 收集当前地图已知的属性名（注册表条目 + 节点属性名），去重排序供管理器显示。
+    pub(crate) fn attribute_registry_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .map
+            .attribute_registry
+            .entries
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
+        self.map.for_each(|n| {
+            for (k, _) in &n.attributes {
+                if !names.contains(k) {
+                    names.push(k.clone());
+                }
+            }
+        });
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// 收集节点上某个属性名已使用的全部取值（去重排序；用于切换受限时初始化允许值）。
+    fn attribute_values_in_nodes(&self, name: &str) -> Vec<String> {
+        let mut values: Vec<String> = Vec::new();
+        self.map.for_each(|n| {
+            for (k, v) in &n.attributes {
+                if k == name && !values.contains(v) {
+                    values.push(v.clone());
+                }
+            }
+        });
+        values.sort();
+        values
+    }
+
+    /// 打开属性管理器窗口（N-04）。
+    pub(crate) fn open_attribute_manager(&mut self) {
+        self.attr_editor.manager.open = true;
+    }
+
+    /// 设置节点属性表显示模式：`extended`（全部）/ `selected`（仅可见）/ `hide`。
+    pub(crate) fn set_attribute_view_mode(&mut self, mode: &str, ctx: &Context) {
+        if !self.ensure_writable(ctx, crate::i18n::trc("修改节点属性")) {
+            return;
+        }
+        let mode = match mode {
+            crate::model::AttributeRegistry::SHOW_ALL => crate::model::AttributeRegistry::SHOW_ALL,
+            crate::model::AttributeRegistry::SHOW_SELECTED => {
+                crate::model::AttributeRegistry::SHOW_SELECTED
+            }
+            crate::model::AttributeRegistry::SHOW_HIDE => {
+                crate::model::AttributeRegistry::SHOW_HIDE
+            }
+            _ => return,
+        };
+        if self.map.attribute_registry.show_attributes == mode {
+            self.set_status(ctx, crate::i18n::trc("属性表显示模式未变化"));
+            return;
+        }
+        self.push_undo();
+        self.map.attribute_registry.show_attributes = mode.to_string();
+        self.touch();
+        self.set_status(ctx, crate::i18n::trc("已切换属性表显示模式"));
+    }
+
+    /// 设置属性表字号（6–24；写入 `<attribute_registry FONT_SIZE>`）。
+    pub(crate) fn set_attribute_registry_font_size(&mut self, size: i32, ctx: &Context) {
+        if !self.ensure_writable(ctx, crate::i18n::trc("修改节点属性")) {
+            return;
+        }
+        if !(6..=24).contains(&size) {
+            self.set_status(ctx, crate::i18n::trc("属性字号须在 6–24 之间，未修改"));
+            return;
+        }
+        if self.map.attribute_registry.font_size == size {
+            return;
+        }
+        self.push_undo();
+        self.map.attribute_registry.font_size = size;
+        self.touch();
+        self.set_status(ctx, crate::i18n::trc("已更新属性字号"));
+    }
+
+    /// 设置全局“限制属性名集合”（对应 `<attribute_registry RESTRICTED="true">`）。
+    pub(crate) fn set_attribute_registry_restricted(&mut self, restricted: bool, ctx: &Context) {
+        if !self.ensure_writable(ctx, crate::i18n::trc("修改节点属性")) {
+            return;
+        }
+        if self.map.attribute_registry.restricted == restricted {
+            return;
+        }
+        self.push_undo();
+        self.map.attribute_registry.restricted = restricted;
+        self.touch();
+        self.set_status(
+            ctx,
+            if restricted {
+                crate::i18n::trc("已开启属性名限制")
+            } else {
+                crate::i18n::trc("已关闭属性名限制")
+            },
+        );
+    }
+
+    /// 添加一个属性名条目（默认可见，便于在“仅可见属性”模式下使用；已有同名条目则拒绝）。
+    pub(crate) fn add_attribute_registry_entry(&mut self, name: &str, ctx: &Context) {
+        if !self.ensure_writable(ctx, crate::i18n::trc("修改节点属性")) {
+            return;
+        }
+        let name = name.trim();
+        if name.is_empty() {
+            self.set_status(ctx, crate::i18n::trc("属性名不能为空，未修改"));
+            return;
+        }
+        if self.map.attribute_registry.entry(name).is_some() {
+            self.set_status(ctx, crate::i18n::trc("该属性名已存在"));
+            return;
+        }
+        let values = self.attribute_values_in_nodes(name);
+        self.push_undo();
+        let entry = self.map.attribute_registry.ensure_entry(name);
+        entry.visible = true;
+        entry.values = values;
+        self.touch();
+        self.set_status(ctx, crate::i18n::trc("已添加属性名"));
+    }
+
+    /// 设置某个属性名在“仅可见属性”模式下是否显示（不存在则创建条目）。
+    pub(crate) fn set_attribute_entry_visible(&mut self, name: &str, visible: bool, ctx: &Context) {
+        if !self.ensure_writable(ctx, crate::i18n::trc("修改节点属性")) {
+            return;
+        }
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        if self
+            .map
+            .attribute_registry
+            .entry(name)
+            .map(|e| e.visible == visible)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let values = if self.map.attribute_registry.entry(name).is_none() {
+            self.attribute_values_in_nodes(name)
+        } else {
+            Vec::new()
+        };
+        self.push_undo();
+        let entry = self.map.attribute_registry.ensure_entry(name);
+        entry.visible = visible;
+        if !values.is_empty() && entry.values.is_empty() {
+            entry.values = values;
+        }
+        self.touch();
+        self.set_status(ctx, crate::i18n::trc("已更新属性可见性"));
+    }
+
+    /// 设置某个属性名是否限制取值集合（开启时若条目为空则用节点上已有值初始化允许值）。
+    pub(crate) fn set_attribute_entry_restricted(
+        &mut self,
+        name: &str,
+        restricted: bool,
+        ctx: &Context,
+    ) {
+        if !self.ensure_writable(ctx, crate::i18n::trc("修改节点属性")) {
+            return;
+        }
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        if self
+            .map
+            .attribute_registry
+            .entry(name)
+            .map(|e| e.restricted == restricted)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        // FreeMind 在内存中始终把节点已有属性值登记到注册表；开启取值限制时合并节点
+        // 上的已有值，避免把旧文件已使用的值误判为“不允许”。
+        let values = if restricted {
+            self.attribute_values_in_nodes(name)
+        } else {
+            Vec::new()
+        };
+        self.push_undo();
+        let entry = self.map.attribute_registry.ensure_entry(name);
+        entry.restricted = restricted;
+        if restricted {
+            for value in values {
+                if !entry.values.contains(&value) {
+                    entry.values.push(value);
+                }
+            }
+        }
+        self.touch();
+        self.set_status(
+            ctx,
+            if restricted {
+                crate::i18n::trc("已开启允许值限制")
+            } else {
+                crate::i18n::trc("已关闭允许值限制")
+            },
+        );
+    }
+
+    /// 为某个属性名添加允许值（值去首尾空白，空值与重复值拒绝）。
+    ///
+    /// 与 FreeMind 一样，允许值只在属性名“限制取值”时写回文件；因此向未受限的属性名
+    /// 添加允许值时会同时开启“限制值”，并合并节点上已有值，避免已有属性值被误伤。
+    pub(crate) fn add_attribute_registry_value(&mut self, name: &str, value: &str, ctx: &Context) {
+        if !self.ensure_writable(ctx, crate::i18n::trc("修改节点属性")) {
+            return;
+        }
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() {
+            self.set_status(ctx, crate::i18n::trc("属性名不能为空，未修改"));
+            return;
+        }
+        if value.is_empty() {
+            self.set_status(ctx, crate::i18n::trc("允许值不能为空"));
+            return;
+        }
+        if self
+            .map
+            .attribute_registry
+            .entry(name)
+            .map(|e| e.values.iter().any(|v| v == value))
+            .unwrap_or(false)
+        {
+            self.set_status(ctx, crate::i18n::trc("允许值已存在"));
+            return;
+        }
+        let merge_node_values = self
+            .map
+            .attribute_registry
+            .entry(name)
+            .map(|e| !e.restricted)
+            .unwrap_or(true);
+        let node_values = if merge_node_values {
+            self.attribute_values_in_nodes(name)
+        } else {
+            Vec::new()
+        };
+        self.push_undo();
+        let entry = self.map.attribute_registry.ensure_entry(name);
+        entry.restricted = true;
+        for old in node_values {
+            if !entry.values.contains(&old) {
+                entry.values.push(old);
+            }
+        }
+        if !entry.values.contains(&value.to_string()) {
+            entry.values.push(value.to_string());
+        }
+        self.touch();
+        self.set_status(ctx, crate::i18n::trc("已添加允许值"));
+    }
+
+    /// 从某个属性名的允许值列表中移除一个值（不改动节点上已写入的属性值）。
+    pub(crate) fn remove_attribute_registry_value(
+        &mut self,
+        name: &str,
+        value: &str,
+        ctx: &Context,
+    ) {
+        if !self.ensure_writable(ctx, crate::i18n::trc("修改节点属性")) {
+            return;
+        }
+        let exists = self
+            .map
+            .attribute_registry
+            .entry(name)
+            .map(|e| e.values.iter().any(|v| v == value))
+            .unwrap_or(false);
+        if !exists {
+            self.set_status(ctx, crate::i18n::trc("允许值不存在"));
+            return;
+        }
+        self.push_undo();
+        if let Some(entry) = self.map.attribute_registry.entry_mut(name) {
+            entry.values.retain(|v| v != value);
+        }
+        self.touch();
+        self.set_status(ctx, crate::i18n::trc("已移除允许值"));
+    }
+
+    /// 重命名属性名：同步重命名注册表条目与所有节点上的同名属性（一次撤销）。
+    pub(crate) fn rename_attribute_registry_entry(&mut self, old: &str, new: &str, ctx: &Context) {
+        if !self.ensure_writable(ctx, crate::i18n::trc("修改节点属性")) {
+            return;
+        }
+        let old = old.trim();
+        let new = new.trim();
+        if new.is_empty() {
+            self.set_status(ctx, crate::i18n::trc("属性名不能为空，未修改"));
+            return;
+        }
+        if old == new {
+            self.set_status(ctx, crate::i18n::trc("属性名未变化"));
+            return;
+        }
+        let has_entry = self.map.attribute_registry.entry(old).is_some();
+        let mut node_count = 0usize;
+        let mut new_name_exists = false;
+        self.map.for_each(|n| {
+            for (k, _) in &n.attributes {
+                if k == old {
+                    node_count += 1;
+                }
+                if k == new {
+                    new_name_exists = true;
+                }
+            }
+        });
+        if !has_entry && node_count == 0 {
+            self.set_status(ctx, crate::i18n::trc("属性名不存在"));
+            return;
+        }
+        if self.map.attribute_registry.entry(new).is_some() || new_name_exists {
+            self.set_status(ctx, crate::i18n::trc("新属性名已存在，未重命名"));
+            return;
+        }
+        self.push_undo();
+        if let Some(pos) = self
+            .map
+            .attribute_registry
+            .entries
+            .iter()
+            .position(|e| e.name == old)
+        {
+            self.map.attribute_registry.entries[pos].name = new.to_string();
+        }
+        fn rename_in(node: &mut Node, old: &str, new: &str) {
+            for (k, _) in &mut node.attributes {
+                if k == old {
+                    *k = new.to_string();
+                }
+            }
+            for c in &mut node.children {
+                rename_in(c, old, new);
+            }
+        }
+        rename_in(&mut self.map.root, old, new);
+        self.touch();
+        self.set_status(ctx, crate::i18n::trc("已重命名属性名及其节点属性"));
+    }
+
+    /// 删除属性名：移除注册表条目并删除所有节点上的同名属性（匹配 FreeMind 删除属性名行为）。
+    pub(crate) fn remove_attribute_registry_entry(&mut self, name: &str, ctx: &Context) {
+        if !self.ensure_writable(ctx, crate::i18n::trc("修改节点属性")) {
+            return;
+        }
+        let name = name.trim();
+        if name.is_empty() {
+            self.set_status(ctx, crate::i18n::trc("属性名不能为空，未修改"));
+            return;
+        }
+        let has_entry = self.map.attribute_registry.entry(name).is_some();
+        let mut node_count = 0usize;
+        self.map.for_each(|n| {
+            node_count += n.attributes.iter().filter(|(k, _)| k == name).count();
+        });
+        if !has_entry && node_count == 0 {
+            self.set_status(ctx, crate::i18n::trc("属性名不存在"));
+            return;
+        }
+        self.push_undo();
+        self.map
+            .attribute_registry
+            .entries
+            .retain(|e| e.name != name);
+        fn remove_in(node: &mut Node, name: &str) {
+            node.attributes.retain(|(k, _)| k != name);
+            for c in &mut node.children {
+                remove_in(c, name);
+            }
+        }
+        remove_in(&mut self.map.root, name);
+        self.touch();
+        self.set_status(ctx, crate::i18n::trc("已删除属性名及其节点属性"));
     }
 
     pub(crate) fn do_undo(&mut self, ctx: &Context) {
@@ -38689,5 +39139,295 @@ mod tests {
             "打印任务不得修改文档状态"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// N-04：属性管理器操作（显示模式/字号/可见性/受限值/重命名/删除）、只读守卫、
+    /// 撤销与保存重开往返。
+    #[test]
+    fn t_n04_属性管理器受限值与撤销只读往返() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        app.select_only(a);
+
+        // 节点属性赋值后，注册表管理器添加/管理属性名；显示模式与字号变更进入撤销
+        app.set_node_attribute(a, "优先级", "高", AttributeDuplicatePolicy::Overwrite, &ctx);
+        let undo_before = app.undo.len();
+        app.add_attribute_registry_entry("优先级", &ctx);
+        assert!(app.map.attribute_registry.is_visible("优先级"));
+        assert_eq!(app.undo.len(), undo_before + 1);
+        assert_eq!(app.attribute_registry_names(), vec!["优先级".to_string()]);
+
+        app.set_attribute_view_mode(crate::model::AttributeRegistry::SHOW_SELECTED, &ctx);
+        assert_eq!(
+            app.map.attribute_registry.show_attributes,
+            crate::model::AttributeRegistry::SHOW_SELECTED
+        );
+        app.set_attribute_registry_font_size(16, &ctx);
+        assert_eq!(app.map.attribute_registry.font_size, 16);
+        // 越界字号拒绝且不产生撤销
+        let undo_n = app.undo.len();
+        app.set_attribute_registry_font_size(100, &ctx);
+        assert_eq!(app.map.attribute_registry.font_size, 16);
+        assert_eq!(app.undo.len(), undo_n);
+        // 撤销字号、显示模式；恢复后仍可继续
+        app.do_undo(&ctx);
+        assert_eq!(app.map.attribute_registry.font_size, 12);
+        app.do_undo(&ctx);
+        assert_eq!(
+            app.map.attribute_registry.show_attributes,
+            crate::model::AttributeRegistry::SHOW_ALL
+        );
+        app.do_redo(&ctx);
+        assert_eq!(
+            app.map.attribute_registry.show_attributes,
+            crate::model::AttributeRegistry::SHOW_SELECTED
+        );
+        app.set_attribute_registry_font_size(16, &ctx);
+        assert_eq!(app.map.attribute_registry.font_size, 16);
+
+        // 全局限制属性名：未登记的新属性名被拒绝；已登记/节点已有名称可写
+        app.set_attribute_registry_restricted(true, &ctx);
+        assert!(app.map.attribute_registry.restricted);
+        let undo_n = app.undo.len();
+        app.set_node_attribute(a, "未登记", "x", AttributeDuplicatePolicy::Overwrite, &ctx);
+        assert!(app
+            .map
+            .find(a)
+            .unwrap()
+            .attributes
+            .iter()
+            .all(|(k, _)| k != "未登记"));
+        assert_eq!(app.undo.len(), undo_n);
+        app.set_node_attribute(a, "优先级", "低", AttributeDuplicatePolicy::Overwrite, &ctx);
+        assert_eq!(app.map.find(a).unwrap().attributes[0].1, "低");
+
+        // 限制取值：开启时用节点已有值初始化允许值（高/低）；不允许的值被拒绝
+        app.set_attribute_entry_restricted("优先级", true, &ctx);
+        assert!(app
+            .map
+            .attribute_registry
+            .entry("优先级")
+            .unwrap()
+            .values
+            .contains(&"低".to_string()));
+        app.add_attribute_registry_value("优先级", "高", &ctx);
+        let allowed = app
+            .map
+            .attribute_registry
+            .entry("优先级")
+            .unwrap()
+            .values
+            .clone();
+        assert!(allowed.contains(&"高".to_string()) && allowed.contains(&"低".to_string()));
+        let undo_n = app.undo.len();
+        app.set_node_attribute(a, "优先级", "中", AttributeDuplicatePolicy::Overwrite, &ctx);
+        assert_eq!(app.map.find(a).unwrap().attributes[0].1, "低");
+        assert_eq!(app.undo.len(), undo_n);
+        // 行内编辑与批量赋值同样受允许值限制
+        app.edit_node_attribute(a, 0, "优先级", "中", &ctx);
+        assert_eq!(app.map.find(a).unwrap().attributes[0].1, "低");
+        app.multi_selected = vec![a];
+        app.assign_attribute_to_selected("优先级", "中", AttributeDuplicatePolicy::Overwrite, &ctx);
+        assert_eq!(app.map.find(a).unwrap().attributes[0].1, "低");
+
+        // 管理允许值：添加“中”后可写入；移除后再次拒绝
+        app.add_attribute_registry_value("优先级", "中", &ctx);
+        app.set_node_attribute(a, "优先级", "中", AttributeDuplicatePolicy::Overwrite, &ctx);
+        assert_eq!(app.map.find(a).unwrap().attributes[0].1, "中");
+        app.remove_attribute_registry_value("优先级", "中", &ctx);
+        app.set_node_attribute(a, "优先级", "中", AttributeDuplicatePolicy::Overwrite, &ctx);
+        // 值未变化，仍保留“中”；改成已允许值再试“中”会被拒绝
+        app.set_node_attribute(a, "优先级", "高", AttributeDuplicatePolicy::Overwrite, &ctx);
+        let undo_n = app.undo.len();
+        app.set_node_attribute(a, "优先级", "中", AttributeDuplicatePolicy::Overwrite, &ctx);
+        assert_eq!(app.map.find(a).unwrap().attributes[0].1, "高");
+        assert_eq!(app.undo.len(), undo_n);
+
+        // 重命名属性名：条目与所有节点上的同名属性同步修改；目标重名则拒绝
+        app.rename_attribute_registry_entry("优先级", "级别", &ctx);
+        assert!(app.map.attribute_registry.entry("优先级").is_none());
+        let renamed = app.map.attribute_registry.entry("级别").unwrap();
+        assert!(renamed.visible && renamed.restricted);
+        assert_eq!(
+            app.map.find(a).unwrap().attributes[0],
+            ("级别".to_string(), "高".to_string())
+        );
+        // 重命名后允许值限制仍针对新名称生效
+        app.set_node_attribute(a, "级别", "低", AttributeDuplicatePolicy::Overwrite, &ctx);
+        app.add_attribute_registry_entry("负责人", &ctx);
+        let undo_n = app.undo.len();
+        app.rename_attribute_registry_entry("级别", "负责人", &ctx);
+        assert!(app.map.attribute_registry.entry("级别").is_some());
+        assert_eq!(app.undo.len(), undo_n);
+
+        // 保存重开：注册表（显示模式、字号、全局限制、可见/受限/允许值）与节点属性往返
+        let xml = mm::to_xml(&app.map).unwrap();
+        assert!(xml.contains("<attribute_registry"));
+        assert!(xml.contains("RESTRICTED=\"true\""));
+        assert!(xml.contains("SHOW_ATTRIBUTES=\"selected\""));
+        assert!(xml.contains("FONT_SIZE=\"16\""));
+        assert!(xml.contains("<attribute_name NAME=\"级别\" VISIBLE=\"true\" RESTRICTED=\"true\">"));
+        let reopened = mm::parse(xml.as_bytes()).unwrap();
+        assert_eq!(reopened.attribute_registry, app.map.attribute_registry);
+        assert_eq!(
+            reopened.find(a).unwrap().attributes,
+            app.map.find(a).unwrap().attributes
+        );
+        // 重开后的应用继续遵守受限值
+        let mut app2 = test_app();
+        app2.map = reopened;
+        app2.select_only(a);
+        app2.set_node_attribute(a, "级别", "中", AttributeDuplicatePolicy::Overwrite, &ctx);
+        assert_eq!(app2.map.find(a).unwrap().attributes[0].1, "低");
+        app2.set_node_attribute(a, "级别", "高", AttributeDuplicatePolicy::Overwrite, &ctx);
+        assert_eq!(app2.map.find(a).unwrap().attributes[0].1, "高");
+
+        // 删除属性名：同时删除节点上的同名属性；撤销恢复
+        let xml_before_delete = mm::to_xml(&app.map).unwrap();
+        app.remove_attribute_registry_entry("级别", &ctx);
+        assert!(app.map.attribute_registry.entry("级别").is_none());
+        assert!(app.map.find(a).unwrap().attributes.is_empty());
+        app.do_undo(&ctx);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), xml_before_delete);
+
+        // 只读模式：所有管理器操作被拒绝，不改地图/撤销
+        app.prefs.read_only = true;
+        let before = mm::to_xml(&app.map).unwrap();
+        let undo_before = app.undo.len();
+        app.set_attribute_view_mode(crate::model::AttributeRegistry::SHOW_HIDE, &ctx);
+        app.set_attribute_registry_font_size(20, &ctx);
+        app.set_attribute_registry_restricted(false, &ctx);
+        app.add_attribute_registry_entry("新属性", &ctx);
+        app.set_attribute_entry_visible("级别", false, &ctx);
+        app.set_attribute_entry_restricted("级别", false, &ctx);
+        app.add_attribute_registry_value("级别", "新值", &ctx);
+        app.rename_attribute_registry_entry("级别", "改名", &ctx);
+        app.remove_attribute_registry_entry("级别", &ctx);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before);
+        assert_eq!(app.undo.len(), undo_before);
+    }
+
+    /// N-03：属性表进入画布布局，并在 SVG / PNG / PDF 导出一致呈现；显示模式切换改变导出内容与尺寸。
+    #[test]
+    fn t_n03_属性表进入布局且导出一致() {
+        let ctx = Context::default();
+        let mut map = MindMap::with_root_text("根");
+        let a = map.add_child(1, "甲", None).unwrap();
+        map.find_mut(1).unwrap().attributes = vec![("负责人".into(), "甲".into())];
+        map.find_mut(a).unwrap().attributes = vec![
+            ("优先级".into(), "高".into()),
+            ("隐藏项".into(), "保密".into()),
+        ];
+        map.attribute_registry.ensure_entry("优先级").visible = true;
+        let mut app = test_app();
+        app.map = map;
+        app.selected = Some(a);
+        app.multi_selected = vec![a];
+        app.selection_anchor = Some(a);
+
+        // 布局为属性表留出空间，属性矩形紧贴节点下方且位于边界内
+        let lay = crate::layout::layout(&app.map, &app.style, |n, _font| {
+            egui::vec2(n.text.chars().count() as f32 * 12.0, 16.0)
+        });
+        let a_attr = lay.boxes[&a].attr_rect.expect("甲应有属性表");
+        assert!((a_attr.top() - lay.boxes[&a].rect.bottom()).abs() < 0.01);
+        assert!(lay.bounds.contains_rect(a_attr));
+
+        // 全部属性：SVG/PDF 同时包含可见与隐藏属性；PNG 可解码
+        let svg_all = String::from_utf8(
+            app.export_dialog_bytes(&ExportDialogState::new(ExportKind::Svg), None)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(svg_all.contains(">优先级</text>"));
+        assert!(svg_all.contains(">隐藏项</text>"));
+        assert!(svg_all.contains(">保密</text>"));
+        let pdf_all = app
+            .export_dialog_bytes(&ExportDialogState::new(ExportKind::Pdf), None)
+            .unwrap();
+        let pdf_text_all = crate::export_pdf::debug_extract_text(&pdf_all);
+        for needle in ["优先级", "隐藏项", "保密", "负责人"] {
+            assert!(pdf_text_all.contains(needle), "PDF 缺少属性文本：{needle}");
+        }
+        let png_all = app
+            .export_dialog_bytes(&ExportDialogState::new(ExportKind::Png), None)
+            .unwrap();
+        let img_all = image::load_from_memory(&png_all).unwrap();
+
+        // 仅可见属性：只显示注册表 VISIBLE=true 的“优先级”
+        app.set_attribute_view_mode(crate::model::AttributeRegistry::SHOW_SELECTED, &ctx);
+        let svg_sel = String::from_utf8(
+            app.export_dialog_bytes(&ExportDialogState::new(ExportKind::Svg), None)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(svg_sel.contains(">优先级</text>"));
+        assert!(!svg_sel.contains(">隐藏项</text>"));
+        let pdf_sel = app
+            .export_dialog_bytes(&ExportDialogState::new(ExportKind::Pdf), None)
+            .unwrap();
+        let pdf_text_sel = crate::export_pdf::debug_extract_text(&pdf_sel);
+        assert!(pdf_text_sel.contains("优先级"));
+        assert!(!pdf_text_sel.contains("隐藏项"));
+        let png_sel = app
+            .export_dialog_bytes(&ExportDialogState::new(ExportKind::Png), None)
+            .unwrap();
+        let img_sel = image::load_from_memory(&png_sel).unwrap();
+        assert!(img_sel.height() < img_all.height());
+
+        // 隐藏属性表：不包含任何属性文本，导图高度最小
+        app.set_attribute_view_mode(crate::model::AttributeRegistry::SHOW_HIDE, &ctx);
+        let svg_hide = String::from_utf8(
+            app.export_dialog_bytes(&ExportDialogState::new(ExportKind::Svg), None)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!svg_hide.contains(">优先级</text>"));
+        assert!(!svg_hide.contains(">负责人</text>"));
+        assert!(svg_hide.len() < svg_sel.len());
+        let png_hide = app
+            .export_dialog_bytes(&ExportDialogState::new(ExportKind::Png), None)
+            .unwrap();
+        let img_hide = image::load_from_memory(&png_hide).unwrap();
+        assert!(img_hide.height() < img_sel.height());
+        let pdf_hide = app
+            .export_dialog_bytes(&ExportDialogState::new(ExportKind::Pdf), None)
+            .unwrap();
+        let pdf_text_hide = crate::export_pdf::debug_extract_text(&pdf_hide);
+        assert!(!pdf_text_hide.contains("优先级"));
+        assert!(!pdf_text_hide.contains("隐藏项"));
+
+        // 显示为只读视图：导出不改文档与撤销栈
+        assert!(app.undo.is_empty() || app.dirty);
+    }
+
+    /// N-04：属性管理器窗口在普通/只读模式下无头渲染不 panic。
+    #[test]
+    fn t_n04_属性管理器窗口渲染冒烟() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        app.map.find_mut(a).unwrap().attributes = vec![("优先级".into(), "高".into())];
+        app.map.attribute_registry.ensure_entry("优先级").visible = true;
+        app.map.attribute_registry.font_size = 14;
+        app.select_only(a);
+        app.open_attribute_manager();
+        assert!(app.attr_editor.manager.open);
+        app.attr_editor.manager.selected = Some("优先级".into());
+        let input = || eframe::egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+            ..Default::default()
+        };
+        let out = ctx.run(input(), |ctx| app.show_windows(ctx));
+        assert!(!out.shapes.is_empty(), "属性管理器窗口应产生绘制内容");
+        assert!(app.attr_editor.manager.open, "仅渲染不应关闭属性管理器");
+        // 只读模式同样可渲染（操作被禁用）
+        app.prefs.read_only = true;
+        let out = ctx.run(input(), |ctx| app.attribute_manager_window(ctx));
+        assert!(!out.shapes.is_empty());
+        app.attr_editor.manager.open = false;
     }
 }

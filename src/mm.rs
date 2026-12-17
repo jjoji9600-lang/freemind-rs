@@ -10,7 +10,10 @@
 //! 序列化统一输出 UTF-8，并保留 `map` 的版本号，尽量让 FreeMind/Freeplane 直接打开。
 
 use crate::export::esc_xml;
-use crate::model::{ArrowLink, EdgeStyle, ExtraXml, MindMap, Node, NodeFont, NodeId};
+use crate::model::{
+    ArrowLink, AttributeLayout, AttributeRegistry, AttributeRegistryEntry, EdgeStyle, ExtraXml,
+    MindMap, Node, NodeFont, NodeId,
+};
 use anyhow::{bail, Context, Result};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
@@ -115,6 +118,7 @@ pub fn parse(bytes: &[u8]) -> Result<MindMap> {
     let mut map_extra_attrs: Vec<(String, String)> = Vec::new();
     let mut map_extra_before: Vec<String> = Vec::new();
     let mut map_extra_after: Vec<String> = Vec::new();
+    let mut attribute_registry = AttributeRegistry::default();
 
     loop {
         let ev = reader
@@ -143,6 +147,10 @@ pub fn parse(bytes: &[u8]) -> Result<MindMap> {
                             let raw = read_element_raw(&mut reader, e)?;
                             map_extra_after.push(raw);
                         }
+                    }
+                    "attribute_registry" if in_map => {
+                        let reg = parse_attribute_registry(&mut reader, e)?;
+                        merge_attribute_registry(&mut attribute_registry, reg);
                     }
                     _ if in_map => {
                         // map 级未知元素（含 Freeplane 扩展）：原样保留，不执行
@@ -175,6 +183,10 @@ pub fn parse(bytes: &[u8]) -> Result<MindMap> {
                         let id = counter;
                         counter += 1;
                         root = Some(node_from_attrs(&raw, id));
+                    }
+                    "attribute_registry" if in_map => {
+                        let reg = parse_attribute_registry_attrs(&raw_attrs(&e));
+                        merge_attribute_registry(&mut attribute_registry, reg);
                     }
                     _ if in_map => {
                         let raw = raw_empty(e)?;
@@ -211,6 +223,7 @@ pub fn parse(bytes: &[u8]) -> Result<MindMap> {
     map.extra_attrs = map_extra_attrs;
     map.extra_xml_before = map_extra_before;
     map.extra_xml_after = map_extra_after;
+    map.attribute_registry = attribute_registry;
     map.resolve_arrowlinks();
     Ok(map)
 }
@@ -618,6 +631,240 @@ fn node_from_attrs(raw: &[(String, String)], id: NodeId) -> Node {
     node
 }
 
+// ---------------------------------------------------------------------------
+// 属性注册表 / 属性表布局（N-03/N-04）
+// ---------------------------------------------------------------------------
+
+/// 解析 `<attribute_registry>` 的已知/未知属性（不读取子元素）。
+fn parse_attribute_registry_attrs(attrs: &[(String, String)]) -> AttributeRegistry {
+    let mut reg = AttributeRegistry::default();
+    for (k, v) in attrs {
+        match k.to_ascii_uppercase().as_str() {
+            "RESTRICTED" => reg.restricted = parse_flag_value(v),
+            "SHOW_ATTRIBUTES" => {
+                if !v.trim().is_empty() {
+                    reg.show_attributes = v.clone();
+                } else {
+                    reg.extra_attrs.push((k.clone(), v.clone()));
+                }
+            }
+            "FONT_SIZE" => match v.trim().parse::<i32>() {
+                Ok(n) if n > 0 => reg.font_size = n,
+                // 非法字号保留为未知属性，避免改写时静默丢失原值
+                _ => reg.extra_attrs.push((k.clone(), v.clone())),
+            },
+            _ => reg.extra_attrs.push((k.clone(), v.clone())),
+        }
+    }
+    reg
+}
+
+/// 解析 `<attribute_registry>` 开始标签及其子元素。
+fn parse_attribute_registry(
+    reader: &mut Reader<&[u8]>,
+    start: BytesStart<'_>,
+) -> Result<AttributeRegistry> {
+    let mut reg = parse_attribute_registry_attrs(&raw_attrs(&start));
+    loop {
+        match reader.read_event().context("解析属性注册表失败")? {
+            Event::Start(e) => match local_name(e.name().as_ref()).as_str() {
+                "attribute_name" => match parse_attribute_registry_entry(reader, e, true)? {
+                    RegistryParsed::Entry(entry) => reg.entries.push(entry),
+                    RegistryParsed::Raw(raw) => reg.extra_xml.push(raw),
+                },
+                _ => {
+                    let raw = read_element_raw(reader, e)?;
+                    reg.extra_xml.push(raw);
+                }
+            },
+            Event::Empty(e) => match local_name(e.name().as_ref()).as_str() {
+                "attribute_name" => match parse_attribute_registry_entry(reader, e, false)? {
+                    RegistryParsed::Entry(entry) => reg.entries.push(entry),
+                    RegistryParsed::Raw(raw) => reg.extra_xml.push(raw),
+                },
+                _ => reg.extra_xml.push(raw_empty(e)?),
+            },
+            Event::End(e) => {
+                if local_name(e.name().as_ref()) == "attribute_registry" {
+                    break;
+                }
+            }
+            Event::Eof => bail!("属性注册表未正确闭合"),
+            _ => {}
+        }
+    }
+    Ok(reg)
+}
+
+/// 多个 `<attribute_registry>` 时的合并（保留首个显示设置与未知属性，合并条目）。
+fn merge_attribute_registry(dst: &mut AttributeRegistry, src: AttributeRegistry) {
+    if dst.is_default() {
+        // 首次遇到：直接采用解析结果（含 RESTRICTED/SHOW_ATTRIBUTES/FONT_SIZE）。
+        *dst = src;
+        return;
+    }
+    if src.restricted {
+        dst.restricted = true;
+    }
+    if src.show_attributes != AttributeRegistry::SHOW_ALL {
+        dst.show_attributes = src.show_attributes;
+    }
+    if src.font_size != AttributeRegistry::DEFAULT_FONT_SIZE {
+        dst.font_size = src.font_size;
+    }
+    for entry in src.entries {
+        if let Some(existing) = dst.entry_mut(&entry.name) {
+            existing.visible |= entry.visible;
+            existing.restricted |= entry.restricted;
+            for value in entry.values {
+                if !existing.values.contains(&value) {
+                    existing.values.push(value);
+                }
+            }
+            existing.extra_attrs.extend(entry.extra_attrs);
+            existing.extra_xml.extend(entry.extra_xml);
+        } else {
+            dst.entries.push(entry);
+        }
+    }
+    dst.extra_attrs.extend(src.extra_attrs);
+    dst.extra_xml.extend(src.extra_xml);
+}
+
+/// 注册表条目解析结果：正常条目或缺少 NAME 的原样 XML。
+enum RegistryParsed {
+    Entry(AttributeRegistryEntry),
+    Raw(String),
+}
+
+/// 属性标志解析：FreeMind 以属性“存在”表示 true；显式 `false` 视为关闭。
+fn parse_flag_value(raw: &str) -> bool {
+    parse_bool(raw).unwrap_or(true)
+}
+
+fn parse_attribute_registry_entry(
+    reader: &mut Reader<&[u8]>,
+    start: BytesStart<'_>,
+    has_children: bool,
+) -> Result<RegistryParsed> {
+    let attrs = raw_attrs(&start);
+    let name = attrs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("NAME"))
+        .map(|(_, v)| v.clone());
+    let Some(name) = name.filter(|n| !n.is_empty()) else {
+        // 缺少 NAME：整段原样保留，避免丢失无法映射的扩展信息
+        let raw = if has_children {
+            read_element_raw(reader, start)?
+        } else {
+            raw_empty(start)?
+        };
+        return Ok(RegistryParsed::Raw(raw));
+    };
+    let mut entry = AttributeRegistryEntry {
+        name,
+        ..Default::default()
+    };
+    for (k, v) in &attrs {
+        match k.to_ascii_uppercase().as_str() {
+            "NAME" => {}
+            "VISIBLE" => entry.visible = parse_flag_value(v),
+            "RESTRICTED" => entry.restricted = parse_flag_value(v),
+            _ => entry.extra_attrs.push((k.clone(), v.clone())),
+        }
+    }
+    if !has_children {
+        return Ok(RegistryParsed::Entry(entry));
+    }
+    loop {
+        match reader.read_event().context("解析属性注册表条目失败")? {
+            Event::Start(e) => match local_name(e.name().as_ref()).as_str() {
+                "attribute_value" => {
+                    // 非自闭合的 attribute_value 不是标准结构：整段原样保留
+                    let raw = read_element_raw(reader, e)?;
+                    entry.extra_xml.push(raw);
+                }
+                _ => {
+                    let raw = read_element_raw(reader, e)?;
+                    entry.extra_xml.push(raw);
+                }
+            },
+            Event::Empty(e) => match local_name(e.name().as_ref()).as_str() {
+                "attribute_value" => {
+                    let attrs = raw_attrs(&e);
+                    let mut value = None;
+                    let mut has_unknown = false;
+                    for (k, v) in &attrs {
+                        if k.eq_ignore_ascii_case("VALUE") {
+                            value = Some(v.clone());
+                        } else {
+                            has_unknown = true;
+                        }
+                    }
+                    match value {
+                        Some(v) if !has_unknown => {
+                            if !entry.values.contains(&v) {
+                                entry.values.push(v);
+                            }
+                        }
+                        _ => entry.extra_xml.push(raw_empty(e)?),
+                    }
+                }
+                _ => entry.extra_xml.push(raw_empty(e)?),
+            },
+            Event::End(e) => {
+                if local_name(e.name().as_ref()) == "attribute_name" {
+                    break;
+                }
+            }
+            Event::Eof => bail!("属性注册表条目未正确闭合"),
+            _ => {}
+        }
+    }
+    Ok(RegistryParsed::Entry(entry))
+}
+
+/// 解析 `<attribute_layout>` 的已知/未知属性。
+fn parse_attribute_layout_attrs(attrs: &[(String, String)]) -> AttributeLayout {
+    let mut layout = AttributeLayout::default();
+    for (k, v) in attrs {
+        match k.to_ascii_uppercase().as_str() {
+            "NAME_WIDTH" => match v.trim().parse::<i32>() {
+                Ok(w) => layout.name_width = w,
+                Err(_) => layout.extra_attrs.push((k.clone(), v.clone())),
+            },
+            "VALUE_WIDTH" => match v.trim().parse::<i32>() {
+                Ok(w) => layout.value_width = w,
+                Err(_) => layout.extra_attrs.push((k.clone(), v.clone())),
+            },
+            _ => layout.extra_attrs.push((k.clone(), v.clone())),
+        }
+    }
+    layout
+}
+
+/// 解析 `<attribute_layout>` 开始标签及其子元素（正常为空元素；未知子元素原样保留）。
+fn parse_attribute_layout(
+    reader: &mut Reader<&[u8]>,
+    start: BytesStart<'_>,
+) -> Result<AttributeLayout> {
+    let mut layout = parse_attribute_layout_attrs(&raw_attrs(&start));
+    loop {
+        match reader.read_event().context("解析属性表布局失败")? {
+            Event::Start(e) => layout.extra_xml.push(read_element_raw(reader, e)?),
+            Event::Empty(e) => layout.extra_xml.push(raw_empty(e)?),
+            Event::End(e) => {
+                if local_name(e.name().as_ref()) == "attribute_layout" {
+                    break;
+                }
+            }
+            Event::Eof => bail!("属性表布局未正确闭合"),
+            _ => {}
+        }
+    }
+    Ok(layout)
+}
+
 /// 真正解析节点的函数。`start` 为已读取的 `<node>` 开始标签（若为 None 则再取一个）。
 fn parse_node_inner(
     reader: &mut Reader<&[u8]>,
@@ -701,6 +948,9 @@ fn parse_node_inner(
                             node.add_save_risk("缺少 NAME 或 VALUE 的 attribute（未保留）", 1);
                         }
                         skip_element(reader)?;
+                    }
+                    "attribute_layout" => {
+                        node.attribute_layout = parse_attribute_layout(reader, e)?;
                     }
                     "arrowlink" => {
                         let attrs = raw_attrs(&e);
@@ -831,6 +1081,10 @@ fn parse_node_inner(
                         } else {
                             node.add_save_risk("缺少 NAME 或 VALUE 的 attribute（未保留）", 1);
                         }
+                    }
+                    "attribute_layout" => {
+                        let attrs = raw_attrs(&e);
+                        node.attribute_layout = parse_attribute_layout_attrs(&attrs);
                     }
                     "arrowlink" => {
                         let attrs = raw_attrs(&e);
@@ -1033,6 +1287,7 @@ fn to_xml_with_ids(map: &MindMap, all_ids: bool) -> Result<String> {
         }
     }
     out.push_str(">\n");
+    write_attribute_registry(&mut out, &map.attribute_registry);
     for raw in &map.extra_xml_before {
         push_raw_xml(&mut out, raw, "  ");
     }
@@ -1331,6 +1586,7 @@ fn write_node(
     }
 
     // 自定义属性
+    write_attribute_layout(out, &n.attribute_layout, &indent);
     for (k, v) in &n.attributes {
         out.push_str(&format!(
             "{}  <attribute NAME=\"{}\" VALUE=\"{}\"/>\n",
@@ -1374,6 +1630,128 @@ fn write_node(
     out.push_str(&indent);
     out.push_str("</node>\n");
     Ok(())
+}
+
+/// 写出节点属性表布局（`<attribute_layout>`）；默认列宽且无扩展信息时不写。
+fn write_attribute_layout(out: &mut String, layout: &AttributeLayout, indent: &str) {
+    if layout.is_default() {
+        return;
+    }
+    let mut attrs = String::new();
+    if layout.name_width != AttributeLayout::DEFAULT_COLUMN_WIDTH {
+        attrs.push_str(&format!(" NAME_WIDTH=\"{}\"", layout.name_width));
+    }
+    if layout.value_width != AttributeLayout::DEFAULT_COLUMN_WIDTH {
+        attrs.push_str(&format!(" VALUE_WIDTH=\"{}\"", layout.value_width));
+    }
+    for (k, v) in &layout.extra_attrs {
+        if is_valid_xml_name(k)
+            && !k.eq_ignore_ascii_case("NAME_WIDTH")
+            && !k.eq_ignore_ascii_case("VALUE_WIDTH")
+        {
+            attrs.push_str(&format!(" {}=\"{}\"", k, esc_xml_attr(v)));
+        }
+    }
+    if layout.extra_xml.is_empty() {
+        out.push_str(&format!("{}  <attribute_layout{}/>\n", indent, attrs));
+    } else {
+        out.push_str(&format!("{}  <attribute_layout{}>\n", indent, attrs));
+        let child_indent = format!("{indent}    ");
+        for raw in &layout.extra_xml {
+            push_raw_xml(out, raw, &child_indent);
+        }
+        out.push_str(&format!("{}  </attribute_layout>\n", indent));
+    }
+}
+
+/// 写出属性注册表（`<attribute_registry>`）。
+///
+/// 与 FreeMind 保存规则一致：条目仅在可见、受限或含未知扩展信息时写出；允许值仅在
+/// 受限时写出；默认显示模式（extended）、默认字号（12）与默认关闭的全局限制不写出。
+fn write_attribute_registry(out: &mut String, reg: &AttributeRegistry) {
+    if reg.is_default() {
+        return;
+    }
+    let saved_entries: Vec<&AttributeRegistryEntry> = reg
+        .entries
+        .iter()
+        .filter(|e| {
+            e.restricted || e.visible || !e.extra_attrs.is_empty() || !e.extra_xml.is_empty()
+        })
+        .collect();
+    let mut attrs = String::new();
+    if reg.restricted {
+        attrs.push_str(" RESTRICTED=\"true\"");
+    }
+    if reg.show_attributes != AttributeRegistry::SHOW_ALL && !reg.show_attributes.is_empty() {
+        attrs.push_str(&format!(
+            " SHOW_ATTRIBUTES=\"{}\"",
+            esc_xml_attr(&reg.show_attributes)
+        ));
+    }
+    if reg.font_size != AttributeRegistry::DEFAULT_FONT_SIZE && reg.font_size > 0 {
+        attrs.push_str(&format!(" FONT_SIZE=\"{}\"", reg.font_size));
+    }
+    for (k, v) in &reg.extra_attrs {
+        if is_valid_xml_name(k)
+            && !k.eq_ignore_ascii_case("RESTRICTED")
+            && !k.eq_ignore_ascii_case("SHOW_ATTRIBUTES")
+            && !k.eq_ignore_ascii_case("FONT_SIZE")
+        {
+            attrs.push_str(&format!(" {}=\"{}\"", k, esc_xml_attr(v)));
+        }
+    }
+    if saved_entries.is_empty() && reg.extra_xml.is_empty() {
+        if attrs.is_empty() {
+            // 没有任何可保存内容：与 FreeMind 一样不写出空注册表
+            return;
+        }
+        out.push_str(&format!("  <attribute_registry{}/>\n", attrs));
+        return;
+    }
+    out.push_str(&format!("  <attribute_registry{}>\n", attrs));
+    for entry in saved_entries {
+        let mut eattrs = format!(" NAME=\"{}\"", esc_xml_attr(&entry.name));
+        if entry.visible {
+            eattrs.push_str(" VISIBLE=\"true\"");
+        }
+        if entry.restricted {
+            eattrs.push_str(" RESTRICTED=\"true\"");
+        }
+        for (k, v) in &entry.extra_attrs {
+            if is_valid_xml_name(k)
+                && !k.eq_ignore_ascii_case("NAME")
+                && !k.eq_ignore_ascii_case("VISIBLE")
+                && !k.eq_ignore_ascii_case("RESTRICTED")
+            {
+                eattrs.push_str(&format!(" {}=\"{}\"", k, esc_xml_attr(v)));
+            }
+        }
+        let saved_values: Vec<&String> = if entry.restricted {
+            entry.values.iter().collect()
+        } else {
+            Vec::new()
+        };
+        if saved_values.is_empty() && entry.extra_xml.is_empty() {
+            out.push_str(&format!("    <attribute_name{}/>\n", eattrs));
+            continue;
+        }
+        out.push_str(&format!("    <attribute_name{}>\n", eattrs));
+        for value in saved_values {
+            out.push_str(&format!(
+                "      <attribute_value VALUE=\"{}\"/>\n",
+                esc_xml_attr(value)
+            ));
+        }
+        for raw in &entry.extra_xml {
+            push_raw_xml(out, raw, "      ");
+        }
+        out.push_str("    </attribute_name>\n");
+    }
+    for raw in &reg.extra_xml {
+        push_raw_xml(out, raw, "    ");
+    }
+    out.push_str("  </attribute_registry>\n");
 }
 
 /// 写出位于指定子节点数量之后的未知子元素；`rest` 为 true 时写出所有更靠后的元素。
@@ -2496,5 +2874,129 @@ mod tests {
         assert_eq!(a.extra_value("ID"), Some("Arrow_ID_9"));
         assert_eq!(a.target, Some(back.root.children[1].id));
         assert!(back.save_risks().is_empty());
+    }
+
+    /// N-04：解析/保存 FreeMind `attribute_registry` 与节点 `attribute_layout`，未知属性/子元素不丢失。
+    #[test]
+    fn 属性注册表与布局往返保留受限值及未知扩展() {
+        let xml = r##"<map version="1.0.1">
+  <attribute_registry RESTRICTED="true" SHOW_ATTRIBUTES="selected" FONT_SIZE="16" customReg="r">
+    <attribute_name NAME="优先级" VISIBLE="true" RESTRICTED="true" custom="x">
+      <attribute_value VALUE="高"/>
+      <attribute_value VALUE="低"/>
+      <unknownReg/>
+    </attribute_name>
+    <attribute_name NAME="负责人" VISIBLE="true"/>
+    <unknownRegistryChild a="b"/>
+  </attribute_registry>
+  <node TEXT="根" ID="ID_1">
+    <attribute_layout NAME_WIDTH="120" VALUE_WIDTH="90" extra="y">
+      <unknownLayout/>
+    </attribute_layout>
+    <attribute NAME="优先级" VALUE="高"/>
+    <attribute NAME="负责人" VALUE="甲"/>
+  </node>
+</map>"##;
+        let map = parse(xml.as_bytes()).unwrap();
+        let reg = &map.attribute_registry;
+        assert!(reg.restricted);
+        assert_eq!(reg.show_attributes, "selected");
+        assert_eq!(reg.font_size, 16);
+        assert_eq!(reg.extra_attrs, vec![("customReg".into(), "r".into())]);
+        assert!(reg
+            .extra_xml
+            .iter()
+            .any(|x| x.contains("<unknownRegistryChild")));
+        assert_eq!(reg.entries.len(), 2);
+        let pri = reg.entry("优先级").unwrap();
+        assert!(pri.visible && pri.restricted);
+        assert_eq!(pri.values, vec!["高".to_string(), "低".to_string()]);
+        assert_eq!(pri.extra_attrs, vec![("custom".into(), "x".into())]);
+        assert!(pri.extra_xml.iter().any(|x| x.contains("<unknownReg")));
+        let owner = reg.entry("负责人").unwrap();
+        assert!(owner.visible && !owner.restricted && owner.values.is_empty());
+
+        let root = &map.root;
+        assert_eq!(root.attribute_layout.name_width, 120);
+        assert_eq!(root.attribute_layout.value_width, 90);
+        assert_eq!(
+            root.attribute_layout.extra_attrs,
+            vec![("extra".into(), "y".into())]
+        );
+        assert!(root
+            .attribute_layout
+            .extra_xml
+            .iter()
+            .any(|x| x.contains("<unknownLayout")));
+        assert_eq!(
+            root.attributes,
+            vec![
+                ("优先级".to_string(), "高".to_string()),
+                ("负责人".to_string(), "甲".to_string())
+            ]
+        );
+
+        let out = to_xml(&map).unwrap();
+        assert!(out.contains("RESTRICTED=\"true\""));
+        assert!(out.contains("SHOW_ATTRIBUTES=\"selected\""));
+        assert!(out.contains("FONT_SIZE=\"16\""));
+        assert!(out.contains("customReg=\"r\""));
+        assert!(out.contains("<unknownRegistryChild a=\"b\"/>"));
+        assert!(out.contains("<attribute_value VALUE=\"高\"/>"));
+        assert!(out.contains("<attribute_value VALUE=\"低\"/>"));
+        assert!(out.contains("<unknownReg/>"));
+        assert!(out.contains("NAME_WIDTH=\"120\""));
+        assert!(out.contains("VALUE_WIDTH=\"90\""));
+        assert!(out.contains("<unknownLayout/>"));
+        // 注册表写在根节点之前，符合 FreeMind 保存顺序
+        assert!(out.find("<attribute_registry").unwrap() < out.find("<node").unwrap());
+
+        let again = parse(out.as_bytes()).unwrap();
+        assert_eq!(again.attribute_registry, map.attribute_registry);
+        assert_eq!(again.root.attribute_layout, map.root.attribute_layout);
+        assert_eq!(again.root.attributes, map.root.attributes);
+        assert_eq!(to_xml(&again).unwrap(), out);
+        assert!(again.save_risks().is_empty());
+    }
+
+    /// N-04：仓库样本中的 FreeMind/Freeplane 注册表与列宽可解释并原样往返。
+    #[test]
+    fn 样本属性注册表与布局可识别() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("samples")
+            .join("freeplane-1.9.0-extras.mm");
+        let map = parse(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(map.attribute_registry.show_attributes, "selected");
+        assert!(map.attribute_registry.entries.is_empty());
+        assert_eq!(map.root.attribute_layout.name_width, 120);
+        assert_eq!(map.root.attribute_layout.value_width, 75);
+        let out = to_xml(&map).unwrap();
+        assert!(out.contains("<attribute_registry SHOW_ATTRIBUTES=\"selected\"/>"));
+        assert!(out.contains("<attribute_layout NAME_WIDTH=\"120\"/>"));
+        let again = parse(out.as_bytes()).unwrap();
+        assert_eq!(again.attribute_registry, map.attribute_registry);
+        assert_eq!(again.root.attribute_layout, map.root.attribute_layout);
+    }
+
+    /// N-04：旧文件没有注册表/布局时保存不新增空元素；默认值也不写出。
+    #[test]
+    fn 旧文件无注册表保存不新增元素() {
+        let xml = r##"<map version="1.0.1"><node TEXT="根"><node TEXT="子"/></node></map>"##;
+        let mut map = parse(xml.as_bytes()).unwrap();
+        let out = to_xml(&map).unwrap();
+        assert!(!out.contains("attribute_registry"));
+        assert!(!out.contains("attribute_layout"));
+        assert!(map.attribute_registry.is_default());
+        // 默认字号与全显模式同样不写注册表；显式进入“仅可见”才写出
+        map.attribute_registry.font_size = 12;
+        map.attribute_registry.show_attributes = "extended".into();
+        assert!(map.attribute_registry.is_default());
+        let out = to_xml(&map).unwrap();
+        assert!(!out.contains("attribute_registry"));
+        map.attribute_registry.show_attributes = "hide".into();
+        let out = to_xml(&map).unwrap();
+        assert!(out.contains("<attribute_registry SHOW_ATTRIBUTES=\"hide\"/>"));
+        let again = parse(out.as_bytes()).unwrap();
+        assert_eq!(again.attribute_registry.show_attributes, "hide");
     }
 }

@@ -1,9 +1,10 @@
 //! 画布绘制、命中测试、三区拖拽、右键菜单、内联编辑、箭头连线拾取与缩略图（Minimap）。
 
 use crate::app::{Dragging, DropTarget, DropZone, FreemindApp, Marquee, PaneSide, View};
+use crate::attributes;
 use crate::icons;
 use crate::layout::{self, Layout, NodeBox, Side};
-use crate::model::{arrow_curve_points, ArrowLink, ChildSort, Node, NodeId};
+use crate::model::{arrow_curve_points, ArrowLink, AttributeRegistry, ChildSort, Node, NodeId};
 use crate::text;
 use crate::theme;
 use eframe::egui::{
@@ -491,8 +492,12 @@ impl FreemindApp {
                     continue;
                 }
                 let scr = view.rect_to_screen(rect, nb.rect);
+                let hit_scr = nb
+                    .attr_rect
+                    .map(|ar| scr.union(view.rect_to_screen(rect, ar)))
+                    .unwrap_or(scr);
                 let resp = ui.interact(
-                    scr,
+                    hit_scr,
                     Id::new((pane_key, "node", nid)),
                     Sense::click_and_drag(),
                 );
@@ -503,7 +508,14 @@ impl FreemindApp {
                     clicked_node = Some(nid);
                 }
                 if resp.double_clicked() && !is_linking {
-                    dbl_node = Some(nid);
+                    // 双击属性表不进入节点文字编辑（属性在右侧面板/管理器中编辑）
+                    let on_bubble = ctx
+                        .input(|i| i.pointer.interact_pos())
+                        .map(|p| scr.contains(p))
+                        .unwrap_or(true);
+                    if on_bubble {
+                        dbl_node = Some(nid);
+                    }
                 }
                 if resp.drag_started() && !is_linking {
                     drag_start = Some((
@@ -1027,7 +1039,12 @@ impl FreemindApp {
             &self.layout,
             vp,
             &mut |_, nb, _| {
-                if vp.screen(nb.rect).contains(pos) {
+                if vp.screen(nb.rect).contains(pos)
+                    || nb
+                        .attr_rect
+                        .map(|ar| vp.screen(ar).contains(pos))
+                        .unwrap_or(false)
+                {
                     hit = true;
                 }
             },
@@ -1786,6 +1803,13 @@ impl FreemindApp {
                 );
             }
         }
+
+        // N-03：节点下方属性表（只读绘制；编辑在右侧属性面板/属性管理器中完成）
+        if let Some(attr_world) = nb.attr_rect {
+            let registry = &self.display_map().attribute_registry;
+            let attr_scr = self.view.rect_to_screen(canvas, attr_world);
+            paint_attribute_table(painter, node, attr_scr, registry, z, &pal);
+        }
     }
 
     fn paint_editor(&mut self, ui: &mut Ui, ctx: &Context, canvas: Rect, pane_key: &'static str) {
@@ -2148,7 +2172,7 @@ fn visit_visible_nodes<'a, F>(
     if !vp.intersects(nb.subtree_bounds) {
         return;
     }
-    if vp.intersects(nb.rect) {
+    if vp.intersects(nb.rect) || nb.attr_rect.map(|ar| vp.intersects(ar)).unwrap_or(false) {
         f(node, nb, index);
     }
     if node.folded {
@@ -2326,6 +2350,69 @@ fn paint_badge(painter: &egui::Painter, center: Pos2, r: f32, bg: Color32, label
         FontId::proportional((r * 1.4).max(6.0)),
         Color32::WHITE,
     );
+}
+
+/// 绘制节点下方属性表（N-03）：行列、字号、列宽与配色由 `attributes` 模块统一计算，
+/// 与 SVG/PNG/PDF 导出一致；当前仅只读显示，属性编辑通过右侧面板或属性管理器完成。
+fn paint_attribute_table(
+    painter: &egui::Painter,
+    node: &Node,
+    rect: Rect,
+    registry: &AttributeRegistry,
+    zoom: f32,
+    pal: &theme::MapPalette,
+) {
+    let Some(metrics) = attributes::table_metrics(node, registry) else {
+        return;
+    };
+    let rows = attributes::visible_attributes(node, registry);
+    let colors = attributes::table_colors(pal);
+    let z = zoom.max(0.01);
+    let row_h = metrics.row_height * z;
+    let font_size = (metrics.font_size * z).max(1.0);
+    let col0 = metrics.col_widths[0] * z;
+    let border = Stroke::new(1.0_f32, colors.border);
+    for (i, (name, value)) in rows.iter().enumerate() {
+        let top = rect.top() + i as f32 * row_h;
+        let row_rect = Rect::from_min_max(pos2(rect.left(), top), pos2(rect.right(), top + row_h));
+        painter.rect_filled(
+            row_rect,
+            0.0,
+            if i % 2 == 0 {
+                colors.cell
+            } else {
+                colors.cell_alt
+            },
+        );
+        let x_sep = rect.left() + col0;
+        painter.line_segment([pos2(x_sep, top), pos2(x_sep, row_rect.bottom())], border);
+        painter.line_segment(
+            [
+                pos2(rect.left(), row_rect.bottom()),
+                pos2(rect.right(), row_rect.bottom()),
+            ],
+            border,
+        );
+        for (ci, text) in [(0usize, *name), (1usize, *value)] {
+            let cell_left = if ci == 0 { rect.left() } else { x_sep };
+            let cell_w = metrics.col_widths[ci] * z;
+            let cell_rect = Rect::from_min_max(
+                pos2(cell_left, top),
+                pos2(cell_left + cell_w, row_rect.bottom()),
+            );
+            let fitted = attributes::fit_cell_text(text, metrics.font_size, metrics.col_widths[ci]);
+            let galley =
+                painter.layout_no_wrap(fitted, FontId::proportional(font_size), colors.text);
+            let pos = pos2(
+                cell_left + attributes::ATTR_CELL_PAD_X * z,
+                row_rect.center().y - galley.size().y / 2.0,
+            );
+            painter
+                .with_clip_rect(cell_rect.shrink(1.0))
+                .galley(pos, galley, colors.text);
+        }
+    }
+    painter.rect_stroke(rect, 0.0, border, StrokeKind::Inside);
 }
 
 /// 采样二次贝塞尔曲线并绘制虚线（用于 FreeMind `<arrowlink>`）。
@@ -4021,5 +4108,43 @@ mod tests {
         app.map_rev += 1;
         let out = render(&mut app, &ctx);
         assert!(!out.shapes.is_empty());
+    }
+
+    /// N-03：带属性表的画布整帧渲染冒烟（仅可见模式与隐藏模式），并核对布局中的属性表矩形。
+    #[test]
+    fn n03_属性表画布渲染冒烟() {
+        let mut map = MindMap::with_root_text("根");
+        let a = map.add_child(1, "甲", None).unwrap();
+        map.find_mut(1).unwrap().attributes = vec![("负责人".into(), "甲".into())];
+        map.find_mut(a).unwrap().attributes = vec![
+            ("优先级".into(), "高".into()),
+            ("隐藏项".into(), "保密".into()),
+        ];
+        map.attribute_registry.ensure_entry("优先级").visible = true;
+        map.attribute_registry.show_attributes = "selected".into();
+        let mut app = test_app(map);
+        let ctx = egui::Context::default();
+        crate::text::install_fonts(&ctx);
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0))),
+            ..Default::default()
+        };
+        let out = ctx.run(input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.canvas_ui(ui, ctx));
+        });
+        assert!(!out.shapes.is_empty());
+        // 根节点没有可见属性（负责人未标记可见）；甲只显示“优先级”，仍有属性表占位
+        assert!(app.layout.boxes[&1].attr_rect.is_none());
+        let a_attr = app.layout.boxes[&a].attr_rect.expect("甲应有可见属性表");
+        assert!((a_attr.top() - app.layout.boxes[&a].rect.bottom()).abs() < 0.01);
+
+        // 切换为隐藏：下一帧属性表与布局占位一并消失
+        app.set_attribute_view_mode("hide", &ctx);
+        let out = ctx.run(input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.canvas_ui(ui, ctx));
+        });
+        assert!(!out.shapes.is_empty());
+        assert!(app.layout.boxes[&a].attr_rect.is_none());
+        assert!(app.layout.boxes[&1].attr_rect.is_none());
     }
 }

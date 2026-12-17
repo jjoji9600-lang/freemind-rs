@@ -599,6 +599,150 @@ pub struct ExtraXml {
     pub raw: String,
 }
 
+/// 节点属性表列布局（FreeMind `<attribute_layout NAME_WIDTH="" VALUE_WIDTH=""/>`）。
+///
+/// 默认两列各 75 像素（与 FreeMind `AttributeTableLayoutModel.DEFAULT_COLUMN_WIDTH` 一致）。
+/// 未识别的属性/子元素原样保留，避免改写旧文件时丢失扩展信息。
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttributeLayout {
+    /// 属性名列宽（像素）
+    pub name_width: i32,
+    /// 属性值列宽（像素）
+    pub value_width: i32,
+    /// `<attribute_layout>` 上的未知属性
+    pub extra_attrs: Vec<(String, String)>,
+    /// `<attribute_layout>` 内的未知子元素原文
+    pub extra_xml: Vec<String>,
+}
+
+impl Default for AttributeLayout {
+    fn default() -> Self {
+        Self {
+            name_width: Self::DEFAULT_COLUMN_WIDTH,
+            value_width: Self::DEFAULT_COLUMN_WIDTH,
+            extra_attrs: Vec::new(),
+            extra_xml: Vec::new(),
+        }
+    }
+}
+
+impl AttributeLayout {
+    /// FreeMind 默认列宽。
+    pub const DEFAULT_COLUMN_WIDTH: i32 = 75;
+
+    /// 是否与默认布局完全一致（默认布局按 FreeMind 习惯不写出元素）。
+    pub fn is_default(&self) -> bool {
+        self.name_width == Self::DEFAULT_COLUMN_WIDTH
+            && self.value_width == Self::DEFAULT_COLUMN_WIDTH
+            && self.extra_attrs.is_empty()
+            && self.extra_xml.is_empty()
+    }
+}
+
+/// 属性注册表中的单个属性名条目（FreeMind `<attribute_name>`）。
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct AttributeRegistryEntry {
+    /// 属性名（NAME）
+    pub name: String,
+    /// 在“仅显示可见属性”模式下是否显示（VISIBLE="true"）
+    pub visible: bool,
+    /// 是否限制该属性的取值集合（RESTRICTED="true"）
+    pub restricted: bool,
+    /// 允许值（RESTRICTED 时由 `<attribute_value VALUE=""/>` 保存）
+    pub values: Vec<String>,
+    /// `<attribute_name>` 上的未知属性
+    pub extra_attrs: Vec<(String, String)>,
+    /// `<attribute_name>` 内的未知子元素原文
+    pub extra_xml: Vec<String>,
+}
+
+/// FreeMind 属性注册表（`<attribute_registry>`）。
+///
+/// 保存在导图级（根节点之前），控制节点属性表的显示模式、字号以及属性名/允许值限制。
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttributeRegistry {
+    /// 全局限制属性名集合（RESTRICTED="true"）
+    pub restricted: bool,
+    /// 属性表显示模式：`extended`（全部）/ `selected`（仅可见）/ `hide`
+    pub show_attributes: String,
+    /// 属性表字号（FONT_SIZE，默认 12）
+    pub font_size: i32,
+    /// 已登记属性名条目
+    pub entries: Vec<AttributeRegistryEntry>,
+    /// `<attribute_registry>` 上的未知属性
+    pub extra_attrs: Vec<(String, String)>,
+    /// `<attribute_registry>` 内的未知子元素原文
+    pub extra_xml: Vec<String>,
+}
+
+impl Default for AttributeRegistry {
+    fn default() -> Self {
+        Self {
+            restricted: false,
+            show_attributes: Self::SHOW_ALL.to_string(),
+            font_size: Self::DEFAULT_FONT_SIZE,
+            entries: Vec::new(),
+            extra_attrs: Vec::new(),
+            extra_xml: Vec::new(),
+        }
+    }
+}
+
+impl AttributeRegistry {
+    /// 默认属性字号。
+    pub const DEFAULT_FONT_SIZE: i32 = 12;
+    /// 显示节点全部属性（FreeMind `AttributeTableLayoutModel.SHOW_ALL`）。
+    pub const SHOW_ALL: &'static str = "extended";
+    /// 仅显示注册表标记为可见的属性。
+    pub const SHOW_SELECTED: &'static str = "selected";
+    /// 隐藏全部属性表。
+    pub const SHOW_HIDE: &'static str = "hide";
+
+    /// 是否与默认注册表完全一致（默认不写出元素）。
+    pub fn is_default(&self) -> bool {
+        !self.restricted
+            && self.show_attributes == Self::SHOW_ALL
+            && self.font_size == Self::DEFAULT_FONT_SIZE
+            && self.entries.is_empty()
+            && self.extra_attrs.is_empty()
+            && self.extra_xml.is_empty()
+    }
+
+    /// 按名称查找条目。
+    pub fn entry(&self, name: &str) -> Option<&AttributeRegistryEntry> {
+        self.entries.iter().find(|e| e.name == name)
+    }
+
+    /// 按名称可变查找条目。
+    pub fn entry_mut(&mut self, name: &str) -> Option<&mut AttributeRegistryEntry> {
+        self.entries.iter_mut().find(|e| e.name == name)
+    }
+
+    /// 确保条目存在（不存在时追加），返回可变引用。
+    pub fn ensure_entry(&mut self, name: &str) -> &mut AttributeRegistryEntry {
+        if let Some(pos) = self.entries.iter().position(|e| e.name == name) {
+            return &mut self.entries[pos];
+        }
+        self.entries.push(AttributeRegistryEntry {
+            name: name.to_string(),
+            ..Default::default()
+        });
+        self.entries.last_mut().expect("刚追加的条目必然存在")
+    }
+
+    /// 属性名是否在注册表中登记为“可见”。
+    pub fn is_visible(&self, name: &str) -> bool {
+        self.entry(name).map(|e| e.visible).unwrap_or(false)
+    }
+
+    /// 受限属性的允许值列表；未限制取值时返回 `None`。
+    pub fn allowed_values(&self, name: &str) -> Option<&[String]> {
+        self.entry(name)
+            .filter(|e| e.restricted)
+            .map(|e| e.values.as_slice())
+    }
+}
+
 /// 思维导图节点。
 #[derive(Clone, Debug)]
 pub struct Node {
@@ -662,6 +806,8 @@ pub struct Node {
     pub rich_html: Option<String>,
     /// Freeplane 自定义属性 `<attribute NAME VALUE>`
     pub attributes: Vec<(String, String)>,
+    /// 节点属性表列宽布局（`<attribute_layout>`）
+    pub attribute_layout: AttributeLayout,
     /// 箭头链接
     pub arrowlinks: Vec<ArrowLink>,
     /// 文件里的节点 id（`ID_xxx`），用于恢复 arrowlink 目标
@@ -706,6 +852,7 @@ impl Node {
             note_html: None,
             rich_html: None,
             attributes: Vec::new(),
+            attribute_layout: AttributeLayout::default(),
             arrowlinks: Vec::new(),
             file_id: None,
             extra_attrs: Vec::new(),
@@ -1013,6 +1160,7 @@ impl Node {
             && self.note_html == other.note_html
             && self.rich_html == other.rich_html
             && self.attributes == other.attributes
+            && self.attribute_layout == other.attribute_layout
             && self.arrowlinks == other.arrowlinks
             && self.extra_attrs == other.extra_attrs
             && self.extra_xml == other.extra_xml
@@ -1383,6 +1531,8 @@ pub struct MindMap {
     pub extra_xml_before: Vec<String>,
     /// 根节点之后的未知 map 级子元素原文
     pub extra_xml_after: Vec<String>,
+    /// FreeMind 属性注册表（`<attribute_registry>`）
+    pub attribute_registry: AttributeRegistry,
     /// 克隆组（T42；仅运行期关系，不参与序列化）
     clone_groups: Vec<CloneGroup>,
     /// 下一个克隆组编号
@@ -1405,6 +1555,7 @@ impl MindMap {
             extra_attrs: Vec::new(),
             extra_xml_before: Vec::new(),
             extra_xml_after: Vec::new(),
+            attribute_registry: AttributeRegistry::default(),
             clone_groups: Vec::new(),
             next_clone_group: 0,
             next_id: 2,
@@ -1425,6 +1576,7 @@ impl MindMap {
             extra_attrs: Vec::new(),
             extra_xml_before: Vec::new(),
             extra_xml_after: Vec::new(),
+            attribute_registry: AttributeRegistry::default(),
             clone_groups: Vec::new(),
             next_clone_group: 0,
             next_id: 2,
@@ -1443,6 +1595,7 @@ impl MindMap {
             extra_attrs: self.extra_attrs.clone(),
             extra_xml_before: self.extra_xml_before.clone(),
             extra_xml_after: self.extra_xml_after.clone(),
+            attribute_registry: self.attribute_registry.clone(),
             clone_groups: self.clone_groups.clone(),
             next_clone_group: self.next_clone_group,
             next_id: self.next_id,
@@ -1457,6 +1610,7 @@ impl MindMap {
             extra_attrs: Vec::new(),
             extra_xml_before: Vec::new(),
             extra_xml_after: Vec::new(),
+            attribute_registry: AttributeRegistry::default(),
             clone_groups: Vec::new(),
             next_clone_group: 0,
             next_id: 1,

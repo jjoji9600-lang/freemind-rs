@@ -7,9 +7,11 @@
 //!
 //! 布局只依赖文本测量结果，不关心具体渲染，方便单元测试。
 
-use crate::model::{MindMap, Node, NodeId};
+use crate::model::{AttributeRegistry, MindMap, Node, NodeId};
 use crate::theme::{self, CustomMapTheme, MapPalette, MapTheme};
-use egui::{pos2, vec2, Pos2, Rect, Vec2};
+#[cfg(test)]
+use egui::Pos2;
+use egui::{pos2, vec2, Rect, Vec2};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -36,6 +38,8 @@ pub enum Side {
 pub struct NodeBox {
     /// 节点矩形（世界坐标，根节点中心为原点）
     pub rect: Rect,
+    /// 节点下方属性表矩形（无可见属性时为 None；与 `rect` 一同参与布局占位与导出边界）
+    pub attr_rect: Option<Rect>,
     /// 深度，根为 0
     pub depth: usize,
     /// 所在分支方向
@@ -226,6 +230,7 @@ pub fn layout(map: &MindMap, style: &LayoutStyle, measure: impl Fn(&Node, f32) -
     let capacity = map.visible_nodes();
     let mut b = Builder {
         style,
+        registry: &map.attribute_registry,
         measure,
         sizes: HashMap::with_capacity(capacity),
         block_h: HashMap::with_capacity(capacity),
@@ -238,6 +243,9 @@ pub fn layout(map: &MindMap, style: &LayoutStyle, measure: impl Fn(&Node, f32) -
     let mut bounds = Rect::NOTHING;
     for nb in b.boxes.values() {
         bounds = bounds.union(nb.rect);
+        if let Some(ar) = nb.attr_rect {
+            bounds = bounds.union(ar);
+        }
     }
     Layout {
         boxes: b.boxes,
@@ -540,8 +548,12 @@ fn style_size_salt(style: &LayoutStyle) -> MeasureKey {
 /// 单个可见节点的内部工作区数据（前序排列，供自顶向下放置时按索引读取）。
 #[derive(Clone, Copy)]
 struct ArenaMetrics {
-    /// 节点自身盒子尺寸（含内边距/图标/徽标）
+    /// 节点占位外框（宽 = max(气泡宽, 属性表宽)，高 = 气泡高 + 属性表高）
     own_size: Vec2,
+    /// 节点气泡自身尺寸（含内边距/图标/徽标；测量缓存只存此值）
+    bubble_size: Vec2,
+    /// 属性表尺寸（无可见属性时为 None）
+    attr_size: Option<Vec2>,
     /// 该节点子树块高度（折叠或叶节点即自身高度）
     block_h: f32,
     /// 以该节点为根的可见子树节点数（含自身）
@@ -639,6 +651,7 @@ pub fn layout_cached_into(
     let style_salt = style_size_salt(style);
     let mut work = CachedBuilder {
         style,
+        registry: &map.attribute_registry,
         cache,
         key,
         measure,
@@ -670,6 +683,7 @@ pub(crate) fn layout_cached(
 /// 增量布局的构建器：借用缓存中的工作区与尺寸表。
 struct CachedBuilder<'a, K, M> {
     style: &'a LayoutStyle,
+    registry: &'a AttributeRegistry,
     cache: &'a mut LayoutCache,
     key: K,
     measure: M,
@@ -679,10 +693,56 @@ struct CachedBuilder<'a, K, M> {
 /// 布局构建器：缓存尺寸与子树块高度，避免重复测量。
 struct Builder<'a, F> {
     style: &'a LayoutStyle,
+    registry: &'a AttributeRegistry,
     measure: F,
-    sizes: HashMap<NodeId, Vec2>,
+    sizes: HashMap<NodeId, NodeMetrics>,
     block_h: HashMap<NodeId, f32>,
     boxes: HashMap<NodeId, NodeBox>,
+}
+
+/// 节点气泡 + 属性表的内部尺寸。
+#[derive(Clone, Copy)]
+struct NodeMetrics {
+    bubble: Vec2,
+    attr: Option<Vec2>,
+}
+
+impl NodeMetrics {
+    /// 占位外框宽度：属性表比节点宽时以属性表为准，保证子节点不与属性表重叠。
+    fn outer_w(&self) -> f32 {
+        self.attr
+            .map(|a| self.bubble.x.max(a.x))
+            .unwrap_or(self.bubble.x)
+    }
+    /// 属性表高度（无表为 0）。
+    fn attr_h(&self) -> f32 {
+        self.attr.map(|a| a.y).unwrap_or(0.0)
+    }
+    /// 占位外框高度：气泡 + 属性表。
+    fn outer_h(&self) -> f32 {
+        self.bubble.y + self.attr_h()
+    }
+}
+
+/// 读取节点属性表尺寸（N-03）；布局与画布共用同一显示规则。
+fn attr_size_for(node: &Node, registry: &AttributeRegistry) -> Option<Vec2> {
+    crate::attributes::table_metrics(node, registry).map(|m| vec2(m.width, m.height))
+}
+
+/// 由“占位外框中心”计算节点气泡矩形与下方属性表矩形。
+///
+/// 气泡位于外框顶部，属性表紧贴在气泡下方；整个外框在块内垂直居中，因此气泡中心
+/// 相对外框中心上移 `属性表高度 / 2`。
+fn node_rects(cx: f32, cy: f32, m: &NodeMetrics) -> (Rect, Option<Rect>) {
+    let attr_h = m.attr_h();
+    let bubble = Rect::from_center_size(pos2(cx, cy - attr_h / 2.0), m.bubble);
+    let attr = m.attr.map(|a| {
+        Rect::from_min_max(
+            pos2(cx - a.x / 2.0, bubble.bottom()),
+            pos2(cx + a.x / 2.0, bubble.bottom() + a.y),
+        )
+    });
+    (bubble, attr)
 }
 
 impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
@@ -694,8 +754,11 @@ impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
         }
         let font = self.style.node_font_size(n, depth);
         let text_size = (self.measure)(n, font);
-        let size = self.style.node_size_for(n, text_size);
-        self.sizes.insert(n.id, size);
+        let metrics = NodeMetrics {
+            bubble: self.style.node_size_for(n, text_size),
+            attr: attr_size_for(n, self.registry),
+        };
+        self.sizes.insert(n.id, metrics);
         if n.folded {
             return;
         }
@@ -709,7 +772,7 @@ impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
 
     /// 递归计算每个节点所属"子树块"的高度。
     fn calc_block(&mut self, n: &Node) {
-        let own_h = self.sizes[&n.id].y;
+        let own_h = self.sizes[&n.id].outer_h();
         // T23：过滤隐藏的兄弟不占据高度，也不产生间距。
         if n.folded || !n.children.iter().any(|c| !c.filter_hidden) {
             self.block_h.insert(n.id, own_h);
@@ -733,8 +796,9 @@ impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
 
     /// 放置根节点及其左右两棵子树。
     fn place_root(&mut self, root: &Node) {
-        let size = self.sizes[&root.id];
-        let rect = Rect::from_center_size(Pos2::ZERO, size);
+        let metrics = self.sizes[&root.id];
+        let (rect, attr_rect) = node_rects(0.0, 0.0, &metrics);
+        let outer_w = metrics.outer_w();
         let hidden = if root.folded {
             root.children.iter().filter(|c| !c.filter_hidden).count()
         } else {
@@ -744,11 +808,12 @@ impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
             root.id,
             NodeBox {
                 rect,
+                attr_rect,
                 depth: 0,
                 side: Side::Center,
                 hidden_children: hidden,
                 branch: 0,
-                subtree_bounds: rect,
+                subtree_bounds: attr_rect.map(|ar| rect.union(ar)).unwrap_or(rect),
             },
         );
         if root.folded {
@@ -756,7 +821,7 @@ impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
         }
 
         // 根节点的子树外接矩形 = 自身 + 左右两组分支的并集。
-        let mut subtree = rect;
+        let mut subtree = attr_rect.map(|ar| rect.union(ar)).unwrap_or(rect);
 
         // 逻辑图模式所有分支统一向右；思维导图模式按 POSITION 分为左右两组
         let (right, left) = match self.style.mode {
@@ -789,7 +854,7 @@ impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
             for (branch, c) in &right {
                 let ch = self.block_h[&c.id];
                 let cy = y + ch / 2.0;
-                let cx = rect.right() + self.style.h_gap + self.sizes[&c.id].x / 2.0;
+                let cx = outer_w / 2.0 + self.style.h_gap + self.sizes[&c.id].outer_w() / 2.0;
                 subtree = subtree.union(self.place(c, cx, cy, Side::Right, 1, *branch));
                 y += ch + self.style.v_gap;
             }
@@ -801,7 +866,7 @@ impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
             for (branch, c) in &left {
                 let ch = self.block_h[&c.id];
                 let cy = y + ch / 2.0;
-                let cx = rect.left() - self.style.h_gap - self.sizes[&c.id].x / 2.0;
+                let cx = -outer_w / 2.0 - self.style.h_gap - self.sizes[&c.id].outer_w() / 2.0;
                 subtree = subtree.union(self.place(c, cx, cy, Side::Left, 1, *branch + 4));
                 y += ch + self.style.v_gap;
             }
@@ -833,8 +898,9 @@ impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
         depth: usize,
         branch: usize,
     ) -> Rect {
-        let size = self.sizes[&n.id];
-        let rect = Rect::from_center_size(pos2(cx, cy), size);
+        let metrics = self.sizes[&n.id];
+        let (rect, attr_rect) = node_rects(cx, cy, &metrics);
+        let outer_w = metrics.outer_w();
         let hidden = if n.folded {
             n.children.iter().filter(|c| !c.filter_hidden).count()
         } else {
@@ -844,14 +910,15 @@ impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
             n.id,
             NodeBox {
                 rect,
+                attr_rect,
                 depth,
                 side,
                 hidden_children: hidden,
                 branch,
-                subtree_bounds: rect,
+                subtree_bounds: attr_rect.map(|ar| rect.union(ar)).unwrap_or(rect),
             },
         );
-        let mut subtree = rect;
+        let mut subtree = attr_rect.map(|ar| rect.union(ar)).unwrap_or(rect);
         if n.folded || !n.children.iter().any(|c| !c.filter_hidden) {
             return subtree;
         }
@@ -865,8 +932,8 @@ impl<F: Fn(&Node, f32) -> Vec2> Builder<'_, F> {
             let cs = self.sizes[&c.id];
             let ccy = y + self.block_h[&c.id] / 2.0;
             let ccx = match side {
-                Side::Left => rect.left() - self.style.h_gap - cs.x / 2.0,
-                _ => rect.right() + self.style.h_gap + cs.x / 2.0,
+                Side::Left => cx - outer_w / 2.0 - self.style.h_gap - cs.outer_w() / 2.0,
+                _ => cx + outer_w / 2.0 + self.style.h_gap + cs.outer_w() / 2.0,
             };
             subtree = subtree.union(self.place(c, ccx, ccy, side, depth + 1, branch));
             y += self.block_h[&c.id] + self.style.v_gap;
@@ -890,12 +957,14 @@ impl<K: Fn(&Node, f32) -> MeasureKey, M: Fn(&Node, f32) -> Vec2> CachedBuilder<'
         // 先占位，待子节点递归完成后回填，保证 arena 前序顺序与树遍历一致。
         self.cache.arena.push(ArenaMetrics {
             own_size: Vec2::ZERO,
+            bubble_size: Vec2::ZERO,
+            attr_size: None,
             block_h: 0.0,
             subtree_len: 1,
         });
         let font = self.style.node_font_size(node, depth);
         let effective_key = (self.key)(node, font).combine(self.style_salt);
-        let own_size = if let Some(size) = self.cache.sizes.get(&effective_key).copied() {
+        let bubble_size = if let Some(size) = self.cache.sizes.get(&effective_key).copied() {
             #[cfg(test)]
             {
                 self.cache.stats.measure_hits += 1;
@@ -912,6 +981,11 @@ impl<K: Fn(&Node, f32) -> MeasureKey, M: Fn(&Node, f32) -> Vec2> CachedBuilder<'
             }
             size
         };
+        let attr_size = attr_size_for(node, self.registry);
+        let own_size = vec2(
+            bubble_size.x.max(attr_size.map(|a| a.x).unwrap_or(0.0)),
+            bubble_size.y + attr_size.map(|a| a.y).unwrap_or(0.0),
+        );
         let (block_h, subtree_len) =
             if node.folded || !node.children.iter().any(|c| !c.filter_hidden) {
                 (own_size.y, 1u32)
@@ -936,6 +1010,8 @@ impl<K: Fn(&Node, f32) -> MeasureKey, M: Fn(&Node, f32) -> Vec2> CachedBuilder<'
             };
         self.cache.arena[idx] = ArenaMetrics {
             own_size,
+            bubble_size,
+            attr_size,
             block_h,
             subtree_len,
         };
@@ -945,7 +1021,12 @@ impl<K: Fn(&Node, f32) -> MeasureKey, M: Fn(&Node, f32) -> Vec2> CachedBuilder<'
     /// 放置根节点及其左右两组分支（顺序与浮点累加方式与旧实现 `place_root` 一致）。
     fn place_root(&mut self, root: &Node, boxes: &mut HashMap<NodeId, NodeBox>, bounds: &mut Rect) {
         let m = self.cache.arena[0];
-        let rect = Rect::from_center_size(Pos2::ZERO, m.own_size);
+        let metrics = NodeMetrics {
+            bubble: m.bubble_size,
+            attr: m.attr_size,
+        };
+        let (rect, attr_rect) = node_rects(0.0, 0.0, &metrics);
+        let outer_w = m.own_size.x;
         let hidden = if root.folded {
             root.children.iter().filter(|c| !c.filter_hidden).count()
         } else {
@@ -956,17 +1037,18 @@ impl<K: Fn(&Node, f32) -> MeasureKey, M: Fn(&Node, f32) -> Vec2> CachedBuilder<'
                 root.id,
                 NodeBox {
                     rect,
+                    attr_rect,
                     depth: 0,
                     side: Side::Center,
                     hidden_children: hidden,
                     branch: 0,
-                    subtree_bounds: rect,
+                    subtree_bounds: attr_rect.map(|ar| rect.union(ar)).unwrap_or(rect),
                 },
             );
-            *bounds = rect;
+            *bounds = attr_rect.map(|ar| rect.union(ar)).unwrap_or(rect);
             return;
         }
-        let mut subtree = rect;
+        let mut subtree = attr_rect.map(|ar| rect.union(ar)).unwrap_or(rect);
         let is_right = |c: &Node| {
             self.style.mode == LayoutMode::LogicRight || c.position.as_deref() != Some("left")
         };
@@ -989,7 +1071,7 @@ impl<K: Fn(&Node, f32) -> MeasureKey, M: Fn(&Node, f32) -> Vec2> CachedBuilder<'
                 }
                 let cm = self.cache.arena[cidx];
                 let cy = y + cm.block_h / 2.0;
-                let cx = rect.right() + self.style.h_gap + cm.own_size.x / 2.0;
+                let cx = outer_w / 2.0 + self.style.h_gap + cm.own_size.x / 2.0;
                 let child_rect = self.place(c, cidx, cx, cy, Side::Right, 1, branch, boxes);
                 subtree = subtree.union(child_rect);
                 cidx += cm.subtree_len as usize;
@@ -1016,7 +1098,7 @@ impl<K: Fn(&Node, f32) -> MeasureKey, M: Fn(&Node, f32) -> Vec2> CachedBuilder<'
                 }
                 let cm = self.cache.arena[cidx];
                 let cy = y + cm.block_h / 2.0;
-                let cx = rect.left() - self.style.h_gap - cm.own_size.x / 2.0;
+                let cx = -outer_w / 2.0 - self.style.h_gap - cm.own_size.x / 2.0;
                 let child_rect = self.place(c, cidx, cx, cy, Side::Left, 1, branch + 4, boxes);
                 subtree = subtree.union(child_rect);
                 cidx += cm.subtree_len as usize;
@@ -1027,6 +1109,7 @@ impl<K: Fn(&Node, f32) -> MeasureKey, M: Fn(&Node, f32) -> Vec2> CachedBuilder<'
             root.id,
             NodeBox {
                 rect,
+                attr_rect,
                 depth: 0,
                 side: Side::Center,
                 hidden_children: hidden,
@@ -1080,13 +1163,17 @@ impl<K: Fn(&Node, f32) -> MeasureKey, M: Fn(&Node, f32) -> Vec2> CachedBuilder<'
         boxes: &mut HashMap<NodeId, NodeBox>,
     ) -> Rect {
         let m = self.cache.arena[idx];
-        let rect = Rect::from_center_size(pos2(cx, cy), m.own_size);
+        let metrics = NodeMetrics {
+            bubble: m.bubble_size,
+            attr: m.attr_size,
+        };
+        let (rect, attr_rect) = node_rects(cx, cy, &metrics);
         let hidden = if node.folded {
             node.children.iter().filter(|c| !c.filter_hidden).count()
         } else {
             0
         };
-        let mut subtree = rect;
+        let mut subtree = attr_rect.map(|ar| rect.union(ar)).unwrap_or(rect);
         if !node.folded && node.children.iter().any(|c| !c.filter_hidden) {
             let block_top = cy - m.block_h / 2.0;
             let mut y = block_top;
@@ -1100,8 +1187,8 @@ impl<K: Fn(&Node, f32) -> MeasureKey, M: Fn(&Node, f32) -> Vec2> CachedBuilder<'
                 let cm = self.cache.arena[cidx];
                 let ccy = y + cm.block_h / 2.0;
                 let ccx = match side {
-                    Side::Left => rect.left() - self.style.h_gap - cm.own_size.x / 2.0,
-                    _ => rect.right() + self.style.h_gap + cm.own_size.x / 2.0,
+                    Side::Left => cx - m.own_size.x / 2.0 - self.style.h_gap - cm.own_size.x / 2.0,
+                    _ => cx + m.own_size.x / 2.0 + self.style.h_gap + cm.own_size.x / 2.0,
                 };
                 let child_rect = self.place(c, cidx, ccx, ccy, side, depth + 1, branch, boxes);
                 subtree = subtree.union(child_rect);
@@ -1113,6 +1200,7 @@ impl<K: Fn(&Node, f32) -> MeasureKey, M: Fn(&Node, f32) -> Vec2> CachedBuilder<'
             node.id,
             NodeBox {
                 rect,
+                attr_rect,
                 depth,
                 side,
                 hidden_children: hidden,
@@ -1231,6 +1319,10 @@ mod tests {
                 .get(id)
                 .unwrap_or_else(|| panic!("{label}: 缺少节点 {id}"));
             assert_eq!(eb.rect, gb.rect, "{label}: 节点 {id} 矩形不同");
+            assert_eq!(
+                eb.attr_rect, gb.attr_rect,
+                "{label}: 节点 {id} 属性表矩形不同"
+            );
             assert_eq!(eb.depth, gb.depth, "{label}: 节点 {id} depth 不同");
             assert_eq!(eb.side, gb.side, "{label}: 节点 {id} side 不同");
             assert_eq!(
@@ -2421,5 +2513,123 @@ mod tests {
                 "layout_bench shape={shape} nodes={nodes} old_ms={old_ms:.2} cached_cold_ms={cold_ms:.2} cached_repeat_ms={warm_ms:.2} old_after_edit_ms={old_after_edit_ms:.2} cached_after_edit_ms={inc_ms:.2}"
             );
         }
+    }
+
+    /// N-03：属性表位于节点气泡下方，占据布局高度并参与子树/整图边界；子节点不与属性表重叠。
+    #[test]
+    fn 属性表参与布局高度与边界且不与子节点重叠() {
+        let mut map = MindMap::with_root_text("根");
+        let a = map.add_child(1, "甲", None).unwrap();
+        let style = LayoutStyle::default();
+        let base = layout(&map, &style, fake_measure);
+        assert!(base.boxes[&1].attr_rect.is_none());
+        let base_height = base.bounds.height();
+
+        let root = map.find_mut(1).unwrap();
+        root.attributes = vec![
+            ("优先级".into(), "高".into()),
+            ("负责人".into(), "甲".into()),
+        ];
+        let child = map.find_mut(a).unwrap();
+        child.attributes = vec![("状态".into(), "进行中".into())];
+        child.attribute_layout.name_width = 120;
+        let lay = layout(&map, &style, fake_measure);
+        let root_box = &lay.boxes[&1];
+        let root_attr = root_box.attr_rect.expect("根节点应有属性表");
+        assert!((root_attr.top() - root_box.rect.bottom()).abs() < 0.01);
+        assert_eq!(root_attr.width(), 150.0);
+        assert_eq!(root_attr.center().x, root_box.rect.center().x);
+        let child_box = &lay.boxes[&a];
+        let child_attr = child_box.attr_rect.expect("子节点应有属性表");
+        assert_eq!(child_attr.width(), 195.0);
+        assert!(lay.bounds.height() > base_height);
+        assert!(lay.bounds.contains_rect(root_attr));
+        assert!(lay.bounds.contains_rect(child_attr));
+        // 子节点气泡与根属性表不重叠（属性表占位参与垂直排布与水平间距）
+        assert!(
+            !child_box.rect.intersects(root_attr),
+            "子节点气泡不应与父节点属性表重叠"
+        );
+        assert!(!child_attr.intersects(root_attr), "两个属性表不应重叠");
+    }
+
+    /// N-03：显示模式（全部/仅可见/隐藏）与节点属性编辑后，增量布局与全量布局一致（缓存不串用）。
+    #[test]
+    fn 属性表显示模式与增量布局一致() {
+        let mut map = MindMap::with_root_text("根");
+        let a = map.add_child(1, "甲", None).unwrap();
+        let b = map.add_child(1, "乙", None).unwrap();
+        map.find_mut(1).unwrap().attributes = vec![("优先级".into(), "高".into())];
+        map.find_mut(a).unwrap().attributes = vec![
+            ("优先级".into(), "低".into()),
+            ("负责人".into(), "甲".into()),
+        ];
+        map.find_mut(b).unwrap().attributes = vec![("负责人".into(), "乙".into())];
+        map.attribute_registry.ensure_entry("优先级").visible = true;
+        let style = LayoutStyle::default();
+        let mut cache = LayoutCache::default();
+
+        // 默认 extended：全部属性显示
+        let expected = plain_layout(&map, &style, None, None);
+        let got = cached_layout(&map, &style, &mut cache, None, None);
+        assert_same_layout(&expected, &got, "extended");
+        assert!(got.boxes[&a].attr_rect.is_some());
+
+        // selected：仅“优先级”可见，甲的属性表行数从 2 变 1（高度降低）
+        map.attribute_registry.show_attributes = AttributeRegistry::SHOW_SELECTED.to_string();
+        let expected = plain_layout(&map, &style, None, None);
+        let got = cached_layout(&map, &style, &mut cache, None, None);
+        assert_same_layout(&expected, &got, "selected");
+        let h_selected = got.boxes[&a].attr_rect.expect("甲仍有可见属性").height();
+        assert!(h_selected > 0.0);
+        assert!(got.boxes[&b].attr_rect.is_none(), "乙的负责人未标记可见");
+
+        // 修改节点属性（同长度替换不改变尺寸；增删改变尺寸）后缓存仍正确
+        map.find_mut(a)
+            .unwrap()
+            .attributes
+            .push(("优先级".into(), "紧急".into()));
+        let expected = plain_layout(&map, &style, None, None);
+        let got = cached_layout(&map, &style, &mut cache, None, None);
+        assert_same_layout(&expected, &got, "selected+新增属性");
+        let h_more = got.boxes[&a].attr_rect.expect("仍有可见属性").height();
+        assert!(h_more > h_selected);
+
+        // hide：全部隐藏，恢复为无属性表的布局
+        map.attribute_registry.show_attributes = AttributeRegistry::SHOW_HIDE.to_string();
+        let expected = plain_layout(&map, &style, None, None);
+        let got = cached_layout(&map, &style, &mut cache, None, None);
+        assert_same_layout(&expected, &got, "hide");
+        for nb in got.boxes.values() {
+            assert!(nb.attr_rect.is_none());
+        }
+    }
+
+    /// N-03：折叠节点自身属性表保留、隐藏后代不参与布局；过滤隐藏节点不显示属性表。
+    #[test]
+    fn 折叠与过滤不破坏属性表布局() {
+        let mut map = MindMap::with_root_text("根");
+        let a = map.add_child(1, "甲", None).unwrap();
+        let a1 = map.add_child(a, "甲1", None).unwrap();
+        map.find_mut(a).unwrap().attributes = vec![("k".into(), "v".into())];
+        map.find_mut(a1).unwrap().attributes = vec![("k".into(), "v".into())];
+        let style = LayoutStyle::default();
+        map.find_mut(a).unwrap().folded = true;
+        let lay = layout(&map, &style, fake_measure);
+        assert!(
+            lay.boxes[&a].attr_rect.is_some(),
+            "折叠节点自身属性表仍显示"
+        );
+        assert!(!lay.boxes.contains_key(&a1), "折叠后代不进入布局/属性表");
+
+        map.find_mut(a).unwrap().folded = false;
+        map.find_mut(a1).unwrap().filter_hidden = true;
+        let lay = layout(&map, &style, fake_measure);
+        assert!(!lay.boxes.contains_key(&a1));
+        assert!(lay.boxes[&a].attr_rect.is_some());
+        // 过滤隐藏节点自身属性表也不进入布局
+        map.find_mut(a).unwrap().filter_hidden = true;
+        let lay = layout(&map, &style, fake_measure);
+        assert!(!lay.boxes.contains_key(&a));
     }
 }

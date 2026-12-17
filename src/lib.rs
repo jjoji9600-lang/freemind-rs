@@ -13,6 +13,7 @@
 
 mod app;
 mod async_task;
+mod attributes;
 mod canvas;
 mod commands;
 mod export;

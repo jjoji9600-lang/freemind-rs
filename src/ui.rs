@@ -1903,6 +1903,28 @@ impl FreemindApp {
             }
         }
         ui.separator();
+        // N-03/N-04：属性表显示模式与属性管理器入口
+        ui.menu_button(tr(lang, "属性表显示"), |ui| {
+            let current = crate::attributes::view_mode(&self.map.attribute_registry);
+            for (mode, label) in [
+                (crate::attributes::AttributeViewMode::All, "全部属性"),
+                (crate::attributes::AttributeViewMode::Selected, "仅可见属性"),
+                (crate::attributes::AttributeViewMode::Hide, "隐藏属性表"),
+            ] {
+                if ui
+                    .selectable_label(current == mode, tr(lang, label))
+                    .clicked()
+                {
+                    self.set_attribute_view_mode(mode.as_str(), ctx);
+                    ui.close_menu();
+                }
+            }
+            ui.separator();
+            if ui.button(tr(lang, "属性管理器…")).clicked() {
+                self.open_attribute_manager();
+                ui.close_menu();
+            }
+        });
         ui.menu_button(tr(lang, "布局模式"), |ui| {
             if ui
                 .selectable_label(
@@ -3681,6 +3703,10 @@ impl FreemindApp {
         let mut open_link = false;
         let mut manage_links = false;
         let mut detach_clone = false;
+        // N-04：属性显示模式/属性管理器动作先收集，面板闭包结束后再修改地图。
+        let registry_snap = self.map.attribute_registry.clone();
+        let mut open_attr_manager = false;
+        let mut attr_view_action: Option<&'static str> = None;
 
         egui::SidePanel::right("inspector_panel")
             .resizable(true)
@@ -4668,6 +4694,50 @@ impl FreemindApp {
                             .small()
                             .color(muted),
                     );
+                    // N-03/N-04：属性表显示模式与属性管理器入口
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(crate::i18n::trc("属性表显示"))
+                                .small()
+                                .color(muted),
+                        );
+                        let current_mode = crate::attributes::view_mode(&registry_snap);
+                        egui::ComboBox::from_id_salt("attr_view_mode")
+                            .selected_text(match current_mode {
+                                crate::attributes::AttributeViewMode::All => {
+                                    crate::i18n::trc("全部属性")
+                                }
+                                crate::attributes::AttributeViewMode::Selected => {
+                                    crate::i18n::trc("仅可见属性")
+                                }
+                                crate::attributes::AttributeViewMode::Hide => {
+                                    crate::i18n::trc("隐藏属性表")
+                                }
+                            })
+                            .show_ui(ui, |ui| {
+                                for (mode, label) in [
+                                    (crate::attributes::AttributeViewMode::All, "全部属性"),
+                                    (crate::attributes::AttributeViewMode::Selected, "仅可见属性"),
+                                    (crate::attributes::AttributeViewMode::Hide, "隐藏属性表"),
+                                ] {
+                                    if ui
+                                        .selectable_label(current_mode == mode, crate::i18n::trc(label))
+                                        .clicked()
+                                    {
+                                        attr_view_action = Some(mode.as_str());
+                                    }
+                                }
+                            });
+                        if ui
+                            .small_button(crate::i18n::trc("属性管理器…"))
+                            .on_hover_text(crate::i18n::trc(
+                                "管理属性名、可见性、受限值与允许值",
+                            ))
+                            .clicked()
+                        {
+                            open_attr_manager = true;
+                        }
+                    });
                     if node.attributes.is_empty() {
                         ui.label(egui::RichText::new(crate::i18n::trc("暂无自定义属性")).small().color(muted));
                     } else {
@@ -4678,23 +4748,47 @@ impl FreemindApp {
                             .show(ui, |ui| {
                                 for (idx, (k, v)) in node.attributes.iter().enumerate() {
                                     if self.attr_editor.edit_index == Some(idx) {
+                                        let mut edit_key = self.attr_editor.edit_key.clone();
+                                        let mut edit_value = self.attr_editor.edit_value.clone();
                                         ui.horizontal(|ui| {
                                             ui.label(format!("{}.", idx + 1));
                                             ui.add(
                                                 egui::TextEdit::singleline(
-                                                    &mut self.attr_editor.edit_key,
+                                                    &mut edit_key,
                                                 )
                                                 .desired_width(68.0)
                                                 .hint_text(crate::i18n::trc("键")),
                                             );
-                                            ui.add(
-                                                egui::TextEdit::singleline(
-                                                    &mut self.attr_editor.edit_value,
-                                                )
-                                                .desired_width(80.0)
-                                                .hint_text(crate::i18n::trc("值")),
-                                            );
+                                            let allowed = registry_snap
+                                                .allowed_values(edit_key.trim())
+                                                .map(|v| v.to_vec());
+                                            if let Some(values) = allowed {
+                                                egui::ComboBox::from_id_salt("attr_edit_value_allowed")
+                                                    .selected_text(if edit_value.is_empty() {
+                                                        crate::i18n::trc("（选择允许值）")
+                                                    } else {
+                                                        edit_value.as_str()
+                                                    })
+                                                    .show_ui(ui, |ui| {
+                                                        for v in &values {
+                                                            if ui
+                                                                .selectable_label(edit_value == *v, v)
+                                                                .clicked()
+                                                            {
+                                                                edit_value = v.clone();
+                                                            }
+                                                        }
+                                                    });
+                                            } else {
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut edit_value)
+                                                        .desired_width(80.0)
+                                                        .hint_text(crate::i18n::trc("值")),
+                                                );
+                                            }
                                         });
+                                        self.attr_editor.edit_key = edit_key;
+                                        self.attr_editor.edit_value = edit_value;
                                         ui.horizontal(|ui| {
                                             if ui.small_button(crate::i18n::trc("保存")).clicked() {
                                                 attr_action = Some(AttrPanelAction::Update {
@@ -4781,11 +4875,36 @@ impl FreemindApp {
                                 .desired_width(68.0)
                                 .hint_text(crate::i18n::trc("键")),
                         );
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.attr_editor.new_value)
-                                .desired_width(84.0)
-                                .hint_text(crate::i18n::trc("值")),
-                        );
+                        let allowed = registry_snap
+                            .allowed_values(self.attr_editor.new_key.trim())
+                            .map(|v| v.to_vec());
+                        if let Some(values) = allowed {
+                            egui::ComboBox::from_id_salt("attr_new_value_allowed")
+                                .selected_text(if self.attr_editor.new_value.is_empty() {
+                                    crate::i18n::trc("（选择允许值）")
+                                } else {
+                                    self.attr_editor.new_value.as_str()
+                                })
+                                .show_ui(ui, |ui| {
+                                    for v in &values {
+                                        if ui
+                                            .selectable_label(
+                                                self.attr_editor.new_value == *v,
+                                                v,
+                                            )
+                                            .clicked()
+                                        {
+                                            self.attr_editor.new_value = v.clone();
+                                        }
+                                    }
+                                });
+                        } else {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.attr_editor.new_value)
+                                    .desired_width(84.0)
+                                    .hint_text(crate::i18n::trc("值")),
+                            );
+                        }
                     });
                     ui.horizontal(|ui| {
                         egui::ComboBox::from_id_salt("attr_policy")
@@ -5036,6 +5155,12 @@ impl FreemindApp {
         }
         if manage_links {
             self.open_link_editor(ctx);
+        }
+        if open_attr_manager {
+            self.open_attribute_manager();
+        }
+        if let Some(mode) = attr_view_action {
+            self.set_attribute_view_mode(mode, ctx);
         }
         if detach_clone {
             self.detach_clone_selected(ctx);
@@ -6364,6 +6489,336 @@ impl FreemindApp {
         }
     }
 
+    /// N-04：属性管理器窗口。
+    ///
+    /// 管理注册表显示模式、字号、全局属性名限制，以及每个属性名的可见性、
+    /// 允许值限制、重命名与删除。只读模式下禁用操作；所有修改走应用层方法
+    /// （带一次撤销与只读守卫）。
+    pub(crate) fn attribute_manager_window(&mut self, ctx: &Context) {
+        if !self.attr_editor.manager.open {
+            return;
+        }
+        // 本帧动作先收集，窗口闭包结束后再修改地图，避免借用冲突。
+        enum ManagerAction {
+            SetViewMode(&'static str),
+            SetFontSize(i32),
+            SetGlobalRestricted(bool),
+            AddEntry(String),
+            SetVisible(String, bool),
+            SetRestricted(String, bool),
+            Rename(String, String),
+            Delete(String),
+            AddValue(String, String),
+            RemoveValue(String, String),
+        }
+        let registry = self.map.attribute_registry.clone();
+        let names = self.attribute_registry_names();
+        let muted = self.prefs.theme.text_muted();
+        let writable = !self.prefs.read_only;
+        let mut open = true;
+        let mut close_clicked = false;
+        let mut action: Option<ManagerAction> = None;
+        let mut new_name = self.attr_editor.manager.new_name.clone();
+        let mut selected = self.attr_editor.manager.selected.clone();
+        let mut rename_to = self.attr_editor.manager.rename_to.clone();
+        let mut new_value = self.attr_editor.manager.new_value.clone();
+        let mut global_restricted = registry.restricted;
+        let current_mode = crate::attributes::view_mode(&registry);
+
+        egui::Window::new(crate::i18n::trc("属性管理器"))
+            .open(&mut open)
+            .default_size([600.0, 560.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(crate::i18n::trc(
+                        "节点下方属性表使用注册表的显示模式与字号；列宽由节点 attribute_layout 控制（默认 75）。",
+                    ))
+                    .small()
+                    .color(muted),
+                );
+                if !writable {
+                    ui.colored_label(muted, crate::i18n::trc("只读模式：可查看注册表，但不能修改"));
+                }
+                ui.separator();
+                ui.add_enabled_ui(writable, |ui| {
+                    // 显示模式、字号与全局属性名限制
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(crate::i18n::trc("显示模式"));
+                        egui::ComboBox::from_id_salt("attr_manager_view_mode")
+                            .selected_text(match current_mode {
+                                crate::attributes::AttributeViewMode::All => {
+                                    crate::i18n::trc("全部属性")
+                                }
+                                crate::attributes::AttributeViewMode::Selected => {
+                                    crate::i18n::trc("仅可见属性")
+                                }
+                                crate::attributes::AttributeViewMode::Hide => {
+                                    crate::i18n::trc("隐藏属性表")
+                                }
+                            })
+                            .show_ui(ui, |ui| {
+                                for (mode, label) in [
+                                    (crate::attributes::AttributeViewMode::All, "全部属性"),
+                                    (crate::attributes::AttributeViewMode::Selected, "仅可见属性"),
+                                    (crate::attributes::AttributeViewMode::Hide, "隐藏属性表"),
+                                ] {
+                                    if ui
+                                        .selectable_label(
+                                            current_mode == mode,
+                                            crate::i18n::trc(label),
+                                        )
+                                        .clicked()
+                                    {
+                                        action = Some(ManagerAction::SetViewMode(mode.as_str()));
+                                    }
+                                }
+                            });
+                        ui.separator();
+                        ui.label(crate::i18n::trc("属性字号"));
+                        egui::ComboBox::from_id_salt("attr_manager_font_size")
+                            .selected_text(registry.font_size.to_string())
+                            .show_ui(ui, |ui| {
+                                for size in [6i32, 8, 10, 12, 14, 16, 18, 20, 24] {
+                                    if ui
+                                        .selectable_label(registry.font_size == size, size.to_string())
+                                        .clicked()
+                                    {
+                                        action = Some(ManagerAction::SetFontSize(size));
+                                    }
+                                }
+                            });
+                    });
+                    if ui
+                        .checkbox(
+                            &mut global_restricted,
+                            crate::i18n::trc("限制属性名集合（只能使用已登记属性名）"),
+                        )
+                        .on_hover_text(crate::i18n::trc(
+                            "对应 attribute_registry 的 RESTRICTED；开启后设置属性时只能使用已登记或节点上已有的属性名",
+                        ))
+                        .changed()
+                    {
+                        action = Some(ManagerAction::SetGlobalRestricted(global_restricted));
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(crate::i18n::trc("新属性名："));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut new_name)
+                                .desired_width(180.0)
+                                .hint_text(crate::i18n::trc("属性名")),
+                        );
+                        if ui.button(crate::i18n::trc("添加属性名")).clicked() {
+                            action = Some(ManagerAction::AddEntry(new_name.clone()));
+                            new_name.clear();
+                        }
+                    });
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(crate::i18n::trc("登记属性名"))
+                            .strong(),
+                    );
+                    if names.is_empty() {
+                        ui.label(crate::i18n::trc("（尚无属性）"));
+                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("attr_manager_names")
+                        .max_height(180.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for name in &names {
+                                let entry = registry.entry(name);
+                                let is_visible = entry.map(|e| e.visible).unwrap_or(false);
+                                let is_restricted = entry.map(|e| e.restricted).unwrap_or(false);
+                                let is_selected = selected.as_deref() == Some(name.as_str());
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.selectable_label(is_selected, name.as_str()).clicked() {
+                                        selected = Some(name.clone());
+                                        rename_to = name.clone();
+                                        new_value.clear();
+                                    }
+                                    let mut vis = is_visible;
+                                    if ui
+                                        .checkbox(&mut vis, crate::i18n::trc("可见"))
+                                        .changed()
+                                    {
+                                        action = Some(ManagerAction::SetVisible(
+                                            name.clone(),
+                                            vis,
+                                        ));
+                                    }
+                                    let mut restricted = is_restricted;
+                                    if ui
+                                        .checkbox(&mut restricted, crate::i18n::trc("限制值"))
+                                        .changed()
+                                    {
+                                        action = Some(ManagerAction::SetRestricted(
+                                            name.clone(),
+                                            restricted,
+                                        ));
+                                    }
+                                    if is_restricted {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} {}",
+                                                crate::i18n::trc("允许值"),
+                                                entry.map(|e| e.values.len()).unwrap_or(0)
+                                            ))
+                                            .small()
+                                            .color(muted),
+                                        );
+                                    }
+                                });
+                            }
+                        });
+                    ui.separator();
+                    if let Some(sel) = selected.clone() {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}: {sel}",
+                                crate::i18n::trc("当前属性名")
+                            ))
+                            .strong(),
+                        );
+                        let entry = registry.entry(&sel);
+                        if entry.is_none() {
+                            ui.label(
+                                egui::RichText::new(crate::i18n::trc(
+                                    "该属性名来自节点属性，尚未在注册表中登记；勾选「可见」或「限制值」即可登记。",
+                                ))
+                                .small()
+                                .color(muted),
+                            );
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(crate::i18n::trc("新名称："));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut rename_to)
+                                    .desired_width(160.0)
+                                    .hint_text(crate::i18n::trc("属性名")),
+                            );
+                            if ui.button(crate::i18n::trc("重命名")).clicked() {
+                                action = Some(ManagerAction::Rename(sel.clone(), rename_to.clone()));
+                            }
+                            if ui
+                                .button(crate::i18n::trc("删除属性名"))
+                                .on_hover_text(crate::i18n::trc(
+                                    "从注册表删除该属性名，并删除所有节点上的同名属性（一次撤销）",
+                                ))
+                                .clicked()
+                            {
+                                action = Some(ManagerAction::Delete(sel.clone()));
+                            }
+                        });
+                        ui.label(
+                            egui::RichText::new(crate::i18n::trc("允许值"))
+                                .strong(),
+                        );
+                        let values: Vec<String> = entry
+                            .map(|e| e.values.clone())
+                            .unwrap_or_default();
+                        if values.is_empty() {
+                            ui.label(crate::i18n::trc("（暂无允许值）"));
+                        }
+                        for value in &values {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("• {value}"));
+                                if ui.small_button(crate::i18n::trc("移除")).clicked() {
+                                    action = Some(ManagerAction::RemoveValue(
+                                        sel.clone(),
+                                        value.clone(),
+                                    ));
+                                }
+                            });
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(crate::i18n::trc("新值："));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut new_value)
+                                    .desired_width(160.0)
+                                    .hint_text(crate::i18n::trc("允许值")),
+                            );
+                            if ui.button(crate::i18n::trc("添加允许值")).clicked() {
+                                action = Some(ManagerAction::AddValue(
+                                    sel.clone(),
+                                    new_value.clone(),
+                                ));
+                                new_value.clear();
+                            }
+                        });
+                        ui.label(
+                            egui::RichText::new(crate::i18n::trc(
+                                "仅受限属性需要允许值；未受限的属性可自由填写值。",
+                            ))
+                            .small()
+                            .color(muted),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new(crate::i18n::trc(
+                                "选择左侧属性名以管理允许值与重命名",
+                            ))
+                            .small()
+                            .color(muted),
+                        );
+                    }
+                    ui.separator();
+                    if ui.button(crate::i18n::trc("关闭")).clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+        if close_clicked {
+            open = false;
+        }
+
+        // 写回窗口输入状态（即使窗口被关闭也保留未提交文本，直到文档切换/重置）。
+        self.attr_editor.manager.new_name = new_name;
+        self.attr_editor.manager.selected = selected.clone();
+        self.attr_editor.manager.rename_to = rename_to.clone();
+        self.attr_editor.manager.new_value = new_value;
+        if !open {
+            self.attr_editor.manager.open = false;
+        }
+        if let Some(action) = action {
+            match action {
+                ManagerAction::SetViewMode(mode) => self.set_attribute_view_mode(mode, ctx),
+                ManagerAction::SetFontSize(size) => {
+                    self.set_attribute_registry_font_size(size, ctx)
+                }
+                ManagerAction::SetGlobalRestricted(value) => {
+                    self.set_attribute_registry_restricted(value, ctx)
+                }
+                ManagerAction::AddEntry(name) => self.add_attribute_registry_entry(&name, ctx),
+                ManagerAction::SetVisible(name, visible) => {
+                    self.set_attribute_entry_visible(&name, visible, ctx)
+                }
+                ManagerAction::SetRestricted(name, restricted) => {
+                    self.set_attribute_entry_restricted(&name, restricted, ctx)
+                }
+                ManagerAction::Rename(old, new) => {
+                    self.rename_attribute_registry_entry(&old, &new, ctx);
+                    if self.map.attribute_registry.entry(&new).is_some() {
+                        self.attr_editor.manager.selected = Some(new.clone());
+                        self.attr_editor.manager.rename_to = new;
+                    }
+                }
+                ManagerAction::Delete(name) => {
+                    self.remove_attribute_registry_entry(&name, ctx);
+                    if self.map.attribute_registry.entry(&name).is_none() {
+                        self.attr_editor.manager.selected = None;
+                    }
+                }
+                ManagerAction::AddValue(name, value) => {
+                    self.add_attribute_registry_value(&name, &value, ctx)
+                }
+                ManagerAction::RemoveValue(name, value) => {
+                    self.remove_attribute_registry_value(&name, &value, ctx)
+                }
+            }
+        }
+    }
+
     /// T62：命令面板（Ctrl+Shift+P）。
     ///
     /// - 输入即按命令名称、英文键、分类或当前快捷键过滤；
@@ -6939,6 +7394,7 @@ impl FreemindApp {
 
     pub(crate) fn show_windows(&mut self, ctx: &Context) {
         self.link_windows(ctx);
+        self.attribute_manager_window(ctx);
         self.export_dialog_window(ctx);
         // T59/T60：打印预览与系统打印窗口（预览缓存按文档/设置签名刷新）。
         self.print_dialog_window(ctx);

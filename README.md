@@ -16,6 +16,17 @@
 
 从 v0.2.0 到 v0.6.1，静态自动测试数由 34 增至 515，英文 i18n 词条自 v0.5.0 引入后由 1,867 增至 2,156。数据按各版本 release tag 源码统计。
 
+## 逐层收起与逐层展开
+
+![逐层收起/逐层展开按钮](assets/fold-level-buttons.png)
+
+顶栏「适应窗口」后新增 **「逐层收起」** 与 **「逐层展开」** 两个按钮（「视图」菜单同步提供入口），对齐 FreeMind 1.0.1 `UnfoldAll` 的 Alt+滚轮阶段算法（`FoldOneStage` / `UnfoldOneStage`）；不需要使用 Alt+滚轮，直接点击即可（v0.6.2 新增）：
+
+- **逐层收起**：每次从最外层（最深可见层）向内收起一层；反复点击可逐层收拢整棵树，直到只剩根节点与已折叠的一级子节点。
+- **逐层展开**：每次从最内侧（最浅折叠边界）向外展开一层；反复点击可逐层展开整张导图。
+- 两个方向都作用于整张导图，**根节点始终展开**；每次实际改变折叠状态的操作只产生一条撤销，无变化时不写撤销/脏标记；只读模式拒绝；改变折叠状态时清空搜索临时展开备份。命令面板提供同名命令（`FoldOneLevel` / `UnfoldOneLevel`），默认不绑定快捷键。
+- 验证：新增 3 项 `fold_levels` 测试（逐层推进、撤销/只读/搜索备份、命令分发）；顶栏截图由 eframe 帧缓冲捕获，未做真实鼠标点击手测。
+
 ## 图标
 
 内置 **94 个自绘矢量图标**（状态与提示 / 标记 / 文件与设备 / 媒体 / 方向 / 优先级 / 人员 / 表情），覆盖 FreeMind 1.0.1 的全部 75 个 `BUILTIN` 标识并保留 19 个本地扩展图标，节点可叠加多个图标，与 FreeMind 的 `<icon BUILTIN="...">` 一致：
@@ -80,7 +91,7 @@
   - 右键节点上下文菜单 + 可收起的**右侧属性与样式面板**：可视化编辑图标、颜色、字号/粗斜体、云框、直线/曲线连线与跨分支箭头链接（`<arrowlink>`）
   - `Ctrl+E` 编辑备注与超链接（FreeMind `NOTE` / `LINK`），节点右侧显示 `N` / `L` 徽标并支持悬停预览，`Ctrl+Enter` 安全打开 `http/https/mailto` 链接
   - **富文本节点**：粗体/斜体/颜色/字号/标题/列表/链接与图片；通过菜单、右键，或双击富文本节点打开富文本编辑器（工具栏 + 实时预览），详情见上文「富文本与图片」
-  - 撤销 / 重做（120 步快照），折叠全部 / 展开全部，左右均衡分配
+  - 撤销 / 重做（120 步快照），折叠全部 / 展开全部、逐层收起 / 逐层展开，左右均衡分配
   - 支持直接拖入 `.mm` / `.opml` / `.md` 文件打开，记录最近打开的文件列表
   - 切换文档前自动备份 + 定时静默草稿备份 + 临时文件原子写入，防止误操作或中断丢数据
 - 草稿恢复：启动时或「文件 → 恢复草稿…」列出备份文件、来源、时间与节点预览；按副本恢复为新的未保存文档，不覆盖原文件、不删除备份；已命名文件、未命名文档与旧版无来源备份分开标记
@@ -138,6 +149,7 @@
   - 限制：同步仅覆盖内容/外观，不同步折叠、位置、成员时间戳与文件内 ID；嵌套/重叠克隆不支持；运行期旧限制由 v0.6.0 克隆持久化语义更新，children-only/嵌套等不支持类型的保留保护与未验证项见下文 P1 克隆持久化
 - **大纲、层级折叠与专注/只读（T46–T49）**
   - 层级折叠（T46）：展开至 N 层、递归展开当前分支、折叠其他分支、仅显示当前路径、恢复原状态；隐藏节点仍保留在文档中
+  - 逐层折叠按钮（v0.6.2 新增）：顶栏与视图菜单提供「逐层收起 / 逐层展开」，每次从最外层向内收起一层或从最内侧向外展开一层（FreeMind Alt+滚轮阶段算法）；整图生效、根节点始终展开、每次实际变化一条撤销、无变化不写撤销、只读拒绝，并清空搜索临时展开备份
   - 画布折叠控件（T46 修复，`f89c303`，已随 v0.5.2 发布）：展开但仍有未过滤子节点时显示 `−` 并可点击收起，折叠时显示隐藏子节点数；叶子节点及子节点全被过滤隐藏的节点不显示；悬停提示“折叠/展开节点”，命中区域与绘制条件一致；不改变 `hidden_children` 导出标记、过滤/折叠状态、只读或撤销
   - 专注与只读（T47）：专注以当前节点为临时根，提供面包屑、上级/全图、`Home`、`F11` 全屏；退出还原视图，临时聚焦不改原树；只读模式禁止修改、撤销/重做与保存，仍可导航、选择、复制、搜索、导出
   - 独占大纲编辑（T48/T49）：顶栏「大纲编辑」进入；行内改名、`Enter` 新增、`Tab` 降级、`Shift+Tab` 升级、多行粘贴、拖动行排序、批量备注；与画布共用选择/折叠/撤销栈，退出后画布 `Tab` 仍添加子节点
@@ -147,7 +159,7 @@
   - 限制：细粒度样式/图标/链接/模板内容操作仍走面板或窗口，未逐一建立命令 ID 与快捷键；macOS 物理修饰键未实机手测
 - **中文交互与多语言（T71/T73）**
   - 中文交互（T71）：IME 候选确认不误提交/取消，编辑焦点释放避免丢字；中文标点避头尾、中英混排与 emoji 字素簇不截断；中文字体首选与回退链并保留默认 emoji 字体；中文路径、GBK 打开与 UTF-8 保存；125/150/200% 缩放下输入/命中已有测试
-  - 多语言（T73）：「视图 → 界面语言」支持跟随系统/简体中文/English 并持久化；共 2156 条英文资源（静态 1687 + 模板 469；v0.6.0 为 2147=1678+469，新增 9 静态、0 模板；v0.5.2 为 1876=1489+387，新增 271），覆盖主要菜单、面板、弹窗、状态与错误（含批次 21 属性/多选/patterns/克隆/过滤与批次 22 图标选择小窗新增文案）；切换语言只改界面，不改文档、备注、搜索、撤销栈、缓存或快捷键；低层解析/导出错误、内置图标具体名称、模板正文与离线 HTML 内嵌 UI 等仍中文回退可读；可选离线拼写检查未实现
+  - 多语言（T73）：「视图 → 界面语言」支持跟随系统/简体中文/English 并持久化；共 2164 条英文资源（静态 1695 + 模板 469；v0.6.1 为 2156=1687+469，新增 8 静态、0 模板；v0.6.0 为 2147=1678+469；v0.5.2 为 1876=1489+387，新增 271），覆盖主要菜单、面板、弹窗、状态与错误（含批次 21 属性/多选/patterns/克隆/过滤与批次 22 图标选择小窗新增文案）；切换语言只改界面，不改文档、备注、搜索、撤销栈、缓存或快捷键；低层解析/导出错误、内置图标具体名称、模板正文与离线 HTML 内嵌 UI 等仍中文回退可读；可选离线拼写检查未实现
 - **分屏与跨图拖放（T26）**
   - 视图 → 左右分屏（或标签页右键）固定 50/50（中间 6px 缝，无拖动分隔条、无每窗格独立标签栏）；左右各显示一个标签页文档，点击窗格或 `F6` 切换焦点，焦点窗格决定菜单/快捷键/搜索/撤销/保存/关闭/导出作用对象；标签栏切换焦点窗格文档
   - 跨图拖放默认复制整棵子树（源图不变、目标一次撤销）：支持常规落点、多选顶层组与根级落点，源根节点拒绝；新运行期 ID，清除文件内 ID 与箭头链接；图片与自定义图标复制到目标 `images/`、`icons/` 且不覆盖同名，失败整体回滚；不迁移节点 `LINK` 的相对附件
@@ -180,16 +192,20 @@
 
 ## 下载
 
-> **发布状态**：最新正式发布为 **v0.6.1**（非草稿/非预发布；发布时间 2026-12-17T07:47:22Z，北京时间 2026-12-17 15:47:22；[Release v0.6.1](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.6.1)；tag 指向 `b44b7968e0911326e37018b8cd7361e8408d9b0f`）。发布工作流 run **50002169503 首次尝试（attempt 1）一次成功**：Android APK、Linux、Windows、macOS 构建/打包、便携包冒烟、Windows 安装生命周期验证、上传与 Publish GitHub Release 全部通过，无失败重试（v0.6.0 的 attempt 1 Maven 429 限流重试仅作为历史记录保留，不套用到本次）。当前 `main`/`origin/main` 为 `b44b796`；其 main CI run 50004141601（attempt 1）三平台全部通过（Ubuntu/macOS 510 passed/3 ignored，运行 513 项；Windows 511 passed/3 ignored，运行 514 项）。本次发布后文档提交仅改文档，不改变 tag 发布代码 `b44b796` 或资产。当前正式发布改为 v0.6.1；v0.6.0（tag `f2cb685`，2026-12-17T05:13:38Z）、v0.5.2/v0.5.1/v0.5.0 历史发布记录、资产表与全部 SHA-256 保留。
+> **发布状态**：**v0.6.2** 正在发布（tag、发布时间、Release 工作流 run、实际资产与校验和发布后回填；功能：顶栏与视图菜单新增「逐层收起 / 逐层展开」按钮，并包含 `src/app.rs` 模块化拆分与测试重组）。当前正式发布仍为 **v0.6.1**（非草稿/非预发布；发布时间 2026-12-17T07:47:22Z，北京时间 2026-12-17 15:47:22；[Release v0.6.1](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.6.1)；tag 指向 `b44b7968e0911326e37018b8cd7361e8408d9b0f`）；v0.6.1 发布/验收记录见下（标为历史），v0.6.0/v0.5.2/v0.5.1/v0.5.0 历史发布记录、资产表与全部 SHA-256 保留。
 >
-> **v0.6.1 验收**：资产大小/SHA-256 已与 `SHA256SUMS`、`generate_checksums.py --check`、GitHub API digest 核对一致；`SHA256SUMS` 500 B / `0afd18f440daacd1675d12663c9474817e6a5ffa6c92956fce5667857c6f814b`；Windows 便携包在干净中文路径实际冒烟通过（`--help`、`--export html`、demo/LICENSE/OFL 存在）；Windows zip/Linux tar.gz/macOS zip 均含程序、README（99,914 B；v0.6.0 为 88,884 B）、LICENSE、`demo.mm`、`licenses/OFL-NotoSansSC.txt`；Windows exe/安装包未签名（NotSigned），Android APK 仍 debug 签名且未带 OFL 文件；T81 仍仅 Windows 安装包范围，Linux/macOS 无安装器；Windows 安装/升级/保留数据/取消关联/卸载生命周期由发布工作流在 Publish 前验证通过。测试口径保持静态 `#[test]` 515 项（3 ignored；v0.6.0 为 514，新增 1 项应用测试 `t_icon_picker_小窗命令渲染与只读不改文档`；v0.5.2 为 472）；Windows 本机/CI 511 passed/3 ignored（运行 514 项）；Linux Ubuntu 与 macOS CI 510 passed/3 ignored（运行 513 项）；i18n 2156 条（静态 1687 + 模板 469；v0.6.0 为 2147=1678+469，新增 9 静态、0 模板；v0.5.2 为 1876=1489+387；v0.5.0 实际 1867 条，旧 1833 已纠正）。T36/T37/T40 等既有状态保持；T46 与批次 21 五项 P1 功能、批次 22 图标选择小窗均 `[x]` 带限制并已随 v0.6.1 发布；T57/T59/T60/T79/T80/T81 保持 `[x]`（原有限制不变；T81 仅 Windows 安装包范围；v0.6.1 再发布/再验收已更新）；T73 可选离线拼写检查未实现。限制保留：图标小窗未做真实鼠标点击手测（截图由 eframe 帧缓冲捕获；仅无头渲染冒烟与领域测试，需用户实际点测）、无方向键/Enter/底部实时名称描述条、单击保持打开、首次右上不随节点锚定、无 Esc/最近使用/收藏、调色板高度上限 240 滚动、顶部旧「图标」下拉被小窗开关取代；v0.6.0 全部既有功能限制不变，不声称全量 FreeMind 兼容或真实 GUI/硬件已验证。
+> **v0.6.1 验收（历史）**：资产大小/SHA-256 已与 `SHA256SUMS`、`generate_checksums.py --check`、GitHub API digest 核对一致；`SHA256SUMS` 500 B / `0afd18f440daacd1675d12663c9474817e6a5ffa6c92956fce5667857c6f814b`；Windows 便携包在干净中文路径实际冒烟通过（`--help`、`--export html`、demo/LICENSE/OFL 存在）；Windows zip/Linux tar.gz/macOS zip 均含程序、README（99,914 B；v0.6.0 为 88,884 B）、LICENSE、`demo.mm`、`licenses/OFL-NotoSansSC.txt`；Windows exe/安装包未签名（NotSigned），Android APK 仍 debug 签名且未带 OFL 文件；T81 仍仅 Windows 安装包范围，Linux/macOS 无安装器；Windows 安装/升级/保留数据/取消关联/卸载生命周期由发布工作流在 Publish 前验证通过。测试口径保持静态 `#[test]` 515 项（3 ignored；v0.6.0 为 514，新增 1 项应用测试 `t_icon_picker_小窗命令渲染与只读不改文档`；v0.5.2 为 472）；Windows 本机/CI 511 passed/3 ignored（运行 514 项）；Linux Ubuntu 与 macOS CI 510 passed/3 ignored（运行 513 项）；i18n 2156 条（静态 1687 + 模板 469；v0.6.0 为 2147=1678+469，新增 9 静态、0 模板；v0.5.2 为 1876=1489+387；v0.5.0 实际 1867 条，旧 1833 已纠正）。T36/T37/T40 等既有状态保持；T46 与批次 21 五项 P1 功能、批次 22 图标选择小窗均 `[x]` 带限制并已随 v0.6.1 发布；T57/T59/T60/T79/T80/T81 保持 `[x]`（原有限制不变；T81 仅 Windows 安装包范围；v0.6.1 再发布/再验收已更新）；T73 可选离线拼写检查未实现。限制保留：图标小窗未做真实鼠标点击手测（截图由 eframe 帧缓冲捕获；仅无头渲染冒烟与领域测试，需用户实际点测）、无方向键/Enter/底部实时名称描述条、单击保持打开、首次右上不随节点锚定、无 Esc/最近使用/收藏、调色板高度上限 240 滚动、顶部旧「图标」下拉被小窗开关取代；v0.6.0 全部既有功能限制不变，不声称全量 FreeMind 兼容或真实 GUI/硬件已验证。
 >
 >
 > **v0.6.0 发布验收（历史）**：资产大小/SHA-256 已与 `SHA256SUMS`、`generate_checksums.py --check`、GitHub API digest 核对一致；Windows 便携包在干净中文路径实际冒烟通过（`--help`、`--export html`、demo/LICENSE/OFL 存在）；Windows zip/Linux tar.gz/macOS zip 均含程序、README（88,884 B）、LICENSE、`demo.mm`、`licenses/OFL-NotoSansSC.txt`；Windows exe/安装包未签名（NotSigned），Android APK 仍 debug 签名且未带 OFL 文件；T81 仍仅 Windows 安装包范围，Linux/macOS 无安装器；Windows 安装生命周期由 run 49980316902 attempt 2 的 Verify Windows installer lifecycle 在 Publish 前验证通过。测试口径保持静态 514 项 `#[test]`（3 ignored）；Windows 本机/CI 510 passed、3 ignored（运行 513 项）；Linux Ubuntu 与 macOS CI 509 passed、3 ignored（运行 512 项）；i18n 当前 2147 条（静态 1678 + 模板 469；v0.5.2 为 1876=1489+387；v0.5.0 实际 1867 条，旧 1833 已纠正）。T46 与 N-01/N-02/N-03/N-04/E-01/V-01 均 `[x]` 带限制；T57/T59/T60/T79/T80/T81 保持 `[x]`（T81 仅 Windows 安装包范围；v0.6.0 再发布/再验收已更新）；T73 可选离线拼写检查未实现；相关限制与未验证项见下文及待验证记录。
 >
 > **v0.5.2 发布验收（历史）**：资产大小/SHA-256 已与 `SHA256SUMS`、`generate_checksums.py --check`、GitHub API digest 核对一致；Windows 便携包在干净中文路径实际冒烟通过（`--help`、`--export html`、demo/LICENSE/OFL）；Windows zip/Linux tar.gz/macOS zip 均含程序、README（71,908 B）、LICENSE、`demo.mm`、`licenses/OFL-NotoSansSC.txt`；Windows exe/安装包未签名（NotSigned），Android APK 仍 debug 签名且未带 OFL 文件；T81 仍仅 Windows 安装包范围，Linux/macOS 无安装器；Windows 安装生命周期由发布工作流 run 49969713132 的 Verify Windows installer lifecycle 验证通过。v0.5.2 发布时静态 `#[test]` 472 项（3 ignored）；Windows 468 passed/3 ignored（运行 471 项）；Linux Ubuntu 与 macOS 467 passed/3 ignored（运行 470 项）；i18n 1876 条（静态 1489 + 模板 387；v0.5.0 实际 1867 条，旧 1833 已纠正）。T46 折叠修复 `f89c303` 已随 v0.5.2 发布；T57/T59/T60 `[x]` 带限制；T79/T80/T81 保持 `[x]`（T81 仅 Windows 安装包范围；v0.5.2 再发布/验收已更新）；T73 可选离线拼写检查未实现。
 
-### 当前正式发布：v0.6.1 资产
+### v0.6.2 资产（发布后回填）
+
+v0.6.2 的发布工作流、实际资产大小、SHA-256 与验收记录将在发布完成后回填。
+
+### 历史发布：v0.6.1 资产（2026-12-17T07:47:22Z，tag b44b796）
 
 从 [Releases v0.6.1](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.6.1) 下载。实际资产大小与 SHA-256（已核对 `SHA256SUMS`、`generate_checksums.py --check` 与 GitHub API digest 一致；`SHA256SUMS` 为 500 B，SHA-256 `0afd18f440daacd1675d12663c9474817e6a5ffa6c92956fce5667857c6f814b`）：
 
@@ -322,7 +338,7 @@ cargo build --release
 
 要求：Rust 1.80+，Windows / Linux / macOS（本仓库主要在 Windows 上验证）；Android 构建见下文。
 
-版本：`Cargo.toml` / `android/rust/Cargo.toml` 为 `0.6.1`，`Cargo.lock` / `android/rust/Cargo.lock` 中 `freemind-rs` / `freemind-rs-android` 为 `0.6.1`，Android `android/app/build.gradle` 为 `versionCode 9` / `versionName "0.6.1"`；v0.6.1 已正式发布（2026-12-17T07:47:22Z，北京时间 2026-12-17 15:47:22；tag 指向 `b44b7968e0911326e37018b8cd7361e8408d9b0f`；当前 `main`/`origin/main` 为 `b44b796`）；当前正式发布为 v0.6.1；v0.6.0/v0.5.2/v0.5.1/v0.5.0 历史记录与资产表保留。
+版本：`Cargo.toml` / `android/rust/Cargo.toml` 为 `0.6.2`，`Cargo.lock` / `android/rust/Cargo.lock` 中 `freemind-rs` / `freemind-rs-android` 为 `0.6.2`，Android `android/app/build.gradle` 为 `versionCode 10` / `versionName "0.6.2"`；v0.6.2 正在发布（tag/发布时间/run/资产发布后回填）；当前正式发布仍为 v0.6.1（2026-12-17T07:47:22Z；tag 指向 `b44b7968e0911326e37018b8cd7361e8408d9b0f`）；v0.6.1/v0.6.0/v0.5.2/v0.5.1/v0.5.0 历史记录与资产表保留。
 
 ### PDF 导出依赖与随包字体许可（0.5.0 新增）
 
@@ -437,7 +453,7 @@ src/
 ├── clone_persist.rs N-02 克隆关系持久化与 FreeMind ClonePlugin hook 兼容保护
 ├── filter.rs    V-01 条件过滤条件模型、求值、预设 JSON/.mmfilter 映射
 ├── i18n.rs      界面语言、系统语言检测与缺翻译回退
-├── i18n_data.rs 中英文界面资源（v0.6.1 当前 2156 条 = 静态 1687 + 模板 469；v0.6.0 为 2147=1678+469；v0.5.2 为 1876=1489+387；v0.5.0 实际 1867 条）
+├── i18n_data.rs 中英文界面资源（v0.6.2 当前 2164 条 = 静态 1695 + 模板 469；v0.6.1 为 2156=1687+469；v0.6.0 为 2147=1678+469；v0.5.2 为 1876=1489+387；v0.5.0 实际 1867 条）
 ├── zh.rs        中文检索辅助（拼音/首字母与简繁归一化）
 ├── async_task.rs T70 后台任务（异步加载/保存/导出/打印预览、取消与代际记录）
 ├── undo.rs      T70 结构共享增量撤销快照（120 步）
@@ -481,7 +497,9 @@ android/         Android Gradle 工程与包装层（GameActivity 壳、manifest
 cargo test --locked
 ```
 
-当前 v0.6.1 测试与 CI：静态 `#[test]` 515 项（3 ignored；v0.6.0 为 514，新增 1 项应用测试 `t_icon_picker_小窗命令渲染与只读不改文档`；v0.5.2 为 472，v0.6.0 新增 42 = 属性 13 + 多选 8 + patterns 8 + 克隆 6 + 过滤 7）；**Windows 本机/CI 511 passed、3 ignored（运行 514 项）**；**Linux Ubuntu 与 macOS CI 510 passed、3 ignored（运行 513 项）**（平台专属测试使 Linux/Windows 运行总数相差 1）；本地 Rust 1.100 英文 locale、`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked`、`screenshot` feature 编译与 `git diff --check` 通过；`8e2c442` 仅版本号/锁文件、尚无单独 CI（本机英文 locale 510/3）。测试数历史：T78 后 106→111、批次 18 后 168→208、批次 19 至 071d880 为 414、T70 合入（537f912）+25→439、T57 合入（593162b/95cf252）+9→448、T59/T60 合入（5b8a9c5）+13→461（共 464）；v0.5.1 新增 7 项后静态 471 项，Windows 467/3（470 项）、Linux/macOS 466/3（469 项）；v0.5.2 新增 T46 1 项后静态 472 项，Windows 468/3（471 项）、Linux/macOS 467/3（470 项）；v0.6.0 新增 42 项后静态 514 项（Windows 510/3 运行 513 项、Linux/macOS 509/3 运行 512 项）；v0.6.1 新增 1 项应用测试后静态 515 项（Windows 511/3 运行 514 项、Linux/macOS 510/3 运行 513 项）；i18n 当前 2156 条（静态 1687 + 模板 469；v0.6.0 为 2147=1678+469，新增 9 静态、0 模板；v0.5.2 为 1876=1489+387，新增 271；v0.5.0 实际 1867 条=1485+382，旧 1833 为多行 `(` 元组漏数的行数口径，已纠正）。CI：当前 `main`/`origin/main` 为 `b44b796`；其 main CI run 50004141601（attempt 1）三平台全部通过（Ubuntu/macOS 510/3、Windows 511/3）；v0.6.1 已正式发布（2026-12-17T07:47:22Z，北京时间 2026-12-17 15:47:22；tag 指向 `b44b796`；发布工作流 run 50002169503 首次尝试 attempt 1 一次成功，无失败重试）；功能集成 CI `9bb85c8` 49973133437、`af602cd` 49973885069、`0785b97` 49974243840、`cf708e9` 49975586176 均三平台通过；`2e17244` 的 run 49976366508（attempt 1）、`f2cb685` 的 run 49982159462（attempt 1）、`f8a57a3` 发布后文档 run 49983892813 保留；`8e2c442` 仅版本号/锁文件、尚无单独 CI；v0.6.1 资产与校验和/验收记录见上。历史：`74756be` CI run 49970620695 attempt 1 三平台通过、v0.5.2 发布工作流 run 49969713132 attempt 1 一次成功；`f89c303` run 49961554866 attempt 1、`da4607a` run 49898139558 attempt 1、`808abeb` run 49889660487 attempt 1、`8ff1bcc` run 49881307455、`ec33d2f` run 49875694075 attempt 2（attempt 1 macOS 因 runner 排队 15 分钟取消，基础设施；同提交 Release run 49874608103 成功）、`5b8a9c5` run 49870461025、`78fc9fb` run 49864295200 三平台通过；T57 期间 `593162b` 失败→`95cf252` 修复；`537f912` 失败→`4033b85` 修复；T05 run 49793894294 通过。v0.6.0 发布工作流 run 49980316902 最终成功但非一次成功：attempt 1 Android 在 `Assemble Android debug APK` 因 Maven Central HTTP 429 失败、同 attempt 其他平台与上传成功且 Release 未发布、tag 未移动；attempt 2 重跑失败作业后 Android 与 Publish 成功（仅历史，不套用到 v0.6.1）；v0.6.0 资产/校验和/验收与 CI 49982159462 保留。本地 `main`/`origin/main` 为 `b44b796`；本次只改文档，不改变 tag 发布代码 `b44b796` 或资产。Android：v0.6.1 Android debug APK 为 versionCode 9/versionName 0.6.1，已随 v0.6.1 发布（仍 debug 签名且未带 OFL 文件）；v0.6.0 APK 为 versionCode 8/versionName 0.6.0、v0.5.2 APK 为 versionCode 7/versionName 0.5.2（历史保留）；2026-12-16 真机反馈中文软键盘输入与候选提交可用（诊断包 versionCode 2，随后移除诊断浮层）；IME 删除/光标等限制仍待验证。
+**v0.6.2 本地验证（发布前；CI 与发布后记录待回填）**：静态 `#[test]` 518 项（3 ignored；v0.6.1 为 515，新增 3 项 `fold_levels` 测试）；本机 Windows 514 passed/3 ignored（运行 517 项）；Linux/macOS 预计 513 passed/3 ignored（运行 516 项，待 CI 核实）；i18n 2164 条（静态 1695 + 模板 469；v0.6.1 为 2156=1687+469，新增 8 静态）；本地 Rust 1.100 英文 locale、`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked`、`screenshot` feature 构建与 `git diff --check` 通过；顶栏按钮截图见上文，未做真实鼠标点击手测。
+
+v0.6.1 测试与 CI（历史）：静态 `#[test]` 515 项（3 ignored；v0.6.0 为 514，新增 1 项应用测试 `t_icon_picker_小窗命令渲染与只读不改文档`；v0.5.2 为 472，v0.6.0 新增 42 = 属性 13 + 多选 8 + patterns 8 + 克隆 6 + 过滤 7）；**Windows 本机/CI 511 passed、3 ignored（运行 514 项）**；**Linux Ubuntu 与 macOS CI 510 passed、3 ignored（运行 513 项）**（平台专属测试使 Linux/Windows 运行总数相差 1）；本地 Rust 1.100 英文 locale、`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked`、`screenshot` feature 编译与 `git diff --check` 通过；`8e2c442` 仅版本号/锁文件、尚无单独 CI（本机英文 locale 510/3）。测试数历史：T78 后 106→111、批次 18 后 168→208、批次 19 至 071d880 为 414、T70 合入（537f912）+25→439、T57 合入（593162b/95cf252）+9→448、T59/T60 合入（5b8a9c5）+13→461（共 464）；v0.5.1 新增 7 项后静态 471 项，Windows 467/3（470 项）、Linux/macOS 466/3（469 项）；v0.5.2 新增 T46 1 项后静态 472 项，Windows 468/3（471 项）、Linux/macOS 467/3（470 项）；v0.6.0 新增 42 项后静态 514 项（Windows 510/3 运行 513 项、Linux/macOS 509/3 运行 512 项）；v0.6.1 新增 1 项应用测试后静态 515 项（Windows 511/3 运行 514 项、Linux/macOS 510/3 运行 513 项）；i18n 当前 2156 条（静态 1687 + 模板 469；v0.6.0 为 2147=1678+469，新增 9 静态、0 模板；v0.5.2 为 1876=1489+387，新增 271；v0.5.0 实际 1867 条=1485+382，旧 1833 为多行 `(` 元组漏数的行数口径，已纠正）。CI：当前 `main`/`origin/main` 为 `b44b796`；其 main CI run 50004141601（attempt 1）三平台全部通过（Ubuntu/macOS 510/3、Windows 511/3）；v0.6.1 已正式发布（2026-12-17T07:47:22Z，北京时间 2026-12-17 15:47:22；tag 指向 `b44b796`；发布工作流 run 50002169503 首次尝试 attempt 1 一次成功，无失败重试）；功能集成 CI `9bb85c8` 49973133437、`af602cd` 49973885069、`0785b97` 49974243840、`cf708e9` 49975586176 均三平台通过；`2e17244` 的 run 49976366508（attempt 1）、`f2cb685` 的 run 49982159462（attempt 1）、`f8a57a3` 发布后文档 run 49983892813 保留；`8e2c442` 仅版本号/锁文件、尚无单独 CI；v0.6.1 资产与校验和/验收记录见上。历史：`74756be` CI run 49970620695 attempt 1 三平台通过、v0.5.2 发布工作流 run 49969713132 attempt 1 一次成功；`f89c303` run 49961554866 attempt 1、`da4607a` run 49898139558 attempt 1、`808abeb` run 49889660487 attempt 1、`8ff1bcc` run 49881307455、`ec33d2f` run 49875694075 attempt 2（attempt 1 macOS 因 runner 排队 15 分钟取消，基础设施；同提交 Release run 49874608103 成功）、`5b8a9c5` run 49870461025、`78fc9fb` run 49864295200 三平台通过；T57 期间 `593162b` 失败→`95cf252` 修复；`537f912` 失败→`4033b85` 修复；T05 run 49793894294 通过。v0.6.0 发布工作流 run 49980316902 最终成功但非一次成功：attempt 1 Android 在 `Assemble Android debug APK` 因 Maven Central HTTP 429 失败、同 attempt 其他平台与上传成功且 Release 未发布、tag 未移动；attempt 2 重跑失败作业后 Android 与 Publish 成功（仅历史，不套用到 v0.6.1）；v0.6.0 资产/校验和/验收与 CI 49982159462 保留。本地 `main`/`origin/main` 为 `b44b796`；本次只改文档，不改变 tag 发布代码 `b44b796` 或资产。Android：v0.6.1 Android debug APK 为 versionCode 9/versionName 0.6.1，已随 v0.6.1 发布（仍 debug 签名且未带 OFL 文件）；v0.6.0 APK 为 versionCode 8/versionName 0.6.0、v0.5.2 APK 为 versionCode 7/versionName 0.5.2（历史保留）；2026-12-16 真机反馈中文软键盘输入与候选提交可用（诊断包 versionCode 2，随后移除诊断浮层）；IME 删除/光标等限制仍待验证。
 
 原版 FreeMind 1.0.1 交叉验证（T05）已通过，该提交的 GitHub Actions CI run 49793894294 在 ubuntu / windows / macos 三平台通过；样例来源与结果见 [T05_REAL_FREEMIND.md](freemind-rs-plan/T05_REAL_FREEMIND.md)。
 
@@ -489,7 +507,7 @@ cargo test --locked
 
 批次 21 五项 P1 功能新增 42 项测试并覆盖：属性表布局/显示模式/尺寸截断/导出与 PDF 分页（`attributes` 及 model/mm/layout/canvas/export/export_pdf/app/ui/undo 等 13 项）；多选批量外观/图标、过滤隐藏与选区刷新、根/一级规则、只读/撤销/资源（8 项）；patterns 1.0.1/旧 0.8 解析生成、应用语义、异常文件保护、存储回退、脚本不执行与英文资源（8 项）；克隆持久化 hook 往返、完整克隆重开同步、受保护类型保留/警告/编辑拒绝、复制粘贴剥离（6 项）；V-01 新条件、属性比较、NOT/嵌套、选区、显示后代/视图展开不改文档折叠、预设 JSON/`.mmfilter` 往返与错误处理、面板渲染（7 项）。批次 21 时 i18n 2147 条（静态 1678 + 模板 469；v0.5.2 为 1876=1489+387，新增 271）。这些测试未替代真实鼠标/硬件/FreeMind GUI 手工验证，相关限制见上文 P1 功能条目、TODO 批次 21、COMPATIBILITY 与 TEST_PLAN。
 
-v0.6.1 新增 1 项应用测试 `t_icon_picker_小窗命令渲染与只读不改文档`：`Alt+I` 默认快捷键与无默认冲突、命令非 mutating、命令开关、单选/多选/无选区渲染、只读打开/查看、渲染与开关不改 map_rev/undo/dirty/选区、小窗保持打开；图标点击/移除最后/清空/导入底层语义由既有 T36/T37/E-01 测试覆盖；小窗通过 egui 无头帧渲染冒烟（无真实鼠标点击手测；eframe 截图已置入 README），`screenshot` feature 编译通过。当前 i18n 2156 条（静态 1687 + 模板 469；v0.6.0 为 2147=1678+469，新增 9 静态、0 模板）。
+v0.6.1 新增 1 项应用测试 `t_icon_picker_小窗命令渲染与只读不改文档`：`Alt+I` 默认快捷键与无默认冲突、命令非 mutating、命令开关、单选/多选/无选区渲染、只读打开/查看、渲染与开关不改 map_rev/undo/dirty/选区、小窗保持打开；图标点击/移除最后/清空/导入底层语义由既有 T36/T37/E-01 测试覆盖；小窗通过 egui 无头帧渲染冒烟（无真实鼠标点击手测；eframe 截图已置入 README），`screenshot` feature 编译通过。v0.6.1 时 i18n 2156 条（静态 1687 + 模板 469；v0.6.0 为 2147=1678+469，新增 9 静态、0 模板）。
 
 自动回归（T78）另覆盖：UTF-8 BOM 与 GB18030 四字节解码、固定种子随机树操作不变量与两次写回解析对照、OPML/Markdown 空标题与转义、SVG 空布局与文本转义、400 层深树导出布局、导出入口错误路径（不支持格式/缺失输入/输出不可写）及每个样本的 OPML/Markdown 冒烟。每批必跑命令、覆盖地图与未验证项见 [TEST_PLAN.md](freemind-rs-plan/TEST_PLAN.md)。
 

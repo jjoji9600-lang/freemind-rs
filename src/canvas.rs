@@ -2760,6 +2760,7 @@ mod tests {
             show_help: false,
             show_about: false,
             show_close_dialog: false,
+            show_icon_picker: false,
             allow_close: false,
             export_dialog: None,
             print_dialog: None,

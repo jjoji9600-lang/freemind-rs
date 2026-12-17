@@ -1881,6 +1881,8 @@ pub struct FreemindApp {
     pub(crate) show_help: bool,
     pub(crate) show_about: bool,
     pub(crate) show_close_dialog: bool,
+    /// FreeMind 风格图标选择小窗是否打开（应用级；改选节点后小窗保持打开可继续点选）
+    pub(crate) show_icon_picker: bool,
     pub(crate) allow_close: bool,
     /// 导出设置窗口状态（T55/T56）；None 表示未打开。替换旧版直接弹出保存框的流程。
     pub(crate) export_dialog: Option<ExportDialogState>,
@@ -2111,6 +2113,7 @@ impl FreemindApp {
             show_help: false,
             show_about: false,
             show_close_dialog: false,
+            show_icon_picker: false,
             allow_close: false,
             export_dialog: None,
             print_dialog: None,
@@ -14064,6 +14067,7 @@ impl FreemindApp {
             }
             CommandId::StyleBrushCancel => self.clear_style_brush(ctx),
             CommandId::ImportCustomIcon => self.import_custom_icon_dialog(ctx),
+            CommandId::ShowIconPicker => self.show_icon_picker = !self.show_icon_picker,
             CommandId::LanguageSystem => {
                 self.set_ui_language(Language::System);
                 self.prefs.save();
@@ -16422,6 +16426,12 @@ impl eframe::App for FreemindApp {
         if std::env::var_os("FREEMIND_SCREENSHOT_STYLE").is_some() && !self.prefs.show_inspector {
             self.prefs.show_inspector = true;
         }
+        // 截图验证辅助：FreeMind 风格图标小窗（仅 screenshot feature 构建）。
+        // 设置 FREEMIND_SCREENSHOT_ICON_PICKER=1 时自动打开图标小窗（不改变文档）。
+        #[cfg(feature = "screenshot")]
+        if std::env::var_os("FREEMIND_SCREENSHOT_ICON_PICKER").is_some() && !self.show_icon_picker {
+            self.show_icon_picker = true;
+        }
         // 截图验证辅助：T59/T60 打印预览窗口（仅 screenshot feature 构建）。
         // 设置 FREEMIND_SCREENSHOT_PRINT=1 自动打开打印预览；可选 FREEMIND_SCREENSHOT_PRINT_TILE=1
         // 切换到“多页拼接”，用于截图核对每页真实缩略图与设置界面。
@@ -17861,6 +17871,7 @@ mod tests {
             show_help: false,
             show_about: false,
             show_close_dialog: false,
+            show_icon_picker: false,
             allow_close: false,
             export_dialog: None,
             print_dialog: None,
@@ -41826,5 +41837,75 @@ mod tests {
         assert!(app.filter.open, "仅渲染不应关闭过滤窗口");
         assert!(app.filter.negate && app.filter.show_descendants && app.filter.unfold_ancestors);
         assert_eq!(app.filter.conditions.len(), 8);
+    }
+
+    /// 图标选择小窗：Alt+I 命令开关、无选区/多选/只读渲染无异常，且渲染与开关本身不改文档。
+    #[test]
+    fn t_icon_picker_小窗命令渲染与只读不改文档() {
+        let ctx = Context::default();
+        let mut app = test_app();
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        app.select_only(a);
+
+        // 命令表：沿用 FreeMind 的 Alt+I；不修改文档；默认方案无冲突；窗口本身不因未选/只读被禁用。
+        let spec = CommandId::ShowIconPicker.spec();
+        assert!(spec.defaults.contains(&"Alt+I"));
+        assert!(!commands::is_mutating(CommandId::ShowIconPicker));
+        assert!(commands::conflicts(&commands::default_bindings()).is_empty());
+        assert!(app
+            .command_disabled_reason(CommandId::ShowIconPicker)
+            .is_none());
+        app.execute_command(CommandId::ShowIconPicker, &ctx);
+        assert!(app.show_icon_picker, "命令应打开图标小窗");
+        app.execute_command(CommandId::ShowIconPicker, &ctx);
+        assert!(!app.show_icon_picker, "再次执行命令应关闭图标小窗");
+
+        // 单选 + 已有图标 + 多选均能渲染；仅渲染不写文档、不产生撤销、不改选区、小窗保持打开。
+        app.toggle_node_icon(a, "idea", &ctx);
+        app.toggle_node_icon(a, "star", &ctx);
+        app.toggle_select_node(b);
+        assert_eq!(app.selected_ids(), vec![b, a]);
+        app.show_icon_picker = true;
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(900.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        let map_rev_before = app.map_rev;
+        let undo_before = app.undo.len();
+        let dirty_before = app.dirty;
+        let selected_before = app.selected_ids();
+        let out = ctx.run(input(), |ctx| app.show_windows(ctx));
+        assert!(!out.shapes.is_empty(), "图标小窗应产生绘制内容");
+        assert!(app.show_icon_picker, "仅渲染不应关闭图标小窗");
+        assert_eq!(app.map_rev, map_rev_before);
+        assert_eq!(app.undo.len(), undo_before);
+        assert_eq!(app.dirty, dirty_before);
+        assert_eq!(app.selected_ids(), selected_before);
+
+        // 无选区时仍显示小窗与引导，不 panic、不自动关闭。
+        app.clear_selection();
+        app.show_icon_picker = true;
+        let out = ctx.run(input(), |ctx| app.show_windows(ctx));
+        assert!(!out.shapes.is_empty());
+        assert!(app.show_icon_picker);
+
+        // 只读模式仍可打开与查看小窗（修改动作由既有守卫拒绝）；开关/渲染不写文档。
+        app.select_only(a);
+        app.prefs.read_only = true;
+        app.show_icon_picker = false;
+        app.execute_command(CommandId::ShowIconPicker, &ctx);
+        assert!(app.show_icon_picker);
+        let rev = app.map_rev;
+        let undo = app.undo.len();
+        let out = ctx.run(input(), |ctx| app.show_windows(ctx));
+        assert!(!out.shapes.is_empty());
+        assert_eq!(app.map_rev, rev);
+        assert_eq!(app.undo.len(), undo);
+        assert!(app.show_icon_picker);
     }
 }

@@ -425,7 +425,7 @@ pub(crate) static EN_RESOURCES: &[(&str, &str)] = &[
     ("Ctrl+Shift+C：复制节点纯文字；Ctrl+D：快速复制分支", "Ctrl+Shift+C: copy node as plain text; Ctrl+D: duplicate branch quickly"),
     ("拖动节点：三区插入（节点上方/下方为兄弟，中部为子节点，根左/右换侧）；按住 Ctrl 拖动复制；多选时整组移动/复制", "Drag a node: three-zone drop (above/below becomes sibling, center becomes child, left/right of root switches side); hold Ctrl while dragging to copy; with multi-selection moves/copies the whole group"),
     ("右键节点：弹出样式、图标、云框、箭头链接等快捷菜单", "Right-click a node: opens a context menu for style, icons, clouds, arrow links, etc."),
-    ("顶部「图标」菜单或右侧样式面板：按分类给节点添加/移除图标（可叠加多个）", "Top “Icons” menu or right style panel: add/remove icons on nodes by category (multiple can be stacked)"),
+    ("顶部「图标」小窗或右侧样式面板：点击图标给节点添加/移除（可叠加多个；小窗可连续点选；Alt+I 开关）", "Top “Icons” window or right style panel: click icons to add/remove them on a node (multiple can be stacked; the picker stays open; Alt+I toggles it)"),
     ("Ctrl+E：编辑选中节点的备注与链接；Ctrl+Enter：安全打开链接", "Ctrl+E: edit the selected node's note and link; Ctrl+Enter: safely open the link"),
     ("导航与视图", "Navigation and views"),
     ("方向键：按方位跳转（自动滚动跟随）；Ctrl+F：查找节点；Ctrl+H：查找与替换", "Arrow keys: jump by direction (auto-scroll follows); Ctrl+F: find nodes; Ctrl+H: find & replace"),
@@ -1828,6 +1828,34 @@ pub(crate) static EN_RESOURCES: &[(&str, &str)] = &[
     (
         "attribute_compare_condition 的 comparation_result 无效",
         "Invalid comparation_result in attribute_compare_condition",
+    ),
+    // FreeMind 风格图标选择小窗
+    ("选择图标", "Choose Icon"),
+    (
+        "打开图标选择器小窗：点击图标即可添加或移除，可连续点选多个",
+        "Open the icon picker window: click an icon to add or remove it, and keep clicking to apply several",
+    ),
+    (
+        "未选择节点：请先在画布或大纲中选中一个节点，再点击图标",
+        "No node selected: select a node on the canvas or outline first, then click an icon",
+    ),
+    (
+        "在画布或大纲选中节点后，这个图标小窗会保持打开，直接点击图标即可添加或移除。",
+        "After selecting a node on the canvas or outline, this icon picker stays open; click any icon to add or remove it directly.",
+    ),
+    ("当前节点：", "Current node:"),
+    ("移除最后图标", "Remove Last Icon"),
+    (
+        "移除主选节点的最后一个图标（多选时同步移除各节点中同名图标）",
+        "Remove the last icon on the primary node (for multiple selection, also removes matching icons on the other selected nodes)",
+    ),
+    (
+        "只读模式：图标修改会被拒绝；仍可查看",
+        "Read-only: icon changes are rejected; viewing is still available",
+    ),
+    (
+        "点击图标直接应用到当前选区；全部选中节点已有该图标时点击会移除；小窗保持打开，可连续点选多个，无需重复打开菜单。",
+        "Clicking an icon applies it to the current selection; if all selected nodes already have it, clicking removes it. The picker stays open so you can choose several icons in a row without reopening a menu.",
     ),
 ];
 

@@ -718,83 +718,21 @@ impl FreemindApp {
                         let visible = !self.prefs.show_notes_panel;
                         self.set_notes_panel_visible(visible, ctx);
                     }
-                    // 常用图标快捷菜单（FreeMind 风格的图标工具条）
-                    let icon_base_dir = self.map_base_dir();
-                    ui.menu_button(tr(lang, "图标"), |ui| {
-                        ui.set_max_width(300.0);
-                        let Some(id) = self.selected else {
-                            ui.label(tr(lang, "请先选择一个节点"));
-                            return;
-                        };
-                        let selected_icons = self
-                            .map
-                            .find(id)
-                            .map(|n| n.icons.clone())
-                            .unwrap_or_default();
-                        let selected_snapshot = self.selected_ids();
-                        let selected_count = selected_snapshot.len();
-                        let selected_icon_nodes = selected_snapshot
-                            .iter()
-                            .filter(|id| {
-                                self.map
-                                    .find(**id)
-                                    .map(|n| !n.icons.is_empty())
-                                    .unwrap_or(false)
-                            })
-                            .count();
-                        if selected_count > 1 {
-                            let hint_color = ui.visuals().weak_text_color();
-                            ui.label(
-                                egui::RichText::new(crate::ui_fmt!(
-                                    "已选 {} 个节点：点击图标将批量应用到全部选中节点（主选节点图标高亮）",
-                                    selected_count
-                                ))
-                                .small()
-                                .color(hint_color),
-                            );
-                        }
-                        if let Some(code) =
-                            icon_palette_ui(
-                                ui,
-                                &selected_icons,
-                                26.0,
-                                icon_base_dir.as_deref(),
-                                self.current_doc_uid(),
-                            )
-                        {
-                            self.toggle_node_icon(id, &code, ctx);
-                            ui.close_menu();
-                        }
-                        let clear_label = if selected_count > 1 {
-                            crate::ui_fmt!("清除全部图标（{} 个选中）", selected_count)
-                        } else {
-                            tr(lang, "清除全部图标").to_string()
-                        };
-                        if selected_icon_nodes > 0 && ui.button(clear_label).clicked() {
-                            self.clear_node_icons(id, ctx);
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        let import_hover = if selected_count > 1 {
-                            crate::ui_fmt!(
-                                "导入 PNG/JPG/GIF/WebP/BMP 位图图标到地图 icons/（未保存时暂存），并添加到当前选中的 {} 个节点",
-                                selected_count
-                            )
-                        } else {
-                            crate::i18n::trc(
-                                "导入 PNG/JPG/GIF/WebP/BMP 位图图标到地图 icons/（未保存时暂存），并添加到当前节点",
-                            )
-                            .to_string()
-                        };
-                        if ui
-                            .button(crate::i18n::trc("导入自定义图标…"))
-                            .on_hover_text(import_hover)
-                            .clicked()
-                        {
-                            self.import_custom_icon_dialog(ctx);
-                            ui.close_menu();
-                        }
-                    });
+                    // FreeMind 风格图标小窗入口：点击直接开关常驻小窗，内部单击图标即可连续增删。
+                    if ui
+                        .selectable_label(self.show_icon_picker, tr(lang, "图标"))
+                        .on_hover_text(format!(
+                            "{}{}",
+                            tr(
+                                lang,
+                                "打开图标选择器小窗：点击图标即可添加或移除，可连续点选多个"
+                            ),
+                            self.key_hint(CommandId::ShowIconPicker)
+                        ))
+                        .clicked()
+                    {
+                        self.show_icon_picker = !self.show_icon_picker;
+                    }
 
                     // 右侧显示当前文件名
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -7955,9 +7893,222 @@ impl FreemindApp {
         }
     }
 
+    /// FreeMind 风格图标选择小窗：单击图标直接对当前选区增删，保持打开可连续点选多个。
+    pub(crate) fn icon_picker_window(&mut self, ctx: &Context) {
+        if !self.show_icon_picker {
+            return;
+        }
+        let lang = self.ui_lang();
+        let selected = self.selected;
+        let selected_ids = self.selected_ids();
+        let selected_count = selected_ids.len();
+        let selected_icon_nodes = selected_ids
+            .iter()
+            .filter(|id| {
+                self.map
+                    .find(**id)
+                    .map(|n| !n.icons.is_empty())
+                    .unwrap_or(false)
+            })
+            .count();
+        let primary_icons: Vec<String> = selected
+            .and_then(|id| self.map.find(id))
+            .map(|n| n.icons.clone())
+            .unwrap_or_default();
+        let primary_label = selected
+            .and_then(|id| self.map.find(id))
+            .map(|n| {
+                let mut text = n.text.replace(['\n', '\r'], " ");
+                if text.chars().count() > 32 {
+                    text = text.chars().take(32).collect::<String>() + "…";
+                }
+                text
+            })
+            .unwrap_or_default();
+        let icon_base_dir = self.map_base_dir();
+        let muted = self.prefs.theme.text_muted();
+        let writable = !self.prefs.read_only;
+        let doc_uid = self.current_doc_uid();
+        // 小窗与右侧面板的选择器状态分域，避免同帧打开时 egui Id 冲突或串检索词。
+        let picker_scope = doc_uid ^ 0x4943_4f4e_5049_434b;
+        let import_hover = if selected_count > 1 {
+            crate::ui_fmt!(
+                "导入 PNG/JPG/GIF/WebP/BMP 位图图标到地图 icons/（未保存时暂存），并添加到当前选中的 {} 个节点；\n拒绝 SVG/脚本与超大/损坏文件；不移动或删除用户原件",
+                selected_count
+            )
+        } else {
+            tr(
+                lang,
+                "导入 PNG/JPG/GIF/WebP/BMP 位图图标到地图 icons/（未保存时暂存），并添加到当前节点",
+            )
+            .to_string()
+        };
+        // 先收集动作，窗口闭包结束后再写文档，避免借用冲突。
+        enum PickerAction {
+            ToggleIcon(String),
+            RemoveLast,
+            ClearAll,
+            ImportCustom,
+        }
+        let mut action: Option<PickerAction> = None;
+        let mut open = self.show_icon_picker;
+        let title = format!(
+            "{}{}",
+            tr(lang, "选择图标"),
+            self.key_hint(CommandId::ShowIconPicker)
+        );
+        let screen = ctx.screen_rect();
+        egui::Window::new(title)
+            .open(&mut open)
+            .default_size([336.0, 440.0])
+            .default_pos(egui::pos2(
+                (screen.right() - 372.0).max(8.0),
+                screen.top() + 64.0,
+            ))
+            .resizable(true)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                if !writable {
+                    ui.label(
+                        egui::RichText::new(tr(lang, "只读模式：图标修改会被拒绝；仍可查看"))
+                            .small()
+                            .color(muted),
+                    );
+                }
+                if selected.is_none() {
+                    ui.label(tr(
+                        lang,
+                        "未选择节点：请先在画布或大纲中选中一个节点，再点击图标",
+                    ));
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(tr(
+                            lang,
+                            "在画布或大纲选中节点后，这个图标小窗会保持打开，直接点击图标即可添加或移除。",
+                        ))
+                        .small()
+                        .color(muted),
+                    );
+                    return;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(tr(lang, "当前节点："))
+                            .small()
+                            .color(muted),
+                    );
+                    ui.label(egui::RichText::new(primary_label.as_str()).strong());
+                });
+                if selected_count > 1 {
+                    ui.label(
+                        egui::RichText::new(crate::ui_fmt!(
+                            "已选 {} 个节点：点击图标将批量应用到全部选中节点（主选节点图标高亮）",
+                            selected_count
+                        ))
+                        .small()
+                        .color(muted),
+                    );
+                }
+                ui.separator();
+                if let Some(code) = icon_palette_ui(
+                    ui,
+                    &primary_icons,
+                    28.0,
+                    icon_base_dir.as_deref(),
+                    picker_scope,
+                ) {
+                    action = Some(PickerAction::ToggleIcon(code));
+                }
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            writable && !primary_icons.is_empty(),
+                            egui::Button::new(tr(lang, "移除最后图标")),
+                        )
+                        .on_hover_text(tr(
+                            lang,
+                            "移除主选节点的最后一个图标（多选时同步移除各节点中同名图标）",
+                        ))
+                        .clicked()
+                    {
+                        action = Some(PickerAction::RemoveLast);
+                    }
+                    let clear_label = if selected_count > 1 {
+                        crate::ui_fmt!("清除全部图标（{} 个选中）", selected_count)
+                    } else {
+                        tr(lang, "清除全部图标").to_string()
+                    };
+                    if ui
+                        .add_enabled(
+                            writable && selected_icon_nodes > 0,
+                            egui::Button::new(clear_label),
+                        )
+                        .clicked()
+                    {
+                        action = Some(PickerAction::ClearAll);
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            writable,
+                            egui::Button::new(tr(lang, "导入自定义图标…")),
+                        )
+                        .on_hover_text(import_hover.as_str())
+                        .clicked()
+                    {
+                        action = Some(PickerAction::ImportCustom);
+                    }
+                    if selected_count > 1 {
+                        ui.label(
+                            egui::RichText::new(crate::ui_fmt!(
+                                "主选 {} 个图标；{} 个选中节点含图标",
+                                primary_icons.len(),
+                                selected_icon_nodes
+                            ))
+                            .small()
+                            .color(muted),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new(crate::ui_fmt!("已选 {} 个", primary_icons.len()))
+                                .small()
+                                .color(muted),
+                        );
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(tr(
+                        lang,
+                        "点击图标直接应用到当前选区；全部选中节点已有该图标时点击会移除；小窗保持打开，可连续点选多个，无需重复打开菜单。",
+                    ))
+                    .small()
+                    .color(muted),
+                );
+            });
+        self.show_icon_picker = open;
+        let Some(primary) = selected else {
+            return;
+        };
+        match action {
+            Some(PickerAction::ToggleIcon(code)) => self.toggle_node_icon(primary, &code, ctx),
+            Some(PickerAction::RemoveLast) => {
+                if let Some(index) = primary_icons.len().checked_sub(1) {
+                    self.remove_node_icon_at(primary, index, ctx);
+                }
+            }
+            Some(PickerAction::ClearAll) => self.clear_node_icons(primary, ctx),
+            Some(PickerAction::ImportCustom) => self.import_custom_icon_dialog(ctx),
+            None => {}
+        }
+    }
+
     pub(crate) fn show_windows(&mut self, ctx: &Context) {
         self.link_windows(ctx);
         self.attribute_manager_window(ctx);
+        // FreeMind 风格图标小窗（常驻，可直接点选图标增删）。
+        self.icon_picker_window(ctx);
         self.export_dialog_window(ctx);
         // T59/T60：打印预览与系统打印窗口（预览缓存按文档/设置签名刷新）。
         self.print_dialog_window(ctx);
@@ -8080,7 +8231,7 @@ impl FreemindApp {
                     ui.label(tr(lang, "Ctrl+Shift+C：复制节点纯文字；Ctrl+D：快速复制分支"));
                     ui.label(tr(lang, "拖动节点：三区插入（节点上方/下方为兄弟，中部为子节点，根左/右换侧）；按住 Ctrl 拖动复制；多选时整组移动/复制"));
                     ui.label(tr(lang, "右键节点：弹出样式、图标、云框、箭头链接等快捷菜单"));
-                    ui.label(tr(lang, "顶部「图标」菜单或右侧样式面板：按分类给节点添加/移除图标（可叠加多个）"));
+                    ui.label(tr(lang, "顶部「图标」小窗或右侧样式面板：点击图标给节点添加/移除（可叠加多个；小窗可连续点选；Alt+I 开关）"));
                     ui.label(tr(lang, "Ctrl+E：编辑选中节点的备注与链接；Ctrl+Enter：安全打开链接"));
                     ui.label(tr(lang, "链接导航：Ctrl+Enter 打开首选链接；支持图内 #ID、跨图 相对路径.mm#ID、相对文件/目录与 url；外部资源打开前先确认"));
                     ui.label(tr(lang, "链接管理：编辑菜单「链接与导航」或右侧面板「管理链接…」可添加/删除/设为主链接（多链接）并选择目标节点；Ctrl+Shift+←/→ 链接后退/前进"));

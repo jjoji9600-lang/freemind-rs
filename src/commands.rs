@@ -176,6 +176,8 @@ pub(crate) enum CommandId {
     /// N-01：应用第 N 个命名样式模式（1..=18，对应 FreeMind 的 18 个快捷键槽位）
     ApplyPattern(u8),
     ImportCustomIcon,
+    /// FreeMind 风格图标选择小窗：打开后单击图标即可增删（默认 Alt+I）
+    ShowIconPicker,
     LanguageSystem,
     LanguageZhCn,
     LanguageEn,
@@ -968,6 +970,14 @@ static COMMANDS: &[CommandSpec] = &[
         category: Category::Edit,
         context: CommandContext::Canvas,
         defaults: &[],
+    },
+    CommandSpec {
+        id: CommandId::ShowIconPicker,
+        key: "icons.picker",
+        label: "选择图标…",
+        category: Category::Edit,
+        context: CommandContext::Canvas,
+        defaults: &["Alt+I"],
     },
     CommandSpec {
         id: CommandId::LanguageSystem,

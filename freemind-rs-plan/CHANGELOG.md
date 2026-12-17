@@ -2,6 +2,54 @@
 
 > 仓库随本次任务提供的配套文档只有 `AGENTS.md` 与 `../freemind-rs-TODO.md`；ROADMAP.md / COMPATIBILITY.md / TEST_PLAN.md / CHANGELOG.md 模板未随附。本文件从 2026-12-15 起按批次记录交接；`COMPATIBILITY.md` 为 T10 补建的兼容矩阵。任务状态以 `../freemind-rs-TODO.md` 为准。
 
+## 2026-12-17 · 正式发布 v0.6.2（逐层收起/逐层展开按钮与 app.rs 模块化拆分、发布验收）
+
+> **v0.6.2 已正式发布（非草稿/非预发布），发布时间 2026-12-17T10:47:18Z（北京时间 2026-12-17 18:47:18）；tag 指向 `9f02482f9dc38a4447bc45b6d1e628d9c6f3351b`；发布工作流 run 50031317278 最终成功但非一次成功（attempt 1 中 Android/Linux/Windows 构建与 Windows 测试成功，macOS 构建因 runner 排队被取消、Publish 跳过；重跑失败作业 attempt 2 后全部通过）；tag 的 main CI run 50031303286 最终三平台全部通过（Windows/Ubuntu 自 attempt 1 通过；macOS 测试因 runner 排队被取消，重跑后通过）；`SHA256SUMS` 500 B / `0f4431f1988480d8e1d184e6cb01eca3dbb475c8f394e2c06080479da00ec7e7`；本次发布后文档提交仅改文档，不改变 tag 发布代码或资产；v0.6.1（tag `b44b796`）及 v0.6.0/v0.5.2/v0.5.1/v0.5.0 历史记录、资产表与全部 SHA-256 保留。**
+
+### 发布结果
+
+- GitHub Release [v0.6.2](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.6.2) 已正式发布（非草稿/非预发布），发布时间 **2026-12-17T10:47:18Z**（北京时间 2026-12-17 18:47:18）；v0.6.2 tag 指向 `9f02482f9dc38a4447bc45b6d1e628d9c6f3351b`。
+- 发布工作流 **run 50031317278**：attempt 1 中 Android/Linux/Windows 构建与 Windows 测试成功，macOS 构建因 runner 排队被系统取消、Publish 跳过（基础设施，不是断言失败）；重跑失败作业（attempt 2）后 macOS 构建、Windows/Linux/macOS 便携包冒烟、Windows 安装生命周期验证、上传与 Publish GitHub Release 全部成功；不计为一次成功。
+- tag 的 main CI **run 50031303286**：Windows/Ubuntu 在 attempt 1 通过，macOS 测试因 runner 排队被取消，重跑后三平台全部通过：Ubuntu/macOS **513 passed/3 ignored**（运行 516 项），Windows **514 passed/3 ignored**（运行 517 项）；静态 `#[test]` **518 项**（3 ignored）。
+- 本次发布后文档提交仅改文档，不改变 tag 发布代码 `9f02482` 或资产。
+
+### v0.6.2 发布资产（实际下载核验）
+
+| Windows x64 便携包 | `freemind-rs-windows-x86_64.zip` | 5,089,814 | `31db46e697249e774c6d1a3d9f89e3a6227d517b59a5f3c37d6c67f2a79204b2` |
+| Windows x64 可选按用户安装包 | `freemind-rs-0.6.2-windows-x86_64-setup.exe` | 6,221,740 | `1aa6eb3515d0ddd87fe9217eccece5f97fb53ba777ef218e380109202b69a37b` |
+| Linux x64 便携包 | `freemind-rs-linux-x86_64.tar.gz` | 6,899,404 | `b73420479b66ba24b5354187f811850dcf1091c68bf629ac233fc8173d403aae` |
+| macOS (Apple Silicon) 便携包 | `freemind-rs-macos-arm64.zip` | 4,994,668 | `ed0cb58789a1d8bb36603ac7f70ad6950e77362023adc30ce2bb9daaff8051d5` |
+| Android（调试 APK） | `freemind-rs-0.6.2-android-debug.apk` | 21,401,931 | `e8ac99acdc623cc0fb164c099cbe23097264896655b5aaab48a15a924b7caf1c` |
+| 校验和文件 | `SHA256SUMS` | 500 | `0f4431f1988480d8e1d184e6cb01eca3dbb475c8f394e2c06080479da00ec7e7` |
+
+- 资产已下载核验：大小/SHA-256 与 `SHA256SUMS`、`generate_checksums.py --check`、本地逐文件哈希与 GitHub API digest 一致；`SHA256SUMS` 500 B，SHA-256 `0f4431f1988480d8e1d184e6cb01eca3dbb475c8f394e2c06080479da00ec7e7`。
+- Windows zip/Linux tar.gz/macOS zip 均含程序、`README.md`（106,507 B；v0.6.1 为 99,914 B）、`LICENSE`、`demo.mm`、`licenses/OFL-NotoSansSC.txt`；Windows 便携包在干净中文路径实际冒烟通过（`--help`、`--export html` 生成 33,122 B 离线 HTML、demo/LICENSE/OFL 存在）；Windows exe/安装包 NotSigned；Android APK 仍 debug 签名且未带 OFL；T81 仍仅 Windows 安装包范围，Linux/macOS 无安装器；Windows 安装/升级/保留数据/取消关联/卸载生命周期由发布工作流在 Publish 前验证通过。
+
+### 提交与版本
+
+- 发布代码链：`2a99c58`（app.rs 模块化拆分与结构文档）、`ef0d838`（逐层收起/展开按钮、命令、i18n 与测试）、`585dee1`（版本升级至 0.6.2）、`9f02482`（发布前 README/README_EN 与截图，v0.6.2 tag 指向）；发布后文档提交仅改文档。
+- 版本：`Cargo.toml` / `android/rust/Cargo.toml` 为 `0.6.2`；`Cargo.lock` / `android/rust/Cargo.lock` 中 `freemind-rs` / `freemind-rs-android` 为 `0.6.2`；`android/app/build.gradle` 为 `versionCode 10` / `versionName "0.6.2"`；Android debug APK 为 versionCode 10/versionName 0.6.2。
+
+### 功能：逐层收起/逐层展开按钮（v0.6.2 新增）
+
+- 顶栏「适应窗口」后与「视图」菜单新增「逐层收起」「逐层展开」两个按钮（「视图」菜单同时保留「折叠全部/展开全部」）；对齐 FreeMind 1.0.1 `UnfoldAll` 的 Alt+滚轮阶段算法（`FoldOneStage` / `UnfoldOneStage`），无需 Alt+滚轮。
+- 逐层收起每次从最外层（最深可见层）向内收起一层；逐层展开每次从最内侧（最浅折叠边界）向外展开一层；作用于整张导图，根节点始终展开；复用 `MindMap::fold_to_level` 的“深度 < N 展开、深度 ≥ N 折叠”语义。
+- 每次实际改变折叠状态只产生一条撤销；无变化时不写撤销/脏标记；只读拒绝；改变折叠状态时清空搜索临时展开备份；统一命令表新增 `CommandId::FoldOneLevel` / `UnfoldOneLevel`（`Category::Edit`、`CommandContext::Canvas`、`is_mutating`，默认不绑定快捷键），命令面板/命令搜索可调用。
+- 新增 `src/app/tests/fold_levels.rs` 3 项测试：逐层阶段推进与根展开、撤销/搜索临时展开/只读/单层无操作、统一命令分发与命令表元数据；顶栏按钮截图 `assets/fold-level-buttons.png` 由 eframe 帧缓冲捕获；未做真实鼠标点击手测；无默认键盘快捷键。
+- i18n 新增 8 条静态英文资源（按钮、悬停说明、只读守卫、成功/无可收起状态），总计 2164 条（静态 1695 + 模板 469；v0.6.1 为 2156=1687+469）。
+
+### 工程重构（v0.6.2 包含）
+
+- `src/app.rs` 从 41,911 行降至 4,290 行：按领域拆出 11 个生产子模块（`view/files/imports/edit/attributes/relations/search/drag/input/tabs/panes`），测试拆到 `src/app/tests.rs`（共享辅助与核心测试）与 12 个功能子模块；113 个私有方法提升为 `pub(in crate::app)` 以保持子模块互访；公开 `crate::app::*` 路径、行为与测试口径不变；README/README_EN 项目结构与 `app.rs` 顶部说明已更新。
+- 该重构随 v0.6.2 一并发布，但本身不改变版本行为；此前重构提交未单独发版。
+
+### 测试、i18n 与 CI
+
+- 测试口径：静态 `#[test]` **518 项**（3 ignored；v0.6.1 为 515，新增 3 项 `fold_levels` 测试）；Windows 本机/CI **514 passed/3 ignored**（运行 517 项）；Linux Ubuntu 与 macOS CI **513 passed/3 ignored**（运行 516 项）；`fold_levels` 3 项均为跨平台测试。
+- i18n：**2164 条**（静态 1695 + 模板 469；v0.6.1 为 2156=1687+469，新增 8 静态、0 模板）。
+- 本地验证：Rust 1.100 英文 locale、`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked`（514 passed/3 ignored）、`cargo check` / `cargo clippy`（`--features "perf screenshot"`）、`screenshot` feature 构建、`git diff --check` 通过；顶栏截图（1600×1025）确认「逐层收起」「逐层展开」位于「适应窗口」后且不遮挡其他按钮；未做真实鼠标点击手测。
+- CI/发布：tag main CI run 50031303286 最终三平台通过（macOS 经 runner 排队取消后重跑）；Release run 50031317278 attempt 2 全部通过；attempt 1 的 macOS runner 排队取消仅作为基础设施历史记录保留。
+
 ## 2026-12-17 · 正式发布 v0.6.1（GitHub Release、批次 22 图标选择小窗、资产/CI 验收与发布后记录）
 
 > **v0.6.1 已正式发布（非草稿/非预发布），发布时间 2026-12-17T07:47:22Z（北京时间 2026-12-17 15:47:22）；tag 指向 `b44b7968e0911326e37018b8cd7361e8408d9b0f`；发布工作流 run 50002169503 首次尝试（attempt 1）一次成功，无失败重试；当前 `main`/`origin/main` 为 `b44b796`，其 main CI run 50004141601（attempt 1）三平台全部通过；`SHA256SUMS` 500 B / `0afd18f440daacd1675d12663c9474817e6a5ffa6c92956fce5667857c6f814b`；本次发布后文档提交仅改文档，不改变 tag 发布代码 `b44b796` 或资产；v0.6.0（tag `f2cb685`，2026-12-17T05:13:38Z）及 v0.5.2/v0.5.1/v0.5.0 历史记录、资产表与全部 SHA-256 保留。**

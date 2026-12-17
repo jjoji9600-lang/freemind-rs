@@ -1,25 +1,25 @@
 # 打包与安装验证（T80 / T81）
 
-本目录是 freemind-rs 发布打包的可复现脚本与验证说明。当前正式发布仍为 **v0.6.0**（2026-12-17T05:13:38Z，北京时间 2026-12-17 13:13:38；tag 指向 `f2cb685`；[Release v0.6.0](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.6.0)；v0.6.0 发布工作流 run 49980316902 最终成功但非一次成功：attempt 1 Android 在 Assemble Android debug APK 因 Maven Central HTTP 429 失败、同 attempt 其余平台与上传成功且 Release 未发布/未移 tag，attempt 2 重跑后 Android 与 Publish 成功；v0.6.0 资产/校验和/验收记录保留）。**v0.6.1 发布准备中/待发布，尚未打 tag/未发布/无资产**：当前 `main`/`origin/main` 为 `84a049a`（含图标选择小窗 `a3e8dc4` 与版本升级 `84a049a`，已推送）；版本预期 0.6.1（Android `versionCode 9` / `versionName "0.6.1"`）；当前测试静态 515 项（3 ignored；v0.6.0 为 514）、Windows 511 passed/3 ignored（运行 514 项）、Linux/macOS 510 passed/3 ignored（运行 513 项）；i18n 2156 条（静态 1687 + 模板 469；v0.6.0 为 2147=1678+469）；CI run 49998695387（attempt 1）三平台通过；v0.6.1 新资产、`SHA256SUMS`、安装包/APK 与验收待发布后补；v0.5.2（tag `74756be`，资产/校验和表）、v0.5.1 与 v0.5.0 历史发布记录与资产表保留；T46 与批次 21 五项 P1 功能保持 `[x]` 带限制，T36/T37/T40 既有状态保持，T73 可选离线拼写检查未实现；不声称全量 FreeMind 兼容或真实硬件/GUI 已验收。
-当前切片覆盖 **Windows 可选安装包**、**三平台便携包的干净环境冒烟** 与 **SHA256SUMS 校验和**；当前正式发布仍为 v0.6.0（资产与校验和见第 2/6 节）；v0.6.1 发布准备中/待发布，新资产、校验和与验收待发布后补；v0.5.2/v0.5.1/v0.5.0 历史发布记录与资产表保留。
+本目录是 freemind-rs 发布打包的可复现脚本与验证说明。当前正式发布为 **v0.6.1**（2026-12-17T07:47:22Z，北京时间 2026-12-17 15:47:22；tag 指向 `b44b7968e0911326e37018b8cd7361e8408d9b0f`；[Release v0.6.1](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.6.1)）；v0.6.1 发布工作流 run 50002169503 首次尝试（attempt 1）一次成功、无失败重试（Android/Linux/Windows/macOS 构建打包、便携包冒烟、Windows 安装生命周期、上传与 Publish 全部通过）；当前 `main`/`origin/main` 为 `b44b796`，其 CI run 50004141601（attempt 1）三平台全部通过（Ubuntu/macOS 510/3、Windows 511/3）；v0.6.1 实际资产/校验和/验收见第 2/6 节（README 99,914 B；v0.6.0 为 88,884 B）；v0.6.0（tag `f2cb685`，2026-12-17T05:13:38Z，资产/校验和表；其发布工作流 attempt 1 Maven 429→attempt 2 重试仅历史保留）及 v0.5.2（tag `74756be`）、v0.5.1、v0.5.0 历史发布记录与资产表保留；T36/T37/T40 等既有状态保持，T46、批次 21 五项 P1 功能与批次 22 图标选择小窗 `[x]` 带限制并已随 v0.6.1 发布；T57/T59/T60/T79/T80/T81 保持 `[x]`（原有限制不变；T81 仅 Windows 安装包范围；v0.6.1 再发布/再验收已更新）；T73 可选离线拼写检查未实现；不声称全量 FreeMind 兼容或真实硬件/GUI 已验收。
+当前切片覆盖 **Windows 可选安装包**、**三平台便携包的干净环境冒烟** 与 **SHA256SUMS 校验和**；当前正式发布为 v0.6.1（资产与校验和见第 2/6 节），v0.6.0/v0.5.2/v0.5.1/v0.5.0 历史发布记录与资产表保留；v0.6.1 图标小窗限制保留（无真实鼠标/截屏手测、无方向键/Enter/描述条、单击保持打开、首次右上、无 Esc/最近/收藏、调色板上限 240、顶部旧菜单被小窗开关取代），v0.6.0 全部既有功能限制不变。
 Linux / macOS 仍没有安装包，Android 仍沿用原有 debug APK 构建。
 
 ## 1. 现状与交付范围
 
 | 项目 | 状态 | 说明 |
 | --- | --- | --- |
-| 既有四类发布资产 | 已随 v0.6.0 发布（v0.5.2/v0.5.1/v0.5.0 历史保留） | Windows x64 zip、Linux x64 tar.gz、macOS ARM zip、Android debug APK，名称不变 |
-| Windows 便携 zip | 已随 v0.6.0 发布（未签名） | `freemind-rs-windows-x86_64.zip`（5,081,759 B）；解压即用；含随包字体 OFL 许可文本 |
-| Windows 安装包（可选） | 已随 v0.6.0 发布（未签名） | `freemind-rs-0.6.0-windows-x86_64-setup.exe`（6,216,181 B），按当前用户安装，版本取自 `Cargo.toml` |
-| SHA256SUMS | 已实现并随 v0.6.0 发布 | 发布 job 统一生成并上传，覆盖当次全部发布资产；v0.6.0 的 SHA-256 见第 6 节；v0.5.2/v0.5.1/v0.5.0 历史校验和保留 |
+| 既有四类发布资产 | 已随 v0.6.1 发布（v0.6.0/v0.5.2/v0.5.1/v0.5.0 历史保留） | Windows x64 zip、Linux x64 tar.gz、macOS ARM zip、Android debug APK，名称不变 |
+| Windows 便携 zip | 已随 v0.6.1 发布（未签名） | `freemind-rs-windows-x86_64.zip`（5,086,534 B）；解压即用；含随包字体 OFL 许可文本 |
+| Windows 安装包（可选） | 已随 v0.6.1 发布（未签名） | `freemind-rs-0.6.1-windows-x86_64-setup.exe`（6,218,129 B），按当前用户安装，版本取自 `Cargo.toml` |
+| SHA256SUMS | 已实现并随 v0.6.1 发布 | 发布 job 统一生成并上传，覆盖当次全部发布资产；v0.6.1 的 SHA-256 见第 6 节；v0.6.0/v0.5.2/v0.5.1/v0.5.0 历史校验和保留 |
 | Linux / macOS 安装包 | **未做** | 仅 Windows 安装切片；Linux/macOS 只有便携包，不声称全平台安装器完成 |
 | Android APK | 不变 | 仍为 debug 签名、实验性构建；未带字体 OFL 许可文件 |
 | 代码签名 | 未做 | `freemind-rs.exe` 与 Windows 安装包都未做 Authenticode 签名（NotSigned）；不伪造签名状态 |
-| 现有代码测试 | 当前 v0.6.1（准备中）静态 515 项（3 ignored；v0.6.0 为 514，新增 1 项应用测试 `t_icon_picker_小窗命令渲染与只读不改文档`）；Windows 511 passed/3 ignored（运行 514 项）；Linux Ubuntu 与 macOS 510 passed/3 ignored（运行 513 项） | 打包脚本不涉及 `src/`；v0.5.0 为 461 passed/3 ignored（共 464 项）；v0.5.1 为 471/467/466；v0.5.2 为 472/468/467；v0.6.0 为 514/510/509；当前 `main`/`origin/main` 为 `84a049a`，其 CI run 49998695387（attempt 1）三平台通过；v0.6.0 发布工作流 run 49980316902 最终成功但非一次成功（attempt 1 Android 在 Assemble Android debug APK 因 Maven Central HTTP 429 失败，同 attempt 其余平台与上传成功且 Release 未发布、tag 未移动；attempt 2 重跑后 Android 与 Publish 成功）；功能集成 CI `9bb85c8` 49973133437、`af602cd` 49973885069、`0785b97` 49974243840、`cf708e9` 49975586176 均通过；`8e2c442` 仅版本号/锁文件、尚无单独 CI；i18n 2156 条（静态 1687 + 469 模板；v0.6.0 为 2147=1678+469，新增 9 静态、0 模板；v0.5.2 为 1876=1489+387） |
+| 现有代码测试 | 当前 v0.6.1 静态 515 项（3 ignored；v0.6.0 为 514，新增 1 项应用测试 `t_icon_picker_小窗命令渲染与只读不改文档`）；Windows 511 passed/3 ignored（运行 514 项）；Linux Ubuntu 与 macOS 510 passed/3 ignored（运行 513 项） | 打包脚本不涉及 `src/`；v0.5.0 为 461 passed/3 ignored（共 464 项）；v0.5.1 为 471/467/466；v0.5.2 为 472/468/467；v0.6.0 为 514/510/509；当前 `main`/`origin/main` 为 `b44b796`，其 CI run 50004141601（attempt 1）三平台通过；v0.6.1 发布工作流 run 50002169503 首次尝试 attempt 1 一次成功、无失败重试；v0.6.0 发布工作流 run 49980316902 最终成功但非一次成功（attempt 1 Android 在 Assemble Android debug APK 因 Maven Central HTTP 429 失败、attempt 2 重跑成功；仅历史）；功能集成 CI `9bb85c8` 49973133437、`af602cd` 49973885069、`0785b97` 49974243840、`cf708e9` 49975586176 均通过；`8e2c442` 仅版本号/锁文件、尚无单独 CI；i18n 2156 条（静态 1687 + 模板 469；v0.6.0 为 2147=1678+469，新增 9 静态、0 模板；v0.5.2 为 1876=1489+387） |
 | v0.5.1（历史，已正式发布） | 2026-12-16T20:31:51Z，tag 指向 `da4607a`；发布工作流 run 49896732520 attempt 1 一次成功；v0.5.1 tag `da4607a` 的 CI run 49898139558 attempt 1 三平台通过 | v0.5.1 发布时 `main`/`origin/main` 为 `da4607a`（已推送）；本次发布后文档提交仅改文档，不改变 tag 发布代码或资产；v0.5.0 历史资产与发布记录保留；T81 仍仅 Windows 安装包范围 |
 | v0.5.2（历史，已正式发布） | 2026-12-17T03:47:21Z，北京时间 2026-12-17 11:47:21；tag 指向 `74756be`；发布工作流 run 49969713132 attempt 1 一次成功；v0.5.2 发布时 main CI run 49970620695 attempt 1 三平台全部通过（macOS 1m54s、Ubuntu 1m20s、Windows 1m44s） | v0.5.2 发布时 `main`/`origin/main` 为 `74756be`（已推送）；T46 折叠修复 `f89c303` 已随 v0.5.2 发布；v0.5.2 新资产与校验和见第 2/6 节；v0.5.1/v0.5.0 历史保留；本次发布后文档提交仅改文档，不改变 tag 发布代码 `74756be` 或资产 |
-| v0.6.0（当前正式发布） | 2026-12-17T05:13:38Z，北京时间 2026-12-17 13:13:38；tag 指向 `f2cb685`；发布工作流 run 49980316902 最终成功但非一次成功（attempt 1 Android 在 Assemble Android debug APK 因 Maven Central HTTP 429 失败，同 attempt 其余平台与上传成功且 Release 未发布、tag 未移动；attempt 2 重跑失败作业后 Android 与 Publish 成功）；v0.6.0 发布时 main CI run 49982159462 attempt 1 三平台全部通过（Ubuntu 1m25s、macOS 1m48s、Windows 2m4s；Ubuntu/macOS 509/3、Windows 510/3）；v0.6.0/v0.5.2/v0.5.1/v0.5.0 历史保留；本次 v0.6.1 文档提交仅改文档，不改变 tag 发布代码 `f2cb685` 或 v0.6.0 资产 | v0.6.0 发布时 `main`/`origin/main` 为 `f2cb685`（已推送）；当前正式发布仍为 v0.6.0；v0.6.1 准备中/待发布（尚无 v0.6.1 资产，待发布后补）；T46 与批次 21 五项 P1 功能已随 v0.6.0 发布；v0.6.0 新资产与校验和见第 2/6 节；v0.5.2/v0.5.1/v0.5.0 历史保留 |
-| v0.6.1（准备中，待发布；当前版本预期） | 版本 0.6.1；尚未打 tag/未发布/无资产 | 当前 `main`/`origin/main` 为 `84a049a`（含图标选择小窗 `a3e8dc4` 与版本升级 `84a049a`）；Android `versionCode 9` / `versionName "0.6.1"`；当前测试静态 515 项（3 ignored）、Windows 511/3（514 项）、Linux/macOS 510/3（513 项）；i18n 2156 条（静态 1687 + 模板 469；v0.6.0 为 2147=1678+469）；CI run 49998695387（attempt 1）三平台通过；v0.6.1 新资产/`SHA256SUMS`/安装包/APK/验收待发布后补；当前正式发布仍为 v0.6.0（tag `f2cb685`）；T36/T37/T40 既有状态保持；T46 与批次 21 五项 P1 功能保持 `[x]` 带限制；T57/T59/T60/T79/T80/T81 原有限制不变（T81 仅 Windows 安装包范围）；T73 可选离线拼写检查未实现；v0.6.0/v0.5.2/v0.5.1/v0.5.0 历史资产/校验和保留；不声称全量 FreeMind 兼容或真实硬件/GUI 已验收 |
+| v0.6.0（历史，已正式发布） | 2026-12-17T05:13:38Z，北京时间 2026-12-17 13:13:38；tag 指向 `f2cb685`；发布工作流 run 49980316902 最终成功但非一次成功（attempt 1 Android 在 Assemble Android debug APK 因 Maven Central HTTP 429 失败、attempt 2 重跑成功；仅历史）；v0.6.0 发布时 main CI run 49982159462 attempt 1 三平台通过 | v0.6.0 发布时 `main`/`origin/main` 为 `f2cb685`；v0.6.0 资产/校验和/验收见第 2/6 节历史及 CHANGELOG；v0.6.0/v0.5.2/v0.5.1/v0.5.0 历史保留；本次 v0.6.1 发布后文档提交仅改文档，不改变 tag 发布代码 `b44b796` 或资产 |
+| v0.6.1（当前正式发布） | 2026-12-17T07:47:22Z，北京时间 2026-12-17 15:47:22；tag 指向 `b44b7968e0911326e37018b8cd7361e8408d9b0f`；发布工作流 run 50002169503 首次尝试（attempt 1）一次成功、无失败重试（Android/Linux/Windows/macOS 构建打包、便携包冒烟、Windows 安装生命周期、上传与 Publish 全部通过）；当前 `main`/`origin/main` 为 `b44b796`，其 CI run 50004141601（attempt 1）三平台全部通过（Ubuntu/macOS 510/3、Windows 511/3） | v0.6.1 实际资产/校验和/验收见第 2/6 节（README 99,914 B；v0.6.0 为 88,884 B）；T36/T37/T40 等既有状态保持，T46、批次 21 五项 P1 功能与批次 22 图标选择小窗 `[x]` 带限制并已随 v0.6.1 发布；T57/T59/T60/T79/T80/T81 保持 `[x]`（原有限制不变；T81 仅 Windows 安装包范围；v0.6.1 再发布/再验收已更新）；T73 可选离线拼写检查未实现；v0.6.0/v0.5.2/v0.5.1/v0.5.0 历史保留；本次发布后文档提交仅改文档，不改变 tag 发布代码 `b44b796` 或资产 |
 
 T57 起程序内嵌 Noto Sans SC 字体（SIL OFL 1.1，见 `assets/fonts/README.md`）。
 为避免发布包缺失字体许可声明，三平台便携包与 Windows 安装包均已随 v0.5.2 携带（v0.5.1/v0.5.0 同样携带）
@@ -32,14 +32,14 @@ CI 正式产物不使用该参数。
 
 ## 2. 发布资产与校验和
 
-v0.6.0 实际发布资产（当前正式发布；v0.6.1 尚未打 tag/未发布，新资产/校验和待发布后补；`release.yml` 的 release job 汇总后上传，完整字节数/SHA-256 见第 6 节；v0.5.2/v0.5.1/v0.5.0 历史资产与校验和保留）：
+v0.6.1 实际发布资产（当前正式发布；`release.yml` 的 release job 汇总后上传，完整字节数/SHA-256 见第 6 节；README 99,914 B；v0.6.0/v0.5.2/v0.5.1/v0.5.0 历史资产与校验和保留）：
 
-- `freemind-rs-windows-x86_64.zip`（5,081,759 B；便携；含 `licenses/OFL-NotoSansSC.txt`）
-- `freemind-rs-0.6.0-windows-x86_64-setup.exe`（6,216,181 B；Windows 安装包）
-- `freemind-rs-linux-x86_64.tar.gz`（6,892,652 B；便携；含 `licenses/OFL-NotoSansSC.txt`）
-- `freemind-rs-macos-arm64.zip`（4,986,486 B；便携；含 `licenses/OFL-NotoSansSC.txt`）
-- `freemind-rs-0.6.0-android-debug.apk`（21,376,139 B；Android debug，未带 OFL 许可文件）
-- `SHA256SUMS`（500 B；`<sha256>  <文件名>`，LF 换行，按文件名排序；SHA-256 `059a808e820e7df3c87024fe578b9d571d6bad2e8d887f86e0bb009b227743df`）
+- `freemind-rs-windows-x86_64.zip`（5,086,534 B；便携；含 `licenses/OFL-NotoSansSC.txt`）
+- `freemind-rs-0.6.1-windows-x86_64-setup.exe`（6,218,129 B；Windows 安装包）
+- `freemind-rs-linux-x86_64.tar.gz`（6,896,262 B；便携；含 `licenses/OFL-NotoSansSC.txt`）
+- `freemind-rs-macos-arm64.zip`（4,990,914 B；便携；含 `licenses/OFL-NotoSansSC.txt`）
+- `freemind-rs-0.6.1-android-debug.apk`（21,380,987 B；Android debug，未带 OFL 许可文件）
+- `SHA256SUMS`（500 B；`<sha256>  <文件名>`，LF 换行，按文件名排序；SHA-256 `0afd18f440daacd1675d12663c9474817e6a5ffa6c92956fce5667857c6f814b`）
 
 资产下载后已核验：字节数/SHA-256 与 `SHA256SUMS`、`generate_checksums.py --check` 及 GitHub API digest 一致。
 
@@ -159,9 +159,9 @@ python packaging/generate_checksums.py <资产目录> --check
 6. `release` job 增加 checkout 与 Python 后，先 `generate_checksums.py dist` 再 `--check` 与
    `sha256sum -c` 复核，最后仍由 `softprops/action-gh-release@v2` 上传 `dist/*`（含 `SHA256SUMS`）。
 
-**v0.6.1 发布准备中（未发布）**：尚无 v0.6.1 release workflow、资产与 `SHA256SUMS`；当前 `main`/`origin/main` 为 `84a049a`，其 CI run 49998695387（attempt 1）三平台全部通过；v0.6.1 版本预期 0.6.1（Android `versionCode 9` / `versionName "0.6.1"`）、静态 `#[test]` 515 项（3 ignored）/Windows 511/3（514 项）/Linux/macOS 510/3（513 项）、i18n 2156 条；v0.6.1 新资产/校验和/安装包/APK/验收待发布后补；当前正式发布仍为 v0.6.0。以下为当前正式发布 v0.6.0 与历史 v0.5.2/v0.5.1/v0.5.0 的 CI 验证记录。
+**v0.6.1 发布工作流（run 50002169503）实际验证**：run 50002169503 首次尝试（attempt 1）一次成功、无失败重试：Android APK、Linux、Windows、macOS 构建/打包、便携包冒烟、Windows 安装生命周期验证、上传与 Publish GitHub Release 全部通过；Windows 安装/升级/保留数据/取消关联/卸载生命周期由发布工作流在 Publish 前验证通过。当前 `main`/`origin/main` 为 `b44b796`，其 CI run 50004141601（attempt 1）三平台全部通过（Ubuntu/macOS 510/3、Windows 511/3）。v0.6.1 资产与 SHA256SUMS 生成/校验/发布通过（见第 6 节）。以下为历史 v0.6.0 与 v0.5.2/v0.5.1/v0.5.0 的 CI 验证记录。
 
-**v0.6.0 发布工作流（run 49980316902）实际验证**：run 49980316902 最终成功但**非一次成功**：attempt 1 时 Android 作业在 `Assemble Android debug APK` 失败（Gradle 配置阶段访问 Maven Central 拉取 `kotlin-stdlib`/`httpmime` 等收到上游 HTTP 429 Too Many Requests；同一 attempt 的 Linux/Windows/macOS 构建、便携包 smoke、Windows 安装生命周期与上传均成功，Release 未发布、tag 未移动）；重跑失败作业（attempt 2）后 Android 构建、APK 上传与 Publish GitHub Release 全部成功，三平台产物与 `SHA256SUMS` 生成/校验/发布通过；Windows 安装生命周期由 attempt 2 在 Publish 前 Verify Windows installer lifecycle 验证通过。v0.6.0 发布时 `main`/`origin/main` 为 `f2cb685`；其 CI run 49982159462（attempt 1）三平台全部通过（Ubuntu 1m25s、macOS 1m48s、Windows 2m4s；Ubuntu/macOS 509/3、Windows 510/3）。以下为 v0.5.2 与历史 v0.5.1/v0.5.0 的 CI 验证记录。
+**v0.6.0 历史发布工作流（run 49980316902）实际验证**：run 49980316902 最终成功但**非一次成功**：attempt 1 时 Android 作业在 `Assemble Android debug APK` 失败（Gradle 配置阶段访问 Maven Central 拉取 `kotlin-stdlib`/`httpmime` 等收到上游 HTTP 429 Too Many Requests；同一 attempt 的 Linux/Windows/macOS 构建、便携包 smoke、Windows 安装生命周期与上传均成功，Release 未发布、tag 未移动）；重跑失败作业（attempt 2）后 Android 构建、APK 上传与 Publish GitHub Release 全部成功，三平台产物与 `SHA256SUMS` 生成/校验/发布通过；Windows 安装生命周期由 attempt 2 在 Publish 前 Verify Windows installer lifecycle 验证通过。v0.6.0 发布时 `main`/`origin/main` 为 `f2cb685`；其 CI run 49982159462（attempt 1）三平台全部通过（Ubuntu 1m25s、macOS 1m48s、Windows 2m4s；Ubuntu/macOS 509/3、Windows 510/3）。以下为 v0.5.2 与历史 v0.5.1/v0.5.0 的 CI 验证记录。
 
 **v0.5.2 历史发布工作流（run 49969713132）实际验证**：`run 49969713132`（attempt 1）**一次成功**：Android、Windows、Linux、macOS 四构建 job 与 Publish GitHub Release 全部成功；上述 1–6 步（三平台便携包 smoke、Verify Windows installer lifecycle、`SHA256SUMS` 生成/`--check`/`sha256sum -c`、发布上传）均由 CI 实际执行并通过；未发生首发失败或移标签。v0.5.2 发布时 `main`/`origin/main` 为 `74756be`；其 CI run 49970620695（attempt 1）三平台全部通过（macOS 1m54s、Ubuntu 1m20s、Windows 1m44s；Ubuntu/macOS 467/3、Windows 468/3）。以下为 v0.5.1 与历史 v0.5.0 的 CI 验证记录。
 
@@ -180,16 +180,23 @@ python packaging/generate_checksums.py <资产目录> --check
 
 ## 6. 实测与发布验收记录（2026-12-17）
 
-### v0.6.1 准备中（未发布）与版本预期（2026-12-17）
+### v0.6.1 发布与资产验收（2026-12-17）
 
-- 当前状态：当前正式发布仍为 **v0.6.0**（2026-12-17T05:13:38Z，tag 指向 `f2cb685`；发布工作流 run 49980316902 最终成功但非一次成功：attempt 1 Android 在 Assemble Android debug APK 因 Maven Central HTTP 429 失败、同 attempt 其余平台与上传成功且 Release 未发布/未移 tag，attempt 2 重跑失败作业后 Android 与 Publish 成功；v0.6.0 资产/校验和/验收记录保留）；当前 `main`/`origin/main` 为 `84a049a`（含图标选择小窗 `a3e8dc4` 与版本升级 `84a049a`，已推送）；**v0.6.1 发布准备中/待发布，尚未打 tag/尚未发布/无资产**；本次只改文档，不改变 tag 发布代码 `f2cb685`、版本或资产；v0.6.1 新资产、`SHA256SUMS`、安装包/APK、发布时间与最终发布验收待发布后补；v0.6.0/v0.5.2/v0.5.1/v0.5.0 历史发布记录与资产表保留。
-- 版本预期（`84a049a`；图标选择小窗 `a3e8dc4`）：`Cargo.toml`/`android/rust/Cargo.toml` 为 `0.6.1`；`Cargo.lock`/`android/rust/Cargo.lock` 中 `freemind-rs`/`freemind-rs-android` 为 `0.6.1`；`android/app/build.gradle` 为 `versionCode 9` / `versionName "0.6.1"`（v0.6.0 为 8 / 0.6.0）；Android APK 尚未发布，当前正式发布仍为 v0.6.0 APK（versionCode 8/versionName 0.6.0）。
-- 功能：批次 22 FreeMind 风格图标选择小窗（`a3e8dc4`）——顶部「图标」开关/`ShowIconPicker` 命令（默认 `Alt+I`，无默认冲突、非 mutating、只读不禁用）、独立非模态浮动小窗、点击即按 E-01 批量增删并保持打开、移除最后/清除全部/导入自定义图标、未选节点引导；右侧面板/右键入口保留；帮助页/README/README_EN 同步；`FREEMIND_SCREENSHOT_ICON_PICKER=1` 仅 screenshot feature。限制：无真实鼠标点击/屏幕截图手测（仅无头渲染冒烟与领域测试，需用户实际点测）；未实现方向键/Enter/底部实时名称描述条（悬停 tooltip 与检索/排序）；单击不自动关闭、首次右上不随选中节点锚定、无 Esc/最近使用/收藏、调色板高度上限 240 滚动；顶部旧「图标」下拉被小窗开关取代；v0.6.0 全部既有功能限制不变，不声称全量 FreeMind 兼容或真实硬件/GUI 已验收。
-- 测试与 i18n：静态 `#[test]` 515 项（3 ignored；v0.6.0 为 514，新增 1 项应用测试 `t_icon_picker_小窗命令渲染与只读不改文档`）；Windows 本机/CI 511 passed/3 ignored（运行 514 项）；Linux Ubuntu 与 macOS CI 510 passed/3 ignored（运行 513 项）；i18n 2156 条（静态 1687 + 模板 469；v0.6.0 为 2147=1678+469，新增 9 静态、0 模板；v0.5.2 为 1876=1489+387）。
-- CI：当前 `main`/`origin/main` 为 `84a049a`，其 CI run 49998695387（attempt 1）三平台全部通过；v0.6.0 相关 CI 49976366508（2e17244）、49982159462（f2cb685）、49983892813（f8a57a3 发布后文档）及 v0.5.2 等历史记录保留；v0.6.1 尚无 release workflow/资产/校验和。
-- 验收状态：T36/T37/T40 既有状态保持；T46 与批次 21 五项 P1 功能保持 `[x]` 带限制并已随 v0.6.0 发布；T57/T59/T60/T79/T80/T81 保持 `[x]`（原有限制不变；T81 仅 Windows 安装包范围；v0.6.0 再发布/验收记录保留）；T73 可选离线拼写检查未实现；T05–T78 既有状态不变；v0.6.0/v0.5.2/v0.5.1/v0.5.0 历史发布记录与资产表保留；v0.6.1 待发布后更新发布时间/资产/校验和/最终验收。
+- GitHub Release [v0.6.1](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.6.1) 已正式发布（非草稿/非预发布），发布时间 **2026-12-17T07:47:22Z**（北京时间 2026-12-17 15:47:22）；v0.6.1 tag 指向 `b44b7968e0911326e37018b8cd7361e8408d9b0f`；当前正式发布改为 v0.6.1；v0.6.0（tag 指向 `f2cb685`，2026-12-17T05:13:38Z，资产/校验和表；其发布工作流 49980316902 attempt 1 Maven 429→attempt 2 重试仅历史保留）、v0.5.2（tag 指向 `74756be`）、v0.5.1 与 v0.5.0 历史发布记录保留。
+- 发布工作流 run **50002169503 首次尝试（attempt 1）一次成功、无失败重试**：Android APK、Linux、Windows、macOS 构建/打包、便携包冒烟、Windows 安装生命周期验证、上传与 Publish GitHub Release 全部通过；Windows 安装/升级/保留数据/取消关联/卸载生命周期由发布工作流在 Publish 前验证通过；Linux/macOS 无安装器，T81 仅 Windows 安装包范围。
+- 当前 `main`/`origin/main` 为 `b44b796`；其 main CI run **50004141601（attempt 1）三平台全部通过**（Ubuntu/macOS 510 passed/3 ignored，运行 513 项；Windows 511 passed/3 ignored，运行 514 项）；本次发布后文档提交仅改文档，不改变 tag 发布代码 `b44b796` 或资产。
+- 版本升级（`84a049a`，包含在 v0.6.1 tag `b44b796` 中）：`Cargo.toml`/`android/rust/Cargo.toml` 为 `0.6.1`；`Cargo.lock`/`android/rust/Cargo.lock` 中 `freemind-rs`/`freemind-rs-android` 为 `0.6.1`；`android/app/build.gradle` 为 `versionCode 9` / `versionName "0.6.1"`；Android debug APK 为 versionCode 9/versionName 0.6.1，随 v0.6.1 发布（仍 debug 签名且未带 OFL）。
+- 实际下载核验资产（字节数/SHA-256 与 `SHA256SUMS`、`generate_checksums.py --check` 及 GitHub API digest 一致；`SHA256SUMS` 500 B / `0afd18f440daacd1675d12663c9474817e6a5ffa6c92956fce5667857c6f814b`）：
+  - `freemind-rs-windows-x86_64.zip`：5,086,534 B；SHA-256 `56f71ca4fae3dafbf0575f999815552bd3d222214734613938da7d67a70e6afe`
+  - `freemind-rs-0.6.1-windows-x86_64-setup.exe`：6,218,129 B；SHA-256 `2b1084d290e6c111511627c290de2455c5673d0e64d8e2944418ced0a98fdd76`
+  - `freemind-rs-linux-x86_64.tar.gz`：6,896,262 B；SHA-256 `d228626fbd74447fbc150e04795c49d4bd3e6be4c987fa99694fbcbf7d5156c5`
+  - `freemind-rs-macos-arm64.zip`：4,990,914 B；SHA-256 `6043d30ae64de54e436ccfc39d2f0fe372fe1066ba512072e22d3dc2b026f523`
+  - `freemind-rs-0.6.1-android-debug.apk`：21,380,987 B；SHA-256 `b0d5e31f3b7c9421dbd7cae25a294e46b4c8f483ad50b43957397eceb8e7ab8e`
+- 内容与签名：Windows zip、Windows 安装包、Linux tar.gz、macOS zip 均含程序、README（99,914 B；v0.6.0 为 88,884 B）、LICENSE、`demo.mm` 与 `licenses/OFL-NotoSansSC.txt`；Windows 便携包在干净中文路径实际冒烟通过（`--help`、`--export html`、demo/LICENSE/OFL 存在）；Windows exe 与安装包**未签名（NotSigned）**（SmartScreen 提示），macOS 便携包未签名；Android APK 仍 debug 签名且**未带 OFL 许可文件**；Linux/macOS 无安装器；T81 仅 Windows 安装包范围，**不是全平台安装包**；v0.6.1 图标选择小窗限制保留（无真实鼠标点击/屏幕截图手测、仅无头渲染+领域测试；无方向键/Enter/描述条；单击保持打开；首次右上；无 Esc/最近/收藏；调色板上限 240；顶部旧菜单被小窗开关取代）；v0.6.0 全部既有功能限制不变。
+- 测试与 i18n：静态 `#[test]` 515 项（3 ignored；v0.6.0 为 514，新增 1 项应用测试 `t_icon_picker_小窗命令渲染与只读不改文档`）；Windows 本机/CI 511 passed、3 ignored（运行 514 项）；Linux Ubuntu 与 macOS CI 510 passed、3 ignored（运行 513 项）；i18n 2156 条（静态 1687 + 模板 469；v0.6.0 为 2147=1678+469，新增 9 静态、0 模板；v0.5.2 为 1876=1489+387；v0.5.0 实际 1867 条，旧 1833 已纠正）。
+- 验收状态：T79/T80/T81 保持 `[x]`（T81 仅 Windows 安装包范围；v0.6.1 已正式发布并完成再发布验收：发布工作流 run 50002169503 attempt 1 一次成功；当前 main CI run 50004141601 attempt 1 三平台全部通过；资产/校验和核验与 Windows 便携包本地干净中文路径冒烟通过）；T36/T37/T40 等既有状态保持；T46、批次 21 五项 P1 功能与批次 22 图标选择小窗 `[x]` 带限制并已随 v0.6.1 发布；T57/T59/T60 `[x]` 带限制（T60 原限制保留）；T73 可选离线拼写检查未实现；T05–T78 既有状态不变；v0.6.0/v0.5.2/v0.5.1/v0.5.0 历史发布记录、资产表与校验和保留；不声称全量 FreeMind 兼容或真实硬件/真实 GUI 已验收。
 
-### v0.6.0 发布与资产验收（2026-12-17）
+### v0.6.0 历史发布与资产验收（2026-12-17）
 
 - GitHub Release [v0.6.0](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.6.0) 已正式发布（非草稿/非预发布），发布时间 **2026-12-17T05:13:38Z**（北京时间 2026-12-17 13:13:38）；v0.6.0 tag 指向 `f2cb685`；当前正式发布改为 v0.6.0；v0.5.2（tag 指向 `74756be`，资产/校验和表）、v0.5.1 与 v0.5.0 历史发布记录保留。
 - 发布工作流 run **49980316902 最终成功但非一次成功**：attempt 1 时 Android 作业在 `Assemble Android debug APK` 失败（Gradle 配置阶段访问 Maven Central 拉取 `kotlin-stdlib`/`httpmime` 等收到上游 HTTP 429 Too Many Requests；同一 attempt 的 Linux/Windows/macOS 构建、便携包 smoke、Windows 安装生命周期与上传均成功，Release 未发布、tag 未移动）；重跑失败作业 attempt 2 后 Android 构建、APK 上传与 Publish GitHub Release 全部成功，三平台产物与 `SHA256SUMS` 生成/校验/发布通过；Windows 安装生命周期由 attempt 2 在 Publish 前 Verify Windows installer lifecycle 验证通过；Linux/macOS 无安装器，T81 仅 Windows 安装包范围。

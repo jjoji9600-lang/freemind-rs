@@ -2,17 +2,38 @@
 
 > 仓库随本次任务提供的配套文档只有 `AGENTS.md` 与 `../freemind-rs-TODO.md`；ROADMAP.md / COMPATIBILITY.md / TEST_PLAN.md / CHANGELOG.md 模板未随附。本文件从 2026-12-15 起按批次记录交接；`COMPATIBILITY.md` 为 T10 补建的兼容矩阵。任务状态以 `../freemind-rs-TODO.md` 为准。
 
-## 2026-12-17 · v0.6.1 发布准备（批次 22：FreeMind 风格图标选择小窗，未发布）
+## 2026-12-17 · 正式发布 v0.6.1（GitHub Release、批次 22 图标选择小窗、资产/CI 验收与发布后记录）
 
-> **v0.6.1 发布准备中/待发布；本地/远端 `main` 为 `84a049a`，v0.6.1 尚未打 tag/未发布/无资产；当前正式发布仍为 v0.6.0（tag 指向 `f2cb685`，2026-12-17T05:13:38Z，资产/校验和/验收记录保留）。** 本次只改文档，不改变发布代码、版本或资产；v0.6.1 发布时间/资产/校验和/最终发布验收待发布后补。
+> **v0.6.1 已正式发布（非草稿/非预发布），发布时间 2026-12-17T07:47:22Z（北京时间 2026-12-17 15:47:22）；tag 指向 `b44b7968e0911326e37018b8cd7361e8408d9b0f`；发布工作流 run 50002169503 首次尝试（attempt 1）一次成功，无失败重试；当前 `main`/`origin/main` 为 `b44b796`，其 main CI run 50004141601（attempt 1）三平台全部通过；`SHA256SUMS` 500 B / `0afd18f440daacd1675d12663c9474817e6a5ffa6c92956fce5667857c6f814b`；本次发布后文档提交仅改文档，不改变 tag 发布代码 `b44b796` 或资产；v0.6.0（tag `f2cb685`，2026-12-17T05:13:38Z）及 v0.5.2/v0.5.1/v0.5.0 历史记录、资产表与全部 SHA-256 保留。**
+
+### 发布结果
+
+- GitHub Release [v0.6.1](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.6.1) 已正式发布（非草稿/非预发布），发布时间 **2026-12-17T07:47:22Z**（北京时间 2026-12-17 15:47:22）；v0.6.1 tag 指向 `b44b7968e0911326e37018b8cd7361e8408d9b0f`。当前正式发布改为 v0.6.1；v0.6.0（tag `f2cb685`，2026-12-17T05:13:38Z）、v0.5.2（tag `74756be`，资产/校验和表）、v0.5.1 与 v0.5.0 历史发布记录与资产表保留。
+- 发布工作流 **run 50002169503 首次尝试（attempt 1）一次成功**：Android APK、Linux、Windows、macOS 构建/打包、便携包冒烟、Windows 安装生命周期验证、上传与 Publish GitHub Release 全部通过，无失败重试（v0.6.0 的 attempt 1 Maven 429 限流与 attempt 2 重试仅作为历史记录保留，不套用到本次）。
+- 当前 `main`/`origin/main` 为 `b44b796`；其 main CI run **50004141601（attempt 1）三平台全部通过**（Ubuntu/macOS 510 passed/3 ignored，运行 513 项；Windows 511 passed/3 ignored，运行 514 项；静态 `#[test]` 515 项/3 ignored；i18n 2156=静态 1687+模板 469）。历史 CI：v0.6.0 相关 `2e17244` run 49976366508、`f2cb685` run 49982159462、`f8a57a3` 发布后文档 run 49983892813，功能集成 CI 49973133437/49973885069/49974243840/49975586176，以及 v0.5.2 的 74756be CI 49970620695 / Release 49969713132 等保留。
+- 本次发布后文档提交仅改文档，不改变 tag 发布代码 `b44b796` 或资产。
+
+### v0.6.1 发布资产（实际下载核验）
+
+| 资产 | 文件 | 大小（字节） | SHA-256 |
+| --- | --- | ---: | --- |
+| Windows x64 便携包 | `freemind-rs-windows-x86_64.zip` | 5,086,534 | `56f71ca4fae3dafbf0575f999815552bd3d222214734613938da7d67a70e6afe` |
+| Windows x64 可选按用户安装包 | `freemind-rs-0.6.1-windows-x86_64-setup.exe` | 6,218,129 | `2b1084d290e6c111511627c290de2455c5673d0e64d8e2944418ced0a98fdd76` |
+| Linux x64 便携包 | `freemind-rs-linux-x86_64.tar.gz` | 6,896,262 | `d228626fbd74447fbc150e04795c49d4bd3e6be4c987fa99694fbcbf7d5156c5` |
+| macOS (Apple Silicon) 便携包 | `freemind-rs-macos-arm64.zip` | 4,990,914 | `6043d30ae64de54e436ccfc39d2f0fe372fe1066ba512072e22d3dc2b026f523` |
+| Android（调试 APK） | `freemind-rs-0.6.1-android-debug.apk` | 21,380,987 | `b0d5e31f3b7c9421dbd7cae25a294e46b4c8f483ad50b43957397eceb8e7ab8e` |
+| 校验和文件 | `SHA256SUMS` | 500 | `0afd18f440daacd1675d12663c9474817e6a5ffa6c92956fce5667857c6f814b` |
+
+- 资产已下载核验：大小/SHA-256 与 `SHA256SUMS`、`generate_checksums.py --check`、GitHub API digest 一致；`SHA256SUMS` 500 B，SHA-256 `0afd18f440daacd1675d12663c9474817e6a5ffa6c92956fce5667857c6f814b`。
+- Windows zip、Windows 安装包、Linux tar.gz、macOS zip 均含程序、`README.md`（99,914 B；v0.6.0 为 88,884 B）、`LICENSE`、`demo.mm`、`licenses/OFL-NotoSansSC.txt`；Windows 便携包在干净中文路径实际冒烟通过（`--help`、`--export html`、demo/LICENSE/OFL 存在）；Windows exe/安装包 NotSigned；Android APK 仍 debug 签名且未带 OFL；T81 仍仅 Windows 安装包范围，Linux/macOS 无安装器；Windows 安装/升级/保留数据/取消关联/卸载生命周期由发布工作流在 Publish 前验证通过。v0.6.0 资产/校验和/验收记录保留。
 
 ### 提交与版本
 
 - 提交 `a3e8dc4 feat: 新增 FreeMind 风格图标选择小窗（点选即用、Alt+I 开关）`（基 `f8a57a3`；只改 `src/app.rs`、`src/canvas.rs`（测试构造加字段）、`src/commands.rs`、`src/ui.rs`、`src/i18n_data.rs` 及 Cargo 版本/锁文件、`android/app/build.gradle`）；版本升级 `84a049a release: 升级版本至 0.6.1`。
 - 版本 0.6.1：`Cargo.toml` / `android/rust/Cargo.toml` / 两个 `Cargo.lock` 的 `freemind-rs`、`freemind-rs-android` 为 `0.6.1`；Android `versionCode 9` / `versionName "0.6.1"`（v0.6.0 为 8 / 0.6.0）。
-- 当前 `main`/`origin/main` 为 `84a049a`（已推送）；v0.6.1 尚未打 tag/未发布/无资产；当前正式发布仍为 v0.6.0（tag 指向 `f2cb685`）；v0.6.0/v0.5.2/v0.5.1/v0.5.0 历史发布记录、资产表与全部 SHA-256 保留。
+- 当前 `main`/`origin/main` 为 `b44b796`（已推送；v0.6.1 tag 提交）；当前正式发布为 v0.6.1（tag 指向 `b44b796`）；v0.6.0（tag `f2cb685`）/v0.5.2/v0.5.1/v0.5.0 历史发布记录、资产表与全部 SHA-256 保留。
 
-### 功能：FreeMind 风格图标选择小窗（批次 22，`[x]` 带限制，v0.6.1 待发布）
+### 功能：FreeMind 风格图标选择小窗（批次 22，`[x]` 带限制，v0.6.1 已发布）
 
 - 参考 FreeMind 1.0.1 `IconSelectionPlugin` + `IconSelectionPopupDialog` 的 “Select Icon...” 小窗与默认 `Alt+I`（上游 `IconSelectionPlugin.properties.properties_key=alt I`）；此前图标入口是顶部「图标」下拉菜单/右侧样式面板内嵌区，点击菜单图标后菜单即关闭、只能重新打开。
 - 顶部「图标」改为开关按钮，点击直接打开/关闭独立图标小窗；新增统一命令 `ShowIconPicker`（显示名“选择图标…”，key `icons.picker`，Category::Edit，Canvas 上下文，默认快捷键 `Alt+I`，命令面板/帮助/快捷键设置可见；不修改文档、不因只读被禁用、默认方案无冲突；再次触发切换小窗）。只读模式可打开查看，实际修改仍由既有守卫拒绝。
@@ -23,16 +44,16 @@
 - 保留：右侧样式面板的图标选择器/已选列表/排序移除、右键节点「图标」子菜单不变；顶部旧下拉菜单中的清除全部/导入自定义现在在小窗中提供（右侧面板与右键仍有清除等）；帮助页对应行与 README/README_EN 图标章节同步更新；新增 `FREEMIND_SCREENSHOT_ICON_PICKER=1` 启动钩子（仅 `screenshot` feature 构建生效；正常构建无影响，不写文档）。
 - 限制：没有真实鼠标点击/屏幕截图验证（本机外部截屏脚本未成功；只有无头渲染冒烟和领域测试，需用户实际点测）；未实现 FreeMind 弹窗的方向键选择/Enter 确认/底部实时名称描述条（现有为悬停 tooltip 和检索/排序）；小窗单击后按设计保持打开而非自动关闭；首次默认位置在右上区域，不随选中节点锚定；未加 Esc 关闭/最近使用/收藏；调色板高度仍上限 240 滚动；顶部「图标」下拉菜单被小窗开关取代（清除/导入移入小窗与右侧/右键入口）；v0.6.0 全部既有功能限制保持不变，不声称全量 FreeMind 兼容或真实 GUI/硬件已验证。
 
-### 测试、i18n 与 CI（v0.6.1 准备）
+### 测试、i18n 与 CI（v0.6.1 发布）
 
 - 测试：静态 `#[test]` 515 项（3 ignored；v0.6.0 为 514，新增 1 项应用测试 `t_icon_picker_小窗命令渲染与只读不改文档`：`Alt+I` 与无默认冲突、非 mutating、命令开关、单选+多选渲染、无选区渲染、只读打开/查看、渲染与开关不改 `map_rev`/undo/dirty/选区、小窗保持打开）；Windows 本机/CI 511 passed/3 ignored（运行 514 项）；Linux Ubuntu 与 macOS CI 510 passed/3 ignored（运行 513 项）；图标点击/移除最后/清空/导入底层语义由既有 T36/T37/E-01 测试覆盖；小窗用 egui 无头帧渲染冒烟；fmt、Clippy（Rust 1.100，`--all-targets -D warnings`）、英文 locale 全量测试、`screenshot` feature 编译与 `git diff --check` 通过。
 - i18n：2156 条（静态 1687 + 模板 469；v0.6.0 为 2147=1678+469，新增 9 静态、0 模板；v0.5.2 为 1876=1489+387）。
-- CI：`main` `84a049a` 的 main CI run 49998695387（attempt 1）Ubuntu/macOS/Windows 三平台全部通过；v0.6.0 相关 CI 49976366508（2e17244）、49982159462（f2cb685）、49983892813（f8a57a3 发布后文档）及 v0.5.2 等历史记录保留。
-- 状态与文档：v0.6.1 准备中/待发布，T36/T37/T40 等既有状态保持，T46 与批次 21 五项 P1 功能 `[x]` 带限制，T57/T59/T60/T79/T80/T81 原限制不变（T81 仅 Windows 安装包范围），T73 可选离线拼写检查未实现；T05–T78 既有状态不变（未做 P2/P3 的 `[?]`/`[~]` 不因本批改动）；v0.6.0/v0.5.2/v0.5.1/v0.5.0 历史发布记录、资产表与全部 SHA-256 保留；v0.6.1 发布时间/资产/校验和/最终发布验收待发布后补；不声称全量 FreeMind 兼容或真实 GUI/硬件已验证。文档同步见 README、TODO、COMPATIBILITY、TEST_PLAN 与 packaging/README。
+- CI：`main`/`origin/main` 为 `b44b796`，其 main CI run 50004141601（attempt 1）三平台全部通过（Ubuntu/macOS 510/3，运行 513 项；Windows 511/3，运行 514 项）；v0.6.1 发布工作流 run 50002169503 首次尝试（attempt 1）一次成功、无失败重试；v0.6.0 相关 CI 49976366508（2e17244）、49982159462（f2cb685）、49983892813（f8a57a3 发布后文档）及 v0.5.2 等历史记录保留。
+- 状态与文档：v0.6.1 已正式发布，T36/T37/T40 等既有状态保持，T46、批次 21 五项 P1 功能与批次 22 图标选择小窗均 `[x]` 带限制并已随 v0.6.1 发布；T57/T59/T60/T79/T80/T81 原限制不变（T81 仅 Windows 安装包范围；v0.6.1 再发布/再验收已更新），T73 可选离线拼写检查未实现；T05–T78 既有状态不变（未做 P2/P3 的 `[?]`/`[~]` 不因本批改动）；v0.6.0/v0.5.2/v0.5.1/v0.5.0 历史发布记录、资产表与全部 SHA-256 保留；v0.6.1 发布时间/资产/校验和/验收记录见上；不声称全量 FreeMind 兼容或真实 GUI/硬件已验证。文档同步见 README、TODO、COMPATIBILITY、TEST_PLAN 与 packaging/README。
 
 ## 2026-12-17 · 正式发布 v0.6.0（GitHub Release、批次 21 P1 功能、资产/CI 验收与发布后记录）
 
-> **本段为 v0.6.0 发布记录（当前正式发布仍为 v0.6.0；v0.6.1 发布准备见顶部章节）。**
+> **本段为 v0.6.0 发布记录（历史）；当前正式发布为 v0.6.1，见顶部章节。**
 
 ### 发布结果
 
@@ -89,7 +110,7 @@
 
 ## 2026-12-17 · 正式发布 v0.5.2（GitHub Release、资产/CI 验收与发布后记录）
 
-> **本段为 v0.5.2 发布记录（历史）；当前正式发布为 v0.6.0，见顶部章节。**
+> **本段为 v0.5.2 发布记录（历史）；当前正式发布为 v0.6.1，见顶部章节。**
 
 ### 发布结果
 
@@ -149,7 +170,7 @@
 
 ## 2026-12-17 · 正式发布 v0.5.1（GitHub Release、资产/CI 验收与发布后记录）
 
-> **本段为 v0.5.1 发布记录（历史）；当前正式发布为 v0.6.0，见顶部章节。** 顶部同时保留 v0.5.2 发布前准备记录（历史）。
+> **本段为 v0.5.1 发布记录（历史）；当前正式发布为 v0.6.1，见顶部章节。** 顶部同时保留 v0.5.2 发布前准备记录（历史）。
 
 ### 发布结果
 
@@ -183,7 +204,7 @@
 
 ## 2026-12-17 · 正式发布 v0.5.0（GitHub Release、资产/CI 验收与发布后记录）
 
-> **本段为 v0.5.0 发布记录（历史；当前正式发布为 v0.6.0，见顶部章节）**。v0.5.1 历史发布记录见上文；T60 在 v0.5.0 发布时仅有 Windows 切片、当时为 `[~]`，Linux/macOS CUPS 后续于 808abeb 完成并在 v0.5.1 标记 `[x]`；旧文档 i18n 1833 已纠正为 v0.5.0 实际 1867。
+> **本段为 v0.5.0 发布记录（历史；当前正式发布为 v0.6.1，见顶部章节）**。v0.5.1 历史发布记录见上文；T60 在 v0.5.0 发布时仅有 Windows 切片、当时为 `[~]`，Linux/macOS CUPS 后续于 808abeb 完成并在 v0.5.1 标记 `[x]`；旧文档 i18n 1833 已纠正为 v0.5.0 实际 1867。
 
 ### 发布结果
 

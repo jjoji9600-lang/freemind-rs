@@ -192,41 +192,40 @@
 
 ## 下载
 
-> **发布状态**：最新正式发布为 **v0.6.2**（非草稿/非预发布；发布时间 2026-12-17T10:47:18Z，北京时间 2026-12-17 18:47:18；[Release v0.6.2](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.6.2)；tag 指向 `9f02482f9dc38a4447bc45b6d1e628d9c6f3351b`）。发布工作流 run **50031317278** 最终成功但非一次成功：attempt 1 中 Android/Linux/Windows 构建与 Windows 测试成功，macOS 构建因 runner 排队被取消、Publish 跳过；重跑失败作业（attempt 2）后 Android APK、Linux、Windows、macOS 构建/打包、便携包冒烟、Windows 安装生命周期验证、上传与 Publish GitHub Release 全部通过（仅历史记录，不计为一次成功）。tag 的 main CI run **50031303286** 最终三平台全部通过（Windows/Ubuntu 自 attempt 1 通过；macOS 测试因 runner 排队被取消，重跑后通过；Ubuntu/macOS 513 passed/3 ignored，运行 516 项；Windows 514 passed/3 ignored，运行 517 项）。本次发布后文档提交仅改文档，不改变 tag 发布代码 `9f02482` 或资产。当前正式发布为 v0.6.2；v0.6.1（tag `b44b796`，2026-12-17T07:47:22Z）及 v0.6.0/v0.5.2/v0.5.1/v0.5.0 历史发布记录、资产表与全部 SHA-256 保留。
+> **发布状态**：**v0.6.3 正在发布**。tag、发布时间、Release 工作流 run、tag main CI 结果以及资产大小/SHA-256 与 `SHA256SUMS` 待正式发布后回填；当前正式发布仍为 **v0.6.2**，其发布状态、验收、资产表与 SHA-256 已归档至 [RELEASES.md](RELEASES.md)（英文：[RELEASES_EN.md](RELEASES_EN.md)）。
 >
-> **v0.6.2 验收**：资产大小/SHA-256 已与 `SHA256SUMS`、`generate_checksums.py --check`、GitHub API digest 核对一致；`SHA256SUMS` 为 500 B / `0f4431f1988480d8e1d184e6cb01eca3dbb475c8f394e2c06080479da00ec7e7`；Windows 便携包在干净中文路径实际冒烟通过（`--help`、`--export html` 生成 33,122 B 离线 HTML、demo/LICENSE/OFL 存在；本地提取复验）；Windows zip/Linux tar.gz/macOS zip 均含程序、README（106,507 B；v0.6.1 为 99,914 B）、LICENSE、`demo.mm`、`licenses/OFL-NotoSansSC.txt`；Windows exe/安装包未签名（NotSigned），Android APK 仍 debug 签名且未带 OFL 文件；T81 仍仅 Windows 安装包范围，Linux/macOS 无安装器；Windows 安装/升级/保留数据/取消关联/卸载生命周期由发布工作流在 Publish 前验证通过。发布时测试口径：静态 `#[test]` 518 项（3 ignored；v0.6.1 为 515，新增 3 项 `fold_levels` 测试）；Windows 514 passed/3 ignored（运行 517 项）；Linux Ubuntu 与 macOS 513 passed/3 ignored（运行 516 项）；i18n 2164 条（静态 1695 + 模板 469；v0.6.1 为 2156=1687+469，新增 8 静态）。功能：顶栏/视图菜单「逐层收起 / 逐层展开」按钮；`src/app.rs` 模块化拆分。限制：逐层按钮未做真实鼠标点击手测（顶栏截图由 eframe 帧缓冲捕获）、无默认快捷键；v0.6.1 图标小窗与 v0.6.0 既有功能限制保持不变；不声称全量 FreeMind 兼容。
+> **v0.6.3 范围摘要（待发布后回填最终事实）**：版本升级至 `0.6.3`（`Cargo.toml`/`Cargo.lock`、`android/rust` 与 `android/app/build.gradle`，Android `versionCode 11` / `versionName "0.6.3"`），包含图片缓存与 ZIP 中央目录解析健壮性修复及 CI 可选特性检查；最终发布验收、资产与测试/CI 结果以发布后回填为准。
 >
-> **历史版本**：v0.6.1、v0.6.0、v0.5.2、v0.5.1、v0.5.0、v0.4.0 的发布验收、发布资产表与 SHA-256、Windows 安装包历史说明及历史测试记录见 [RELEASES.md](RELEASES.md)（英文：[RELEASES_EN.md](RELEASES_EN.md)）。
+> **历史版本**：v0.6.2 及更早版本的发布验收、发布资产表与 SHA-256、Windows 安装包历史说明及历史测试与 CI 记录见 [RELEASES.md](RELEASES.md)（英文：[RELEASES_EN.md](RELEASES_EN.md)）。
 
-### 当前正式发布：v0.6.2 资产
+### v0.6.3 资产（发布后回填）
 
-从 [Releases v0.6.2](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.6.2) 下载。实际资产大小与 SHA-256（已核对 `SHA256SUMS`、`generate_checksums.py --check`、本地逐文件哈希与 GitHub API digest 一致；`SHA256SUMS` 为 500 B，SHA-256 `0f4431f1988480d8e1d184e6cb01eca3dbb475c8f394e2c06080479da00ec7e7`）：
+以下为 v0.6.3 发布后待回填的资产清单；实际大小、SHA-256、Release 链接、校验和文件与验收结果待正式发布后回填：
 
 | 资产 | 文件 | 大小（字节） | SHA-256 |
 | --- | --- | ---: | --- |
-| Windows x64 便携包 | `freemind-rs-windows-x86_64.zip` | 5,089,814 | `31db46e697249e774c6d1a3d9f89e3a6227d517b59a5f3c37d6c67f2a79204b2` |
-| Windows x64 可选按用户安装包 | `freemind-rs-0.6.2-windows-x86_64-setup.exe` | 6,221,740 | `1aa6eb3515d0ddd87fe9217eccece5f97fb53ba777ef218e380109202b69a37b` |
-| Linux x64 便携包 | `freemind-rs-linux-x86_64.tar.gz` | 6,899,404 | `b73420479b66ba24b5354187f811850dcf1091c68bf629ac233fc8173d403aae` |
-| macOS (Apple Silicon) 便携包 | `freemind-rs-macos-arm64.zip` | 4,994,668 | `ed0cb58789a1d8bb36603ac7f70ad6950e77362023adc30ce2bb9daaff8051d5` |
-| Android（调试 APK） | `freemind-rs-0.6.2-android-debug.apk` | 21,401,931 | `e8ac99acdc623cc0fb164c099cbe23097264896655b5aaab48a15a924b7caf1c` |
-| 校验和文件 | `SHA256SUMS` | 500 | `0f4431f1988480d8e1d184e6cb01eca3dbb475c8f394e2c06080479da00ec7e7` |
+| Windows x64 便携包 | `freemind-rs-windows-x86_64.zip` | 待回填 | 待回填 |
+| Windows x64 可选按用户安装包 | `freemind-rs-0.6.3-windows-x86_64-setup.exe` | 待回填 | 待回填 |
+| Linux x64 便携包 | `freemind-rs-linux-x86_64.tar.gz` | 待回填 | 待回填 |
+| macOS (Apple Silicon) 便携包 | `freemind-rs-macos-arm64.zip` | 待回填 | 待回填 |
+| Android（调试 APK） | `freemind-rs-0.6.3-android-debug.apk` | 待回填 | 待回填 |
+| 校验和文件 | `SHA256SUMS` | 待回填 | 待回填 |
 
-- Windows zip、Windows 安装包、Linux tar.gz、macOS zip 均含程序、`README.md`（106,507 B；v0.6.1 为 99,914 B）、`LICENSE`、`demo.mm` 与 `licenses/OFL-NotoSansSC.txt`；Windows 便携包在干净中文路径实际冒烟通过（`--help`、`--export html`、demo/LICENSE/OFL 存在）；Android APK 仍为 **debug 签名**且**未带 OFL 许可文件**。
-- Windows `freemind-rs.exe` 与安装包均**未签名（NotSigned）**，首次运行/安装可能出现 SmartScreen 提示；macOS 便携包未签名（首次运行前按需执行 `xattr -dr com.apple.quarantine freemind-rs`）。
-- 发布工作流 run 50031317278 attempt 2 成功（attempt 1 的 macOS 构建因 runner 排队被取消，重跑失败作业后通过）：Android APK、Linux、Windows、macOS 构建/打包、便携包冒烟、Windows 安装生命周期验证、上传与 Publish GitHub Release 全部通过；Windows 安装/升级/保留数据/取消关联/卸载生命周期由发布工作流在 Publish 前验证通过；Linux/macOS 无安装器，T81 仅 Windows 安装包范围。
-- 校验：`sha256sum -c SHA256SUMS` / `shasum -a 256 -c SHA256SUMS`，或 `python packaging/generate_checksums.py <资产目录> --check`。
+- 发布链接（`https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.6.3`）与包内文件清单/README 字节数待发布后回填；当前正式发布仍为 v0.6.2，其资产（README 106,507 B 等）与全部 SHA-256 见 [RELEASES.md](RELEASES.md)。
+- Windows `freemind-rs.exe` 与安装包按既有发布口径未签名（最终签名状态待发布后回填），Android APK 仍为 **debug 签名**且未带 OFL 许可文件（待发布后核实）；发布工作流 attempt/重试情况待发布后回填。
+- 校验（发布后适用）：`sha256sum -c SHA256SUMS` / `shasum -a 256 -c SHA256SUMS`，或 `python packaging/generate_checksums.py <资产目录> --check`。
 - 详细验收记录、历史本地验证与限制见 [CHANGELOG.md](freemind-rs-plan/CHANGELOG.md)、[TEST_PLAN.md](freemind-rs-plan/TEST_PLAN.md) 与 [packaging/README.md](packaging/README.md)。
-- 历史版本（v0.6.1 及更早）的发布验收、资产表与 SHA-256、安装包历史说明及历史测试记录见 [RELEASES.md](RELEASES.md)（英文：[RELEASES_EN.md](RELEASES_EN.md)）。
+- 历史版本（v0.6.2 及更早）的发布验收、资产表与 SHA-256、安装包历史说明及历史测试记录见 [RELEASES.md](RELEASES.md)（英文：[RELEASES_EN.md](RELEASES_EN.md)）。
 
-### Windows 可选按用户安装包（仅 Windows；v0.6.2 当前说明）
+### Windows 可选按用户安装包（仅 Windows；v0.6.3 当前说明）
 
-当前 v0.6.2 的 `freemind-rs-0.6.2-windows-x86_64-setup.exe`（大小与 SHA-256 见上表）由 Inno Setup 6.3+ 构建（脚本优先复用已安装版本，否则下载固定 6.7.3 并校验 SHA-256）。Linux/macOS 仍只提供便携包，**不是全平台安装包**。安装包行为与限制：
+`freemind-rs-0.6.3-windows-x86_64-setup.exe`（大小与 SHA-256 待发布后回填）由 Inno Setup 6.3+ 构建（脚本优先复用已安装版本，否则下载固定 6.7.3 并校验 SHA-256）。Linux/macOS 仍只提供便携包，**不是全平台安装包**。安装包行为与限制：
 
 - 按当前用户安装到 `%LOCALAPPDATA%\Programs\freemind-rs`，仅写 HKCU，不请求管理员权限。
 - 桌面快捷方式与 `.mm` 关联默认都不勾选；勾选 `.mm` 关联时，仅在系统无默认 `.mm` 程序时设为默认，否则只登记“打开方式”，不覆盖既有默认程序；升级时可取消关联。
 - 升级保留 `AppId`、安装目录、用户偏好（`%APPDATA%\freemind-rs`）与用户地图；卸载只移除程序文件、自身快捷方式和关联登记，不删除用户偏好或地图。
 - 安装向导为英文、任务描述为中文。`freemind-rs.exe` 与安装包均**未签名**（可能出现 SmartScreen 提示）；Android APK 仍为 debug 签名。
-- v0.6.2 的 Windows 安装/升级/保留数据/取消关联/卸载生命周期由发布工作流 run 50031317278 attempt 2 在 Publish 前验证通过。v0.6.1 及更早版本的安装包大小/SHA-256、发布工作流与本地验证历史见 [RELEASES.md](RELEASES.md)。
+- v0.6.3 的 Windows 安装/升级/保留数据/取消关联/卸载生命周期验证结果待发布后回填；v0.6.2 及更早版本的安装包大小/SHA-256、发布工作流与本地验证历史见 [RELEASES.md](RELEASES.md)。
 
 ## 构建与运行
 
@@ -241,7 +240,7 @@ cargo build --release
 
 要求：Rust 1.80+，Windows / Linux / macOS（本仓库主要在 Windows 上验证）；Android 构建见下文。
 
-版本：`Cargo.toml` / `android/rust/Cargo.toml` 为 `0.6.2`，`Cargo.lock` / `android/rust/Cargo.lock` 中 `freemind-rs` / `freemind-rs-android` 为 `0.6.2`，Android `android/app/build.gradle` 为 `versionCode 10` / `versionName "0.6.2"`；v0.6.2 已正式发布（2026-12-17T10:47:18Z，北京时间 2026-12-17 18:47:18；tag 指向 `9f02482f9dc38a4447bc45b6d1e628d9c6f3351b`）；当前正式发布为 v0.6.2；v0.6.1/v0.6.0/v0.5.2/v0.5.1/v0.5.0 历史记录与资产表保留；发布后文档提交仅改文档，不改变 tag 发布代码或资产。
+版本：`Cargo.toml` / `android/rust/Cargo.toml` 为 `0.6.3`，`Cargo.lock` / `android/rust/Cargo.lock` 中 `freemind-rs` / `freemind-rs-android` 为 `0.6.3`，Android `android/app/build.gradle` 为 `versionCode 11` / `versionName "0.6.3"`；v0.6.3 正在发布（发布时间、tag、发布工作流与资产待发布后回填）；当前正式发布仍为 v0.6.2，其发布状态与资产表见 [RELEASES.md](RELEASES.md)（v0.6.2 及更早历史记录与 SHA-256 保留）；发布后文档提交仅改文档，不改变 tag 发布代码或资产。
 
 ### PDF 导出依赖与随包字体许可（0.5.0 新增）
 
@@ -251,7 +250,7 @@ cargo build --release
 
 ### Android（实验性）
 
-仓库内提供最小 Android 工程壳（`android/`，使用 GameActivity）：Rust 动态库由 `android/rust` 包装层构建（`arm64-v8a` / `x86_64`），Gradle 生成 debug APK，并已在用户 Android 设备上启动。顶部菜单与底部状态栏已加入系统栏/挖孔安全区留白；系统软键盘中文输入与候选选词提交已通过 Android 真机截图确认可用（桌面端仍使用 crates.io winit 0.30.13，不受影响）。触屏画布已接入双指捏合缩放、双指平移，并在触屏状态栏提供 `+` / `-` / `适应` 按钮（桌面缩放交互不变；新触屏缩放尚待真机确认）。Android 文件选择器（SAF）、应用私有存储路径与剪贴板等适配仍在进行；构建步骤、环境要求与已知限制见 [android/README.md](android/README.md)。v0.6.1 Android debug APK 为 `versionCode 9` / `versionName "0.6.1"`，已随 v0.6.1 发布（仍为 debug 签名且未带 OFL 文件；v0.6.0 APK 的 versionCode 8/versionName 0.6.0、v0.5.2 APK 的 versionCode 7/versionName 0.5.2 历史保留）。
+仓库内提供最小 Android 工程壳（`android/`，使用 GameActivity）：Rust 动态库由 `android/rust` 包装层构建（`arm64-v8a` / `x86_64`），Gradle 生成 debug APK，并已在用户 Android 设备上启动。顶部菜单与底部状态栏已加入系统栏/挖孔安全区留白；系统软键盘中文输入与候选选词提交已通过 Android 真机截图确认可用（桌面端仍使用 crates.io winit 0.30.13，不受影响）。触屏画布已接入双指捏合缩放、双指平移，并在触屏状态栏提供 `+` / `-` / `适应` 按钮（桌面缩放交互不变；新触屏缩放尚待真机确认）。Android 文件选择器（SAF）、应用私有存储路径与剪贴板等适配仍在进行；构建步骤、环境要求与已知限制见 [android/README.md](android/README.md)。v0.6.3 的 Android debug APK 为 `versionCode 11` / `versionName "0.6.3"`，发布结果待回填；v0.6.1 Android debug APK 为 `versionCode 9` / `versionName "0.6.1"`，已随 v0.6.1 发布（仍为 debug 签名且未带 OFL 文件；v0.6.0 APK 的 versionCode 8/versionName 0.6.0、v0.5.2 APK 的 versionCode 7/versionName 0.5.2 历史保留）。
 
 ## 命令行导出
 
@@ -364,7 +363,7 @@ src/
 ├── clone_persist.rs N-02 克隆关系持久化与 FreeMind ClonePlugin hook 兼容保护
 ├── filter.rs    V-01 条件过滤条件模型、求值、预设 JSON/.mmfilter 映射
 ├── i18n.rs      界面语言、系统语言检测与缺翻译回退
-├── i18n_data.rs 中英文界面资源（v0.6.2 当前 2164 条 = 静态 1695 + 模板 469；v0.6.1 为 2156=1687+469；v0.6.0 为 2147=1678+469；v0.5.2 为 1876=1489+387；v0.5.0 实际 1867 条）
+├── i18n_data.rs 中英文界面资源（v0.6.3 当前 2164 条 = 静态 1695 + 模板 469；v0.6.2 为 2164 条（同值）；v0.6.1 为 2156=1687+469；v0.6.0 为 2147=1678+469；v0.5.2 为 1876=1489+387；v0.5.0 实际 1867 条）
 ├── zh.rs        中文检索辅助（拼音/首字母与简繁归一化）
 ├── async_task.rs T70 后台任务（异步加载/保存/导出/打印预览、取消与代际记录）
 ├── undo.rs      T70 结构共享增量撤销快照（120 步）
@@ -408,7 +407,7 @@ android/         Android Gradle 工程与包装层（GameActivity 壳、manifest
 cargo test --locked
 ```
 
-**当前测试与 CI 口径**：静态 `#[test]` **519** 项（3 ignored；v0.6.2 发布时为 518，此后新增 1 项 `import` 测试 `t54_截断中央目录不panic`；v0.6.1 为 515，v0.6.2 发布时新增 3 项 `fold_levels` 测试：逐层推进、撤销/只读/搜索备份、命令分发）；**Windows 本机 515 passed、3 ignored（运行 518 项）**；**Linux Ubuntu 与 macOS 预计 514 passed、3 ignored（运行 517 项，待 CI 实跑核实）**；i18n 2164 条（静态 1695 + 模板 469；v0.6.1 为 2156=1687+469，新增 8 静态）。v0.6.2 发布时（tag `9f02482`，main CI run 50031303286）三平台结果为 Windows 514 passed/3 ignored（运行 517 项）、Linux Ubuntu 与 macOS 513 passed/3 ignored（运行 516 项）；本地 Rust 1.100 英文 locale、`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked`、`cargo check/clippy --locked --features "perf screenshot"`、`screenshot` feature 构建与 `git diff --check` 通过；tag 的 main CI run 50031303286 最终三平台通过（macOS 经 runner 排队取消后重跑）；Release 工作流 run 50031317278（attempt 2）通过；顶栏按钮截图见上文，未做真实鼠标点击手测。
+**当前测试与 CI 口径（v0.6.3，发布前）**：静态 `#[test]` **519** 项（3 ignored；v0.6.2 发布时为 518，此后新增 1 项 `import` 测试 `t54_截断中央目录不panic`；v0.6.1 为 515，v0.6.2 发布时新增 3 项 `fold_levels` 测试：逐层推进、撤销/只读/搜索备份、命令分发）；**Windows 本机 515 passed、3 ignored（运行 518 项）**；**Linux Ubuntu 与 macOS 预计 514 passed、3 ignored（运行 517 项，待 v0.6.3 CI 实跑核实）**；i18n 2164 条（静态 1695 + 模板 469；v0.6.1 为 2156=1687+469，新增 8 静态）。本地 `cargo fmt --all -- --check`、默认与可选特性 Clippy、`cargo test --locked` 与可选特性 `cargo check` 通过；v0.6.2 发布时三平台结果与资产验收见 [RELEASES.md](RELEASES.md)。v0.6.3 发布后按实际 CI 结果回填。
 
 原版 FreeMind 1.0.1 交叉验证（T05）已通过，该提交的 GitHub Actions CI run 49793894294 在 ubuntu / windows / macos 三平台通过；样例来源与结果见 [T05_REAL_FREEMIND.md](freemind-rs-plan/T05_REAL_FREEMIND.md)。
 
@@ -418,7 +417,7 @@ cargo test --locked
 
 性能基线（开发用，不进入默认二进制）：T68 通过 `perf` feature 提供 `--perf` / `--perf-gui` 子命令，并由 [perf-baseline.ps1](freemind-rs-plan/perf-baseline.ps1) 驱动 1k/10k/50k/100k 宽树/深树的启动、打开、搜索、拖拽帧与 120 步撤销内存测量；T70 追加 `--perf-t70`（`undo old|new <wide|deep> <节点数>`、`ops <wide|deep> <节点数>`），比较整图撤销与结构共享增量撤销的工作集/耗时。当前机器结果、失败点、限制与复现命令见 [PERF_BASELINE.md](freemind-rs-plan/PERF_BASELINE.md)。构建：`cargo build --release --locked --features perf`。该工具不改变默认构建。批次 17 视口裁剪、树边裁剪批量提交、缩略图网格去重与 T69 增量布局、文字/缩略图跨帧缓存、大纲虚拟化均已完成并通过正确性测试；T69 的 3 项 `#[ignore]` 性能基准在最新整合后未重跑（沿用分支此前同机数据）。T70 已实现结构共享增量撤销（100k 宽/深树 120 步工作集约 8.2GiB → 约 162MiB，旧模式在 110/120 步预算停止）与后台异步打开/保存/导出（异步保存 UI 提交阻塞约 133ms → 约 36ms，Windows 实测；部分保存路径仍同步、两处 UI 整图克隆约 36ms、撤销 pop 约 63–67ms、取消为协作式且存在极小写序竞争、Linux/macOS 性能未测）；未实现仅脏子树重排。完整前后数据、剩余项与限制见 [CHANGELOG.md](freemind-rs-plan/CHANGELOG.md) 与 TODO。
 
-v0.6.1 及更早版本的测试与 CI 记录、测试数历史见 [RELEASES.md](RELEASES.md)；当前工作区口径见上文。
+v0.6.2 及更早版本的测试与 CI 记录、测试数历史见 [RELEASES.md](RELEASES.md)；当前 v0.6.3 测试口径见上文。
 
 ## 许可证
 

@@ -12,6 +12,17 @@ It is a single native executable with no WebView and no Node.js dependency, and 
 
 ![Screenshot](assets/screenshot.png)
 
+## App icon
+
+<img src="assets/app-icon.png" width="128" height="128" alt="freemind-rs app icon">
+
+The same logo is used for the app icon (desktop window/taskbar, Windows exe, installer and shortcuts, Android launcher); **added after v0.6.3 and not yet released**, so the current official v0.6.3 assets do not include it yet. The source files are `assets/app-icon.png` (512×512) and `assets/app-icon.ico` (multi-size 16–256, also used as the Windows resource):
+
+- Runtime: `src/lib.rs` sets the window/taskbar icon via `ViewportBuilder::with_icon`; effective on Windows title bar/taskbar and Linux X11, while eframe sets the macOS Dock icon at runtime.
+- Windows: `build.rs` uses `embed-resource` to compile `assets/app-icon.rc`/`app-icon.ico` into the exe as resource ID 1, which Explorer, shortcuts, and the installer display; the installer references it via `SetupIconFile` and shortcut `IconFilename`.
+- Android: `android:icon`/`android:roundIcon` point to `res/mipmap-*/ic_launcher(.round).png` (five PNG densities, no adaptive icons yet).
+- Limitation: the macOS portable package is still a bare executable, so Finder shows a generic file icon (the Dock icon is set once running); displaying a Finder icon would require packaging a `.app` bundle later.
+
 ## Project trend
 
 ![Project trend: automated tests and i18n growth](assets/project-trend.svg)
@@ -377,12 +388,16 @@ src/
 ├── offline_html.rs  Single-file offline HTML (inline CSS/JS, static outline, and interactive map)
 └── perf.rs       T68 performance baseline tool (`--perf` / `--perf-gui`, `perf` feature)
 assets/
+├── app-icon.png App icon (512×512 PNG; window/taskbar, documentation and source artwork)
+├── app-icon.ico App icon (multi-size 16–256 ICO; Windows exe/installer/shortcuts)
+├── app-icon.rc  Windows icon resource script (used by build.rs)
 ├── demo.mm       Example mind map
 ├── rich-demo.mm  Rich-text and image example
 ├── rich-sample.png Example image
 └── fonts/        Noto Sans SC GB2312 subset font and OFL license (T57)
 packaging/        Release packaging and verification scripts (Windows installer, portable smoke, SHA256SUMS; T80/T81; see packaging/README.md)
 android/        Android Gradle project and wrapper (GameActivity shell, manifest; rust/ is the cdylib wrapper crate with a vendored winit Android IME patch)
+build.rs        Windows build script: embeds assets/app-icon.ico into the exe as a resource
 ```
 
 ## FreeMind compatibility notes
@@ -407,7 +422,7 @@ android/        Android Gradle project and wrapper (GameActivity shell, manifest
 cargo test --locked
 ```
 
-**Current tests and CI figures (after v0.6.3, security hardening unreleased)**: **523** static `#[test]` items (3 ignored; 519 at the v0.6.3 release; 4 security regression tests were added afterwards: `percent_decode面对中文与非法百分号不panic`, `zip解压拦截超限声明与deflate伪造大小炸弹`, `t60_windows打印参数校验与过期临时pdf清理`, and `data_uri非ascii与含百分号中文路径不panic且图片缓存有界淘汰`; 518 at the v0.6.2 release, with `t54_截断中央目录不panic` and 3 `fold_levels` tests added then); **Windows local 519 passed, 3 ignored (522 run)**; **Linux Ubuntu and macOS expected 518 passed, 3 ignored (521 run; to be confirmed by CI after this change is pushed)**; i18n 2164 (static 1695 + templates 469; unchanged from v0.6.3). Local `cargo fmt --all -- --check`, default and optional-feature Clippy, `cargo test --locked`, and optional-feature `cargo check` passed; the current official release v0.6.3's tag main CI run 50070985325 (attempt 1) passed all three platforms (Windows 515 passed/3 ignored, 518 run; Linux Ubuntu and macOS 514 passed/3 ignored, 517 run), and the Linux job's `perf`/`screenshot` feature-check steps actually ran and passed; Release workflow run 50071000028 (attempt 1) succeeded on its first attempt. The v0.6.2 release figures were Windows 514 passed/3 ignored (517 run) and Linux Ubuntu and macOS 513 passed/3 ignored (516 run); see [RELEASES_EN.md](RELEASES_EN.md).
+**Current tests and CI figures (after v0.6.3, unreleased security hardening/app icon)**: **523** static `#[test]` items (3 ignored; 519 at the v0.6.3 release; 4 security regression tests were added afterwards: `percent_decode面对中文与非法百分号不panic`, `zip解压拦截超限声明与deflate伪造大小炸弹`, `t60_windows打印参数校验与过期临时pdf清理`, and `data_uri非ascii与含百分号中文路径不panic且图片缓存有界淘汰`; 518 at the v0.6.2 release, with `t54_截断中央目录不panic` and 3 `fold_levels` tests added then); **Windows local 519 passed, 3 ignored (522 run)**; **Linux Ubuntu and macOS expected 518 passed, 3 ignored (521 run; to be confirmed by CI after this change is pushed)**; i18n 2164 (static 1695 + templates 469; unchanged from v0.6.3). Local `cargo fmt --all -- --check`, default and optional-feature Clippy, `cargo test --locked`, and optional-feature `cargo check` passed; the current official release v0.6.3's tag main CI run 50070985325 (attempt 1) passed all three platforms (Windows 515 passed/3 ignored, 518 run; Linux Ubuntu and macOS 514 passed/3 ignored, 517 run), and the Linux job's `perf`/`screenshot` feature-check steps actually ran and passed; Release workflow run 50071000028 (attempt 1) succeeded on its first attempt. The v0.6.2 release figures were Windows 514 passed/3 ignored (517 run) and Linux Ubuntu and macOS 513 passed/3 ignored (516 run); see [RELEASES_EN.md](RELEASES_EN.md).
 
 The T05 cross-validation with original FreeMind 1.0.1 passed, and its GitHub Actions CI run 49793894294 passed on ubuntu / windows / macos; sample provenance and results are in [T05_REAL_FREEMIND.md](freemind-rs-plan/T05_REAL_FREEMIND.md).
 

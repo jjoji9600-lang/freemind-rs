@@ -10,6 +10,17 @@
 
 ![界面截图](assets/screenshot.png)
 
+## 应用图标
+
+<img src="assets/app-icon.png" width="128" height="128" alt="freemind-rs 应用图标">
+
+应用图标（桌面窗口/任务栏、Windows exe、安装器与快捷方式、Android 启动器）使用同一 logo，**v0.6.3 之后新增，尚未发布**；当前正式发布 v0.6.3 的资产尚未包含该图标。源文件为 `assets/app-icon.png`（512×512）与 `assets/app-icon.ico`（16–256 多尺寸，另用作 Windows 资源）：
+
+- 运行时：`src/lib.rs` 通过 `ViewportBuilder::with_icon` 设置窗口/任务栏图标；Windows 标题栏/任务栏与 Linux X11 生效，macOS 由 eframe 在运行时设置 Dock 图标。
+- Windows：`build.rs` 使用 `embed-resource` 将 `assets/app-icon.rc`/`app-icon.ico` 作为资源 ID 1 编译进 exe，资源管理器、快捷方式与安装器显示该图标；安装器通过 `SetupIconFile` 与快捷方式 `IconFilename` 引用。
+- Android：`android:icon`/`android:roundIcon` 指向 `res/mipmap-*/ic_launcher(.round).png`（5 档 PNG，未加自适应图标）。
+- 限制：macOS 便携包仍是未打包的裸二进制，Finder 文件图标不显示自定义图标（运行后的 Dock 图标已设置）；如需 Finder 图标，后续应改为 `.app` 包。
+
 ## 项目趋势
 
 ![项目趋势：自动测试与 i18n 词条增长](assets/project-trend.svg)
@@ -376,12 +387,16 @@ src/
 ├── offline_html.rs 单文件离线 HTML（内联 CSS/JS、静态大纲与交互导图）
 └── perf.rs      T68 性能基线工具（--perf / --perf-gui，perf feature）
 assets/
+├── app-icon.png 应用图标（512×512 PNG；窗口/任务栏、文档与源图）
+├── app-icon.ico 应用图标（16–256 多尺寸 ICO；Windows exe/安装器/快捷方式）
+├── app-icon.rc  Windows 图标资源脚本（build.rs 使用）
 ├── demo.mm      示例导图
 ├── rich-demo.mm 富文本与图片示例
 ├── rich-sample.png 示例图片
 └── fonts/      Noto Sans SC GB2312 子集字体与 OFL 许可（T57）
 packaging/       发布打包与验证脚本（Windows 安装包、便携包冒烟、SHA256SUMS；T80/T81，说明见 packaging/README.md）
 android/         Android Gradle 工程与包装层（GameActivity 壳、manifest；rust/ 为 cdylib 包装 crate，内含 vendored winit Android IME 补丁）
+build.rs         Windows 构建脚本：将 assets/app-icon.ico 作为资源嵌入 exe
 ```
 
 ## FreeMind 兼容性说明
@@ -408,7 +423,7 @@ android/         Android Gradle 工程与包装层（GameActivity 壳、manifest
 cargo test --locked
 ```
 
-**当前测试与 CI 口径（v0.6.3 之后、安全加固未发布）**：静态 `#[test]` **523** 项（3 ignored；v0.6.3 发布时为 519；此后新增 4 项安全回归测试：`percent_decode面对中文与非法百分号不panic`、`zip解压拦截超限声明与deflate伪造大小炸弹`、`t60_windows打印参数校验与过期临时pdf清理`、`data_uri非ascii与含百分号中文路径不panic且图片缓存有界淘汰`；v0.6.2 发布时为 518，新增 `t54_截断中央目录不panic` 与 3 项 `fold_levels` 测试）；**Windows 本机 519 passed、3 ignored（运行 522 项）**；**Linux Ubuntu 与 macOS 预计 518 passed、3 ignored（运行 521 项，待这批改动推送后 CI 实跑核实）**；i18n 2164 条（静态 1695 + 模板 469；与 v0.6.3 相同）。本地 `cargo fmt --all -- --check`、默认与可选特性 Clippy、`cargo test --locked` 与可选特性 `cargo check` 通过；当前正式发布 v0.6.3 的 tag main CI run 50070985325（attempt 1）三平台通过（Windows 515 passed/3 ignored，运行 518 项；Linux Ubuntu 与 macOS 514 passed/3 ignored，运行 517 项），Linux job 的 `perf`/`screenshot` 特性检查步骤实际执行成功；Release 工作流 run 50071000028（attempt 1）一次成功。v0.6.2 发布时结果为 Windows 514 passed/3 ignored（运行 517 项）、Linux Ubuntu 与 macOS 513 passed/3 ignored（运行 516 项），详见 [RELEASES.md](RELEASES.md)。
+**当前测试与 CI 口径（v0.6.3 之后，未发布的安全加固/应用图标）**：静态 `#[test]` **523** 项（3 ignored；v0.6.3 发布时为 519；此后新增 4 项安全回归测试：`percent_decode面对中文与非法百分号不panic`、`zip解压拦截超限声明与deflate伪造大小炸弹`、`t60_windows打印参数校验与过期临时pdf清理`、`data_uri非ascii与含百分号中文路径不panic且图片缓存有界淘汰`；v0.6.2 发布时为 518，新增 `t54_截断中央目录不panic` 与 3 项 `fold_levels` 测试）；**Windows 本机 519 passed、3 ignored（运行 522 项）**；**Linux Ubuntu 与 macOS 预计 518 passed、3 ignored（运行 521 项，待这批改动推送后 CI 实跑核实）**；i18n 2164 条（静态 1695 + 模板 469；与 v0.6.3 相同）。本地 `cargo fmt --all -- --check`、默认与可选特性 Clippy、`cargo test --locked` 与可选特性 `cargo check` 通过；当前正式发布 v0.6.3 的 tag main CI run 50070985325（attempt 1）三平台通过（Windows 515 passed/3 ignored，运行 518 项；Linux Ubuntu 与 macOS 514 passed/3 ignored，运行 517 项），Linux job 的 `perf`/`screenshot` 特性检查步骤实际执行成功；Release 工作流 run 50071000028（attempt 1）一次成功。v0.6.2 发布时结果为 Windows 514 passed/3 ignored（运行 517 项）、Linux Ubuntu 与 macOS 513 passed/3 ignored（运行 516 项），详见 [RELEASES.md](RELEASES.md)。
 
 原版 FreeMind 1.0.1 交叉验证（T05）已通过，该提交的 GitHub Actions CI run 49793894294 在 ubuntu / windows / macos 三平台通过；样例来源与结果见 [T05_REAL_FREEMIND.md](freemind-rs-plan/T05_REAL_FREEMIND.md)。
 

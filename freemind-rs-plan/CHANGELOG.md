@@ -2,6 +2,34 @@
 
 > 仓库随本次任务提供的配套文档只有 `AGENTS.md` 与 `../freemind-rs-TODO.md`；ROADMAP.md / COMPATIBILITY.md / TEST_PLAN.md / CHANGELOG.md 模板未随附。本文件从 2026-12-15 起按批次记录交接；`COMPATIBILITY.md` 为 T10 补建的兼容矩阵。任务状态以 `../freemind-rs-TODO.md` 为准。
 
+## 2026-12-18 · 应用图标补齐（v0.6.3 之后，未发布）
+
+> 代码提交 `8732567`；图标采用用户提供的 logo，裁切深色圆角方形主体并去除浅色背景/投影。当前正式发布仍为 v0.6.3，其资产不含该图标；本次未改版本号/tag/发布资产，尚未推送或发布。
+
+### 图标资产
+
+- `assets/app-icon.png`（512×512，236,037 B）与 `assets/app-icon.ico`（16/24/32/48/64/128/256，127,667 B）：窗口/任务栏、文档与 Windows 资源；`assets/app-icon.rc` 定义资源 ID 1。
+- Android `res/mipmap-{mdpi,hdpi,xhdpi,xxhdpi,xxxhdpi}/ic_launcher.png` 与 `ic_launcher_round.png`（48–192 px，legacy PNG）。
+
+### 平台接入
+
+- **运行时**：`src/lib.rs` 新增 `app_icon()`，`ViewportBuilder::with_icon(app_icon())` 从内嵌 PNG 读取；Windows 标题栏/任务栏、Linux X11 窗口图标生效，macOS 由 eframe 在运行时设置 Dock 图标。
+- **Windows exe**：新增 `build.rs`，在 Windows 上使用 `embed-resource` 编译 `assets/app-icon.rc`，把 ICO 以资源 ID 1 嵌入 exe；新增 `[target.'cfg(windows)'.build-dependencies] embed-resource = "3"`，根 `Cargo.lock` 与 `android/rust/Cargo.lock` 同步依赖。
+- **安装器**：`packaging/windows/freemind-rs.iss` 增加 `SetupIconFile=..\..\assets\app-icon.ico`，开始菜单/桌面快捷方式增加 `IconFilename`；`build-installer.ps1` 校验图标文件存在。
+- **Android**：`AndroidManifest.xml` 增加 `android:icon`/`android:roundIcon`；新增 5 档圆角/圆形启动图标 PNG（未加 API 26+ 自适应图标）。
+
+### 验证
+
+- Windows debug/release 构建通过；从 `target/debug/freemind-rs.exe` 与本地构建的安装器（6,780,461 B）提取的 32×32 图标相同（SHA-256 一致），均为提供的 logo；`EFRAME_SCREENSHOT_TO` 截图冒烟 exit 0。
+- Android 本地 `:app:processDebugResources`、`:app:assembleDebug` 成功，APK 包含 10 个 ic_launcher 图标条目；`cargo metadata --locked`（android/rust）通过。
+- 全量测试 519 passed/3 ignored（静态 523，未变）；fmt、默认 Clippy、`perf screenshot` 特性 check 与 `git diff --check` 通过。
+
+### 限制
+
+- macOS 便携包仍是未打包的裸二进制：运行时 Dock 图标已设置，但 Finder 文件图标仍为系统默认；如要 Finder 图标需后续改用 `.app` 包，本次未改发布布局。
+- Android 仅添加 legacy PNG 启动图标，未添加自适应/主题图标；Windows exe/安装器仍未签名；安装器完整安装生命周期未在本次重跑，仅验证构建与图标提取。
+- 图标补齐与安全加固均尚未发布；v0.6.3 及更早历史发布记录保留。
+
 ## 2026-12-18 · 安全与健壮性加固（v0.6.3 之后，未发布）
 
 > **状态：未发布。** 这批修复在 v0.6.3 发布后进入 `main`：代码提交 `6ce6494`，后续文档提交仅改文档；不改版本号、发布资产或 tag，当前正式发布仍为 v0.6.3。Windows 本机全量测试 **519 passed/3 ignored**（静态 **523** 项；较 v0.6.3 的 519 新增 4 项安全回归测试）；Linux/macOS 预计 **518 passed/3 ignored**（待推送后 CI 实跑核实）；`cargo fmt --all -- --check`、默认与 `perf`/`screenshot` 特性 Clippy、`cargo test --locked`、`cargo check --features "perf screenshot"` 与 `git diff --check` 通过。尚未推送、尚未触发远端 CI 或发布。

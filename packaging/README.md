@@ -4,6 +4,8 @@
 当前切片覆盖 **Windows 可选安装包**、**三平台便携包的干净环境冒烟** 与 **SHA256SUMS 校验和**；当前正式发布为 v0.6.3（资产与校验和见 README/CHANGELOG），v0.6.2 及更早历史记录保留；v0.6.3 包含 `src/ui.rs` 拆分、`rich.rs`/`import.rs` 健壮性修复与 CI `perf`/`screenshot` 特性检查，既有未验证项（真实鼠标点击手测、Android 真机手势/SAF、Linux/macOS 性能等）保留。
 Linux / macOS 仍没有安装包，Android 仍沿用原有 debug APK 构建。
 
+> 未发布更新（v0.6.3 之后，本地 main，尚未推送/发布）：安全加固（`6ce6494`）与应用图标补齐（`8732567`）。应用图标采用用户提供 logo，生成 `assets/app-icon.png`/`assets/app-icon.ico`；Windows exe 由 `build.rs` + `embed-resource` 内嵌图标（资源 ID 1），安装器与快捷方式使用同一图标（`SetupIconFile`/`IconFilename`），Android 启动器配置 `mipmap-*`。这些改动尚未进入 v0.6.3 发布资产；下一次发布前需重新构建/验收资产与校验和。Windows 安装器构建现在要求 `assets/app-icon.ico` 存在。
+
 ## 1. 现状与交付范围
 
 | 项目 | 状态 | 说明 |

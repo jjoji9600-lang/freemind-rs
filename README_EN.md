@@ -23,7 +23,7 @@ The app ships with **94 self-drawn vector icons** (status & messages / markers /
 - **Custom icons (T37)**: import bitmap icons (PNG / JPEG / GIF / WebP / BMP, ≤2MB and ≤1024×1024); they are saved under `icons/` next to the map. Missing or invalid files fall back to a generic shape without losing the name or reference; they migrate with the "Images and attachments" resources. SVG / ICO are not supported, and unreferenced custom icons are not cleaned up automatically.
 - All icons are drawn by this project (MIT); no GPL image assets from FreeMind are used. The canvas, style panel, and SVG/PNG/JPEG export share the same icon primitives.
 
-![Icon picker](assets/icons.png)
+![Icon picker window (v0.6.1)](assets/icon-picker.png)
 
 ## Rich text and images
 

@@ -13467,6 +13467,10 @@ impl FreemindApp {
     // -----------------------------------------------------------------------
 
     pub(crate) fn handle_shortcuts(&mut self, ctx: &Context) {
+        // N-01：样式模式管理窗口打开时屏蔽画布/全局快捷键，避免编辑名称时误应用样式。
+        if crate::patterns::manager_is_open(ctx) {
+            return;
+        }
         // T61：编辑/弹窗/首选项/命令面板等模态状态阻止所有命令快捷键。
         if self.commands_modal_blocked() {
             return;
@@ -13611,6 +13615,11 @@ impl FreemindApp {
 
     /// T61：执行命令表命令（菜单、快捷键、命令面板共用入口）。
     pub(crate) fn execute_command(&mut self, id: CommandId, ctx: &Context) {
+        // N-01：样式模式应用槽位由命令表统一分发（菜单/快捷键/命令面板共用）。
+        if let Some(slot) = crate::patterns::command_slot(id) {
+            self.apply_pattern_slot(slot, ctx);
+            return;
+        }
         match id {
             CommandId::New => self.action_new(ctx),
             CommandId::Open => self.action_open(ctx),
@@ -13826,6 +13835,8 @@ impl FreemindApp {
             CommandId::OpenPalette => self.open_command_palette(),
             CommandId::Help => self.show_help = true,
             CommandId::About => self.show_about = true,
+            // N-01：样式模式槽位已在函数入口按命令表分发。
+            CommandId::ApplyPattern(_) => {}
         }
     }
 
@@ -13848,6 +13859,10 @@ impl FreemindApp {
             .map(|id| !self.map.is_root(id))
             .unwrap_or(false);
         let can_delete = self.selected_ids().iter().any(|id| !self.map.is_root(*id));
+        // N-01：样式模式应用需要选中节点（库缺失/槽位未定义在命令执行时提示）。
+        if crate::patterns::command_slot(id).is_some() && !has_sel {
+            return Some(tr(lang, "未选择节点").to_string());
+        }
         match id {
             CommandId::Undo => self
                 .undo
@@ -40737,5 +40752,313 @@ mod tests {
         let out = ctx.run(input(), |ctx| app.attribute_manager_window(ctx));
         assert!(!out.shapes.is_empty());
         app.attr_editor.manager.open = false;
+    }
+
+    #[test]
+    fn n01_样式模式命令槽位撤销时间戳只读与主选应用() {
+        let ctx = Context::default();
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("n01-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = test_app();
+        app.prefs.config_path_override = Some(dir.join("prefs.txt"));
+        let store = app.pattern_store_path();
+        assert_eq!(store, dir.join("patterns.xml"));
+        std::fs::write(
+            &store,
+            r##"<?xml version="1.0" encoding="UTF-8"?>
+<patterns>
+  <pattern name="Alert">
+    <pattern_node_color value="#112233"/>
+    <pattern_node_background_color value="#eef2ff"/>
+    <pattern_node_style value="bubble"/>
+    <pattern_node_font_name value="Arial"/>
+    <pattern_node_font_bold value="true"/>
+    <pattern_node_font_italic value="true"/>
+    <pattern_node_font_size value="16"/>
+    <pattern_icon value="idea"/>
+    <pattern_edge_color value="#ff0000"/>
+    <pattern_edge_style value="bezier"/>
+    <pattern_edge_width value="3"/>
+    <pattern_script value="alert(1)"/>
+  </pattern>
+  <pattern name="Child"><pattern_node_background_color value="#d1fae5"/></pattern>
+  <pattern name="Tree">
+    <pattern_node_color value="#222222"/>
+    <pattern_child value="Child"/>
+  </pattern>
+  <pattern name="Clear">
+    <pattern_node_color/>
+    <pattern_node_font_bold/>
+  </pattern>
+</patterns>"##,
+        )
+        .unwrap();
+
+        // 命令表默认：槽位 1..9 为 Ctrl+Alt+1..9，10..18 为 Ctrl+Shift+Alt+1..9，无冲突。
+        let defaults = commands::default_bindings();
+        let binding = |slot: u8| {
+            defaults
+                .iter()
+                .find(|b| b.command == CommandId::ApplyPattern(slot))
+                .unwrap_or_else(|| panic!("缺少槽位 {slot} 的默认绑定"))
+                .shortcut
+        };
+        assert_eq!(binding(1), commands::Shortcut::parse("Ctrl+Alt+1").unwrap());
+        assert_eq!(
+            binding(10),
+            commands::Shortcut::parse("Ctrl+Shift+Alt+1").unwrap()
+        );
+        assert!(commands::conflicts(&defaults).is_empty());
+
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        let b = app.map.add_child(root, "B", None).unwrap();
+        let a1 = app.map.add_child(a, "A1", None).unwrap();
+        {
+            let n = app.map.find_mut(a).unwrap();
+            n.link = Some("https://example.com/a".into());
+            n.note = Some("保留备注".into());
+            n.attributes.push(("键".into(), "值".into()));
+            n.icons = vec!["star".into()];
+            n.created = Some("100".into());
+            n.modified = Some("200".into());
+        }
+        for id in [b, a1] {
+            let n = app.map.find_mut(id).unwrap();
+            n.created = Some("100".into());
+            n.modified = Some("200".into());
+        }
+        app.time_baseline = app.map.clone();
+        app.dirty = false;
+        let baseline_xml = mm::to_xml(&app.map).unwrap();
+
+        // 通过命令槽位 1 应用 Alert：一条撤销、更新时间戳、保留内容/链接/备注/属性。
+        app.select_only(a);
+        app.execute_command(CommandId::ApplyPattern(1), &ctx);
+        assert_eq!(app.undo.len(), 1);
+        assert!(app.dirty);
+        {
+            let n = app.map.find(a).unwrap();
+            assert_eq!(n.color.as_deref(), Some("#112233"));
+            assert_eq!(n.background.as_deref(), Some("#eef2ff"));
+            assert_eq!(n.style.as_deref(), Some("bubble"));
+            assert_eq!(n.text, "A", "模式未含文字属性时不得改文字");
+            assert_eq!(n.link.as_deref(), Some("https://example.com/a"));
+            assert_eq!(n.note.as_deref(), Some("保留备注"));
+            assert_eq!(n.attributes, vec![("键".to_string(), "值".to_string())]);
+            assert_eq!(n.icons, vec!["star".to_string(), "idea".to_string()]);
+            let font = n.font.as_ref().expect("应设置字体");
+            assert_eq!(font.name.as_deref(), Some("Arial"));
+            assert_eq!(font.size, Some(16.0));
+            assert!(font.bold && font.italic);
+            let edge = n.edge.as_ref().expect("应设置连线");
+            assert_eq!(edge.color.as_deref(), Some("#ff0000"));
+            assert_eq!(edge.style.as_deref(), Some("bezier"));
+            assert_eq!(edge.width, Some(3.0));
+            assert_eq!(n.created.as_deref(), Some("100"));
+            assert_ne!(n.modified.as_deref(), Some("200"), "修改后应更新 MODIFIED");
+        }
+        assert!(app.status.contains("Alert") && app.status.contains("可撤销"));
+        assert!(
+            app.status.contains("脚本字段"),
+            "提示脚本未执行：{}",
+            app.status
+        );
+        assert_eq!(
+            app.map.find(a1).unwrap().modified.as_deref(),
+            Some("200"),
+            "未变化后代不应更新时间"
+        );
+        assert_eq!(app.map.find(b).unwrap().modified.as_deref(), Some("200"));
+
+        // 撤销完整恢复（含图标顺序/字体/连线/时间戳）；重做再恢复。
+        app.do_undo(&ctx);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), baseline_xml);
+        assert_eq!(app.map.find(a).unwrap().modified.as_deref(), Some("200"));
+        app.do_redo(&ctx);
+        assert_eq!(app.map.find(a).unwrap().color.as_deref(), Some("#112233"));
+        assert_eq!(
+            app.map.find(a).unwrap().icons,
+            vec!["star".to_string(), "idea".to_string()]
+        );
+
+        // 重复应用同模式：无真实变化，不写撤销、不改时间戳。
+        let undo_before = app.undo.len();
+        let modified_before = app.map.find(a).unwrap().modified.clone();
+        app.execute_command(CommandId::ApplyPattern(1), &ctx);
+        assert_eq!(app.undo.len(), undo_before);
+        assert!(app.status.contains("未产生变化"), "{}", app.status);
+        assert_eq!(app.map.find(a).unwrap().modified, modified_before);
+
+        // 含子样式模式：一次命令递归应用到直接孩子，单条撤销恢复全部。
+        app.map.find_mut(a1).unwrap().background = None;
+        app.map.find_mut(a1).unwrap().modified = Some("200".into());
+        app.time_baseline = app.map.clone();
+        let before_tree = mm::to_xml(&app.map).unwrap();
+        app.execute_command(CommandId::ApplyPattern(3), &ctx);
+        assert_eq!(app.undo.len(), undo_before + 1);
+        assert_eq!(app.map.find(a).unwrap().color.as_deref(), Some("#222222"));
+        assert_eq!(
+            app.map.find(a1).unwrap().background.as_deref(),
+            Some("#d1fae5")
+        );
+        assert_eq!(app.map.find(a).unwrap().text, "A");
+        assert_ne!(
+            app.map.find(a1).unwrap().modified.as_deref(),
+            Some("200"),
+            "子模式修改应更新后代 MODIFIED"
+        );
+        app.do_undo(&ctx);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before_tree);
+        assert_eq!(app.map.find(a1).unwrap().modified.as_deref(), Some("200"));
+
+        // 清除型字段：颜色恢复默认、粗体恢复 false，其它字体属性保留。
+        app.execute_command(CommandId::ApplyPattern(4), &ctx);
+        {
+            let n = app.map.find(a).unwrap();
+            assert_eq!(n.color, None);
+            let font = n.font.as_ref().unwrap();
+            assert!(!font.bold);
+            assert!(font.italic && font.name.is_some());
+        }
+        app.do_undo(&ctx);
+        assert_eq!(app.map.find(a).unwrap().color.as_deref(), Some("#112233"));
+
+        // 多选时仅作用于当前主选节点（批量语义留给后续 E-01 统一迁移）。
+        app.select_only(a);
+        app.toggle_select_node(b);
+        assert_eq!(app.selected, Some(b));
+        let undo_before = app.undo.len();
+        app.execute_command(CommandId::ApplyPattern(3), &ctx);
+        assert_eq!(app.undo.len(), undo_before + 1);
+        assert_eq!(app.map.find(b).unwrap().color.as_deref(), Some("#222222"));
+        assert_eq!(
+            app.map.find(a).unwrap().color.as_deref(),
+            Some("#112233"),
+            "未主选的 a 不应被修改"
+        );
+
+        // 只读：拒绝应用/命令，不改文档、不写撤销；禁用原因提示只读。
+        app.prefs.read_only = true;
+        app.select_only(a);
+        let xml_before = mm::to_xml(&app.map).unwrap();
+        let undo_before = app.undo.len();
+        assert!(!app.apply_pattern_slot(0, &ctx));
+        app.execute_command(CommandId::ApplyPattern(1), &ctx);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), xml_before);
+        assert_eq!(app.undo.len(), undo_before);
+        assert!(app.status.contains("只读模式"), "{}", app.status);
+        assert!(app
+            .command_disabled_reason(CommandId::ApplyPattern(1))
+            .unwrap_or_default()
+            .contains("只读模式"));
+        app.prefs.read_only = false;
+
+        // 槽位越界：未定义提示，不改文档。
+        app.select_only(a);
+        assert!(!app.apply_pattern_slot(99, &ctx));
+        assert!(
+            app.status.contains("未定义第 100 个样式模式"),
+            "{}",
+            app.status
+        );
+        assert_eq!(mm::to_xml(&app.map).unwrap(), xml_before);
+        // 未选节点：命令禁用且有提示。
+        app.clear_selection();
+        assert!(!app.apply_pattern_slot(0, &ctx));
+        assert!(app.status.contains("请先选择"), "{}", app.status);
+        assert!(app
+            .command_disabled_reason(CommandId::ApplyPattern(1))
+            .unwrap_or_default()
+            .contains("未选择节点"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn n01_样式模式损坏文件拒绝应用管理窗口与英文界面() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("n01-window-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefs_path = dir.join("prefs.txt");
+        std::fs::write(dir.join("patterns.xml"), "<patterns><broken>").unwrap();
+
+        // 中文环境：损坏文件拒绝应用（不回退默认误套用），原文件不变。
+        let ctx = Context::default();
+        let mut app = test_app();
+        app.prefs.config_path_override = Some(prefs_path.clone());
+        let root = app.map.root.id;
+        let a = app.map.add_child(root, "A", None).unwrap();
+        app.select_only(a);
+        let before_xml = mm::to_xml(&app.map).unwrap();
+        assert!(!app.apply_pattern_slot(0, &ctx));
+        assert!(app.status.contains("样式模式文件无效"), "{}", app.status);
+        assert_eq!(mm::to_xml(&app.map).unwrap(), before_xml);
+        assert!(app.undo.is_empty());
+
+        // 打开管理窗口并渲染（损坏提示在窗口内）；窗口打开时屏蔽快捷键。
+        let store = app.pattern_store_path();
+        crate::patterns::open_manager(&ctx, &store);
+        assert!(crate::patterns::manager_is_open(&ctx));
+        run_ui_frame(
+            &ctx,
+            Vec::new(),
+            eframe::egui::Modifiers::default(),
+            &mut app,
+            |app, ctx| {
+                let path = app.pattern_store_path();
+                crate::patterns::patterns_window(&path, ctx);
+            },
+        );
+        assert!(crate::patterns::manager_is_open(&ctx));
+        let nodes_before = app.map.total_nodes();
+        run_shortcuts(
+            &mut app,
+            &ctx,
+            vec![key_event(eframe::egui::Key::Delete)],
+            eframe::egui::Modifiers::default(),
+        );
+        assert_eq!(
+            app.map.total_nodes(),
+            nodes_before,
+            "管理窗口打开时应屏蔽删除快捷键"
+        );
+        assert!(app.undo.is_empty());
+
+        // 英文环境（新上下文重新加载）：错误与状态消息走英文资源。
+        let ctx_en = Context::default();
+        let mut app_en = test_app();
+        app_en.prefs.language = Language::En;
+        let _ = app_en.ui_lang();
+        app_en.prefs.config_path_override = Some(prefs_path);
+        let root_en = app_en.map.root.id;
+        let a_en = app_en.map.add_child(root_en, "A", None).unwrap();
+        app_en.select_only(a_en);
+        assert!(!app_en.apply_pattern_slot(0, &ctx_en));
+        assert!(
+            app_en.status.contains("Invalid style pattern file"),
+            "英文错误提示应已翻译：{}",
+            app_en.status
+        );
+        let store_en = app_en.pattern_store_path();
+        crate::patterns::open_manager(&ctx_en, &store_en);
+        run_ui_frame(
+            &ctx_en,
+            Vec::new(),
+            eframe::egui::Modifiers::default(),
+            &mut app_en,
+            |app, ctx| {
+                let path = app.pattern_store_path();
+                crate::patterns::patterns_window(&path, ctx);
+            },
+        );
+        assert!(crate::patterns::manager_is_open(&ctx_en));
+        // 清理线程本地语言，避免影响复用同一测试线程的其它用例。
+        crate::i18n::set_current(crate::i18n::UiLocale::ZhCn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

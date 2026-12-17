@@ -27,6 +27,7 @@ mod media;
 mod mm;
 mod model;
 mod offline_html;
+mod patterns;
 #[cfg(feature = "perf")]
 mod perf;
 mod platform;

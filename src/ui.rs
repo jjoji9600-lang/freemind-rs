@@ -1671,6 +1671,47 @@ impl FreemindApp {
                 ui.close_menu();
             }
         });
+        // N-01：命名物理样式模式（FreeMind patterns.xml）：菜单列出全部模式，
+        // 前 18 个槽位显示命令表快捷键；与 T33 格式刷（临时复制外观）职责分开。
+        ui.menu_button(crate::i18n::trc("样式模式"), |ui| {
+            let path = self.pattern_store_path();
+            let snap = crate::patterns::store_snapshot(ui.ctx(), &path);
+            if let Some(err) = &snap.error {
+                ui.label(egui::RichText::new(err).small().color(theme::SEARCH_MATCH));
+            } else if snap.library.patterns.is_empty() {
+                ui.label(
+                    egui::RichText::new(crate::i18n::trc("暂无样式模式"))
+                        .small()
+                        .color(self.prefs.theme.text_muted()),
+                );
+            } else {
+                for (slot, pattern) in snap.library.patterns.iter().enumerate() {
+                    let base = crate::ui_fmt!("应用：{}", &pattern.name);
+                    let label = match crate::patterns::slot_command(slot) {
+                        Some(id) => format!("{}{}", base, self.key_hint(id)),
+                        None => base,
+                    };
+                    if ui.button(label).clicked() {
+                        self.apply_pattern_slot(slot, ctx);
+                        ui.close_menu();
+                    }
+                }
+                if snap.library.patterns.len() > 18 {
+                    ui.label(
+                        egui::RichText::new(crate::i18n::trc(
+                            "仅前 18 个样式模式有快捷键；更多可在管理窗口查看",
+                        ))
+                        .small()
+                        .color(self.prefs.theme.text_muted()),
+                    );
+                }
+                ui.separator();
+            }
+            if ui.button(crate::i18n::trc("管理样式模式…")).clicked() {
+                crate::patterns::open_manager(ui.ctx(), &self.pattern_store_path());
+                ui.close_menu();
+            }
+        });
         ui.separator();
         if ui
             .button(format!(
@@ -7523,6 +7564,9 @@ impl FreemindApp {
         self.print_dialog_window(ctx);
         // T62：首选项窗口（草稿编辑，应用后才写回）。
         self.preferences_window(ctx);
+        // N-01：命名样式模式管理窗口（自由位置窗口；关闭不自动保存草稿）。
+        let patterns_path = self.pattern_store_path();
+        crate::patterns::patterns_window(&patterns_path, ctx);
         let muted = self.prefs.theme.text_muted();
         let lang = self.ui_lang();
 

@@ -13,6 +13,7 @@ use crate::i18n::{tr, UiLocale};
 use eframe::egui::{Key, Modifiers};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::OnceLock;
 
 /// 默认快捷键方案名称（FreeMind 兼容）。
 pub(crate) const SCHEME_NAME: &str = "FreeMind 兼容方案";
@@ -172,6 +173,8 @@ pub(crate) enum CommandId {
     StyleBrushApply,
     StyleBrushApplyLevel,
     StyleBrushCancel,
+    /// N-01：应用第 N 个命名样式模式（1..=18，对应 FreeMind 的 18 个快捷键槽位）
+    ApplyPattern(u8),
     ImportCustomIcon,
     LanguageSystem,
     LanguageZhCn,
@@ -1026,7 +1029,33 @@ static COMMANDS: &[CommandSpec] = &[
 
 /// 返回完整命令表。
 pub(crate) fn commands() -> &'static [CommandSpec] {
-    COMMANDS
+    // N-01：样式模式应用槽位（1..=18）由命令表统一生成，支持改绑/冲突检测/命令面板；
+    // FreeMind 默认的 F1..F9 / Ctrl+F1..F9 与本应用既有快捷键（帮助/编辑/插入时间等）冲突，
+    // 因此默认改为 Ctrl+Alt+1..9 与 Ctrl+Shift+Alt+1..9，避开默认冲突。
+    static ALL: OnceLock<Vec<CommandSpec>> = OnceLock::new();
+    ALL.get_or_init(|| {
+        let mut all = COMMANDS.to_vec();
+        for n in 1..=18u8 {
+            let key: &'static str = Box::leak(format!("patterns.apply_{n}").into_boxed_str());
+            let label: &'static str = Box::leak(format!("应用样式模式 {n}").into_boxed_str());
+            let default_text = if n <= 9 {
+                format!("Ctrl+Alt+{n}")
+            } else {
+                format!("Ctrl+Shift+Alt+{}", n - 9)
+            };
+            let shortcut: &'static str = Box::leak(default_text.into_boxed_str());
+            let defaults: &'static [&'static str] = Box::leak(Box::new([shortcut]));
+            all.push(CommandSpec {
+                id: CommandId::ApplyPattern(n),
+                key,
+                label,
+                category: Category::Edit,
+                context: CommandContext::Canvas,
+                defaults,
+            });
+        }
+        all
+    })
 }
 
 /// T47：该命令是否会修改文档（只读模式下禁用并在命令面板显示原因）。
@@ -1061,6 +1090,7 @@ pub(crate) fn is_mutating(id: CommandId) -> bool {
             | CommandId::Demote
             | CommandId::StyleBrushApply
             | CommandId::StyleBrushApplyLevel
+            | CommandId::ApplyPattern(_)
             | CommandId::CloneBranch
             | CommandId::DetachClone
             | CommandId::LinkManager

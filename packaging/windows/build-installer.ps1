@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
   用 Inno Setup 构建 freemind-rs 的 Windows 按用户安装包（T81）。
@@ -69,7 +69,7 @@ while ($numericParts.Count -lt 4) { $numericParts += 0 }
 $numericVersion = ($numericParts[0..3] -join '.')
 
 $exePath = Join-Path $RepoRoot 'target\release\freemind-rs.exe'
-foreach ($required in @($exePath, (Join-Path $RepoRoot 'assets\demo.mm'), (Join-Path $RepoRoot 'README.md'), (Join-Path $RepoRoot 'LICENSE'), (Join-Path $PSScriptRoot 'freemind-rs.iss'))) {
+foreach ($required in @($exePath, (Join-Path $RepoRoot 'assets\demo.mm'), (Join-Path $RepoRoot 'assets\app-icon.ico'), (Join-Path $RepoRoot 'README.md'), (Join-Path $RepoRoot 'LICENSE'), (Join-Path $PSScriptRoot 'freemind-rs.iss'))) {
     if (-not (Test-Path -LiteralPath $required)) {
         throw "缺少安装包输入：$required（可先运行 cargo build --release --locked）"
     }

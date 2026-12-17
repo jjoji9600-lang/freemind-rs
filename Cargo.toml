@@ -51,6 +51,10 @@ arboard = "3.7"
 # winit 的 Android GameActivity 胶水通过 eframe 特性引入；此处提供 run_android_ui 的参数类型 AndroidApp
 android-activity = "0.6"
 
+[target.'cfg(windows)'.build-dependencies]
+# 将 assets/app-icon.ico 编译进 Windows exe 资源（资源管理器、快捷方式与安装器使用）。
+embed-resource = "3"
+
 [profile.release]
 opt-level = "z"
 lto = true

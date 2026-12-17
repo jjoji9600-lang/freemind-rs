@@ -48,6 +48,12 @@ mod zh;
 
 use std::path::{Path, PathBuf};
 
+/// 应用窗口/任务栏图标（与 Windows exe 资源、Android 启动器共用同一 logo）。
+fn app_icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/app-icon.png"))
+        .expect("内置应用图标 PNG 无效")
+}
+
 /// 桌面入口：解析命令行参数，执行 CLI 导出/帮助/性能工具，或启动 GUI。
 pub fn run_desktop() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -93,6 +99,7 @@ pub fn run_desktop() -> eframe::Result<()> {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([720.0, 480.0])
+            .with_icon(app_icon())
             .with_title("思维导图 - freemind-rs"),
         ..Default::default()
     };

@@ -1,4 +1,4 @@
-﻿; freemind-rs — Windows 按用户（免管理员）安装包脚本（Inno Setup 6.3+，CI 固定使用 6.7.3）。
+; freemind-rs — Windows 按用户（免管理员）安装包脚本（Inno Setup 6.3+，CI 固定使用 6.7.3）。
 ;
 ; 设计与边界（T81）：
 ;   * 仅按当前用户安装到 %LOCALAPPDATA%\Programs\freemind-rs，不写 HKLM，不需要管理员权限；
@@ -54,6 +54,8 @@ OutputDir={#OutputDir}
 OutputBaseFilename=freemind-rs-{#AppVersion}-windows-x86_64-setup
 UninstallDisplayName=freemind-rs {#AppVersion}
 UninstallDisplayIcon={app}\freemind-rs.exe
+; 安装包自身使用与 freemind-rs.exe 相同的应用图标；快捷方式显式指定 exe 图标。
+SetupIconFile=..\..\assets\app-icon.ico
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
@@ -82,8 +84,8 @@ Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\assets\fonts\OFL-NotoSansSC.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\freemind-rs"; Filename: "{app}\freemind-rs.exe"
-Name: "{autodesktop}\freemind-rs"; Filename: "{app}\freemind-rs.exe"; Tasks: desktopicon
+Name: "{autoprograms}\freemind-rs"; Filename: "{app}\freemind-rs.exe"; IconFilename: "{app}\freemind-rs.exe"
+Name: "{autodesktop}\freemind-rs"; Filename: "{app}\freemind-rs.exe"; Tasks: desktopicon; IconFilename: "{app}\freemind-rs.exe"
 
 [Run]
 Filename: "{app}\freemind-rs.exe"; Description: "运行 freemind-rs"; Flags: nowait postinstall skipifsilent

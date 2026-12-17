@@ -1,0 +1,2086 @@
+//! 顶栏、标签栏、文件/编辑/视图菜单与底部状态栏。
+
+use super::*;
+
+impl FreemindApp {
+    // -----------------------------------------------------------------------
+    // 顶部菜单栏与工具栏
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn top_bar(&mut self, ctx: &Context) {
+        let lang = self.ui_lang();
+        // Android 上把系统状态栏/挖孔安全区计入面板内边距，菜单与工具栏不再被系统 UI 遮挡。
+        let mut frame = egui::Frame::side_top_panel(&ctx.style());
+        crate::platform::apply_safe_area(
+            &mut frame,
+            crate::platform::safe_area_insets(ctx),
+            true,
+            false,
+        );
+        egui::TopBottomPanel::top("toolbar")
+            .frame(frame)
+            .show(ctx, |ui| {
+                egui::menu::bar(ui, |ui| {
+                    ui.menu_button(tr(lang, "文件"), |ui| self.file_menu(ui, ctx));
+                    ui.menu_button(tr(lang, "编辑"), |ui| self.edit_menu(ui, ctx));
+                    ui.menu_button(tr(lang, "视图"), |ui| self.view_menu(ui, ctx));
+                    ui.menu_button(tr(lang, "帮助"), |ui| {
+                        if ui
+                            .button(format!(
+                                "{}{}",
+                                tr(lang, "快捷键与操作"),
+                                self.key_hint(CommandId::Help)
+                            ))
+                            .clicked()
+                        {
+                            self.show_help = true;
+                            ui.close_menu();
+                        }
+                        if ui.button(tr(lang, "关于")).clicked() {
+                            self.show_about = true;
+                            ui.close_menu();
+                        }
+                    });
+
+                    ui.separator();
+                    let has_sel = self.selected.is_some();
+                    if ui
+                        .add_enabled(has_sel, egui::Button::new(tr(lang, "＋ 子节点")))
+                        .on_hover_text(self.all_keys_text(CommandId::AddChild))
+                        .clicked()
+                    {
+                        self.add_child_node(ctx);
+                    }
+                    if ui
+                        .add_enabled(has_sel, egui::Button::new(tr(lang, "＋ 兄弟")))
+                        .on_hover_text("Enter")
+                        .clicked()
+                    {
+                        self.add_sibling_node(ctx);
+                    }
+                    if ui
+                        .add_enabled(has_sel, egui::Button::new(tr(lang, "删除")))
+                        .on_hover_text("Delete")
+                        .clicked()
+                    {
+                        self.delete_selected(ctx);
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(!self.undo.is_empty(), egui::Button::new(tr(lang, "撤销")))
+                        .on_hover_text(self.all_keys_text(CommandId::Undo))
+                        .clicked()
+                    {
+                        self.do_undo(ctx);
+                    }
+                    if ui
+                        .add_enabled(!self.redo.is_empty(), egui::Button::new(tr(lang, "重做")))
+                        .on_hover_text(self.all_keys_text(CommandId::Redo))
+                        .clicked()
+                    {
+                        self.do_redo(ctx);
+                    }
+                    ui.separator();
+                    if ui
+                        .button(tr(lang, "适应窗口"))
+                        .on_hover_text(self.all_keys_text(CommandId::FitView))
+                        .clicked()
+                    {
+                        self.fit_pending = true;
+                    }
+                    if ui
+                        .button(tr(lang, "逐层收起"))
+                        .on_hover_text(tr(
+                            lang,
+                            "从最外层开始逐层向内收起一层；多次点击直到只剩根节点展开",
+                        ))
+                        .clicked()
+                    {
+                        self.fold_one_level(ctx);
+                    }
+                    if ui
+                        .button(tr(lang, "逐层展开"))
+                        .on_hover_text(tr(
+                            lang,
+                            "从最内侧开始逐层向外展开一层；多次点击可逐层展开整张导图",
+                        ))
+                        .clicked()
+                    {
+                        self.unfold_one_level(ctx);
+                    }
+                    if ui
+                        .selectable_label(self.search.open, tr(lang, "🔍 搜索"))
+                        .on_hover_text(tr_fmt(
+                            lang,
+                            "{} 查找；{} 查找替换",
+                            &[
+                                &self.primary_key_text(CommandId::Find),
+                                &self.primary_key_text(CommandId::Replace),
+                            ],
+                        ))
+                        .clicked()
+                    {
+                        if self.search.open {
+                            // T22：关闭搜索时统一恢复临时展开的折叠状态。
+                            self.close_search();
+                        } else {
+                            self.open_search();
+                        }
+                    }
+                    // T23：条件过滤入口（窗口内可编辑条件、AND/OR、保存/加载预设与清除）
+                    let filter_label = if self.filter.active {
+                        crate::ui_fmt!("{}·{}", tr(lang, "筛选"), self.filter.matches.len())
+                    } else {
+                        tr(lang, "筛选").to_string()
+                    };
+                    if ui
+                        .selectable_label(self.filter.open, filter_label)
+                        .on_hover_text(tr(lang, "条件过滤：图标 / 颜色 / 时间 / 属性（AND/OR）"))
+                        .clicked()
+                    {
+                        self.filter.open = !self.filter.open;
+                    }
+                    if ui
+                        .selectable_label(self.prefs.show_outline, tr(lang, "大纲"))
+                        .on_hover_text(tr(lang, "显示/隐藏左侧大纲树"))
+                        .clicked()
+                    {
+                        self.prefs.show_outline = !self.prefs.show_outline;
+                        self.prefs.save();
+                    }
+                    if ui
+                        .selectable_label(self.outline_mode, tr(lang, "大纲编辑"))
+                        .on_hover_text(
+                            tr(lang, "独占大纲编辑（T48）：行内改名、Enter 新增、Tab/Shift+Tab 降/升级、多行粘贴与拖动排序"),
+                        )
+                        .clicked()
+                    {
+                        self.set_outline_mode(!self.outline_mode, ctx);
+                    }
+                    let can_focus = self.focus_root.is_some()
+                        || self
+                            .selected
+                            .map(|id| id != self.map.root.id && self.map.find(id).is_some())
+                            .unwrap_or(false);
+                    if ui
+                        .add_enabled(can_focus, egui::Button::new(tr(lang, "专注")))
+                        .on_hover_text(tr(lang, "以主选节点为临时根专注查看；不改原树，Esc 退出还原视图"))
+                        .clicked()
+                    {
+                        if self.focus_root.is_some() {
+                            self.exit_focus(ctx);
+                        } else {
+                            self.enter_focus(ctx);
+                        }
+                    }
+                    if ui
+                        .selectable_label(self.prefs.show_inspector, tr(lang, "样式"))
+                        .on_hover_text(tr(lang, "显示/隐藏右侧节点属性与样式面板"))
+                        .clicked()
+                    {
+                        self.prefs.show_inspector = !self.prefs.show_inspector;
+                        self.prefs.save();
+                    }
+                    if ui
+                        .selectable_label(self.prefs.show_notes_panel, crate::i18n::trc("备注"))
+                        .on_hover_text(crate::i18n::trc("显示/隐藏底部常驻富文本备注面板（T28）"))
+                        .clicked()
+                    {
+                        let visible = !self.prefs.show_notes_panel;
+                        self.set_notes_panel_visible(visible, ctx);
+                    }
+                    // FreeMind 风格图标小窗入口：点击直接开关常驻小窗，内部单击图标即可连续增删。
+                    if ui
+                        .selectable_label(self.show_icon_picker, tr(lang, "图标"))
+                        .on_hover_text(format!(
+                            "{}{}",
+                            tr(
+                                lang,
+                                "打开图标选择器小窗：点击图标即可添加或移除，可连续点选多个"
+                            ),
+                            self.key_hint(CommandId::ShowIconPicker)
+                        ))
+                        .clicked()
+                    {
+                        self.show_icon_picker = !self.show_icon_picker;
+                    }
+
+                    // 右侧显示当前文件名
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.prefs.read_only {
+                            ui.label(
+                                egui::RichText::new(tr(lang, "只读"))
+                                    .color(Color32::from_rgb(0xd9, 0x77, 0x06))
+                                    .strong(),
+                            )
+                            .on_hover_text(tr(lang, "只读模式：禁止修改、撤销重做与保存；在「视图」菜单关闭"));
+                        }
+                        if self.outline_mode {
+                            ui.label(
+                                egui::RichText::new(tr(lang, "大纲编辑"))
+                                    .color(theme::SELECTION)
+                                    .strong(),
+                            );
+                        }
+                        if self.focus_root.is_some() {
+                            ui.label(
+                                egui::RichText::new(tr(lang, "专注"))
+                                    .color(theme::SELECTION)
+                                    .strong(),
+                            );
+                        }
+                        if self.fullscreen {
+                            ui.label(egui::RichText::new(tr(lang, "全屏")).color(self.prefs.theme.text_muted()));
+                        }
+                        let name = self
+                            .file_path
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| tr(lang, "未命名").to_string());
+                        ui.label(
+                            egui::RichText::new(if self.dirty {
+                                format!("{name} *")
+                            } else {
+                                name
+                            })
+                            .color(self.prefs.theme.text_muted()),
+                        );
+                    });
+                });
+            });
+
+        // T25：标签页栏紧贴工具栏下方，显示全部已打开文档、固定标记与未保存星号。
+        let mut tab_frame = egui::Frame::side_top_panel(&ctx.style());
+        crate::platform::apply_safe_area(
+            &mut tab_frame,
+            crate::platform::safe_area_insets(ctx),
+            false,
+            false,
+        );
+        egui::TopBottomPanel::top("tabbar")
+            .frame(tab_frame)
+            .show(ctx, |ui| self.tab_bar(ui, ctx));
+    }
+
+    /// 标签页栏（T25）：点击切换、拖拽排序、右键固定/关闭、× 关闭、＋ 新建、
+    /// ↺ 恢复关闭的标签页。标签显示文件名（未命名为“未命名”）、固定图标与未保存星号。
+    pub(crate) fn tab_bar(&mut self, ui: &mut Ui, ctx: &Context) {
+        let lang = self.ui_lang();
+        #[derive(Clone)]
+        struct TabView {
+            title: String,
+            tooltip: String,
+            pinned: bool,
+            selected: bool,
+            /// T26：该标签页正显示在另一窗格
+            other_pane: bool,
+        }
+        /// 拖拽排序载荷：来源标签页索引。
+        #[derive(Clone, Copy)]
+        struct TabDrag {
+            from: usize,
+        }
+        // 绘制前收集显示信息；闭包内只操作局部变量，动作在闭包结束后统一执行。
+        let other_idx = self.split_other_idx();
+        let split_active = self.split_enabled();
+        let active_idx = self.tabs.active;
+        let views: Vec<TabView> = (0..self.tabs.entries.len())
+            .map(|i| {
+                let pinned = self.tabs.entries[i].pinned;
+                let dirty = self.tab_dirty(i);
+                let other_pane = Some(i) == other_idx;
+                TabView {
+                    title: format!(
+                        "{}{}{}{}",
+                        if pinned { "📌 " } else { "" },
+                        if other_pane { "◧ " } else { "" },
+                        self.tab_display_name(i),
+                        if dirty { " *" } else { "" }
+                    ),
+                    tooltip: if other_pane {
+                        format!("{}（{}）", self.tab_tooltip(i), tr(lang, "显示在另一窗格"))
+                    } else {
+                        self.tab_tooltip(i)
+                    },
+                    pinned,
+                    selected: i == self.tabs.active,
+                    other_pane,
+                }
+            })
+            .collect();
+        let has_closed = !self.tabs.closed.is_empty();
+        let close_hint = self.all_keys_hint(CommandId::CloseTab);
+        let reopened_hint = self.all_keys_hint(CommandId::ReopenTab);
+        let new_hint = self.key_hint(CommandId::New);
+        let mut clicked: Option<usize> = None;
+        let mut close: Option<usize> = None;
+        let mut pin_toggle: Option<usize> = None;
+        let mut new_tab = false;
+        let mut reopen = false;
+        let mut moved: Option<(usize, usize, bool)> = None;
+        // T26：标签页右键菜单动作
+        let mut other_for_tab: Option<usize> = None;
+        let mut toggle_split: Option<bool> = None;
+        let mut rects: Vec<egui::Rect> = Vec::new();
+        egui::ScrollArea::horizontal()
+            .id_salt("tabbar_scroll")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for (i, view) in views.iter().enumerate() {
+                        let drag_id = egui::Id::new(("tab_drag", i));
+                        let resp = ui.dnd_drag_source(drag_id, TabDrag { from: i }, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                let label = ui
+                                    .selectable_label(view.selected, &view.title)
+                                    .on_hover_text(&view.tooltip);
+                                if label.clicked() {
+                                    clicked = Some(i);
+                                }
+                                // 右键菜单：固定/取消固定、关闭（固定标签页仍可通过菜单关闭？
+                                // 否：固定标签页不提供关闭，需先取消固定）。
+                                let _ = label.context_menu(|ui| {
+                                    let pin_label = if view.pinned {
+                                        tr(lang, "取消固定标签页")
+                                    } else {
+                                        tr(lang, "固定标签页")
+                                    };
+                                    if ui.button(pin_label).clicked() {
+                                        pin_toggle = Some(i);
+                                        ui.close_menu();
+                                    }
+                                    if !view.pinned
+                                        && ui
+                                            .button(format!(
+                                                "{}{close_hint}",
+                                                tr(lang, "关闭标签页")
+                                            ))
+                                            .clicked()
+                                    {
+                                        close = Some(i);
+                                        ui.close_menu();
+                                    }
+                                    // T26：与分屏交互——把本标签页放到另一窗格显示 / 开启或关闭分屏。
+                                    ui.separator();
+                                    if split_active {
+                                        if i != active_idx
+                                            && !view.other_pane
+                                            && ui.button(tr(lang, "在另一窗格显示")).clicked()
+                                        {
+                                            other_for_tab = Some(i);
+                                            ui.close_menu();
+                                        }
+                                        if ui.button(tr(lang, "关闭分屏")).clicked() {
+                                            toggle_split = Some(false);
+                                            ui.close_menu();
+                                        }
+                                    } else if i != active_idx
+                                        && ui.button(tr(lang, "在另一窗格打开（分屏）")).clicked()
+                                    {
+                                        other_for_tab = Some(i);
+                                        ui.close_menu();
+                                    } else if i == active_idx
+                                        && ui.button(tr(lang, "开启左右分屏")).clicked()
+                                    {
+                                        toggle_split = Some(true);
+                                        ui.close_menu();
+                                    }
+                                });
+                                if view.pinned {
+                                    ui.label("📌").on_hover_text(tr_fmt(
+                                        lang,
+                                        "已固定：不会随 {} 关闭，排在最前",
+                                        &[&self.primary_key_text(CommandId::CloseTab)],
+                                    ));
+                                } else if ui
+                                    .small_button("×")
+                                    .on_hover_text(format!(
+                                        "{}{close_hint}",
+                                        tr(lang, "关闭标签页")
+                                    ))
+                                    .clicked()
+                                {
+                                    close = Some(i);
+                                }
+                            });
+                        });
+                        rects.push(resp.response.rect);
+                    }
+                    if ui
+                        .button("＋")
+                        .on_hover_text(format!("{}{new_hint}", tr(lang, "新建标签页")))
+                        .clicked()
+                    {
+                        new_tab = true;
+                    }
+                    if has_closed
+                        && ui
+                            .button("↺")
+                            .on_hover_text(format!(
+                                "{}{reopened_hint}",
+                                tr(lang, "恢复关闭的标签页")
+                            ))
+                            .clicked()
+                    {
+                        reopen = true;
+                    }
+                });
+            });
+        // 拖拽释放：指针位于标签栏内时按各标签页中心决定插入位置；拖到栏外忽略。
+        if ctx.input(|i| i.pointer.any_released()) {
+            if let Some(payload) = egui::DragAndDrop::take_payload::<TabDrag>(ctx) {
+                if let Some(pos) = ctx.pointer_interact_pos() {
+                    if rects.iter().any(|r| r.contains(pos)) {
+                        if let Some((to, _)) =
+                            rects.iter().enumerate().find(|(_, r)| pos.x < r.center().x)
+                        {
+                            moved = Some((payload.from, to, false));
+                        } else if let Some(to) = rects.len().checked_sub(1) {
+                            moved = Some((payload.from, to, true));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((from, to, after)) = moved {
+            self.move_tab(from, to, after, ctx);
+        }
+        if let Some(i) = pin_toggle {
+            let new_pin = !views.get(i).map(|v| v.pinned).unwrap_or(false);
+            self.set_tab_pinned(i, new_pin, ctx);
+        }
+        if let Some(i) = clicked {
+            self.switch_tab(i, ctx);
+        }
+        if let Some(i) = close {
+            self.close_tab_request(i, ctx);
+        }
+        if let Some(i) = other_for_tab {
+            // 无分屏时以该标签页作为另一窗格开启分屏；已有分屏时替换另一窗格的文档。
+            self.set_split_other_tab(i, ctx);
+        }
+        if let Some(enabled) = toggle_split {
+            self.set_split_enabled(enabled, ctx);
+        }
+        if new_tab {
+            self.action_new(ctx);
+        }
+        if reopen {
+            self.reopen_closed_tab(ctx);
+        }
+    }
+
+    pub(in crate::ui) fn file_menu(&mut self, ui: &mut Ui, ctx: &Context) {
+        let lang = self.ui_lang();
+        if ui
+            .button(format!(
+                "{}{}",
+                tr(lang, "新建"),
+                self.key_hint(CommandId::New)
+            ))
+            .clicked()
+        {
+            self.action_new(ctx);
+            ui.close_menu();
+        }
+        // T34：从内置内容模板新建副本（会议 / 项目 / 学习 / SWOT）。
+        ui.menu_button(tr(lang, "从模板新建"), |ui| {
+            for kind in TemplateKind::ALL {
+                if ui
+                    .button(tr(lang, kind.label()))
+                    .on_hover_text(tr(lang, "基于内置模板创建一份新副本，不会修改模板"))
+                    .clicked()
+                {
+                    self.action_new_from_template(kind, ctx);
+                    ui.close_menu();
+                }
+            }
+        });
+        if ui
+            .button(format!(
+                "{}{}",
+                tr(lang, "打开…"),
+                self.key_hint(CommandId::Open)
+            ))
+            .clicked()
+        {
+            self.action_open(ctx);
+            ui.close_menu();
+        }
+        ui.separator();
+        // T25：标签页命令
+        if ui
+            .button(format!(
+                "{}{}",
+                tr(lang, "关闭标签页"),
+                self.key_hint(CommandId::CloseTab)
+            ))
+            .on_hover_text(tr(
+                lang,
+                crate::i18n::trc("关闭当前标签页；有未保存修改时先确认，固定标签页需先取消固定"),
+            ))
+            .clicked()
+        {
+            self.close_active_tab(ctx);
+            ui.close_menu();
+        }
+        let has_closed = !self.tabs.closed.is_empty();
+        if ui
+            .add_enabled(
+                has_closed,
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "恢复关闭的标签页"),
+                    self.key_hint(CommandId::ReopenTab)
+                )),
+            )
+            .on_hover_text(tr(lang, "重新打开最近关闭的标签页"))
+            .clicked()
+        {
+            self.reopen_closed_tab(ctx);
+            ui.close_menu();
+        }
+        let active_pinned = self
+            .tabs
+            .entries
+            .get(self.tabs.active)
+            .map(|t| t.pinned)
+            .unwrap_or(false);
+        if ui
+            .button(if active_pinned {
+                tr(lang, "取消固定当前标签页")
+            } else {
+                tr(lang, "固定当前标签页")
+            })
+            .on_hover_text(tr_fmt(
+                lang,
+                "固定标签页排在最前，且不会被 {} 直接关闭",
+                &[&self.primary_key_text(CommandId::CloseTab)],
+            ))
+            .clicked()
+        {
+            self.toggle_pin_active_tab(ctx);
+            ui.close_menu();
+        }
+        ui.separator();
+        let recent = self.prefs.recent_files.clone();
+        ui.menu_button(tr(lang, "最近打开"), |ui| {
+            if recent.is_empty() {
+                ui.label(
+                    egui::RichText::new(tr(lang, "（暂无记录）"))
+                        .color(self.prefs.theme.text_muted())
+                        .small(),
+                );
+            } else {
+                for path in &recent {
+                    let label = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.display().to_string());
+                    if ui
+                        .button(label)
+                        .on_hover_text(path.display().to_string())
+                        .clicked()
+                    {
+                        // T70：最近/收藏打开走后台线程读取+解析，不阻塞界面。
+                        self.open_path_async(path, ctx);
+                        ui.close_menu();
+                    }
+                }
+                ui.separator();
+                if ui.button(tr(lang, "清空最近记录")).clicked() {
+                    self.prefs.recent_files.clear();
+                    self.prefs.save();
+                    ui.close_menu();
+                }
+            }
+        });
+        // T25：收藏夹（与最近列表分开保存，不受最近记录清空影响）
+        let favorites = self.prefs.favorite_files.clone();
+        ui.menu_button(tr(lang, "收藏夹"), |ui| {
+            if favorites.is_empty() {
+                ui.label(
+                    egui::RichText::new(tr(lang, "（暂无收藏；可在下方收藏当前文件）"))
+                        .color(self.prefs.theme.text_muted())
+                        .small(),
+                );
+            } else {
+                for path in &favorites {
+                    let label = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.display().to_string());
+                    if ui
+                        .button(format!("★ {label}"))
+                        .on_hover_text(path.display().to_string())
+                        .clicked()
+                    {
+                        self.open_path_async(path, ctx);
+                        ui.close_menu();
+                    }
+                }
+                ui.separator();
+                if ui.button(tr(lang, "清空收藏")).clicked() {
+                    self.prefs.favorite_files.clear();
+                    self.prefs.save();
+                    ui.close_menu();
+                }
+            }
+        });
+        if let Some(current) = self.file_path.clone() {
+            let favorite = self.prefs.is_favorite(&current);
+            if ui
+                .button(if favorite {
+                    tr(lang, "取消收藏当前文件")
+                } else {
+                    tr(lang, "收藏当前文件")
+                })
+                .on_hover_text(current.display().to_string())
+                .clicked()
+            {
+                self.toggle_favorite_current(ctx);
+                ui.close_menu();
+            }
+        }
+        ui.separator();
+        if ui.button(tr(lang, "恢复草稿…")).clicked() {
+            if !self.reopen_draft_recovery() {
+                self.set_status(ctx, tr(lang, "没有发现可恢复的草稿"));
+            }
+            ui.close_menu();
+        }
+        if ui.button(tr(lang, "历史版本…")).clicked() {
+            self.open_history_view(ctx);
+            ui.close_menu();
+        }
+        if ui
+            .button(format!(
+                "{}{}",
+                tr(lang, "保存"),
+                self.key_hint(CommandId::Save)
+            ))
+            .clicked()
+        {
+            // T70：保存放入后台线程（资源迁移/风险确认等仍回退同步流程）。
+            self.save_document_async(ctx);
+            ui.close_menu();
+        }
+        if ui
+            .button(format!(
+                "{}{}",
+                tr(lang, "另存为…"),
+                self.key_hint(CommandId::SaveAs)
+            ))
+            .clicked()
+        {
+            self.save_as(ctx);
+            ui.close_menu();
+        }
+        ui.separator();
+        ui.menu_button(tr(lang, "导入"), |ui| {
+            if ui.button(tr(lang, "Markdown 大纲 (.md)…")).clicked() {
+                self.action_import(ctx, ImportKind::Markdown);
+                ui.close_menu();
+            }
+            if ui.button(tr(lang, "OPML 2.0 大纲 (.opml)…")).clicked() {
+                self.action_import(ctx, ImportKind::Opml);
+                ui.close_menu();
+            }
+            if ui.button(tr(lang, "JSON 数据 (.json)…")).clicked() {
+                self.action_import(ctx, ImportKind::Json);
+                ui.close_menu();
+            }
+            if ui.button(tr(lang, "CSV 表格数据 (.csv)…")).clicked() {
+                self.action_import(ctx, ImportKind::Csv);
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button(tr(lang, "TXT 缩进大纲 (.txt)…")).clicked() {
+                self.action_import(ctx, ImportKind::Txt);
+                ui.close_menu();
+            }
+            if ui.button(tr(lang, "结构化 HTML (.html)…")).clicked() {
+                self.action_import(ctx, ImportKind::Html);
+                ui.close_menu();
+            }
+            if ui.button(tr(lang, "目录树（预览后导入）…")).clicked() {
+                self.action_import(ctx, ImportKind::Directory);
+                ui.close_menu();
+            }
+            if ui.button(tr(lang, "XMind 文件 (.xmind)…")).clicked() {
+                self.action_import(ctx, ImportKind::Xmind);
+                ui.close_menu();
+            }
+        });
+        ui.menu_button(tr(lang, "导出"), |ui| {
+            if ui.button(tr(lang, "PNG 图片…")).clicked() {
+                self.open_export_dialog(ExportKind::Png);
+                ui.close_menu();
+            }
+            if ui.button(tr(lang, "JPEG 图片…")).clicked() {
+                self.open_export_dialog(ExportKind::Jpeg);
+                ui.close_menu();
+            }
+            if ui.button(tr(lang, "SVG 矢量图…")).clicked() {
+                self.open_export_dialog(ExportKind::Svg);
+                ui.close_menu();
+            }
+            // T57：矢量 PDF 导出；文字可选中复制、放大清晰，边/云框/图标为矢量。
+            if ui
+                .button(tr(lang, "PDF 文档…"))
+                .on_hover_text(tr(
+                    lang,
+                    "单页矢量 PDF：边/云框/图标为矢量，文字可选中复制；嵌入随包 OFL 中文字体子集",
+                ))
+                .clicked()
+            {
+                self.open_export_dialog(ExportKind::Pdf);
+                ui.close_menu();
+            }
+            if ui.button(tr(lang, "OPML 大纲…")).clicked() {
+                self.open_export_dialog(ExportKind::Opml);
+                ui.close_menu();
+            }
+            if ui.button(tr(lang, "Markdown 文档…")).clicked() {
+                self.open_export_dialog(ExportKind::Markdown);
+                ui.close_menu();
+            }
+            if ui.button(tr(lang, "离线 HTML 网页…")).clicked() {
+                self.open_export_dialog(ExportKind::Html);
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui
+                .button(tr(lang, "分支另存为 .mm…"))
+                .on_hover_text(tr(lang, "把当前选中分支保存为独立 .mm 文件；不改当前文档"))
+                .clicked()
+            {
+                self.export_selected_branch_mm(ctx);
+                ui.close_menu();
+            }
+            if ui
+                .button(tr(lang, "插入导图（.mm）…"))
+                .on_hover_text(tr(
+                    lang,
+                    crate::i18n::trc("把另一个 .mm 文件作为子树插入当前选中节点下；可一步撤销"),
+                ))
+                .clicked()
+            {
+                self.insert_map_dialog(ctx);
+                ui.close_menu();
+            }
+        });
+        ui.separator();
+        // T59/T60：打印预览与系统打印（A4/A3、横纵、边距、单页适配/多页拼接、页码范围与设备选择）
+        if ui
+            .button(format!(
+                "{}{}",
+                tr(lang, "打印预览…"),
+                self.key_hint(CommandId::PrintPreview)
+            ))
+            .on_hover_text(tr(
+                lang,
+                "预览每页真实内容；可输出多页 PDF 或发送到系统打印机（只读文档也可预览）",
+            ))
+            .clicked()
+        {
+            self.open_print_preview();
+            ui.close_menu();
+        }
+        ui.separator();
+        // T31：附件列表、资源迁移与 ZIP 打包/解包
+        if ui
+            .button(tr(lang, "图片与附件…"))
+            .on_hover_text(tr(
+                lang,
+                crate::i18n::trc("列出节点与备注引用的图片资源；可放大、重新定位、清理未引用文件、打包或解包 ZIP"),
+            ))
+            .clicked()
+        {
+            self.show_resources = true;
+            ui.close_menu();
+        }
+        if ui
+            .button(tr(lang, "打包为 ZIP…"))
+            .on_hover_text(tr(
+                lang,
+                crate::i18n::trc("把当前地图与引用的图片资源（相对路径）打包为一个 ZIP"),
+            ))
+            .clicked()
+        {
+            self.pack_current_zip(ctx);
+            ui.close_menu();
+        }
+        if ui
+            .button(tr(lang, "解包 ZIP…"))
+            .on_hover_text(tr(lang, "把 ZIP 解压到新目录并打开其中的 .mm 地图"))
+            .clicked()
+        {
+            self.unpack_zip_dialog(ctx);
+            ui.close_menu();
+        }
+        ui.separator();
+        if ui.button(tr(lang, "退出")).clicked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            ui.close_menu();
+        }
+    }
+
+    pub(in crate::ui) fn edit_menu(&mut self, ui: &mut Ui, ctx: &Context) {
+        let lang = self.ui_lang();
+        if ui
+            .add_enabled(
+                !self.replace_blocked(),
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "查找与替换"),
+                    self.key_hint(CommandId::Replace)
+                )),
+            )
+            .clicked()
+        {
+            self.open_replace();
+            ui.close_menu();
+        }
+        ui.separator();
+        if ui
+            .add_enabled(
+                !self.undo.is_empty(),
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "撤销"),
+                    self.key_hint(CommandId::Undo)
+                )),
+            )
+            .clicked()
+        {
+            self.do_undo(ctx);
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(
+                !self.redo.is_empty(),
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "重做"),
+                    self.key_hint(CommandId::Redo)
+                )),
+            )
+            .clicked()
+        {
+            self.do_redo(ctx);
+            ui.close_menu();
+        }
+        ui.separator();
+        let has_sel = self.selected.is_some();
+        let not_root = self
+            .selected
+            .map(|id| !self.map.is_root(id))
+            .unwrap_or(false);
+        let sel_valid = self.selected.filter(|id| self.map.find(*id).is_some());
+        let can_promote = sel_valid
+            .map(|id| self.map.can_promote(id))
+            .unwrap_or(false);
+        let can_demote = sel_valid.map(|id| self.map.can_demote(id)).unwrap_or(false);
+        let selected_ids = self.selected_ids();
+        let selected_count = selected_ids.len();
+        let can_delete = selected_ids.iter().any(|id| !self.map.is_root(*id));
+        let insert_parent_count = self.batch_top_level_selected().len();
+        let can_insert_parent = insert_parent_count > 0;
+        let copy_label = if selected_count > 1 {
+            format!(
+                "复制选中节点（{selected_count} 个）{}",
+                self.key_hint(CommandId::Copy)
+            )
+        } else {
+            format!("复制子树{}", self.key_hint(CommandId::Copy))
+        };
+        let cut_label = if selected_count > 1 {
+            format!(
+                "剪切选中节点（{selected_count} 个）{}",
+                self.key_hint(CommandId::Cut)
+            )
+        } else {
+            format!("剪切子树{}", self.key_hint(CommandId::Cut))
+        };
+        let paste_label = if self.clipboard.len() > 1 {
+            format!(
+                "粘贴 {} 个节点为子节点{}",
+                self.clipboard.len(),
+                self.key_hint(CommandId::Paste)
+            )
+        } else {
+            format!("粘贴为子节点{}", self.key_hint(CommandId::Paste))
+        };
+        let insert_parent_label = if insert_parent_count > 1 {
+            crate::ui_fmt!("插入共同父节点（{insert_parent_count} 个）")
+        } else {
+            crate::i18n::trc("插入父节点").to_string()
+        };
+        ui.menu_button(tr(lang, "选择"), |ui| {
+            if ui
+                .button(format!(
+                    "{}{}",
+                    tr(lang, "全选"),
+                    self.key_hint(CommandId::SelectAll)
+                ))
+                .clicked()
+            {
+                self.select_all_nodes(ctx);
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(not_root, egui::Button::new(tr(lang, "选同级（全部兄弟）")))
+                .clicked()
+            {
+                self.select_siblings(ctx);
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(has_sel, egui::Button::new(tr(lang, "直接孩子（仅下一层）")))
+                .clicked()
+            {
+                self.select_direct_children(ctx);
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(
+                    has_sel,
+                    egui::Button::new(tr(lang, "整分支（含自身及全部后代）")),
+                )
+                .clicked()
+            {
+                self.select_branch(ctx);
+                ui.close_menu();
+            }
+        });
+        ui.separator();
+        if ui
+            .add_enabled(has_sel, egui::Button::new(copy_label))
+            .clicked()
+        {
+            self.copy_selected(ctx);
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(
+                has_sel,
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "复制节点纯文字"),
+                    self.key_hint(CommandId::CopyText)
+                )),
+            )
+            .clicked()
+        {
+            self.copy_selected_text(ctx);
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(
+                not_root,
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "快速复制分支"),
+                    self.key_hint(CommandId::Duplicate)
+                )),
+            )
+            .clicked()
+        {
+            self.duplicate_selected_branch(ctx);
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(can_delete, egui::Button::new(cut_label))
+            .clicked()
+        {
+            self.cut_selected(ctx);
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(
+                has_sel && !self.clipboard.is_empty(),
+                egui::Button::new(paste_label),
+            )
+            .clicked()
+        {
+            self.paste_into_selected(ctx, None);
+            ui.close_menu();
+        }
+        ui.separator();
+        if ui
+            .add_enabled(
+                has_sel,
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "添加子节点"),
+                    self.all_keys_hint(CommandId::AddChild)
+                )),
+            )
+            .clicked()
+        {
+            self.add_child_node(ctx);
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(
+                has_sel,
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "添加兄弟节点"),
+                    self.all_keys_hint(CommandId::AddSibling)
+                )),
+            )
+            .clicked()
+        {
+            self.add_sibling_node(ctx);
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(
+                has_sel,
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "在上方插入兄弟节点"),
+                    self.all_keys_hint(CommandId::AddSiblingBefore)
+                )),
+            )
+            .clicked()
+        {
+            self.add_sibling_before_node(ctx);
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(can_insert_parent, egui::Button::new(insert_parent_label))
+            .clicked()
+        {
+            self.insert_parent_node(ctx);
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(
+                can_promote,
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "升一级"),
+                    self.key_hint(CommandId::Promote)
+                )),
+            )
+            .clicked()
+        {
+            self.promote_selected(ctx);
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(
+                can_demote,
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "降一级"),
+                    self.key_hint(CommandId::Demote)
+                )),
+            )
+            .clicked()
+        {
+            self.demote_selected(ctx);
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(
+                has_sel,
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "重命名"),
+                    self.key_hint(CommandId::EditNode)
+                )),
+            )
+            .clicked()
+        {
+            if let Some(id) = self.selected {
+                self.edit_node(id, ctx);
+            }
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(has_sel, egui::Button::new(tr(lang, "编辑富文本…")))
+            .clicked()
+        {
+            if let Some(id) = self.selected {
+                self.open_rich_editor(id, ctx);
+            }
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(has_sel, egui::Button::new(tr(lang, "插入图片…")))
+            .on_hover_text(tr(
+                lang,
+                crate::i18n::trc(crate::i18n::trc(
+                    "把本地图片插入当前选中节点的富文本（未保存时暂存，保存生成 images/ 相对路径）",
+                )),
+            ))
+            .clicked()
+        {
+            if let Some(path) =
+                crate::platform::pick_file(tr(lang, "插入图片"), crate::media::IMAGE_EXTS)
+            {
+                self.insert_image_file_into_selected(&path, ctx);
+            }
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(
+                has_sel,
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "插入当前时间 (UTC)"),
+                    self.key_hint(CommandId::InsertTime)
+                )),
+            )
+            .clicked()
+        {
+            self.insert_current_time(ctx);
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(
+                not_root,
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "上移同级顺序"),
+                    self.key_hint(CommandId::MoveUp)
+                )),
+            )
+            .clicked()
+        {
+            self.move_selected_sibling(ctx, -1);
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(
+                not_root,
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "下移同级顺序"),
+                    self.key_hint(CommandId::MoveDown)
+                )),
+            )
+            .clicked()
+        {
+            self.move_selected_sibling(ctx, 1);
+            ui.close_menu();
+        }
+        if has_sel && not_root {
+            ui.menu_button(tr(lang, "排序同级节点"), |ui| {
+                for mode in [ChildSort::Text, ChildSort::Natural, ChildSort::Date] {
+                    if ui.button(mode.label()).clicked() {
+                        self.sort_siblings(mode, ctx);
+                        ui.close_menu();
+                    }
+                }
+            });
+        }
+        if has_sel {
+            ui.menu_button(tr(lang, "排序子节点"), |ui| {
+                for mode in [ChildSort::Text, ChildSort::Natural, ChildSort::Date] {
+                    if ui.button(mode.label()).clicked() {
+                        self.sort_selected_children(mode, ctx);
+                        ui.close_menu();
+                    }
+                }
+            });
+        }
+        if ui
+            .add_enabled(has_sel, egui::Button::new(tr(lang, "合并相邻同级节点")))
+            .on_hover_text(tr(
+                lang,
+                crate::i18n::trc(crate::i18n::trc(
+                    "单选时与下一个同级合并；多选时合并连续的同级节点；备注冲突先预览",
+                )),
+            ))
+            .clicked()
+        {
+            self.merge_selected_siblings(ctx);
+            ui.close_menu();
+        }
+        let delete_label = if selected_count > 1 {
+            format!(
+                "删除选中节点（{} 个）{}",
+                selected_count,
+                self.key_hint(CommandId::Delete)
+            )
+        } else {
+            format!(
+                "{}{}",
+                tr(lang, "删除节点"),
+                self.key_hint(CommandId::Delete)
+            )
+        };
+        if ui
+            .add_enabled(can_delete, egui::Button::new(delete_label))
+            .clicked()
+        {
+            self.delete_selected(ctx);
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(
+                not_root,
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "删除节点但保留孩子"),
+                    self.all_keys_hint(CommandId::DeleteKeepChildren)
+                )),
+            )
+            .on_hover_text(tr(
+                lang,
+                crate::i18n::trc(crate::i18n::trc(
+                    "把直接孩子按原顺序提升到该节点位置；仅作用于主选节点，根节点不可用",
+                )),
+            ))
+            .clicked()
+        {
+            self.delete_selected_keep_children(ctx);
+            ui.close_menu();
+        }
+        if selected_count > 0 {
+            ui.menu_button(
+                crate::ui_fmt!("批量改色（{} 个）", selected_count),
+                |ui| {
+                    if ui.button(tr(lang, "恢复默认背景")).clicked() {
+                        self.set_selected_background(None, ctx);
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    for (label, hex) in theme::PRESET_COLORS {
+                        if ui.button(crate::i18n::trc(label)).clicked() {
+                            self.set_selected_background(Some(*hex), ctx);
+                            ui.close_menu();
+                        }
+                    }
+                },
+            );
+        }
+        // T33：格式刷与按层级规则入口（与右侧样式面板共用同一领域方法）。
+        ui.menu_button(crate::i18n::trc("格式刷"), |ui| {
+            let source = self.selected;
+            if ui
+                .add_enabled(
+                    source.is_some(),
+                    egui::Button::new(crate::i18n::trc("复制选中节点样式")),
+                )
+                .clicked()
+            {
+                if let Some(id) = source {
+                    self.copy_node_style(id, ctx);
+                }
+                ui.close_menu();
+            }
+            if let Some(brush) = self.style_brush.as_ref() {
+                let label = brush.source_label.clone();
+                let depth = brush.source_depth + 1;
+                ui.label(
+                    egui::RichText::new(crate::ui_fmt!("来源：{label}（第 {depth} 层）")).small(),
+                );
+                let targets = self.style_brush_targets(false).len();
+                let level_targets = self.style_brush_targets(true).len();
+                if ui
+                    .add_enabled(
+                        targets > 0,
+                        egui::Button::new(crate::ui_fmt!("套用到选中（{targets}）")),
+                    )
+                    .clicked()
+                {
+                    self.apply_style_to_selected(ctx, false);
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(
+                        level_targets > 0,
+                        egui::Button::new(crate::ui_fmt!("按层级套用到选中（{level_targets}）")),
+                    )
+                    .on_hover_text(crate::i18n::trc("只作用于当前明确选区中与来源同层级的节点"))
+                    .clicked()
+                {
+                    self.apply_style_to_selected(ctx, true);
+                    ui.close_menu();
+                }
+                if ui.button(crate::i18n::trc("取消格式刷")).clicked() {
+                    self.clear_style_brush(ctx);
+                    ui.close_menu();
+                }
+                ui.separator();
+            }
+            let selected_count = self.selected_ids().len();
+            if ui
+                .add_enabled(
+                    selected_count > 0,
+                    egui::Button::new(crate::ui_fmt!("批量清除选中外观（{selected_count} 个）")),
+                )
+                .on_hover_text(crate::i18n::trc("只清除当前明确选区的自定义外观，一次撤销"))
+                .clicked()
+            {
+                self.clear_selected_appearance(ctx);
+                ui.close_menu();
+            }
+        });
+        // N-01：命名物理样式模式（FreeMind patterns.xml）：菜单列出全部模式，
+        // 前 18 个槽位显示命令表快捷键；与 T33 格式刷（临时复制外观）职责分开。
+        ui.menu_button(crate::i18n::trc("样式模式"), |ui| {
+            let path = self.pattern_store_path();
+            let snap = crate::patterns::store_snapshot(ui.ctx(), &path);
+            if let Some(err) = &snap.error {
+                ui.label(egui::RichText::new(err).small().color(theme::SEARCH_MATCH));
+            } else if snap.library.patterns.is_empty() {
+                ui.label(
+                    egui::RichText::new(crate::i18n::trc("暂无样式模式"))
+                        .small()
+                        .color(self.prefs.theme.text_muted()),
+                );
+            } else {
+                for (slot, pattern) in snap.library.patterns.iter().enumerate() {
+                    let base = crate::ui_fmt!("应用：{}", &pattern.name);
+                    let label = match crate::patterns::slot_command(slot) {
+                        Some(id) => format!("{}{}", base, self.key_hint(id)),
+                        None => base,
+                    };
+                    if ui.button(label).clicked() {
+                        self.apply_pattern_slot(slot, ctx);
+                        ui.close_menu();
+                    }
+                }
+                if snap.library.patterns.len() > 18 {
+                    ui.label(
+                        egui::RichText::new(crate::i18n::trc(
+                            "仅前 18 个样式模式有快捷键；更多可在管理窗口查看",
+                        ))
+                        .small()
+                        .color(self.prefs.theme.text_muted()),
+                    );
+                }
+                ui.separator();
+            }
+            if ui.button(crate::i18n::trc("管理样式模式…")).clicked() {
+                crate::patterns::open_manager(ui.ctx(), &self.pattern_store_path());
+                ui.close_menu();
+            }
+        });
+        ui.separator();
+        if ui
+            .button(format!(
+                "{}{}",
+                tr(lang, "查找节点"),
+                self.key_hint(CommandId::Find)
+            ))
+            .clicked()
+        {
+            self.open_search();
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(
+                has_sel,
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "折叠/展开"),
+                    self.key_hint(CommandId::ToggleFold)
+                )),
+            )
+            .clicked()
+        {
+            self.toggle_fold(ctx);
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(
+                has_sel,
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "编辑备注与链接"),
+                    self.key_hint(CommandId::EditNote)
+                )),
+            )
+            .clicked()
+        {
+            self.open_note_editor(ctx);
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(
+                has_sel,
+                egui::Button::new(format!(
+                    "{}{}",
+                    tr(lang, "打开节点链接"),
+                    self.key_hint(CommandId::OpenLink)
+                )),
+            )
+            .clicked()
+        {
+            self.open_link(ctx);
+            ui.close_menu();
+        }
+        ui.separator();
+        ui.menu_button(tr(lang, "链接与导航"), |ui| {
+            if ui
+                .add_enabled(has_sel, egui::Button::new(tr(lang, "链接管理…")))
+                .clicked()
+            {
+                self.open_link_editor(ctx);
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(
+                    has_sel,
+                    egui::Button::new(tr(lang, "复制节点链接（图内 #ID）")),
+                )
+                .clicked()
+            {
+                self.copy_node_link_local(ctx);
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(
+                    has_sel,
+                    egui::Button::new(tr(lang, "复制跨图相对链接（文件名.mm#ID）")),
+                )
+                .clicked()
+            {
+                self.copy_node_link_cross_map(ctx);
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui
+                .add_enabled(
+                    !self.link_history.back.is_empty(),
+                    egui::Button::new(tr(lang, "链接后退 (Ctrl+Shift+←)")),
+                )
+                .clicked()
+            {
+                self.link_back(ctx);
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(
+                    !self.link_history.forward.is_empty(),
+                    egui::Button::new(tr(lang, "链接前进 (Ctrl+Shift+→)")),
+                )
+                .clicked()
+            {
+                self.link_forward(ctx);
+                ui.close_menu();
+            }
+            ui.separator();
+            let has_arrows = sel_valid
+                .and_then(|id| self.map.find(id))
+                .map(|n| !n.arrowlinks.is_empty())
+                .unwrap_or(false);
+            if ui
+                .add_enabled(has_arrows, egui::Button::new(tr(lang, "编辑箭头链接…")))
+                .on_hover_text(tr(lang, "编辑首条箭头的方向、颜色、形状与倾斜控制点"))
+                .clicked()
+            {
+                if let Some(id) = sel_valid {
+                    self.open_arrow_editor(id, 0, ctx);
+                }
+                ui.close_menu();
+            }
+        });
+        let clone_member = sel_valid
+            .map(|id| self.map.is_clone_member(id))
+            .unwrap_or(false);
+        if ui
+            .add_enabled(
+                not_root,
+                egui::Button::new(tr(lang, "创建克隆节点（双向同步） (Ctrl+Shift+D)")),
+            )
+            .on_hover_text(tr(
+                lang,
+                crate::i18n::trc("与普通复制分开：克隆与源节点双向同步子树；保存时写入 FreeMind 克隆 hook，重开可继续同步"),
+            ))
+            .clicked()
+        {
+            self.clone_selected_branch(ctx);
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(
+                clone_member,
+                egui::Button::new(tr(lang, "解除克隆（转为独立节点）")),
+            )
+            .clicked()
+        {
+            self.detach_clone_selected(ctx);
+            ui.close_menu();
+        }
+    }
+
+    pub(in crate::ui) fn view_menu(&mut self, ui: &mut Ui, ctx: &Context) {
+        let lang = self.ui_lang();
+        // T73：界面语言切换只改偏好，不触碰当前文档、选区与撤销栈。
+        let current_locale = self.ui_lang();
+        let language_label = if current_locale == UiLocale::En {
+            "Language"
+        } else {
+            tr(lang, "界面语言")
+        };
+        ui.menu_button(language_label, |ui| {
+            let system_name = self.ui_lang().menu_label();
+            for language in Language::ALL {
+                let selected = self.prefs.language == language;
+                let label = match language {
+                    Language::System => {
+                        if lang == UiLocale::En {
+                            format!("Follow system (current: {system_name})")
+                        } else {
+                            crate::ui_fmt!("跟随系统（当前：{system_name}）")
+                        }
+                    }
+                    Language::ZhCn => tr(lang, "简体中文").to_string(),
+                    Language::En => tr(lang, "English").to_string(),
+                };
+                if ui.selectable_label(selected, label).clicked() {
+                    self.set_ui_language(language);
+                    self.prefs.save();
+                    ui.close_menu();
+                }
+            }
+        });
+        ui.separator();
+        if ui
+            .button(format!(
+                "{}{}",
+                tr(lang, "适应窗口"),
+                self.key_hint(CommandId::FitView)
+            ))
+            .clicked()
+        {
+            self.fit_pending = true;
+            ui.close_menu();
+        }
+        if ui
+            .button(format!(
+                "{}{}",
+                tr(lang, "放大"),
+                self.key_hint(CommandId::ZoomIn)
+            ))
+            .clicked()
+        {
+            self.zoom_by(self.canvas, 1.2);
+            ui.close_menu();
+        }
+        if ui
+            .button(format!(
+                "{}{}",
+                tr(lang, "缩小"),
+                self.key_hint(CommandId::ZoomOut)
+            ))
+            .clicked()
+        {
+            self.zoom_by(self.canvas, 1.0 / 1.2);
+            ui.close_menu();
+        }
+        if ui
+            .button(format!(
+                "{}{}",
+                tr(lang, "实际大小"),
+                self.key_hint(CommandId::ZoomReset)
+            ))
+            .clicked()
+        {
+            self.zoom_by(self.canvas, 1.0 / self.view.zoom.max(0.0001));
+            ui.close_menu();
+        }
+        ui.separator();
+        // T26：左右分屏（双窗格对比）与焦点窗格切换。
+        let mut split_enabled = self.split_enabled();
+        if ui
+            .checkbox(&mut split_enabled, tr(lang, "左右分屏（双窗格对比）"))
+            .on_hover_text(tr(
+                lang,
+                "左右两个窗格各自显示一个标签页文档；焦点窗格决定菜单/快捷键/搜索/撤销/保存作用对象",
+            ))
+            .changed()
+        {
+            self.set_split_enabled(split_enabled, ctx);
+            ui.close_menu();
+        }
+        if let Some((left, right)) = self.split_pane_titles() {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}：{left} · {}：{right}",
+                    tr(lang, "左侧"),
+                    tr(lang, "右侧")
+                ))
+                .color(self.prefs.theme.text_muted())
+                .small(),
+            );
+            ui.label(format!(
+                "{}：{}",
+                tr(lang, "当前焦点"),
+                tr(lang, self.focused_pane().label())
+            ));
+            if ui
+                .button(tr(lang, "切换焦点窗格 (F6)"))
+                .on_hover_text(tr(lang, "在左右窗格之间切换焦点；也可直接点击另一窗格"))
+                .clicked()
+            {
+                self.toggle_focus_pane(ctx);
+                ui.close_menu();
+            }
+            if ui.button(tr(lang, "关闭分屏")).clicked() {
+                self.set_split_enabled(false, ctx);
+                ui.close_menu();
+            }
+        }
+        ui.separator();
+        // N-03/N-04：属性表显示模式与属性管理器入口
+        ui.menu_button(tr(lang, "属性表显示"), |ui| {
+            let current = crate::attributes::view_mode(&self.map.attribute_registry);
+            for (mode, label) in [
+                (crate::attributes::AttributeViewMode::All, "全部属性"),
+                (crate::attributes::AttributeViewMode::Selected, "仅可见属性"),
+                (crate::attributes::AttributeViewMode::Hide, "隐藏属性表"),
+            ] {
+                if ui
+                    .selectable_label(current == mode, tr(lang, label))
+                    .clicked()
+                {
+                    self.set_attribute_view_mode(mode.as_str(), ctx);
+                    ui.close_menu();
+                }
+            }
+            ui.separator();
+            if ui.button(tr(lang, "属性管理器…")).clicked() {
+                self.open_attribute_manager();
+                ui.close_menu();
+            }
+        });
+        ui.menu_button(tr(lang, "布局模式"), |ui| {
+            if ui
+                .selectable_label(
+                    self.style.mode == LayoutMode::MindMap,
+                    tr(lang, "双向思维导图（左右）"),
+                )
+                .clicked()
+            {
+                self.set_layout_mode(ctx, LayoutMode::MindMap);
+                ui.close_menu();
+            }
+            if ui
+                .selectable_label(
+                    self.style.mode == LayoutMode::LogicRight,
+                    tr(lang, "逻辑结构图（全向右）"),
+                )
+                .clicked()
+            {
+                self.set_layout_mode(ctx, LayoutMode::LogicRight);
+                ui.close_menu();
+            }
+        });
+        // T34：界面深浅与导图主题分离为两个独立菜单。
+        ui.menu_button(crate::i18n::trc("界面深浅"), |ui| {
+            if ui
+                .selectable_label(self.prefs.theme == ThemeMode::Light, tr(lang, "浅色纸张"))
+                .clicked()
+            {
+                self.set_theme(ctx, ThemeMode::Light);
+                ui.close_menu();
+            }
+            if ui
+                .selectable_label(self.prefs.theme == ThemeMode::Dark, tr(lang, "深色护眼"))
+                .clicked()
+            {
+                self.set_theme(ctx, ThemeMode::Dark);
+                ui.close_menu();
+            }
+        });
+        ui.menu_button(crate::i18n::trc("导图主题"), |ui| {
+            for theme in MapTheme::ALL {
+                let selected = self.style.map_theme == theme;
+                if ui
+                    .selectable_label(
+                        selected,
+                        format!("{}（{}）", theme.label(), theme.description()),
+                    )
+                    .clicked()
+                {
+                    self.set_map_theme(ctx, theme);
+                    ui.close_menu();
+                }
+            }
+            ui.separator();
+            ui.label(
+                egui::RichText::new(crate::i18n::trc("自定义颜色（修改后自动使用“自定义”主题）"))
+                    .small()
+                    .color(self.prefs.theme.text_muted()),
+            );
+            let (bg, root, accent) = self.prefs.custom_map_theme.colors();
+            let mut rgb_bg = [bg.r(), bg.g(), bg.b()];
+            let mut rgb_root = [root.r(), root.g(), root.b()];
+            let mut rgb_accent = [accent.r(), accent.g(), accent.b()];
+            let mut changed = false;
+            ui.horizontal(|ui| {
+                ui.label(crate::i18n::trc("背景"));
+                changed |= egui::color_picker::color_edit_button_srgb(ui, &mut rgb_bg).changed();
+                ui.label(crate::i18n::trc("根节点"));
+                changed |= egui::color_picker::color_edit_button_srgb(ui, &mut rgb_root).changed();
+                ui.label(crate::i18n::trc("主色"));
+                changed |=
+                    egui::color_picker::color_edit_button_srgb(ui, &mut rgb_accent).changed();
+            });
+            if changed {
+                self.set_custom_map_colors(
+                    ctx,
+                    Color32::from_rgb(rgb_bg[0], rgb_bg[1], rgb_bg[2]),
+                    Color32::from_rgb(rgb_root[0], rgb_root[1], rgb_root[2]),
+                    Color32::from_rgb(rgb_accent[0], rgb_accent[1], rgb_accent[2]),
+                );
+            }
+            ui.label(
+                egui::RichText::new(crate::i18n::trc(
+                    "导图主题只影响画布与导出配色；界面深浅独立设置",
+                ))
+                .small()
+                .color(self.prefs.theme.text_muted()),
+            );
+        });
+        let mut wrap = self.prefs.auto_wrap;
+        if ui.checkbox(&mut wrap, tr(lang, "长文本自动折行")).changed() {
+            self.toggle_auto_wrap(ctx);
+            ui.close_menu();
+        }
+        ui.separator();
+        if ui
+            .checkbox(&mut self.prefs.show_outline, tr(lang, "左侧大纲面板"))
+            .changed()
+        {
+            self.prefs.save();
+            ui.close_menu();
+        }
+        if ui
+            .checkbox(&mut self.prefs.show_inspector, tr(lang, "右侧样式属性面板"))
+            .changed()
+        {
+            self.prefs.save();
+            ui.close_menu();
+        }
+        if ui
+            .checkbox(
+                &mut self.prefs.show_minimap,
+                tr(lang, "右下角缩略图 (Minimap)"),
+            )
+            .changed()
+        {
+            self.prefs.save();
+            ui.close_menu();
+        }
+        if ui
+            .checkbox(
+                &mut self.prefs.show_notes_panel,
+                crate::i18n::trc("底部常驻备注面板"),
+            )
+            .changed()
+        {
+            if !self.prefs.show_notes_panel {
+                self.note_panel.drafts.clear();
+                self.note_panel.status.clear();
+                self.note_panel.link_url.clear();
+            }
+            self.prefs.save();
+            ui.close_menu();
+        }
+        ui.separator();
+        if ui.button(tr(lang, "折叠全部")).clicked() {
+            self.set_all_folded(true, ctx);
+            ui.close_menu();
+        }
+        if ui.button(tr(lang, "展开全部")).clicked() {
+            self.set_all_folded(false, ctx);
+            ui.close_menu();
+        }
+        if ui
+            .button(tr(lang, "逐层收起"))
+            .on_hover_text(tr(
+                lang,
+                "从最外层开始逐层向内收起一层；多次点击直到只剩根节点展开",
+            ))
+            .clicked()
+        {
+            self.fold_one_level(ctx);
+            ui.close_menu();
+        }
+        if ui
+            .button(tr(lang, "逐层展开"))
+            .on_hover_text(tr(
+                lang,
+                "从最内侧开始逐层向外展开一层；多次点击可逐层展开整张导图",
+            ))
+            .clicked()
+        {
+            self.unfold_one_level(ctx);
+            ui.close_menu();
+        }
+        if ui.button(tr(lang, "左右均衡分配")).clicked() {
+            self.balance_sides(ctx);
+            ui.close_menu();
+        }
+        ui.separator();
+        // T46：层级折叠、仅路径与恢复原状态。
+        let has_sel = self
+            .selected
+            .map(|id| self.map.find(id).is_some())
+            .unwrap_or(false);
+        ui.menu_button(tr(lang, "层级折叠 (T46)"), |ui| {
+            for (label, levels) in [
+                (tr(lang, "展开至 1 层"), 1usize),
+                (tr(lang, "展开至 2 层"), 2),
+                (tr(lang, "展开至 3 层"), 3),
+                (tr(lang, "展开至 4 层"), 4),
+            ] {
+                if ui.button(label).clicked() {
+                    self.fold_to_level_cmd(levels, ctx);
+                    ui.close_menu();
+                }
+            }
+            ui.separator();
+            if ui
+                .add_enabled(has_sel, egui::Button::new(tr(lang, "递归展开当前分支")))
+                .clicked()
+            {
+                self.expand_current_recursive(ctx);
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(has_sel, egui::Button::new(tr(lang, "折叠其他分支")))
+                .clicked()
+            {
+                self.fold_others_cmd(ctx);
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(has_sel, egui::Button::new(tr(lang, "仅显示当前路径")))
+                .clicked()
+            {
+                self.show_only_path_cmd(ctx);
+                ui.close_menu();
+            }
+            let can_restore = self.fold_restore.is_some() || self.path_only.is_some();
+            if ui
+                .add_enabled(can_restore, egui::Button::new(tr(lang, "恢复原状态")))
+                .clicked()
+            {
+                self.restore_fold_state_cmd(ctx);
+                ui.close_menu();
+            }
+        });
+        ui.menu_button(tr(lang, "专注与只读 (T47)"), |ui| {
+            let can_focus = self
+                .selected
+                .map(|id| id != self.map.root.id && self.map.find(id).is_some())
+                .unwrap_or(false);
+            if ui
+                .add_enabled(
+                    can_focus,
+                    egui::Button::new(tr(lang, "专注当前节点（临时根）")),
+                )
+                .clicked()
+            {
+                self.enter_focus(ctx);
+                ui.close_menu();
+            }
+            let in_focus = self.focus_root.is_some();
+            if ui
+                .add_enabled(in_focus, egui::Button::new(tr(lang, "上级（临时根上移）")))
+                .clicked()
+            {
+                self.focus_to_parent(ctx);
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(
+                    in_focus,
+                    egui::Button::new(tr(lang, "全图 / 退出专注 (Esc)")),
+                )
+                .clicked()
+            {
+                self.exit_focus(ctx);
+                ui.close_menu();
+            }
+            if ui.button(tr(lang, "回到根节点 (Home)")).clicked() {
+                self.go_home(ctx);
+                ui.close_menu();
+            }
+            ui.separator();
+            let mut fullscreen = self.fullscreen;
+            if ui
+                .checkbox(&mut fullscreen, tr(lang, "全屏 (F11)"))
+                .changed()
+            {
+                self.toggle_fullscreen(ctx);
+                ui.close_menu();
+            }
+            let mut read_only = self.prefs.read_only;
+            if ui
+                .checkbox(&mut read_only, tr(lang, "只读模式（禁止修改/撤销/保存）"))
+                .changed()
+            {
+                self.toggle_read_only(ctx);
+                ui.close_menu();
+            }
+        });
+        if ui
+            .selectable_label(self.outline_mode, tr(lang, "独占大纲编辑 (T48)"))
+            .on_hover_text(tr(
+                lang,
+                crate::i18n::trc(crate::i18n::trc(
+                    "行内改名、Enter 新增、Tab/Shift+Tab 降/升级、多行粘贴、拖动排序与批量备注",
+                )),
+            ))
+            .clicked()
+        {
+            self.set_outline_mode(!self.outline_mode, ctx);
+            ui.close_menu();
+        }
+
+        // T61/T62：命令面板与首选项入口（快捷键来自统一命令表）。
+        if ui
+            .button(format!(
+                "命令面板…{}",
+                self.key_hint(CommandId::OpenPalette)
+            ))
+            .clicked()
+        {
+            self.open_command_palette();
+            ui.close_menu();
+        }
+        if ui
+            .button(format!(
+                "首选项…{}",
+                self.key_hint(CommandId::OpenPreferences)
+            ))
+            .clicked()
+        {
+            self.open_preferences();
+            ui.close_menu();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 底部状态栏
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn bottom_bar(&mut self, ctx: &Context) {
+        let lang = self.ui_lang();
+        // 底部状态栏避开系统栏/手势区；中央画布仍可铺满安全区之外的可视区域。
+        let mut frame = egui::Frame::side_top_panel(&ctx.style());
+        crate::platform::apply_safe_area(
+            &mut frame,
+            crate::platform::safe_area_insets(ctx),
+            false,
+            true,
+        );
+        egui::TopBottomPanel::bottom("status").frame(frame).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let now = ctx.input(|i| i.time);
+                if self.linking_from.is_some() {
+                    ui.colored_label(
+                        theme::DROP_TARGET,
+                        tr_fmt(
+                            lang,
+                            "连线模式：点击画布中的目标节点创建箭头链接，按 {} 取消",
+                            &[&self.primary_key_text(CommandId::Cancel)],
+                        ),
+                    );
+                } else if now < self.status_until && !self.status.is_empty() {
+                    ui.colored_label(theme::SELECTION, self.status.as_str());
+                } else if let Some(notice) = self.clone_notice.clone() {
+                    // T42：克隆同步因冲突/失效被解除时的提示（不伪装同步成功）。
+                    ui.colored_label(Color32::from_rgb(0xd9, 0x77, 0x06), notice);
+                } else if let Some(warning) = self.map.clone_compat_warning() {
+                    // N-02：children-only/嵌套等无法完整支持的 FreeMind 克隆 hook 保护提示。
+                    ui.colored_label(Color32::from_rgb(0xd9, 0x77, 0x06), warning);
+                } else {
+                    // T61：状态栏提示中的快捷键来自命令表当前绑定（平台感知）。
+                    let hint = tr_fmt(
+                        lang,
+                        "双击编辑 · {} 子节点 · {} 兄弟 · {} / {} 排序 · 右键样式 · {} 查找 · {} 替换",
+                        &[
+                            &self.primary_key_text(CommandId::AddChild),
+                            &self.primary_key_text(CommandId::AddSibling),
+                            &self.primary_key_text(CommandId::MoveUp),
+                            &self.primary_key_text(CommandId::MoveDown),
+                            &self.primary_key_text(CommandId::Find),
+                            &self.primary_key_text(CommandId::Replace),
+                        ],
+                    );
+                    ui.label(
+                        egui::RichText::new(hint)
+                        .color(self.prefs.theme.text_muted())
+                        .small(),
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(crate::ui_fmt!("缩放 {:.0}%", self.view.zoom * 100.0));
+                    // 触屏设备在缩放百分比旁提供可点按的缩放/适应按钮；桌面未收到触摸输入时不改变状态栏。
+                    if ctx.input(|i| i.has_touch_screen()) {
+                        let zoom = self.view.zoom;
+                        if ui
+                            .add_enabled(
+                                zoom < 4.0 - 1e-4,
+                                egui::Button::new("+").min_size(egui::vec2(32.0, 26.0)),
+                            )
+                            .clicked()
+                        {
+                            self.zoom_by(self.canvas, 1.2);
+                        }
+                        if ui
+                            .add_enabled(
+                                zoom > 0.15 + 1e-4,
+                                egui::Button::new("-").min_size(egui::vec2(32.0, 26.0)),
+                            )
+                            .clicked()
+                        {
+                            self.zoom_by(self.canvas, 1.0 / 1.2);
+                        }
+                        if ui
+                            .add(egui::Button::new(crate::i18n::trc("适应")).min_size(egui::vec2(48.0, 26.0)))
+                            .clicked()
+                        {
+                            self.fit_pending = true;
+                        }
+                    }
+                    ui.separator();
+                    ui.label(crate::ui_fmt!(
+                        "节点 {} · 可见 {}",
+                        self.cached_total_nodes, self.cached_visible_nodes
+                    ));
+                    ui.separator();
+                    let mode_label = match self.style.mode {
+                        LayoutMode::MindMap => crate::i18n::trc("导图"),
+                        LayoutMode::LogicRight => crate::i18n::trc("逻辑图"),
+                    };
+                    ui.label(
+                        egui::RichText::new(mode_label)
+                            .color(self.prefs.theme.text_muted())
+                            .small(),
+                    );
+                    if self.split_enabled() {
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} · {} {}",
+                                tr(lang, "分屏"),
+                                tr(lang, "焦点"),
+                                tr(lang, self.focused_pane().label())
+                            ))
+                            .color(theme::SELECTION)
+                            .small(),
+                        );
+                    }
+                });
+            });
+        });
+    }
+}

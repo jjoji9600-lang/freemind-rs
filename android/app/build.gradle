@@ -10,8 +10,8 @@ android {
         applicationId "io.github.jjoji9600.freemindrs"
         minSdk 24
         targetSdk 36
-        versionCode 10
-        versionName "0.6.2"
+        versionCode 11
+        versionName "0.6.3"
 
         // 预编译的 Rust 动态库由 cargo-ndk 输出到 jniLibs；这里只打包这两个 ABI。
         ndk {

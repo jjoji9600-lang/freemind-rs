@@ -2,6 +2,24 @@
 
 > 仓库随本次任务提供的配套文档只有 `AGENTS.md` 与 `../freemind-rs-TODO.md`；ROADMAP.md / COMPATIBILITY.md / TEST_PLAN.md / CHANGELOG.md 模板未随附。本文件从 2026-12-15 起按批次记录交接；`COMPATIBILITY.md` 为 T10 补建的兼容矩阵。任务状态以 `../freemind-rs-TODO.md` 为准。
 
+## 2026-12-18 · 安全与健壮性加固（v0.6.3 之后，未发布）
+
+> **状态：未发布。** 这批修复在 v0.6.3 发布后进入 `main`：代码提交 `6ce6494`，后续文档提交仅改文档；不改版本号、发布资产或 tag，当前正式发布仍为 v0.6.3。Windows 本机全量测试 **519 passed/3 ignored**（静态 **523** 项；较 v0.6.3 的 519 新增 4 项安全回归测试）；Linux/macOS 预计 **518 passed/3 ignored**（待推送后 CI 实跑核实）；`cargo fmt --all -- --check`、默认与 `perf`/`screenshot` 特性 Clippy、`cargo test --locked`、`cargo check --features "perf screenshot"` 与 `git diff --check` 通过。尚未推送、尚未触发远端 CI 或发布。
+
+### 改动摘要
+
+- **图片/图标/纹理缓存**：`src/rich.rs` 的图片与缩略图缓存改为带条目/字节预算与最近使用淘汰（图片 128 项/128 MiB、缩略图 512 项/96 MiB），富文本纹理缓存 512 项上限；`src/icons.rs` 自定义图标缓存 256 项上限，命中时跳过读盘与解码，二次纹理缓存同样限容；图片缓存命中后不再重复读盘/base64 解码。图片与缩略图缓存锁中毒时使用 `into_inner()` 恢复（保留 v0.6.3 的图片锁修复并扩展到缩略图）。
+- **百分号/data URI 安全处理**：`src/media.rs` 的 `percent_decode` 改为按原始字节做十六进制解码，避免 `%` 后接多字节 UTF-8 时在非字符边界切片 panic（并供 `rich.rs` 复用）；`decode_data_uri` 按字节检查 `data:` 前缀，避免对非 ASCII 字符串切片。
+- **ZIP 解包防护**：`src/media.rs` 资源 ZIP 解包新增条目数上限 10,000、单条目解压 64 MiB、总解压 256 MiB；压缩方式 0 校验存储/声明大小一致，DEFLATE 使用 `take` 限制读取并核对实际解压大小；中央目录/本地头偏移改用 checked 算术与边界检查，防压缩炸弹与越界读取。
+- **Windows 外链与打印边界**：`src/platform.rs` 打开本地文件/目录从 `cmd /C start` 改为 `ShellExecuteW("open", ...)`，避免 shell 元字符二次解析并拒绝 NUL 路径；`src/print.rs` 校验 `printto` 设备参数中的引号/控制字符，提交前清理 24 小时前历史临时打印 PDF（非 PDF 保留）。
+- **i18n 模板预编译**：`src/i18n.rs` 动态英文模板首次使用时预编译为片段表，匹配改为借用切片、首尾字面量预剪枝，并新增英文占位符数不超过中文模板捕获数的资源校验，降低重复切分/堆分配。
+- **新增回归测试（4 项）**：`media` 2 项（`percent_decode面对中文与非法百分号不panic`、`zip解压拦截超限声明与deflate伪造大小炸弹`）、`print` 1 项（`t60_windows打印参数校验与过期临时pdf清理`）、`rich` 1 项（`data_uri非ascii与含百分号中文路径不panic且图片缓存有界淘汰`）；`icons`/`i18n` 另补充了缓存命中与模板校验断言。
+
+### 限制与未决
+
+- 仅完成本地测试/静态检查与 diff 审阅，未做独立安全审计，未在 Linux/macOS 实跑；CI 与发布待后续决定。
+- 当前正式发布仍为 v0.6.3；若将这批修复发布，建议作为 v0.6.4 重新升版本/补发布文档并验证三平台 CI 与资产。
+
 ## 2026-12-17 · 正式发布 v0.6.3（ui 拆分、健壮性修复、CI 可选特性检查与发布文档整理）
 
 > **v0.6.3 已正式发布（非草稿/非预发布），发布时间 2026-12-17T14:20:33Z（北京时间 2026-12-17 22:20:33）；tag 指向 `e3fbbc8c41c3f7adb0993c0834c0edcde97fb3f9`；发布工作流 run 50071000028（attempt 1）一次成功（Android/Linux/Windows/macOS 构建打包、便携包冒烟、Windows 安装生命周期验证、上传与 Publish 全部通过）；tag 的 main CI run 50070985325（attempt 1）三平台全部通过（Ubuntu/macOS 514 passed/3 ignored，运行 517 项；Windows 515 passed/3 ignored，运行 518 项；Linux job 的 `perf`/`screenshot` 特性检查已实际执行并成功）；`SHA256SUMS` 500 B / `3621fe7b48635cd66a664f9f7bd0c21f5f1ab7e88365a1aef1bffd51cfd383a0`；本次发布后文档提交仅改文档，不改变 tag 发布代码 `e3fbbc8` 或资产；v0.6.2（tag `9f02482`，2026-12-17T10:47:18Z）及更早历史发布记录、资产表与全部 SHA-256 保留在 [RELEASES](../RELEASES.md)/[RELEASES_EN](../RELEASES_EN.md)。**

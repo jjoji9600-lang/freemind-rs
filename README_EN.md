@@ -405,7 +405,21 @@ Runs without a window. It measures text using an offscreen egui context, so SVG 
 src/
 ├── main.rs       Thin desktop/CLI entry point (calls lib.rs)
 ├── lib.rs        Library entry: shared GUI startup, CLI dispatch and export option parsing (Android entry lives in the android/rust wrapper)
-├── app.rs        Core app state, commands, clipboard, search, preferences, tabs/split view, filtering, and file operations
+├── app.rs        Core app state, constructors, state/undo/theme/layout, window entry, and cross-domain helpers
+├── app/          Domain-split app implementation and tests
+│   ├── view.rs       Read-only/focus/fold/outline, exclusive outline editing, view actions and auto-follow
+│   ├── files.rs      File operations, history versions, drafts/autosave, and background async tasks
+│   ├── imports.rs    Text/HTML/directory-tree and XMind imports
+│   ├── edit.rs       Editing, clipboard, sibling sorting, style edits and format brush
+│   ├── attributes.rs Custom attribute editing, registry and attribute manager
+│   ├── relations.rs  Link navigation, arrow editing and clones
+│   ├── search.rs     Search, node navigation and conditional filtering
+│   ├── drag.rs       Three-zone drop commit
+│   ├── input.rs      Shortcuts, system clipboard events and command dispatch
+│   ├── tabs.rs       Multi-document tabs and sessions
+│   ├── panes.rs      Split panes
+│   ├── tests.rs      Shared test helpers and core tests
+│   └── tests/        12 feature-grouped test submodules (tabs, imports, branch/multi-tab export, relations, integrations, panes, async, printing, clones, etc.)
 ├── canvas.rs     Canvas rendering (viewport culling), three-zone drag/drop, context menu, inline editing, arrow drawing, and minimap
 ├── ui.rs         Menu bar, toolbar, search bar, outline/notes/attributes/filter/preferences/command-palette panels and dialogs (including the attribute manager, patterns manager window, and `.mmfilter` load/save)
 ├── model.rs      Node-tree data model and tree operations (attributes, timestamps, links, clones, filtering, search; legacy filter-type re-exports)

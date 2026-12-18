@@ -2,9 +2,31 @@
 
 > 仓库随本次任务提供的配套文档只有 `AGENTS.md` 与 `../freemind-rs-TODO.md`；ROADMAP.md / COMPATIBILITY.md / TEST_PLAN.md / CHANGELOG.md 模板未随附。本文件从 2026-12-15 起按批次记录交接；`COMPATIBILITY.md` 为 T10 补建的兼容矩阵。任务状态以 `../freemind-rs-TODO.md` 为准。
 
-## 2026-12-18 · 应用图标补齐（v0.6.3 之后，未发布）
+## 2026-12-18 · v0.6.4 发布准备/正在发布（安全加固与应用图标补齐）
 
-> 代码提交 `8732567`；图标采用用户提供的 logo，裁切深色圆角方形主体并去除浅色背景/投影。当前正式发布仍为 v0.6.3，其资产不含该图标；本次未改版本号/tag/发布资产，尚未推送或发布。
+> **状态：v0.6.4 正在发布。** 本地 `main` 为 `e3b8d80`（版本升级至 0.6.4；其后的预发布文档提交只改文档，尚未推送），`origin/main` 仍为 `143b6e1`（v0.6.3 最终文档）；发布时间、tag、Release 工作流 run、tag main CI 结果与实际资产/校验和待发布后回填。当前正式发布仍为 **v0.6.3**（tag `e3fbbc8`，2026-12-17T14:20:33Z；发布工作流 run 50071000028 attempt 1 一次成功，tag main CI run 50070985325 attempt 1 三平台通过；静态 519/Windows 515/3、Linux+macOS 514/3，i18n 2164）；v0.6.3 及更早发布记录、资产表与全部 SHA-256 已归档至 [RELEASES](../RELEASES.md)/[RELEASES_EN](../RELEASES_EN.md)。
+
+### 发布前状态与范围
+
+- 本地 `main` 已包含：`6ce6494`（安全加固，6 文件 +590/−118）、`8732567`（应用图标补齐）、`3ad6be8`/`3aeb2eb`（安全加固与应用图标的发布前记录及 README 章节；现并入 v0.6.4）、`e3b8d80`（版本升级至 0.6.4）；发布前文档提交只改文档。尚未推送、未打 tag、未发布，尚无 v0.6.4 发布资产/Release/CI 结果。
+- 安全加固：图片/缩略图/自定义图标/富文本纹理缓存有界化与锁中毒恢复，图片缓存命中跳过重复读盘/base64 解码；`percent_decode`/data URI 按原始字节安全处理；资源 ZIP 条目数 10,000/单条 64 MiB/总 256 MiB 上限、DEFLATE 有界读取与声明大小校验；Windows 外链改用 `ShellExecuteW`；打印 `printto` 参数校验与 24h 临时 PDF 清理；i18n 模板预编译。
+- 应用图标：使用用户提供的 logo 生成 `assets/app-icon.png`（512×512，236,037 B）、`assets/app-icon.ico`（16–256 多尺寸，127,667 B）与 `assets/app-icon.rc`（资源 ID 1）；Windows `build.rs`+`embed-resource` 内嵌 exe 图标，安装器 `SetupIconFile`、快捷方式 `IconFilename`，`with_icon` 设置运行时窗口/任务栏（macOS 运行时 Dock 图标）；Android Manifest `android:icon`/`roundIcon` + 5 档 mipmap legacy PNG；根与 `android/rust` 的 `Cargo.lock` 已同步。
+- 版本：`Cargo.toml`/`android/rust/Cargo.toml` 为 `0.6.4`；`Cargo.lock`/`android/rust/Cargo.lock` 中 `freemind-rs`/`freemind-rs-android` 为 `0.6.4`；`android/app/build.gradle` 为 `versionCode 12`/`versionName "0.6.4"`。
+
+### 测试、i18n 与本地验证
+
+- 静态 `#[test]` **523 项**（3 ignored；v0.6.3 发布时为 519，新增 4 项安全回归测试：`percent_decode面对中文与非法百分号不panic`、`zip解压拦截超限声明与deflate伪造大小炸弹`、`t60_windows打印参数校验与过期临时pdf清理`、`data_uri非ascii与含百分号中文路径不panic且图片缓存有界淘汰`）；**Windows 本机 519 passed/3 ignored（运行 522 项）**；**Linux Ubuntu 与 macOS 预计 518 passed/3 ignored（运行 521 项，待 v0.6.4 CI 实跑核实）**；i18n **2164 条**（静态 1695 + 模板 469，与 v0.6.3 相同）。
+- 本地验证：`cargo fmt --all -- --check`、默认与 `perf`/`screenshot` 特性 Clippy、`cargo test --locked`、`cargo check --features "perf screenshot"`、`git diff --check` 通过；Windows debug/release exe 与本地构建安装器（0.6.3 测试版本）提取的图标一致，截图冒烟 exit 0；Android 本地 `processDebugResources`/`assembleDebug` 成功，APK 含 10 个图标条目。3 平台 CI、发布工作流与资产待发布后回填。
+
+### 限制（不声称未做事项）
+
+- 未做独立安全审计；Linux/macOS 仅本地静态检查/测试预计，尚未实跑 CI（发布后按真实 CI 回填）。
+- macOS 便携包仍是裸二进制：运行时 Dock 图标已设置，Finder 文件图标仍为系统默认；Android 仅 legacy PNG 启动图标，未加自适应/主题图标；Windows exe/安装包仍未签名。
+- 安装器完整安装生命周期未在图标补齐后重跑（发布工作流会在 Publish 前验证，结果发布后回填）；v0.6.3 及更早的既有未验证项与限制保留。
+
+## 2026-12-18 · 应用图标补齐（v0.6.4 发布前历史记录，已并入 v0.6.4）
+
+> 代码提交 `8732567`；图标采用用户提供的 logo，裁切深色圆角方形主体并去除浅色背景/投影。本段为 v0.6.4 发布前历史记录：记录时尚未发布、当前正式发布仍为 v0.6.3，其资产不含该图标；现已并入 v0.6.4，发布事实见顶部章节。
 
 ### 图标资产
 
@@ -28,11 +50,11 @@
 
 - macOS 便携包仍是未打包的裸二进制：运行时 Dock 图标已设置，但 Finder 文件图标仍为系统默认；如要 Finder 图标需后续改用 `.app` 包，本次未改发布布局。
 - Android 仅添加 legacy PNG 启动图标，未添加自适应/主题图标；Windows exe/安装器仍未签名；安装器完整安装生命周期未在本次重跑，仅验证构建与图标提取。
-- 图标补齐与安全加固均尚未发布；v0.6.3 及更早历史发布记录保留。
+- 记录时图标补齐与安全加固均尚未发布；现已并入 v0.6.4；v0.6.3 及更早历史发布记录保留。
 
-## 2026-12-18 · 安全与健壮性加固（v0.6.3 之后，未发布）
+## 2026-12-18 · 安全与健壮性加固（v0.6.4 发布前历史记录，已并入 v0.6.4）
 
-> **状态：未发布。** 这批修复在 v0.6.3 发布后进入 `main`：代码提交 `6ce6494`，后续文档提交仅改文档；不改版本号、发布资产或 tag，当前正式发布仍为 v0.6.3。Windows 本机全量测试 **519 passed/3 ignored**（静态 **523** 项；较 v0.6.3 的 519 新增 4 项安全回归测试）；Linux/macOS 预计 **518 passed/3 ignored**（待推送后 CI 实跑核实）；`cargo fmt --all -- --check`、默认与 `perf`/`screenshot` 特性 Clippy、`cargo test --locked`、`cargo check --features "perf screenshot"` 与 `git diff --check` 通过。尚未推送、尚未触发远端 CI 或发布。
+> **状态（历史）：v0.6.4 发布前记录。** 这批修复在 v0.6.3 发布后进入 `main`：代码提交 `6ce6494`，后续文档提交仅改文档；记录时未改版本号、发布资产或 tag，当前正式发布仍为 v0.6.3。现已并入 v0.6.4，发布事实见顶部章节。Windows 本机全量测试 **519 passed/3 ignored**（静态 **523** 项；较 v0.6.3 的 519 新增 4 项安全回归测试）；Linux/macOS 预计 **518 passed/3 ignored**（记录时待推送后 CI 实跑核实）；`cargo fmt --all -- --check`、默认与 `perf`/`screenshot` 特性 Clippy、`cargo test --locked`、`cargo check --features "perf screenshot"` 与 `git diff --check` 通过。记录时尚未推送、尚未触发远端 CI 或发布；v0.6.4 的 CI 与发布结果待发布后回填。
 
 ### 改动摘要
 
@@ -45,8 +67,8 @@
 
 ### 限制与未决
 
-- 仅完成本地测试/静态检查与 diff 审阅，未做独立安全审计，未在 Linux/macOS 实跑；CI 与发布待后续决定。
-- 当前正式发布仍为 v0.6.3；若将这批修复发布，建议作为 v0.6.4 重新升版本/补发布文档并验证三平台 CI 与资产。
+- 记录时仅完成本地测试/静态检查与 diff 审阅，未做独立安全审计，未在 Linux/macOS 实跑；CI 与发布待后续决定。
+- 记录时当前正式发布仍为 v0.6.3；该批修复现已并入 v0.6.4，并已重新升版本/补发布文档；三平台 CI 与资产待发布后验收回填。
 
 ## 2026-12-17 · 正式发布 v0.6.3（ui 拆分、健壮性修复、CI 可选特性检查与发布文档整理）
 

@@ -1,10 +1,10 @@
 # 打包与安装验证（T80 / T81）
 
-本目录是 freemind-rs 发布打包的可复现脚本与验证说明。当前正式发布为 **v0.6.3**（2026-12-17T14:20:33Z，北京时间 2026-12-17 22:20:33；tag 指向 `e3fbbc8c41c3f7adb0993c0834c0edcde97fb3f9`；[Release v0.6.3](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.6.3)）；发布工作流 run 50071000028（attempt 1）一次成功；tag main CI run 50070985325（attempt 1）三平台全部通过。v0.6.3 实际资产/校验和/验收见 [README](../README.md) 与 [CHANGELOG](../freemind-rs-plan/CHANGELOG.md)；v0.6.2（tag `9f02482`，2026-12-17T10:47:18Z）及更早历史发布记录、资产表与全部 SHA-256 归档于 [RELEASES](../RELEASES.md)/[RELEASES_EN](../RELEASES_EN.md)；下方 v0.6.1 及更早的“当前正式发布”表述为历史记录。
-当前切片覆盖 **Windows 可选安装包**、**三平台便携包的干净环境冒烟** 与 **SHA256SUMS 校验和**；当前正式发布为 v0.6.3（资产与校验和见 README/CHANGELOG），v0.6.2 及更早历史记录保留；v0.6.3 包含 `src/ui.rs` 拆分、`rich.rs`/`import.rs` 健壮性修复与 CI `perf`/`screenshot` 特性检查，既有未验证项（真实鼠标点击手测、Android 真机手势/SAF、Linux/macOS 性能等）保留。
+本目录是 freemind-rs 发布打包的可复现脚本与验证说明。**v0.6.4 正在发布**：本地 `main` 为 `e3b8d80`（版本升级至 0.6.4；其后的预发布文档提交只改文档、尚未推送），`origin/main` 仍为 `143b6e1`（v0.6.3 最终文档）；发布时间、tag、发布工作流 run、tag main CI 与实际资产/校验和待发布后回填。当前正式发布仍为 **v0.6.3**（2026-12-17T14:20:33Z，tag `e3fbbc8c41c3f7adb0993c0834c0edcde97fb3f9`；发布工作流 run 50071000028 attempt 1 一次成功；tag main CI run 50070985325 attempt 1 三平台通过）；v0.6.3 发布记录、资产表与全部 SHA-256 归档于 [RELEASES](../RELEASES.md)/[RELEASES_EN](../RELEASES_EN.md) 与 [CHANGELOG](../freemind-rs-plan/CHANGELOG.md)；v0.6.2 及更早历史记录保留；下方 v0.6.1 及更早的“当前正式发布”表述为历史记录。
+当前切片覆盖 **Windows 可选安装包**、**三平台便携包的干净环境冒烟** 与 **SHA256SUMS 校验和**；当前正式发布仍为 v0.6.3（记录归档，资产与校验和见 RELEASES/CHANGELOG），v0.6.4 正在发布（本地 main 已含安全加固与应用图标，尚未推送/打 tag/发布）；v0.6.4 的实际资产/校验和/发布结果待发布后回填；既有未验证项（真实鼠标点击手测、Android 真机手势/SAF、Linux/macOS 性能等）保留。
 Linux / macOS 仍没有安装包，Android 仍沿用原有 debug APK 构建。
 
-> 未发布更新（v0.6.3 之后，本地 main，尚未推送/发布）：安全加固（`6ce6494`）与应用图标补齐（`8732567`）。应用图标采用用户提供 logo，生成 `assets/app-icon.png`/`assets/app-icon.ico`；Windows exe 由 `build.rs` + `embed-resource` 内嵌图标（资源 ID 1），安装器与快捷方式使用同一图标（`SetupIconFile`/`IconFilename`），Android 启动器配置 `mipmap-*`。这些改动尚未进入 v0.6.3 发布资产；下一次发布前需重新构建/验收资产与校验和。Windows 安装器构建现在要求 `assets/app-icon.ico` 存在。
+> **v0.6.4 发布说明（本地 `main` 已包含，尚未推送/打 tag/发布）**：安全加固（`6ce6494`）与应用图标补齐（`8732567`）。应用图标采用用户提供 logo（`assets/app-icon.png` 512×512、`assets/app-icon.ico` 16–256、`assets/app-icon.rc` 资源 ID 1）；Windows exe 由 `build.rs` + `embed-resource` 内嵌图标，安装器与快捷方式使用同一图标（`SetupIconFile`/`IconFilename`），运行时窗口/任务栏（macOS 运行时 Dock）通过 `with_icon` 设置，Android 启动器配置 `mipmap-*` legacy PNG。安装器构建现在要求 `assets/app-icon.ico` 存在。v0.6.4 的发布时间/tag/CI/资产与校验和待发布后回填；当前正式发布仍为 v0.6.3，其 v0.6.3 资产不含该图标。
 
 ## 1. 现状与交付范围
 
@@ -17,13 +17,14 @@ Linux / macOS 仍没有安装包，Android 仍沿用原有 debug APK 构建。
 | Linux / macOS 安装包 | **未做** | 仅 Windows 安装切片；Linux/macOS 只有便携包，不声称全平台安装器完成 |
 | Android APK | 不变 | 仍为 debug 签名、实验性构建；未带字体 OFL 许可文件 |
 | 代码签名 | 未做 | `freemind-rs.exe` 与 Windows 安装包都未做 Authenticode 签名（NotSigned）；不伪造签名状态 |
-| 现有代码测试 | 当前 v0.6.3 静态 519 项（3 ignored；v0.6.2 发布时 518，新增 1 项 `import` 测试 `t54_截断中央目录不panic`）；Windows 515 passed/3 ignored（运行 518 项）；Linux Ubuntu 与 macOS 514 passed/3 ignored（运行 517 项） | 打包脚本不涉及 `src/`；v0.6.3 发布工作流 run 50071000028（attempt 1）一次成功；tag main CI run 50070985325（attempt 1）三平台通过，Linux job 的 `perf`/`screenshot` 特性检查已实际执行并成功；i18n 2164 条（静态 1695 + 模板 469；v0.6.2 同为 2164，v0.6.1 为 2156=1687+469）；v0.6.2 及更早测试/CI 历史见 CHANGELOG 与 RELEASES |
+| 现有代码测试 | 当前工作区（v0.6.4 发布前）静态 523 项（3 ignored；v0.6.3 发布时 519，新增 4 项安全回归测试）；Windows 本机 519 passed/3 ignored（运行 522 项）；Linux Ubuntu 与 macOS 预计 518 passed/3 ignored（运行 521 项，待 v0.6.4 CI 实跑核实） | 打包脚本不涉及 `src/`；v0.6.4 本地 fmt/默认与特性 Clippy/测试/特性 check 与 `git diff --check` 通过；v0.6.3 发布时 519/515/514、i18n 2164 及发布记录见 RELEASES 与 CHANGELOG；v0.6.4 发布 CI 与资产待发布后回填 |
 | v0.5.1（历史，已正式发布） | 2026-12-16T20:31:51Z，tag 指向 `da4607a`；发布工作流 run 49896732520 attempt 1 一次成功；v0.5.1 tag `da4607a` 的 CI run 49898139558 attempt 1 三平台通过 | v0.5.1 发布时 `main`/`origin/main` 为 `da4607a`（已推送）；本次发布后文档提交仅改文档，不改变 tag 发布代码或资产；v0.5.0 历史资产与发布记录保留；T81 仍仅 Windows 安装包范围 |
 | v0.5.2（历史，已正式发布） | 2026-12-17T03:47:21Z，北京时间 2026-12-17 11:47:21；tag 指向 `74756be`；发布工作流 run 49969713132 attempt 1 一次成功；v0.5.2 发布时 main CI run 49970620695 attempt 1 三平台全部通过（macOS 1m54s、Ubuntu 1m20s、Windows 1m44s） | v0.5.2 发布时 `main`/`origin/main` 为 `74756be`（已推送）；T46 折叠修复 `f89c303` 已随 v0.5.2 发布；v0.5.2 新资产与校验和见第 2/6 节；v0.5.1/v0.5.0 历史保留；本次发布后文档提交仅改文档，不改变 tag 发布代码 `74756be` 或资产 |
 | v0.6.0（历史，已正式发布） | 2026-12-17T05:13:38Z，北京时间 2026-12-17 13:13:38；tag 指向 `f2cb685`；发布工作流 run 49980316902 最终成功但非一次成功（attempt 1 Android 在 Assemble Android debug APK 因 Maven Central HTTP 429 失败、attempt 2 重跑成功；仅历史）；v0.6.0 发布时 main CI run 49982159462 attempt 1 三平台通过 | v0.6.0 发布时 `main`/`origin/main` 为 `f2cb685`；v0.6.0 资产/校验和/验收见第 2/6 节历史及 CHANGELOG；v0.6.0/v0.5.2/v0.5.1/v0.5.0 历史保留；本次 v0.6.1 发布后文档提交仅改文档，不改变 tag 发布代码 `b44b796` 或资产 |
 | v0.6.1（历史） | 2026-12-17T07:47:22Z，北京时间 2026-12-17 15:47:22；tag 指向 `b44b7968e0911326e37018b8cd7361e8408d9b0f`；发布工作流 run 50002169503 首次尝试（attempt 1）一次成功、无失败重试（Android/Linux/Windows/macOS 构建打包、便携包冒烟、Windows 安装生命周期、上传与 Publish 全部通过）；当前 `main`/`origin/main` 为 `b44b796`，其 CI run 50004141601（attempt 1）三平台全部通过（Ubuntu/macOS 510/3、Windows 511/3） | v0.6.1 实际资产/校验和/验收见第 2/6 节（README 99,914 B；v0.6.0 为 88,884 B）；T36/T37/T40 等既有状态保持，T46、批次 21 五项 P1 功能与批次 22 图标选择小窗 `[x]` 带限制并已随 v0.6.1 发布；T57/T59/T60/T79/T80/T81 保持 `[x]`（原有限制不变；T81 仅 Windows 安装包范围；v0.6.1 再发布/再验收已更新）；T73 可选离线拼写检查未实现；v0.6.0/v0.5.2/v0.5.1/v0.5.0 历史保留；本次发布后文档提交仅改文档，不改变 tag 发布代码 `b44b796` 或资产 |
 | v0.6.2（历史，已正式发布） | 2026-12-17T10:47:18Z，北京时间 2026-12-17 18:47:18；tag 指向 `9f02482f9dc38a4447bc45b6d1e628d9c6f3351b`；发布工作流 run 50031317278 attempt 2 成功（attempt 1 macOS runner 排队取消后重跑）；tag main CI run 50031303286 最终三平台通过（macOS 经 runner 排队取消后重跑） | v0.6.2 实际资产/校验和/验收见 README 与 CHANGELOG；新增逐层收起/逐层展开按钮与 app.rs 模块化拆分；测试静态 518/3 ignored（Windows 514/3、Linux/macOS 513/3）；i18n 2164；实际资产见 README/CHANGELOG |
-| v0.6.3（当前正式发布） | 2026-12-17T14:20:33Z，北京时间 2026-12-17 22:20:33；tag 指向 `e3fbbc8c41c3f7adb0993c0834c0edcde97fb3f9`；发布工作流 run 50071000028（attempt 1）一次成功；tag main CI run 50070985325（attempt 1）三平台通过（Ubuntu/macOS 514 passed/3 ignored，运行 517 项；Windows 515 passed/3 ignored，运行 518 项） | v0.6.3 实际资产/校验和/验收见 README、CHANGELOG 与第 2/6 节；包含 `src/ui.rs` 拆分为 `src/ui/` 7 个子模块、`rich.rs`/`import.rs` 健壮性修复、Linux CI `perf`/`screenshot` 特性检查、README 历史发布归档到 RELEASES/RELEASES_EN；测试静态 519/3 ignored；i18n 2164；v0.6.2 及更早历史记录、资产表与 SHA-256 保留 |
+| v0.6.3（最新已发布，记录归档） | 2026-12-17T14:20:33Z，北京时间 2026-12-17 22:20:33；tag 指向 `e3fbbc8c41c3f7adb0993c0834c0edcde97fb3f9`；发布工作流 run 50071000028（attempt 1）一次成功；tag main CI run 50070985325（attempt 1）三平台通过（Ubuntu/macOS 514 passed/3 ignored，运行 517 项；Windows 515 passed/3 ignored，运行 518 项） | v0.6.3 实际资产/校验和/验收见 README、CHANGELOG 与第 2/6 节；包含 `src/ui.rs` 拆分为 `src/ui/` 7 个子模块、`rich.rs`/`import.rs` 健壮性修复、Linux CI `perf`/`screenshot` 特性检查、README 历史发布归档到 RELEASES/RELEASES_EN；测试静态 519/3 ignored；i18n 2164；v0.6.2 及更早历史记录、资产表与 SHA-256 保留 |
+| v0.6.4（正在发布） | 本地 `main` 为 `e3b8d80`（版本升级至 0.6.4；预发布文档提交尚未推送），`origin/main` 仍为 `143b6e1`；尚未打 tag/发布；发布时间、发布工作流 run 与 tag main CI 待发布后回填；当前正式发布仍为 v0.6.3 | 变更摘要：安全加固（`6ce6494`，4 项安全回归测试）与应用图标补齐（`8732567`，`assets/app-icon.*`、Windows exe/安装器/快捷方式/运行时、Android 5 档 mipmap legacy PNG、macOS 运行时 Dock）；测试静态 523/3 ignored（Windows 本机 519/3，运行 522 项；Linux/macOS 预计 518/3，运行 521 项，待 CI 核实）；i18n 2164；实际资产与校验和待发布后回填 |
 
 T57 起程序内嵌 Noto Sans SC 字体（SIL OFL 1.1，见 `assets/fonts/README.md`）。
 为避免发布包缺失字体许可声明，三平台便携包与 Windows 安装包均已随 v0.5.2 携带（v0.5.1/v0.5.0 同样携带）
@@ -36,7 +37,7 @@ CI 正式产物不使用该参数。
 
 ## 2. 发布资产与校验和
 
-v0.6.3 实际发布资产（当前正式发布；`release.yml` 的 release job 汇总后上传，完整字节数/SHA-256 见第 6 节；README 79,374 B；v0.6.2 及更早历史资产与校验和见第 6 节与 [RELEASES](../RELEASES.md)）：
+v0.6.3 实际发布资产（最新已发布，记录归档；`release.yml` 的 release job 汇总后上传，完整字节数/SHA-256 见第 6 节；README 79,374 B；v0.6.4 实际资产与校验和待发布后回填；v0.6.2 及更早历史资产与校验和见第 6 节与 [RELEASES](../RELEASES.md)）：
 
 - `freemind-rs-windows-x86_64.zip`（5,080,824 B；便携；含 `licenses/OFL-NotoSansSC.txt`）
 - `freemind-rs-0.6.3-windows-x86_64-setup.exe`（6,215,241 B；Windows 安装包）

@@ -1,15 +1,19 @@
 # freemind-rs Historical Release Archive
 
-This document archives release acceptance records, release asset tables and SHA-256 values, historical Windows installer notes, and historical test/CI records for **v0.6.2 and earlier**. Current official release **v0.6.3** status, asset table, and acceptance are in [README_EN.md](README_EN.md); v0.6.2 and earlier historical records are archived here. The Chinese counterpart is [RELEASES.md](RELEASES.md), with current Chinese documentation in [README.md](README.md).
+This document archives release acceptance records, release asset tables and SHA-256 values, historical Windows installer notes, and historical test/CI records for **v0.6.3 and earlier**. **v0.6.4 is being released** (its release status, asset table, and acceptance are in [README_EN.md](README_EN.md), to be filled in after release); the current official release remains **v0.6.3**, whose release status, acceptance, and asset table are archived here. The Chinese counterpart is [RELEASES.md](RELEASES.md), with current Chinese documentation in [README.md](README.md).
 
-- Archived releases: v0.6.2, v0.6.1, v0.6.0, v0.5.2, v0.5.1, v0.5.0, v0.4.0.
-- Current official release: v0.6.3 (2026-12-17T14:20:33Z, tag `e3fbbc8c41c3f7adb0993c0834c0edcde97fb3f9`), see README.
-- Latest archived release: v0.6.2 (2026-12-17T10:47:18Z, tag `9f02482f9dc38a4447bc45b6d1e628d9c6f3351b`).
+- Archived releases: v0.6.3, v0.6.2, v0.6.1, v0.6.0, v0.5.2, v0.5.1, v0.5.0, v0.4.0.
+- Latest archived release (current official release): v0.6.3 (2026-12-17T14:20:33Z, tag `e3fbbc8c41c3f7adb0993c0834c0edcde97fb3f9`).
+- Being released: v0.6.4, see README (to be filled in after release).
 
 ## Historical release acceptance
 
-The following are the release status and acceptance records from the v0.6.2, v0.6.1, v0.6.0, and v0.5.2 releases (retained verbatim).
+The following are the release status and acceptance records from the v0.6.3, v0.6.2, v0.6.1, v0.6.0, and v0.5.2 releases (retained verbatim).
 
+> **Release status**: The latest official release is **v0.6.3** (non-draft/non-prerelease; published 2026-12-17T14:20:33Z, 2026-12-17 22:20:33 Beijing time; [Release v0.6.3](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.6.3); tag `e3fbbc8c41c3f7adb0993c0834c0edcde97fb3f9`). Release workflow run **50071000028** (attempt 1) succeeded on its first attempt: Android, Linux, Windows, and macOS builds/packaging, portable smokes, Windows installer lifecycle verification, uploads, and Publish GitHub Release all passed, with no failed retry. The tag's main CI run **50070985325** (attempt 1) passed all three platforms: Ubuntu/macOS **514 passed/3 ignored** (517 run), Windows **515 passed/3 ignored** (518 run); the newly added `perf`/`screenshot` feature-check step in the Linux job actually ran and passed. This post-release documentation commit changes docs only and does not alter tag release code `e3fbbc8` or assets. The current official release is v0.6.3; v0.6.2 (tag `9f02482`, 2026-12-17T10:47:18Z) and earlier historical release records, asset tables, and all SHA-256 values are retained in [RELEASES_EN.md](RELEASES_EN.md) (Chinese: [RELEASES.md](RELEASES.md)).
+>
+> **v0.6.3 acceptance**: Asset sizes/SHA-256 were verified against `SHA256SUMS`, `generate_checksums.py --check`, local per-file hashes, and GitHub API digests; `SHA256SUMS` is 500 B / `3621fe7b48635cd66a664f9f7bd0c21f5f1ab7e88365a1aef1bffd51cfd383a0`; the Windows portable archive passed an actual clean Chinese-path smoke test (`--help` exit 0, `--export html` exit 0 producing a 33,122 B offline HTML file, demo/LICENSE/OFL present; locally re-verified after extraction); the Windows zip/Linux tar.gz/macOS zip contain the program, README (79,374 B; v0.6.2 was 106,507 B), LICENSE, `demo.mm`, and `licenses/OFL-NotoSansSC.txt`; Windows exe/installer are unsigned (NotSigned), the Android APK remains debug-signed and lacks the OFL file, T81 covers the Windows installer only, and Linux/macOS have no installer; Windows install/upgrade/data-preservation/association-removal/uninstall lifecycle was verified by the release workflow before Publish. Test figures at release: 519 static `#[test]` items (3 ignored; 518 at the v0.6.2 release, +1 `import` test `t54_截断中央目录不panic`); Windows 515 passed/3 ignored (518 run); Linux Ubuntu and macOS 514 passed/3 ignored (517 run); i18n 2164 (static 1695 + templates 469; v0.6.2 was also 2164, v0.6.1 was 2156=1687+469). Content: `src/ui.rs` split into 7 `src/ui/` submodules; `rich.rs`/`import.rs` robustness fixes and the new `t54_截断中央目录不panic` test; `perf`/`screenshot` optional-feature checks in Linux CI. Limits: existing unverified items for real mouse-click testing, Android on-device gestures/SAF, and Linux/macOS performance remain; no full FreeMind compatibility claim.
+>
 > **Release status**: The latest official release is **v0.6.2** (non-draft/non-prerelease; published 2026-12-17T10:47:18Z, 2026-12-17 18:47:18 Beijing time; [Release v0.6.2](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.6.2); tag `9f02482f9dc38a4447bc45b6d1e628d9c6f3351b`). Release workflow run **50031317278** ultimately passed but not on the first attempt: in attempt 1 the Android/Linux/Windows builds and Windows tests succeeded, while the macOS build was cancelled due to runner queueing and Publish was skipped; rerunning failed jobs (attempt 2) made the Android APK, Linux, Windows, and macOS builds/packaging, portable smokes, Windows installer lifecycle verification, uploads, and Publish GitHub Release all pass (retained as history, not counted as a first-attempt success). The tag's main CI run **50031303286** ultimately passed all three platforms (Windows/Ubuntu passed in attempt 1; the macOS test was cancelled due to runner queueing and passed after rerun; Ubuntu/macOS 513 passed/3 ignored, 516 run; Windows 514 passed/3 ignored, 517 run). This post-release documentation commit changes docs only and does not alter tag release code `9f02482` or assets. The current official release is v0.6.2; v0.6.1 (tag `b44b796`, 2026-12-17T07:47:22Z) and v0.6.0/v0.5.2/v0.5.1/v0.5.0 historical release records, asset tables, and all SHA-256 values are retained.
 >
 > **v0.6.2 acceptance**: Asset sizes/SHA-256 were verified against `SHA256SUMS`, `generate_checksums.py --check`, and GitHub API digests; `SHA256SUMS` is 500 B / `0f4431f1988480d8e1d184e6cb01eca3dbb475c8f394e2c06080479da00ec7e7`; the Windows portable archive passed an actual clean Chinese-path smoke test (`--help`, `--export html` produced a 33,122 B offline HTML file, demo/LICENSE/OFL present; locally re-verified after extraction); the Windows zip/Linux tar.gz/macOS zip contain the program, README (106,507 B; v0.6.1 was 99,914 B), LICENSE, `demo.mm`, and `licenses/OFL-NotoSansSC.txt`; Windows exe/installer are unsigned (NotSigned), the Android APK remains debug-signed and lacks the OFL file, T81 covers the Windows installer only, and Linux/macOS have no installer; Windows install/upgrade/data-preservation/association-removal/uninstall lifecycle was verified by the release workflow before Publish. Test figures at release: 518 static `#[test]` items (3 ignored; v0.6.1 was 515, +3 `fold_levels` tests); Windows 514 passed/3 ignored (517 run); Linux Ubuntu and macOS 513 passed/3 ignored (516 run); i18n 2164 (static 1695 + templates 469; v0.6.1 was 2156=1687+469, +8 static). Features: top-bar/View menu "Fold One Level / Unfold One Level" buttons; `src/app.rs` modular split. Limits: no real mouse-click testing for the one-level buttons (top-bar screenshot captured via eframe framebuffer), no default shortcuts; v0.6.1 icon-window and v0.6.0 existing limits remain; no full FreeMind compatibility claim.
@@ -21,9 +25,33 @@ The following are the release status and acceptance records from the v0.6.2, v0.
 >
 > **v0.5.2 release acceptance (historical)**: Asset sizes/SHA-256 were verified against `SHA256SUMS`, `generate_checksums.py --check`, and GitHub API digests; the Windows portable archive passed an actual clean Chinese-path smoke test (`--help`, `--export html`, demo/LICENSE/OFL); the Windows zip/Linux tar.gz/macOS zip contain the program, README (71,908 B), LICENSE, `demo.mm`, and `licenses/OFL-NotoSansSC.txt`; Windows exe/installer are unsigned (NotSigned), the Android APK remains debug-signed and lacks the OFL file, T81 still covers the Windows installer only, and Linux/macOS have no installer; the Windows installer lifecycle was verified by the Verify Windows installer lifecycle in release workflow run 49969713132. At v0.5.2 release: 472 static `#[test]` items (3 ignored); Windows 468 passed, 3 ignored (471 run); Linux Ubuntu and macOS 467 passed, 3 ignored (470 run); i18n 1876 (static 1489 + templates 387; v0.5.0 actual was 1867 = 1485+382; earlier 1833 was a line-count undercount of multi-line `(` tuples and is corrected). T46 fold fix `f89c303` was released with v0.5.2; T57/T59/T60 `[x]` with limits; T79/T80/T81 remain `[x]` (T81 covers the Windows installer only; v0.5.2 re-release/acceptance updated); T73 optional offline spellcheck remains unimplemented.
 
+## Historical release version records
+
+Version: `Cargo.toml` / `android/rust/Cargo.toml` are `0.6.3`; `Cargo.lock` / `android/rust/Cargo.lock` list `freemind-rs` / `freemind-rs-android` as `0.6.3`; Android `android/app/build.gradle` uses `versionCode 11` / `versionName "0.6.3"`. v0.6.3 was officially released (2026-12-17T14:20:33Z, 2026-12-17 22:20:33 Beijing time; tag `e3fbbc8c41c3f7adb0993c0834c0edcde97fb3f9`); at release the current official release was v0.6.3; v0.6.2 and earlier historical records and asset tables are below in this document; the post-release docs commit changes docs only and does not alter tag release code or assets.
+
 ## Historical release assets
 
-The following are the release asset tables and SHA-256 values for v0.6.2, v0.6.1, v0.6.0, v0.5.2, v0.5.1, v0.5.0, and v0.4.0 (retained verbatim).
+The following are the release asset tables and SHA-256 values for v0.6.3, v0.6.2, v0.6.1, v0.6.0, v0.5.2, v0.5.1, v0.5.0, and v0.4.0 (retained verbatim).
+
+### Historical release: v0.6.3 assets (2026-12-17T14:20:33Z, tag e3fbbc8)
+
+Download from [Releases v0.6.3](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.6.3). Actual asset sizes and SHA-256 (verified against `SHA256SUMS`, `generate_checksums.py --check`, local per-file hashes, and GitHub API digests; `SHA256SUMS` is 500 B, SHA-256 `3621fe7b48635cd66a664f9f7bd0c21f5f1ab7e88365a1aef1bffd51cfd383a0`):
+
+| Asset | File | Size (bytes) | SHA-256 |
+| --- | --- | ---: | --- |
+| Windows x64 portable | `freemind-rs-windows-x86_64.zip` | 5,080,824 | `f467e667115ed8e8c0db06bf083cb8a079effc86cbffef22b8ec548a1308110e` |
+| Windows x64 optional per-user installer | `freemind-rs-0.6.3-windows-x86_64-setup.exe` | 6,215,241 | `82f82541f934a5bd017d97b3cea2410f2bd8868de4efb523196c31fecdc2248b` |
+| Linux x64 portable | `freemind-rs-linux-x86_64.tar.gz` | 6,895,113 | `12d023c9529b10a8f09c9f24bab9127c9adca5433560d1f153f31faac173cbe2` |
+| macOS (Apple Silicon) portable | `freemind-rs-macos-arm64.zip` | 4,984,402 | `04aa42b2ca5154c16000bff752629f20351fb56f4d7dc83c7adf43859b0436c0` |
+| Android (debug APK) | `freemind-rs-0.6.3-android-debug.apk` | 21,402,139 | `39f4da0652f5d242ba20608f5833e01e39b85b4f44cab0cdb25da45430a96e0a` |
+| Checksum file | `SHA256SUMS` | 500 | `3621fe7b48635cd66a664f9f7bd0c21f5f1ab7e88365a1aef1bffd51cfd383a0` |
+
+- The Windows zip, Windows installer, Linux tar.gz, and macOS zip contain the program, `README.md` (79,374 B; v0.6.2 was 106,507 B), `LICENSE`, `demo.mm`, and `licenses/OFL-NotoSansSC.txt`; the Windows portable archive passed an actual clean Chinese-path smoke test (`--help` exit 0, `--export html` exit 0 producing a 33,122 B offline HTML file, demo/LICENSE/OFL present; locally re-verified after extraction); the Android APK remains **debug-signed** and does **not** include the OFL license file.
+- Windows `freemind-rs.exe` and the installer are **unsigned (NotSigned)**, so SmartScreen may warn on first run/install; the macOS portable archive is unsigned (run `xattr -dr com.apple.quarantine freemind-rs` before first launch if needed).
+- Release workflow run 50071000028 (attempt 1) succeeded on its first attempt: Android APK, Linux, Windows, and macOS builds/packaging, portable smokes, Windows installer lifecycle verification, uploads, and Publish GitHub Release all passed; Windows install/upgrade/data-preservation/association-removal/uninstall lifecycle was verified by the release workflow before Publish; Linux/macOS have no installer, and T81 covers the Windows installer only.
+- Verify with `sha256sum -c SHA256SUMS` / `shasum -a 256 -c SHA256SUMS`, or `python packaging/generate_checksums.py <assets-dir> --check`.
+- See [CHANGELOG.md](freemind-rs-plan/CHANGELOG.md), [TEST_PLAN.md](freemind-rs-plan/TEST_PLAN.md), and [packaging/README.md](packaging/README.md) for the acceptance record, historical local verification, and limitations.
+- Release acceptance records, asset tables and SHA-256 values, installer notes, and test records for earlier releases (v0.6.2 and earlier) are below in this document.
 
 ### Historical release: v0.6.2 assets (2026-12-17T10:47:18Z, tag 9f02482)
 
@@ -155,9 +183,19 @@ Download the v0.4.0 archive for your platform from [Releases v0.4.0](https://git
 
 Each desktop archive contains the executable, the example map `demo.mm`, the README, and the LICENSE; the Android debug APK and the desktop archives are built and uploaded by the same release workflow. v0.4.0 does not include T05 or later features, nor T57 PDF, the Windows installer, SHA256SUMS, or the font license file.
 
-## Historical optional per-user Windows installer (v0.6.2 and earlier)
+## Historical optional per-user Windows installer (v0.6.3 and earlier)
 
-The following is the installer size, SHA-256, release-workflow, and local verification history for v0.6.2 and earlier.
+The following is the installer size, SHA-256, release-workflow, and local verification history for v0.6.3 and earlier.
+
+### v0.6.3 installer notes at release (historical original)
+
+`freemind-rs-0.6.3-windows-x86_64-setup.exe` (6,215,241 B, SHA-256 `82f82541f934a5bd017d97b3cea2410f2bd8868de4efb523196c31fecdc2248b`) is built with Inno Setup 6.3+ (the script reuses an installed version or downloads fixed 6.7.3 with SHA-256 verification). Linux/macOS still provide portable archives only, so this is **not an all-platform installer**. Installer behavior and limits:
+
+- Per-user installation to `%LOCALAPPDATA%\Programs\freemind-rs`, writing HKCU only and requesting no administrator rights.
+- Desktop shortcut and `.mm` association are both unchecked by default. When `.mm` association is selected, it becomes the default only if the system has no existing default `.mm` handler; otherwise it only registers "Open with" and does not override the existing default. The association can be removed during an upgrade.
+- Upgrades preserve the `AppId`, install directory, user preferences (`%APPDATA%\freemind-rs`), and user maps; uninstall removes only program files, its own shortcuts, and its association entries, never preferences or maps.
+- The installer wizard is English with Chinese task descriptions. `freemind-rs.exe` and the installer are **unsigned** (SmartScreen may warn); the Android APK remains debug-signed.
+- The Windows install/upgrade/data-preservation/association-removal/uninstall lifecycle for v0.6.3 was verified by release workflow run 50071000028 (attempt 1) before Publish. Installer sizes/SHA-256, release workflows, and local verification history for v0.6.2 and earlier are below.
 
 ### v0.6.2 installer notes at release (historical original)
 
@@ -181,7 +219,9 @@ The current v0.6.2 asset `freemind-rs-0.6.2-windows-x86_64-setup.exe` (size and 
 
 ## Historical test and CI records
 
-The following are the v0.6.2 and earlier test/CI records moved out of the [README_EN.md](README_EN.md) "Tests" section (retained verbatim); see the README for current test figures. Feature details, limits, and unverified items mentioned here are in [README_EN.md](README_EN.md) and [freemind-rs-TODO.md](freemind-rs-TODO.md).
+The following are the v0.6.3 and earlier test/CI records moved out of the [README_EN.md](README_EN.md) "Tests" section (retained verbatim); see the README for current test figures. Feature details, limits, and unverified items mentioned here are in [README_EN.md](README_EN.md) and [freemind-rs-TODO.md](freemind-rs-TODO.md).
+
+v0.6.3 tests and CI at release (historical): **519** static `#[test]` items (3 ignored; 518 at the v0.6.2 release, with 1 `import` test added: `t54_截断中央目录不panic`; v0.6.1 had 515, and the v0.6.2 release added 3 `fold_levels` tests: progressive stages, undo/read-only/search backup, command dispatch); **Windows 515 passed, 3 ignored (518 run)**; **Linux Ubuntu and macOS 514 passed, 3 ignored (517 run)**; i18n 2164 (static 1695 + templates 469; v0.6.1 had 2156=1687+469, +8 static). Local `cargo fmt --all -- --check`, default and optional-feature Clippy, `cargo test --locked`, and optional-feature `cargo check` passed; the tag `e3fbbc8` main CI run 50070985325 (attempt 1) passed all three platforms, and the Linux job's `perf`/`screenshot` feature-check steps actually ran and passed; Release workflow run 50071000028 (attempt 1) succeeded on its first attempt. The v0.6.2 release figures were Windows 514 passed/3 ignored (517 run) and Linux Ubuntu and macOS 513 passed/3 ignored (516 run); see below in this document.
 
 v0.6.2 tests and CI at release (historical): 518 static `#[test]` items (3 ignored; v0.6.1 had 515, and the v0.6.2 release added 3 `fold_levels` tests: progressive stages, undo/read-only/search backup, command dispatch); Windows 514 passed/3 ignored (517 run); Linux Ubuntu and macOS 513 passed/3 ignored (516 run); i18n 2164 (static 1695 + templates 469; v0.6.1 had 2156=1687+469, +8 static). Local Rust 1.100 English locale, `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`, `cargo check/clippy --locked --features "perf screenshot"`, `screenshot` feature build, and `git diff --check` passed; the main CI run 50031303286 for tag `9f02482` ultimately passed all three platforms (macOS passed after rerun due to runner queueing); release workflow run 50031317278 (attempt 2) passed; the top-bar button screenshot is in [README_EN.md](README_EN.md) under "Fold/unfold one level"; no real mouse-click testing.
 

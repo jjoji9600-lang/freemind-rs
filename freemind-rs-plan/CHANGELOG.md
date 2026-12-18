@@ -2,27 +2,54 @@
 
 > 仓库随本次任务提供的配套文档只有 `AGENTS.md` 与 `../freemind-rs-TODO.md`；ROADMAP.md / COMPATIBILITY.md / TEST_PLAN.md / CHANGELOG.md 模板未随附。本文件从 2026-12-15 起按批次记录交接；`COMPATIBILITY.md` 为 T10 补建的兼容矩阵。任务状态以 `../freemind-rs-TODO.md` 为准。
 
-## 2026-12-18 · v0.6.4 发布准备/正在发布（安全加固与应用图标补齐）
+## 2026-12-18 · 正式发布 v0.6.4（安全加固、应用图标补齐、发布文档整理）
 
-> **状态：v0.6.4 正在发布。** 本地 `main` 为 `e3b8d80`（版本升级至 0.6.4；其后的预发布文档提交只改文档，尚未推送），`origin/main` 仍为 `143b6e1`（v0.6.3 最终文档）；发布时间、tag、Release 工作流 run、tag main CI 结果与实际资产/校验和待发布后回填。当前正式发布仍为 **v0.6.3**（tag `e3fbbc8`，2026-12-17T14:20:33Z；发布工作流 run 50071000028 attempt 1 一次成功，tag main CI run 50070985325 attempt 1 三平台通过；静态 519/Windows 515/3、Linux+macOS 514/3，i18n 2164）；v0.6.3 及更早发布记录、资产表与全部 SHA-256 已归档至 [RELEASES](../RELEASES.md)/[RELEASES_EN](../RELEASES_EN.md)。
+> **v0.6.4 已正式发布（非草稿/非预发布），发布时间 2026-12-18T00:33:25Z（北京时间 2026-12-18 08:33:25）；tag 指向 `57eb40a9cadea5812539768387fb7e5efbd4eb64`；发布工作流 run 50191029390（attempt 1）一次成功（Android/Linux/Windows/macOS 构建打包、便携包冒烟、Windows 安装生命周期验证、上传与 Publish 全部通过）；tag 的 main CI run 50190989971（attempt 1）三平台全部通过（Windows 519 passed/3 ignored，运行 522 项；Ubuntu/macOS 518 passed/3 ignored，运行 521 项；Linux job 的 `perf`/`screenshot` 特性检查已实际执行并成功）；`SHA256SUMS` 500 B / `ddd005ff81e8cace6b0ad2526d6a548582f99dedf9d4c30e1510e0ae962bffb9`；本次发布后文档提交仅改文档与趋势图，不改变 tag 发布代码 `57eb40a` 或资产；v0.6.3（tag `e3fbbc8`，2026-12-17T14:20:33Z）及更早历史发布记录、资产表与全部 SHA-256 保留在 [RELEASES](../RELEASES.md)/[RELEASES_EN](../RELEASES_EN.md)。**
 
-### 发布前状态与范围
+### 发布结果
 
-- 本地 `main` 已包含：`6ce6494`（安全加固，6 文件 +590/−118）、`8732567`（应用图标补齐）、`3ad6be8`/`3aeb2eb`（安全加固与应用图标的发布前记录及 README 章节；现并入 v0.6.4）、`e3b8d80`（版本升级至 0.6.4）；发布前文档提交只改文档。尚未推送、未打 tag、未发布，尚无 v0.6.4 发布资产/Release/CI 结果。
-- 安全加固：图片/缩略图/自定义图标/富文本纹理缓存有界化与锁中毒恢复，图片缓存命中跳过重复读盘/base64 解码；`percent_decode`/data URI 按原始字节安全处理；资源 ZIP 条目数 10,000/单条 64 MiB/总 256 MiB 上限、DEFLATE 有界读取与声明大小校验；Windows 外链改用 `ShellExecuteW`；打印 `printto` 参数校验与 24h 临时 PDF 清理；i18n 模板预编译。
-- 应用图标：使用用户提供的 logo 生成 `assets/app-icon.png`（512×512，236,037 B）、`assets/app-icon.ico`（16–256 多尺寸，127,667 B）与 `assets/app-icon.rc`（资源 ID 1）；Windows `build.rs`+`embed-resource` 内嵌 exe 图标，安装器 `SetupIconFile`、快捷方式 `IconFilename`，`with_icon` 设置运行时窗口/任务栏（macOS 运行时 Dock 图标）；Android Manifest `android:icon`/`roundIcon` + 5 档 mipmap legacy PNG；根与 `android/rust` 的 `Cargo.lock` 已同步。
+- GitHub Release [v0.6.4](https://github.com/jjoji9600-lang/freemind-rs/releases/tag/v0.6.4) 已正式发布（非草稿/非预发布），发布时间 **2026-12-18T00:33:25Z**（北京时间 2026-12-18 08:33:25）；v0.6.4 tag 指向 `57eb40a9cadea5812539768387fb7e5efbd4eb64`（短 `57eb40a`，预发布文档提交）。
+- 发布工作流 **run 50191029390**（attempt 1）**一次成功**：Android APK、Linux、Windows、macOS 构建/打包、便携包冒烟、Windows 安装生命周期验证、上传与 Publish GitHub Release 全部通过，无失败重试；Windows 安装/升级/保留数据/取消关联/卸载生命周期由发布工作流在 Publish 前验证通过；Linux/macOS 无安装器，T81 仅 Windows 安装包范围。
+- tag 的 main CI **run 50190989971**（attempt 1）三平台全部通过：Windows **519 passed/3 ignored**（运行 522 项），Ubuntu/macOS **518 passed/3 ignored**（运行 521 项）；静态 `#[test]` **523 项**（3 ignored；v0.6.3 发布时 519，新增 4 项安全回归测试）；Linux job 的 `perf`/`screenshot` 特性检查已实际执行并成功。
+- 本次发布后文档提交仅改文档与趋势图，不改变 tag 发布代码 `57eb40a` 或资产；发布前准备记录（`57eb40a` 预发布文档、`3ad6be8`/`3aeb2eb` 发布前文档）作为历史保留，详见下方历史章节。
+
+### v0.6.4 发布资产（实际下载核验）
+
+| 资产 | 文件 | 大小（字节） | SHA-256 |
+| --- | --- | ---: | --- |
+| Windows x64 便携包 | `freemind-rs-windows-x86_64.zip` | 5,454,272 | `dadf52de965588d65f513145777e381e0b74e4a44549653d01737b72df31c23d` |
+| Windows x64 可选按用户安装包 | `freemind-rs-0.6.4-windows-x86_64-setup.exe` | 6,778,190 | `dd7b392f066899577863ad2709124a2850575dcd9f576627a974fbb72b2ce414` |
+| Linux x64 便携包 | `freemind-rs-linux-x86_64.tar.gz` | 7,135,884 | `b9690fd65d7f8f847f94f3ee3d5580b38a2674f0b006c4edfac8f28cbceec151` |
+| macOS (Apple Silicon) 便携包 | `freemind-rs-macos-arm64.zip` | 5,229,966 | `e48e3c9dc7d213e460700d649cc865e9bf0b3a96ad0f9e3ac844303f1d691c09` |
+| Android（调试 APK） | `freemind-rs-0.6.4-android-debug.apk` | 21,618,589 | `653ffae6080a8a705a5255e8c9e26f84a75876c21a891c749c60a58835b98b2d` |
+| 校验和文件 | `SHA256SUMS` | 500 | `ddd005ff81e8cace6b0ad2526d6a548582f99dedf9d4c30e1510e0ae962bffb9` |
+
+- 资产已下载核验：大小/SHA-256 与 `SHA256SUMS`、`generate_checksums.py --check`、本地逐文件哈希与 GitHub API digest 一致；`SHA256SUMS` 500 B，SHA-256 `ddd005ff81e8cace6b0ad2526d6a548582f99dedf9d4c30e1510e0ae962bffb9`。
+- Windows zip/Linux tar.gz/macOS zip 均含程序、`README.md`（82,240 B；v0.6.3 为 79,374 B）、`LICENSE`（1,071 B）、`demo.mm`（1,816 B）、`licenses/OFL-NotoSansSC.txt`（4,387 B）；Windows 便携包在干净中文路径（含中文和空格）实际冒烟通过（`--help` exit 0、`--export html` exit 0 生成 33,122 B 离线 HTML，含 `<html`；本地提取复验）；Windows exe 8,900,096 B、macOS 二进制 7,978,752 B、Linux 二进制 13,695,400 B；便携包 exe 与安装器提取的 32×32 图标一致（logo；PNG 2,633 B / SHA-256 `2A1E6BA6DDAB61557A88CE57D87FCA833BC58870CB881A9EC18F1841B981CF85`）；Windows exe/安装包 NotSigned；Android APK 仍 debug 签名且未带 OFL 文件；T81 仍仅 Windows 安装包范围，Linux/macOS 无安装器。
+- Android APK：`versionCode 12` / `versionName "0.6.4"`，包含 10 个 `ic_launcher`/`ic_launcher_round` mipmap 条目（5 档×2）与 `lib/arm64-v8a/libfreemind_rs_android.so`、`lib/x86_64/libfreemind_rs_android.so`；仅 legacy PNG 启动图标，未加自适应图标。
+
+### 提交与版本
+
+- 发布代码链：`6ce6494`（安全加固，6 文件 +590/−118）、`8732567`（应用图标补齐）、`3ad6be8`/`3aeb2eb`（发布前文档）、`e3b8d80`（版本升级至 0.6.4）、`57eb40a`（v0.6.4 预发布文档，tag 指向）；发布后文档提交仅改文档与趋势图。
 - 版本：`Cargo.toml`/`android/rust/Cargo.toml` 为 `0.6.4`；`Cargo.lock`/`android/rust/Cargo.lock` 中 `freemind-rs`/`freemind-rs-android` 为 `0.6.4`；`android/app/build.gradle` 为 `versionCode 12`/`versionName "0.6.4"`。
 
-### 测试、i18n 与本地验证
+### 功能与工程改动（v0.6.4 包含）
 
-- 静态 `#[test]` **523 项**（3 ignored；v0.6.3 发布时为 519，新增 4 项安全回归测试：`percent_decode面对中文与非法百分号不panic`、`zip解压拦截超限声明与deflate伪造大小炸弹`、`t60_windows打印参数校验与过期临时pdf清理`、`data_uri非ascii与含百分号中文路径不panic且图片缓存有界淘汰`）；**Windows 本机 519 passed/3 ignored（运行 522 项）**；**Linux Ubuntu 与 macOS 预计 518 passed/3 ignored（运行 521 项，待 v0.6.4 CI 实跑核实）**；i18n **2164 条**（静态 1695 + 模板 469，与 v0.6.3 相同）。
-- 本地验证：`cargo fmt --all -- --check`、默认与 `perf`/`screenshot` 特性 Clippy、`cargo test --locked`、`cargo check --features "perf screenshot"`、`git diff --check` 通过；Windows debug/release exe 与本地构建安装器（0.6.3 测试版本）提取的图标一致，截图冒烟 exit 0；Android 本地 `processDebugResources`/`assembleDebug` 成功，APK 含 10 个图标条目。3 平台 CI、发布工作流与资产待发布后回填。
+- **安全加固（`6ce6494`）**：图片/缩略图/自定义图标/富文本纹理缓存有界化与锁中毒恢复，图片缓存命中跳过重复读盘/base64 解码；`percent_decode`/data URI 按原始字节安全处理；资源 ZIP 条目数 10,000/单条 64 MiB/总 256 MiB 上限、DEFLATE 有界读取与声明大小校验；Windows 外链改用 `ShellExecuteW`；打印 `printto` 参数校验与 24h 临时 PDF 清理；i18n 模板预编译。
+- **应用图标补齐（`8732567`）**：使用用户提供的 logo 生成 `assets/app-icon.png`（512×512，236,037 B）、`assets/app-icon.ico`（16–256 多尺寸，127,667 B）与 `assets/app-icon.rc`（资源 ID 1）；Windows `build.rs`+`embed-resource` 内嵌 exe 图标，安装器 `SetupIconFile`、快捷方式 `IconFilename`，`with_icon` 设置运行时窗口/任务栏（macOS 运行时 Dock 图标）；Android Manifest `android:icon`/`roundIcon` + 5 档 mipmap legacy PNG；根与 `android/rust` 的 `Cargo.lock` 已同步；便携包与安装器提取的 32×32 图标一致。
+- **发布文档整理（`3ad6be8`/`3aeb2eb`/`57eb40a`）**：README/README_EN 归档 v0.6.3 及更早发布记录至 RELEASES/RELEASES_EN，更新当前发布/资产/测试口径与项目结构说明，记录应用图标章节；发布后文档提交只改文档与趋势图。
 
-### 限制（不声称未做事项）
+### 测试、i18n 与 CI
 
-- 未做独立安全审计；Linux/macOS 仅本地静态检查/测试预计，尚未实跑 CI（发布后按真实 CI 回填）。
-- macOS 便携包仍是裸二进制：运行时 Dock 图标已设置，Finder 文件图标仍为系统默认；Android 仅 legacy PNG 启动图标，未加自适应/主题图标；Windows exe/安装包仍未签名。
-- 安装器完整安装生命周期未在图标补齐后重跑（发布工作流会在 Publish 前验证，结果发布后回填）；v0.6.3 及更早的既有未验证项与限制保留。
+- 静态 `#[test]` **523 项**（3 ignored；v0.6.3 发布时 519，新增 4 项安全回归测试：`percent_decode面对中文与非法百分号不panic`、`zip解压拦截超限声明与deflate伪造大小炸弹`、`t60_windows打印参数校验与过期临时pdf清理`、`data_uri非ascii与含百分号中文路径不panic且图片缓存有界淘汰`）；Windows **519 passed/3 ignored**（运行 522 项）；Linux Ubuntu 与 macOS **518 passed/3 ignored**（运行 521 项）；i18n **2164 条**（静态 1695 + 模板 469；与 v0.6.3 同值）。
+- 本地验证：`cargo fmt --all -- --check`、默认与 `perf`/`screenshot` 特性 Clippy、`cargo test --locked`、`cargo check --features "perf screenshot"` 与 `git diff --check` 通过；Windows debug/release exe 与本地构建安装器（0.6.3 测试版本）提取图标一致，截图冒烟 exit 0；Android 本地 `processDebugResources`/`assembleDebug` 成功，APK 含 10 个图标条目。
+- CI/发布：tag main CI run 50190989971（attempt 1）三平台通过；Release run 50191029390（attempt 1）一次成功；v0.6.3 发布时结果（Windows 515/3、Linux/macOS 514/3）保留在历史归档。
+
+### 限制
+
+- 未做独立安全审计；macOS 便携包仍是裸二进制：运行时 Dock 图标已设置，Finder 文件图标仍为系统默认；Android 仅 legacy PNG 启动图标，未加自适应/主题图标；Windows exe/安装包仍未签名；Android APK 未带 OFL 许可文件；不声称全量 FreeMind 兼容或真实硬件/GUI 已验证。
+- v0.6.3 及更早各项限制见 README、TODO 与 CHANGELOG 历史章节。
+
 
 ## 2026-12-18 · 应用图标补齐（v0.6.4 发布前历史记录，已并入 v0.6.4）
 

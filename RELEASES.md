@@ -1,10 +1,10 @@
 # freemind-rs 历史版本发布归档
 
-本文档归档 **v0.6.3 及更早版本**的发布验收记录、发布资产表与 SHA-256、Windows 安装包历史说明，以及历史测试与 CI 记录。当前正在发布 **v0.6.4**（其发布状态、资产表与验收见 [README.md](README.md)，发布后回填）；当前正式发布仍为 **v0.6.3**，其发布状态、验收与资产表归档于本文档。英文对应文档见 [RELEASES_EN.md](RELEASES_EN.md)，当前英文说明见 [README_EN.md](README_EN.md)。
+本文档归档 **v0.6.3 及更早版本**的发布验收记录、发布资产表与 SHA-256、Windows 安装包历史说明，以及历史测试与 CI 记录。当前正式发布 **v0.6.4** 的发布状态、资产表与验收见 [README.md](README.md)（2026-12-18T00:33:25Z，tag `57eb40a9cadea5812539768387fb7e5efbd4eb64`）；v0.6.3 及更早历史记录归档于本文档。英文对应文档见 [RELEASES_EN.md](RELEASES_EN.md)，当前英文说明见 [README_EN.md](README_EN.md)。
 
 - 归档版本：v0.6.3、v0.6.2、v0.6.1、v0.6.0、v0.5.2、v0.5.1、v0.5.0、v0.4.0。
-- 最新归档版本（当前正式发布）：v0.6.3（2026-12-17T14:20:33Z，tag `e3fbbc8c41c3f7adb0993c0834c0edcde97fb3f9`）。
-- 正在发布：v0.6.4，见 README（发布后回填）。
+- 当前正式发布：v0.6.4（2026-12-18T00:33:25Z，tag `57eb40a9cadea5812539768387fb7e5efbd4eb64`），见 README。
+- 最新归档版本：v0.6.3（2026-12-17T14:20:33Z，tag `e3fbbc8c41c3f7adb0993c0834c0edcde97fb3f9`）。
 
 ## 历史发布验收
 

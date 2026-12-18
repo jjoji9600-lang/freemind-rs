@@ -2,6 +2,33 @@
 
 use super::*;
 
+/// 窄屏/Android 底栏的紧凑布局阈值（egui 逻辑点）。
+/// 低于该宽度时隐藏桌面键盘提示，避免提示与缩放控件在同一行叠字。
+const COMPACT_BOTTOM_BAR_WIDTH: f32 = 960.0;
+const COMPACT_BOTTOM_BAR_BUTTON_HEIGHT: f32 = 38.0;
+const COMPACT_BOTTOM_BAR_STEP_WIDTH: f32 = 42.0;
+const COMPACT_BOTTOM_BAR_ZOOM_WIDTH: f32 = 48.0;
+const COMPACT_BOTTOM_BAR_FIT_WIDTH: f32 = 56.0;
+const COMPACT_BOTTOM_BAR_GAP: f32 = 6.0;
+
+/// Android 或窄屏使用紧凑触屏底栏；桌面宽屏保留键盘快捷键提示。
+fn use_compact_bottom_bar(is_android: bool, screen_width: f32) -> bool {
+    is_android || screen_width < COMPACT_BOTTOM_BAR_WIDTH
+}
+
+/// 紧凑底栏右侧缩放控件组固定宽度（`-`、百分比、`+`、适应）。
+fn compact_bottom_bar_controls_width() -> f32 {
+    COMPACT_BOTTOM_BAR_STEP_WIDTH * 2.0
+        + COMPACT_BOTTOM_BAR_ZOOM_WIDTH
+        + COMPACT_BOTTOM_BAR_FIT_WIDTH
+        + COMPACT_BOTTOM_BAR_GAP * 3.0
+}
+
+/// 紧凑底栏左侧统计区可用宽度；不足时截断，保证不会与右侧控件重叠。
+fn compact_bottom_bar_stats_width(total_width: f32, gap: f32) -> f32 {
+    (total_width - compact_bottom_bar_controls_width() - gap).max(0.0)
+}
+
 impl FreemindApp {
     // -----------------------------------------------------------------------
     // 顶部菜单栏与工具栏
@@ -1971,8 +1998,54 @@ impl FreemindApp {
     // 底部状态栏
     // -----------------------------------------------------------------------
 
+    /// 底栏活动提示（连线/操作状态/克隆/兼容性警告）；无活动提示返回 None。
+    fn bottom_bar_active_message(
+        &self,
+        lang: crate::i18n::UiLocale,
+        now: f64,
+    ) -> Option<(String, Color32)> {
+        if self.linking_from.is_some() {
+            Some((
+                tr_fmt(
+                    lang,
+                    "连线模式：点击画布中的目标节点创建箭头链接，按 {} 取消",
+                    &[&self.primary_key_text(CommandId::Cancel)],
+                ),
+                theme::DROP_TARGET,
+            ))
+        } else if now < self.status_until && !self.status.is_empty() {
+            Some((self.status.clone(), theme::SELECTION))
+        } else if let Some(notice) = self.clone_notice.clone() {
+            // T42：克隆同步因冲突/失效被解除时的提示（不伪装同步成功）。
+            Some((notice, Color32::from_rgb(0xd9, 0x77, 0x06)))
+        } else {
+            // N-02：children-only/嵌套等无法完整支持的 FreeMind 克隆 hook 保护提示。
+            self.map
+                .clone_compat_warning()
+                .map(|warning| (warning, Color32::from_rgb(0xd9, 0x77, 0x06)))
+        }
+    }
+
+    /// 桌面宽屏底栏的键盘快捷键提示（来自命令表当前绑定，平台感知）。
+    fn bottom_bar_keyboard_hint(&self, lang: crate::i18n::UiLocale) -> String {
+        tr_fmt(
+            lang,
+            "双击编辑 · {} 子节点 · {} 兄弟 · {} / {} 排序 · 右键样式 · {} 查找 · {} 替换",
+            &[
+                &self.primary_key_text(CommandId::AddChild),
+                &self.primary_key_text(CommandId::AddSibling),
+                &self.primary_key_text(CommandId::MoveUp),
+                &self.primary_key_text(CommandId::MoveDown),
+                &self.primary_key_text(CommandId::Find),
+                &self.primary_key_text(CommandId::Replace),
+            ],
+        )
+    }
+
     pub(crate) fn bottom_bar(&mut self, ctx: &Context) {
         let lang = self.ui_lang();
+        let compact =
+            use_compact_bottom_bar(cfg!(target_os = "android"), ctx.screen_rect().width());
         // 底部状态栏避开系统栏/手势区；中央画布仍可铺满安全区之外的可视区域。
         let mut frame = egui::Frame::side_top_panel(&ctx.style());
         crate::platform::apply_safe_area(
@@ -1981,106 +2054,228 @@ impl FreemindApp {
             false,
             true,
         );
-        egui::TopBottomPanel::bottom("status").frame(frame).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let now = ctx.input(|i| i.time);
-                if self.linking_from.is_some() {
-                    ui.colored_label(
-                        theme::DROP_TARGET,
-                        tr_fmt(
-                            lang,
-                            "连线模式：点击画布中的目标节点创建箭头链接，按 {} 取消",
-                            &[&self.primary_key_text(CommandId::Cancel)],
-                        ),
-                    );
-                } else if now < self.status_until && !self.status.is_empty() {
-                    ui.colored_label(theme::SELECTION, self.status.as_str());
-                } else if let Some(notice) = self.clone_notice.clone() {
-                    // T42：克隆同步因冲突/失效被解除时的提示（不伪装同步成功）。
-                    ui.colored_label(Color32::from_rgb(0xd9, 0x77, 0x06), notice);
-                } else if let Some(warning) = self.map.clone_compat_warning() {
-                    // N-02：children-only/嵌套等无法完整支持的 FreeMind 克隆 hook 保护提示。
-                    ui.colored_label(Color32::from_rgb(0xd9, 0x77, 0x06), warning);
+        if compact {
+            // 触屏底栏增加上下呼吸空间；底部系统手势安全区仍由 apply_safe_area 叠加。
+            frame.inner_margin.top = frame.inner_margin.top.saturating_add(4);
+            frame.inner_margin.bottom = frame.inner_margin.bottom.saturating_add(4);
+        }
+        egui::TopBottomPanel::bottom("status")
+            .frame(frame)
+            .show(ctx, |ui| {
+                if compact {
+                    self.bottom_bar_compact(ui, ctx, lang);
                 } else {
-                    // T61：状态栏提示中的快捷键来自命令表当前绑定（平台感知）。
-                    let hint = tr_fmt(
-                        lang,
-                        "双击编辑 · {} 子节点 · {} 兄弟 · {} / {} 排序 · 右键样式 · {} 查找 · {} 替换",
-                        &[
-                            &self.primary_key_text(CommandId::AddChild),
-                            &self.primary_key_text(CommandId::AddSibling),
-                            &self.primary_key_text(CommandId::MoveUp),
-                            &self.primary_key_text(CommandId::MoveDown),
-                            &self.primary_key_text(CommandId::Find),
-                            &self.primary_key_text(CommandId::Replace),
-                        ],
-                    );
-                    ui.label(
-                        egui::RichText::new(hint)
+                    self.bottom_bar_wide(ui, ctx, lang);
+                }
+            });
+    }
+
+    /// 桌面宽屏底栏：保留键盘提示、节点统计与触摸缩放按钮的原有单行布局。
+    fn bottom_bar_wide(&mut self, ui: &mut egui::Ui, ctx: &Context, lang: crate::i18n::UiLocale) {
+        ui.horizontal(|ui| {
+            let now = ctx.input(|i| i.time);
+            if let Some((text, color)) = self.bottom_bar_active_message(lang, now) {
+                ui.colored_label(color, text);
+            } else {
+                ui.label(
+                    egui::RichText::new(self.bottom_bar_keyboard_hint(lang))
                         .color(self.prefs.theme.text_muted())
+                        .small(),
+                );
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(crate::ui_fmt!("缩放 {:.0}%", self.view.zoom * 100.0));
+                // 触屏设备在缩放百分比旁提供可点按的缩放/适应按钮；桌面未收到触摸输入时不改变状态栏。
+                if ctx.input(|i| i.has_touch_screen()) {
+                    let zoom = self.view.zoom;
+                    if ui
+                        .add_enabled(
+                            zoom < 4.0 - 1e-4,
+                            egui::Button::new("+").min_size(egui::vec2(32.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        self.zoom_by(self.canvas, 1.2);
+                    }
+                    if ui
+                        .add_enabled(
+                            zoom > 0.15 + 1e-4,
+                            egui::Button::new("-").min_size(egui::vec2(32.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        self.zoom_by(self.canvas, 1.0 / 1.2);
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(crate::i18n::trc("适应"))
+                                .min_size(egui::vec2(48.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        self.fit_pending = true;
+                    }
+                }
+                ui.separator();
+                ui.label(crate::ui_fmt!(
+                    "节点 {} · 可见 {}",
+                    self.cached_total_nodes,
+                    self.cached_visible_nodes
+                ));
+                ui.separator();
+                let mode_label = match self.style.mode {
+                    LayoutMode::MindMap => crate::i18n::trc("导图"),
+                    LayoutMode::LogicRight => crate::i18n::trc("逻辑图"),
+                };
+                ui.label(
+                    egui::RichText::new(mode_label)
+                        .color(self.prefs.theme.text_muted())
+                        .small(),
+                );
+                if self.split_enabled() {
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} · {} {}",
+                            tr(lang, "分屏"),
+                            tr(lang, "焦点"),
+                            tr(lang, self.focused_pane().label())
+                        ))
+                        .color(theme::SELECTION)
                         .small(),
                     );
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(crate::ui_fmt!("缩放 {:.0}%", self.view.zoom * 100.0));
-                    // 触屏设备在缩放百分比旁提供可点按的缩放/适应按钮；桌面未收到触摸输入时不改变状态栏。
-                    if ctx.input(|i| i.has_touch_screen()) {
-                        let zoom = self.view.zoom;
-                        if ui
-                            .add_enabled(
-                                zoom < 4.0 - 1e-4,
-                                egui::Button::new("+").min_size(egui::vec2(32.0, 26.0)),
-                            )
-                            .clicked()
-                        {
-                            self.zoom_by(self.canvas, 1.2);
-                        }
-                        if ui
-                            .add_enabled(
-                                zoom > 0.15 + 1e-4,
-                                egui::Button::new("-").min_size(egui::vec2(32.0, 26.0)),
-                            )
-                            .clicked()
-                        {
-                            self.zoom_by(self.canvas, 1.0 / 1.2);
-                        }
-                        if ui
-                            .add(egui::Button::new(crate::i18n::trc("适应")).min_size(egui::vec2(48.0, 26.0)))
-                            .clicked()
-                        {
-                            self.fit_pending = true;
-                        }
-                    }
-                    ui.separator();
-                    ui.label(crate::ui_fmt!(
-                        "节点 {} · 可见 {}",
-                        self.cached_total_nodes, self.cached_visible_nodes
-                    ));
-                    ui.separator();
-                    let mode_label = match self.style.mode {
-                        LayoutMode::MindMap => crate::i18n::trc("导图"),
-                        LayoutMode::LogicRight => crate::i18n::trc("逻辑图"),
-                    };
-                    ui.label(
-                        egui::RichText::new(mode_label)
-                            .color(self.prefs.theme.text_muted())
-                            .small(),
-                    );
-                    if self.split_enabled() {
-                        ui.separator();
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} · {} {}",
-                                tr(lang, "分屏"),
-                                tr(lang, "焦点"),
-                                tr(lang, self.focused_pane().label())
-                            ))
-                            .color(theme::SELECTION)
-                            .small(),
-                        );
-                    }
-                });
             });
         });
+    }
+
+    /// Android/窄屏紧凑底栏：去掉桌面键盘提示，活动消息单独换行；
+    /// 下方为节点统计 + 固定宽度触屏缩放控件（`-`、百分比、`+`、适应），避免叠字与裁切。
+    fn bottom_bar_compact(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &Context,
+        lang: crate::i18n::UiLocale,
+    ) {
+        let now = ctx.input(|i| i.time);
+        if let Some((text, color)) = self.bottom_bar_active_message(lang, now) {
+            ui.add(egui::Label::new(egui::RichText::new(text).color(color)).wrap());
+            ui.add_space(2.0);
+        }
+        ui.horizontal(|ui| {
+            let height = COMPACT_BOTTOM_BAR_BUTTON_HEIGHT;
+            let gap = ui.spacing().item_spacing.x;
+            let stats_width = compact_bottom_bar_stats_width(ui.available_width(), gap);
+            ui.allocate_ui_with_layout(
+                egui::vec2(stats_width, height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    let mut stats = crate::ui_fmt!(
+                        "节点 {} · 可见 {}",
+                        self.cached_total_nodes,
+                        self.cached_visible_nodes
+                    );
+                    if self.split_enabled() {
+                        stats.push_str(&format!(
+                            " · {} {} {}",
+                            tr(lang, "分屏"),
+                            tr(lang, "焦点"),
+                            tr(lang, self.focused_pane().label())
+                        ));
+                    }
+                    // 极窄屏允许截断统计文字，绝不挤占右侧缩放控件。
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(stats)
+                                .small()
+                                .color(self.prefs.theme.text_muted()),
+                        )
+                        .truncate(),
+                    );
+                },
+            );
+            let zoom = self.view.zoom;
+            let mut zoom_dir = 0i8;
+            let mut fit_clicked = false;
+            ui.allocate_ui_with_layout(
+                egui::vec2(compact_bottom_bar_controls_width(), height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = COMPACT_BOTTOM_BAR_GAP;
+                    if ui
+                        .add_enabled(
+                            zoom > 0.15 + 1e-4,
+                            egui::Button::new("-")
+                                .min_size(egui::vec2(COMPACT_BOTTOM_BAR_STEP_WIDTH, height)),
+                        )
+                        .clicked()
+                    {
+                        zoom_dir = -1;
+                    }
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(COMPACT_BOTTOM_BAR_ZOOM_WIDTH, height),
+                        egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                        |ui| {
+                            ui.label(format!("{:.0}%", zoom * 100.0));
+                        },
+                    );
+                    if ui
+                        .add_enabled(
+                            zoom < 4.0 - 1e-4,
+                            egui::Button::new("+")
+                                .min_size(egui::vec2(COMPACT_BOTTOM_BAR_STEP_WIDTH, height)),
+                        )
+                        .clicked()
+                    {
+                        zoom_dir = 1;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(crate::i18n::trc("适应"))
+                                .min_size(egui::vec2(COMPACT_BOTTOM_BAR_FIT_WIDTH, height)),
+                        )
+                        .clicked()
+                    {
+                        fit_clicked = true;
+                    }
+                },
+            );
+            if zoom_dir < 0 {
+                self.zoom_by(self.canvas, 1.0 / 1.2);
+            } else if zoom_dir > 0 {
+                self.zoom_by(self.canvas, 1.2);
+            }
+            if fit_clicked {
+                self.fit_pending = true;
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod bottom_bar_layout_tests {
+    use super::*;
+
+    #[test]
+    fn 紧凑底栏在安卓与窄屏启用且缩放控件不挤压统计区() {
+        // Android 横屏/竖屏都走紧凑底栏（不显示桌面键盘提示）。
+        assert!(use_compact_bottom_bar(true, 1280.0));
+        // 窄桌面/小屏同样走紧凑底栏，桌面宽屏保持原布局。
+        assert!(use_compact_bottom_bar(false, 392.0));
+        assert!(use_compact_bottom_bar(false, 720.0));
+        assert!(!use_compact_bottom_bar(false, 1280.0));
+        // 控件组宽度：`-` 42 + `%` 48 + `+` 42 + 适应 56 + 3 个 6dp 间距 = 206。
+        assert_eq!(compact_bottom_bar_controls_width(), 206.0);
+        // 392dp 手机扣掉底栏左右 8dp 边距后，统计区仍有约 162dp。
+        let total = 376.0;
+        let gap = 8.0;
+        let stats = compact_bottom_bar_stats_width(total, gap);
+        assert!(stats >= 150.0, "统计区过窄：{stats}");
+        assert!((stats + gap + compact_bottom_bar_controls_width() - total).abs() < 0.01);
+        // 360dp 手机统计区仍为正，控件与统计区之和不超过可用宽度，不产生重叠。
+        let narrow_total = 344.0;
+        let narrow_stats = compact_bottom_bar_stats_width(narrow_total, gap);
+        assert!(narrow_stats > 0.0);
+        assert!(narrow_stats + gap + compact_bottom_bar_controls_width() <= narrow_total + 0.01);
     }
 }

@@ -2,6 +2,23 @@
 
 > 仓库随本次任务提供的配套文档只有 `AGENTS.md` 与 `../freemind-rs-TODO.md`；ROADMAP.md / COMPATIBILITY.md / TEST_PLAN.md / CHANGELOG.md 模板未随附。本文件从 2026-12-15 起按批次记录交接；`COMPATIBILITY.md` 为 T10 补建的兼容矩阵。任务状态以 `../freemind-rs-TODO.md` 为准。
 
+## 2026-12-18 · Android/窄屏底部状态栏适配（v0.6.4 之后，未发布）
+
+> 代码提交 `532e48d`（仅改 `src/ui/menus.rs`）；当前正式发布仍为 v0.6.4，尚未推送/发布；未改版本号、发布资产或 tag。
+
+### 改动
+
+- **紧凑底栏触发条件**：Android（含横屏）或逻辑宽度 <960dp 使用紧凑底栏；桌面宽屏保留键盘快捷键提示、节点统计/模式/分屏与缩放的原单行布局。
+- **消除叠字与裁切**：手机底栏不再显示桌面键盘快捷键提示；连线模式/操作状态/克隆/兼容性警告等活动提示单独整行换行；节点/可见计数（分屏时附分屏焦点）占左侧可用宽度并允许截断，不与右侧控件重叠。
+- **触屏控件**：右侧固定 206dp 控件组：`-` 42×38dp、缩放百分比 48×38dp、`+` 42×38dp、`适应` 56×38dp（间距 6dp）；底栏上下额外增加 4dp 呼吸空间，底部系统手势安全区仍由 `apply_safe_area` 叠加。
+- **回归测试**：新增 1 项布局回归测试 `紧凑底栏在安卓与窄屏启用且缩放控件不挤压统计区`，覆盖 Android 横竖屏/窄桌面启用紧凑、宽桌面保持原布局、392dp 与 360dp 宽度统计区非负且控件不超宽。
+
+### 验证
+
+- 全量测试 **520 passed / 3 ignored**（静态 **524**，较 v0.6.4 的 523 新增 1 项）；`cargo fmt --all -- --check`、默认 Clippy、`perf screenshot` 特性 check、`git diff --check` 通过。
+- 临时 392dp 窄窗口（约手机宽度）截图验证：底栏无键盘提示、无叠字/裁切，活动提示单独整行，统计与 `- 34% + 适应` 按钮完整；恢复默认 1280dp 宽窗口后截图回归正常。
+- 本机当前无 `adb` 连接的 Android 设备，未做真机复测，也未重建 Android APK/Android Rust 库；待下次发布时跑三平台 CI、构建并验收 APK。
+
 ## 2026-12-18 · 正式发布 v0.6.4（安全加固、应用图标补齐、发布文档整理）
 
 > **v0.6.4 已正式发布（非草稿/非预发布），发布时间 2026-12-18T00:33:25Z（北京时间 2026-12-18 08:33:25）；tag 指向 `57eb40a9cadea5812539768387fb7e5efbd4eb64`；发布工作流 run 50191029390（attempt 1）一次成功（Android/Linux/Windows/macOS 构建打包、便携包冒烟、Windows 安装生命周期验证、上传与 Publish 全部通过）；tag 的 main CI run 50190989971（attempt 1）三平台全部通过（Windows 519 passed/3 ignored，运行 522 项；Ubuntu/macOS 518 passed/3 ignored，运行 521 项；Linux job 的 `perf`/`screenshot` 特性检查已实际执行并成功）；`SHA256SUMS` 500 B / `ddd005ff81e8cace6b0ad2526d6a548582f99dedf9d4c30e1510e0ae962bffb9`；本次发布后文档提交仅改文档与趋势图，不改变 tag 发布代码 `57eb40a` 或资产；v0.6.3（tag `e3fbbc8`，2026-12-17T14:20:33Z）及更早历史发布记录、资产表与全部 SHA-256 保留在 [RELEASES](../RELEASES.md)/[RELEASES_EN](../RELEASES_EN.md)。**

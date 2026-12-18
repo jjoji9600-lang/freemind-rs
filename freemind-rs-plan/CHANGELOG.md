@@ -2,9 +2,29 @@
 
 > 仓库随本次任务提供的配套文档只有 `AGENTS.md` 与 `../freemind-rs-TODO.md`；ROADMAP.md / COMPATIBILITY.md / TEST_PLAN.md / CHANGELOG.md 模板未随附。本文件从 2026-12-15 起按批次记录交接；`COMPATIBILITY.md` 为 T10 补建的兼容矩阵。任务状态以 `../freemind-rs-TODO.md` 为准。
 
-## 2026-12-18 · Android/窄屏底部状态栏适配（v0.6.4 之后，未发布）
+## 2026-12-18 · v0.6.5 发布准备/正在发布（Android/窄屏底部状态栏适配）
 
-> 代码提交 `532e48d`（仅改 `src/ui/menus.rs`）；当前正式发布仍为 v0.6.4，尚未推送/发布；未改版本号、发布资产或 tag。
+> **状态：v0.6.5 正在发布。** 本地 `main` 为 `2cbce47`（`release: 升级版本至 0.6.5`；其后的预发布文档提交只改文档，尚未推送），`origin/main` 仍为 `58855bb`（v0.6.4 最终文档）；发布时间、tag、Release 工作流 run、tag main CI 结果与实际资产/校验和待发布后回填。当前正式发布仍为 **v0.6.4**（tag `57eb40a`，2026-12-18T00:33:25Z；发布工作流 run 50191029390 attempt 1 一次成功，tag main CI run 50190989971 attempt 1 三平台通过；静态 523/Windows 519/3、Linux+macOS 518/3，i18n 2164）；v0.6.4 及更早发布记录、资产表与全部 SHA-256 已归档至 [RELEASES](../RELEASES.md)/[RELEASES_EN](../RELEASES_EN.md)。
+
+### 发布前状态与范围
+
+- 本地 `main` 已包含：`532e48d`（Android/窄屏底部状态栏适配，仅 `src/ui/menus.rs`，+286/−91）、`d518cd6`（发布前文档）、`2cbce47`（版本升级至 0.6.5）；发布前文档提交只改文档。尚未推送、未打 tag、未发布，尚无 v0.6.5 发布资产/Release/CI 结果。
+- 触发条件与布局：Android（含横屏）或逻辑宽度 <960dp 使用紧凑底栏；桌面宽屏保留键盘提示/统计/缩放原布局；手机隐藏桌面键盘快捷键提示；活动提示（连线/状态/克隆/警告）单独整行换行；左侧节点/可见计数（分屏附分屏焦点）可截断；右侧固定 206dp 控件组 `-` 42×38dp、百分比 48×38dp、`+` 42×38dp、`适应` 56×38dp（间距 6dp）；底栏上下增加 4dp 呼吸空间，系统手势安全区仍由 `apply_safe_area` 叠加。
+- 版本：`Cargo.toml`/`android/rust/Cargo.toml` 为 `0.6.5`；`Cargo.lock`/`android/rust/Cargo.lock` 中 `freemind-rs`/`freemind-rs-android` 为 `0.6.5`；`android/app/build.gradle` 为 `versionCode 13`/`versionName "0.6.5"`。
+
+### 测试、i18n 与本地验证
+
+- 静态 `#[test]` **524 项**（3 ignored；v0.6.4 发布时为 523，新增 1 项底栏布局回归测试 `紧凑底栏在安卓与窄屏启用且缩放控件不挤压统计区`）；**Windows 本机 520 passed/3 ignored（运行 523 项）**；**Linux Ubuntu 与 macOS 预计 519 passed/3 ignored（运行 522 项，待 v0.6.5 CI 实跑核实）**；i18n **2164 条**（静态 1695 + 模板 469，与 v0.6.4 相同）。
+- 本地验证：全量测试 520 passed/3 ignored、`cargo fmt --all -- --check`、默认 Clippy、`perf screenshot` 特性 check、`git diff --check` 通过；临时 392dp 窄窗口与默认 1280dp 宽窗口截图回归通过（底栏无键盘提示、无叠字/裁切，活动提示单独整行，统计与 `- 34% + 适应` 按钮完整）。
+- 本机无 adb 连接的 Android 设备，未做真机复测，未重建 Android APK/Android Rust 库；v0.6.5 发布时需构建并验收 APK；三平台 CI、发布工作流与资产待发布后回填。
+
+### 限制（不声称未做事项）
+
+- 未做真机复测、未重建 APK；Android 仅 legacy PNG 启动图标（未加自适应图标）；macOS 便携包 Finder 文件图标仍为系统默认；Windows exe/安装包未签名；v0.6.4 应用图标与安全加固包含在 v0.6.5 中且无新改动；其他既有未验证项与限制保留。
+
+## 2026-12-18 · Android/窄屏底部状态栏适配（v0.6.5 发布前历史记录，已并入 v0.6.5）
+
+> 代码提交 `532e48d`（仅改 `src/ui/menus.rs`）。本段为 v0.6.5 发布前历史记录：记录时当前正式发布仍为 v0.6.4，尚未推送/发布，未改版本号、发布资产或 tag；现已并入 v0.6.5，发布事实见顶部章节。
 
 ### 改动
 
@@ -17,7 +37,7 @@
 
 - 全量测试 **520 passed / 3 ignored**（静态 **524**，较 v0.6.4 的 523 新增 1 项）；`cargo fmt --all -- --check`、默认 Clippy、`perf screenshot` 特性 check、`git diff --check` 通过。
 - 临时 392dp 窄窗口（约手机宽度）截图验证：底栏无键盘提示、无叠字/裁切，活动提示单独整行，统计与 `- 34% + 适应` 按钮完整；恢复默认 1280dp 宽窗口后截图回归正常。
-- 本机当前无 `adb` 连接的 Android 设备，未做真机复测，也未重建 Android APK/Android Rust 库；待下次发布时跑三平台 CI、构建并验收 APK。
+- 本机当前无 `adb` 连接的 Android 设备，未做真机复测，也未重建 Android APK/Android Rust 库；记录时待后续发布时跑三平台 CI、构建并验收 APK；现已并入 v0.6.5。
 
 ## 2026-12-18 · 正式发布 v0.6.4（安全加固、应用图标补齐、发布文档整理）
 

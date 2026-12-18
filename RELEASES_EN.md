@@ -1,10 +1,10 @@
 # freemind-rs Historical Release Archive
 
-This document archives release acceptance records, release asset tables and SHA-256 values, historical Windows installer notes, and historical test/CI records for **v0.6.4 and earlier**. **v0.6.5 is being released** (its release status, asset table, and acceptance are in [README_EN.md](README_EN.md), to be filled in after release); the current official release remains **v0.6.4**, whose release status, acceptance, and asset table are archived here. The Chinese counterpart is [RELEASES.md](RELEASES.md), with current Chinese documentation in [README.md](README.md).
+This document archives release acceptance records, release asset tables and SHA-256 values, historical Windows installer notes, and historical test/CI records for **v0.6.4 and earlier**. Current official release **v0.6.5** status, asset table, and acceptance are in [README_EN.md](README_EN.md) (2026-12-18T13:17:04Z, tag `f5d7528b98593112a2281c484a007d888d8cec1e`); v0.6.4 and earlier historical records are archived here. The Chinese counterpart is [RELEASES.md](RELEASES.md), with current Chinese documentation in [README.md](README.md).
 
 - Archived releases: v0.6.4, v0.6.3, v0.6.2, v0.6.1, v0.6.0, v0.5.2, v0.5.1, v0.5.0, v0.4.0.
-- Latest archived release (current official release): v0.6.4 (2026-12-18T00:33:25Z, tag `57eb40a9cadea5812539768387fb7e5efbd4eb64`).
-- Being released: v0.6.5, see README (to be filled in after release).
+- Current official release: v0.6.5 (2026-12-18T13:17:04Z, tag `f5d7528b98593112a2281c484a007d888d8cec1e`), see README.
+- Latest archived release: v0.6.4 (2026-12-18T00:33:25Z, tag `57eb40a9cadea5812539768387fb7e5efbd4eb64`).
 
 ## Historical release acceptance
 

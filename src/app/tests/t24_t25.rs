@@ -195,12 +195,12 @@ fn t24_新建标签页保留原文档且切换前提交行内编辑() {
     assert!(app.tabs.entries[0].doc.dirty);
     assert_eq!(app.tabs.entries[0].doc.undo.len(), 1);
 
-    // 新标签页本身就是空白未命名文档：再次新建复用当前空白页，不堆积空标签页
+    // 新标签页本身就是空白未命名文档：再次新建复用当前空白页，不堆积空标签页（日常新建为干净空白导图）
     app.action_new(&ctx);
     assert_eq!(app.tabs.entries.len(), 2);
     assert_eq!(app.tabs.active, 1);
     assert_eq!(app.map.root.text, "中心主题");
-    assert_eq!(app.map.root.children.len(), 3);
+    assert_eq!(app.map.root.children.len(), 0);
     assert!(!app.dirty);
 
     // 切回原标签页：编辑结果、选区与撤销栈保留

@@ -1698,20 +1698,82 @@ impl FreemindApp {
     // 视图操作与自动跟随
     // -----------------------------------------------------------------------
 
-    pub(crate) fn fit_view(&mut self, canvas: Rect) {
+    /// 计算使整棵导图自适应当前画布的目标视图（小图上限收敛在 105%，避免被过度吹大）。
+    pub(crate) fn compute_fit_view(&self, canvas: Rect) -> View {
         let b = self.layout.bounds;
         if !b.is_finite() || b.width() < 1.0 || b.height() < 1.0 {
-            self.view = View {
+            return View {
                 pan: Vec2::ZERO,
                 zoom: 1.0,
             };
+        }
+        let zx = (canvas.width() - 84.0).max(80.0) / b.width();
+        let zy = (canvas.height() - 84.0).max(80.0) / b.height();
+        let zoom = zx.min(zy).clamp(0.2, 1.05);
+        View {
+            zoom,
+            pan: -(b.center().to_vec2() * zoom),
+        }
+    }
+
+    pub(crate) fn fit_view(&mut self, canvas: Rect) {
+        self.view_anim = None;
+        self.view = self.compute_fit_view(canvas);
+    }
+
+    /// 触发用户主动的“适应窗口”（画布帧内以平滑过渡动画执行）。
+    pub(crate) fn request_fit_view(&mut self) {
+        self.fit_pending = true;
+        self.fit_animate = true;
+    }
+
+    /// 取消进行中的视口平滑动画（手动滚轮、拖拽、捏合或切换标签页时调用）。
+    pub(crate) fn cancel_view_anim(&mut self) {
+        self.view_anim = None;
+    }
+
+    /// 启动平滑视口过渡动画（PNG 导出、无头截图或测试环境下直接一步到位，保证确定性）。
+    pub(crate) fn animate_view_to(&mut self, target: View, ctx: &Context) {
+        let instant = cfg!(test)
+            || self.png_need_frame
+            || std::env::var_os("EFRAME_SCREENSHOT_TO").is_some();
+        let same_pan = (self.view.pan - target.pan).length_sq() < 0.25;
+        let same_zoom = (self.view.zoom - target.zoom).abs() < 1e-4;
+        if instant || (same_pan && same_zoom) {
+            self.view = target;
+            self.view_anim = None;
             return;
         }
-        let zx = (canvas.width() - 70.0).max(80.0) / b.width();
-        let zy = (canvas.height() - 70.0).max(80.0) / b.height();
-        let zoom = zx.min(zy).clamp(0.2, 1.5);
-        self.view.zoom = zoom;
-        self.view.pan = -(b.center().to_vec2() * zoom);
+        let now = ctx.input(|i| i.time);
+        self.view_anim = Some(ViewAnim {
+            from_pan: self.view.pan,
+            from_zoom: self.view.zoom,
+            to_pan: target.pan,
+            to_zoom: target.zoom,
+            start_time: now,
+            duration: 0.16,
+        });
+        ctx.request_repaint();
+    }
+
+    /// 推进视口平滑过渡动画（使用 cubic ease-out，结束后自动清除）。
+    pub(crate) fn step_view_anim(&mut self, ctx: &Context) {
+        let Some(anim) = self.view_anim else {
+            return;
+        };
+        let now = ctx.input(|i| i.time);
+        let t = (((now - anim.start_time) as f32) / anim.duration.max(0.01)).clamp(0.0, 1.0);
+        if t >= 1.0 {
+            self.view.pan = anim.to_pan;
+            self.view.zoom = anim.to_zoom;
+            self.view_anim = None;
+        } else {
+            // cubic ease-out：起手灵敏、落位柔和
+            let ease = 1.0 - (1.0 - t).powi(3);
+            self.view.pan = anim.from_pan + (anim.to_pan - anim.from_pan) * ease;
+            self.view.zoom = anim.from_zoom + (anim.to_zoom - anim.from_zoom) * ease;
+            ctx.request_repaint();
+        }
     }
 
     /// 围绕指定画布屏幕点缩放：该点下方的世界坐标在缩放前后保持不动（双指捏合触点中心）。
@@ -1719,6 +1781,7 @@ impl FreemindApp {
         if !factor.is_finite() || factor <= 0.0 {
             return;
         }
+        self.view_anim = None;
         let new_zoom = (self.view.zoom * factor).clamp(0.15, 4.0);
         if (new_zoom - self.view.zoom).abs() < 1e-4 {
             return;
@@ -1734,6 +1797,7 @@ impl FreemindApp {
     }
 
     pub(crate) fn zoom_by(&mut self, canvas: Rect, factor: f32) {
+        self.view_anim = None;
         let center = canvas.center();
         let world = self.view.to_world(canvas, center);
         let z = (self.view.zoom * factor).clamp(0.15, 4.0);
@@ -1741,26 +1805,53 @@ impl FreemindApp {
         self.view.pan = -world.to_vec2() * z;
     }
 
-    /// 把目标节点居中到画布中央。
-    pub(crate) fn center_on_node(&mut self, id: NodeId) {
-        let Some(nb) = self.layout.boxes.get(&id) else {
-            return;
+    /// 围绕画布中心平滑缩放至指定倍率（按钮/菜单/快捷键使用，连点时基于目标倍率叠加）。
+    pub(crate) fn set_zoom_animated(&mut self, canvas: Rect, target_zoom: f32, ctx: &Context) {
+        let base_view = self
+            .view_anim
+            .map(|a| View {
+                pan: a.to_pan,
+                zoom: a.to_zoom,
+            })
+            .unwrap_or(self.view);
+        let center = canvas.center();
+        let world = base_view.to_world(canvas, center);
+        let z = target_zoom.clamp(0.15, 4.0);
+        let target = View {
+            zoom: z,
+            pan: -world.to_vec2() * z,
         };
-        self.view.pan = -(nb.rect.center().to_vec2() * self.view.zoom);
+        self.animate_view_to(target, ctx);
     }
 
-    /// 若目标节点超出画布安全区域，自动平移视口使其可见（Auto-Pan）。
-    pub(crate) fn ensure_node_visible(&mut self, id: NodeId, canvas: Rect) {
+    /// 围绕画布中心按比例平滑缩放（按钮/快捷键 `+`/`-` 使用）。
+    pub(crate) fn zoom_by_animated(&mut self, canvas: Rect, factor: f32, ctx: &Context) {
+        let base_zoom = self
+            .view_anim
+            .map(|a| a.to_zoom)
+            .unwrap_or(self.view.zoom);
+        self.set_zoom_animated(canvas, base_zoom * factor, ctx);
+    }
+
+    /// 计算将目标节点居中后的目标视图。
+    pub(crate) fn compute_center_on_node(&self, id: NodeId) -> Option<View> {
+        let nb = self.layout.boxes.get(&id)?;
+        Some(View {
+            zoom: self.view.zoom,
+            pan: -(nb.rect.center().to_vec2() * self.view.zoom),
+        })
+    }
+
+    /// 计算使目标节点落入画布安全区域的目标视图；已在安全区内时返回 None。
+    pub(crate) fn compute_ensure_node_visible(&self, id: NodeId, canvas: Rect) -> Option<View> {
         if !canvas.is_finite() || canvas.width() < 80.0 || canvas.height() < 80.0 {
-            return;
+            return None;
         }
-        let Some(nb) = self.layout.boxes.get(&id) else {
-            return;
-        };
+        let nb = self.layout.boxes.get(&id)?;
         let scr = self.view.rect_to_screen(canvas, nb.rect);
         let safe = canvas.shrink(48.0);
         if safe.width() <= 0.0 || safe.height() <= 0.0 {
-            return;
+            return None;
         }
         let mut dx = 0.0f32;
         let mut dy = 0.0f32;
@@ -1775,7 +1866,12 @@ impl FreemindApp {
             dy = safe.bottom() - scr.bottom();
         }
         if dx != 0.0 || dy != 0.0 {
-            self.view.pan += Vec2::new(dx, dy);
+            Some(View {
+                zoom: self.view.zoom,
+                pan: self.view.pan + Vec2::new(dx, dy),
+            })
+        } else {
+            None
         }
     }
 

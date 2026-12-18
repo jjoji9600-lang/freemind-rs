@@ -12,6 +12,81 @@ use eframe::egui::{
     StrokeKind, Ui,
 };
 
+/// 当前帧画布悬停状态：驱动节点微高亮、折叠圆点按需显隐与快捷 `+` 按钮绘制。
+#[derive(Clone, Copy, Default)]
+struct CanvasHoverState {
+    hovered_node: Option<NodeId>,
+    hovered_fold: Option<NodeId>,
+    quick_add_node: Option<NodeId>,
+    hovered_quick_add: Option<NodeId>,
+}
+
+/// 在画布上绘制与世界坐标对齐的淡点阵背景（自动按缩放调节步长，避免缩小时过密）。
+fn paint_dot_grid(
+    painter: &egui::Painter,
+    canvas: Rect,
+    view: View,
+    canvas_bg: Color32,
+    dark: bool,
+) {
+    if !canvas.is_finite() || canvas.width() < 20.0 || canvas.height() < 20.0 {
+        return;
+    }
+    let zoom = view.zoom.max(0.05);
+    let mut world_step = 24.0_f32;
+    while world_step * zoom < 14.0 {
+        world_step *= 2.0;
+    }
+    while world_step * zoom > 56.0 {
+        world_step *= 0.5;
+    }
+    let world_min = view.to_world(canvas, canvas.min);
+    let world_max = view.to_world(canvas, canvas.max);
+    let start_x = (world_min.x / world_step).floor() as i32;
+    let end_x = (world_max.x / world_step).ceil() as i32;
+    let start_y = (world_min.y / world_step).floor() as i32;
+    let end_y = (world_max.y / world_step).ceil() as i32;
+    // 防御极端比例导致过多点数
+    if ((end_x - start_x) as i64) * ((end_y - start_y) as i64) > 8000 {
+        return;
+    }
+    // 基于当前画布背景直接混合出不透明柔和点色，避免浅色画布上 alpha 叠加发白。
+    let dot_color = if dark {
+        theme::mix(canvas_bg, Color32::from_rgb(0x94, 0xA3, 0xB8), 0.22)
+    } else {
+        theme::mix(canvas_bg, Color32::from_rgb(0x64, 0x74, 0x8B), 0.18)
+    };
+    let r = (1.05_f32 * zoom.sqrt()).clamp(0.85, 1.35);
+    let mut shapes = Vec::with_capacity(((end_x - start_x + 1) * (end_y - start_y + 1)) as usize);
+    for gx in start_x..=end_x {
+        let wx = gx as f32 * world_step;
+        let sx = canvas.center().x + view.pan.x + wx * zoom;
+        if sx < canvas.left() - 2.0 || sx > canvas.right() + 2.0 {
+            continue;
+        }
+        for gy in start_y..=end_y {
+            let wy = gy as f32 * world_step;
+            let sy = canvas.center().y + view.pan.y + wy * zoom;
+            if sy < canvas.top() - 2.0 || sy > canvas.bottom() + 2.0 {
+                continue;
+            }
+            shapes.push(egui::Shape::circle_filled(pos2(sx, sy), r, dot_color));
+        }
+    }
+    painter.extend(shapes);
+}
+
+/// 节点旁快捷 `+` 按钮的屏幕中心坐标（若节点有可见折叠圆点则自动排在其外侧，避免重叠）。
+fn quick_add_center(scr: Rect, side: Side, has_visible_fold: bool, zoom: f32) -> Pos2 {
+    let offset = if has_visible_fold { 28.0 } else { 13.0 } * zoom;
+    let offset = offset.max(if has_visible_fold { 24.0 } else { 12.0 });
+    if side == Side::Left {
+        pos2(scr.left() - offset, scr.center().y)
+    } else {
+        pos2(scr.right() + offset, scr.center().y)
+    }
+}
+
 /// 缩略图节点色块的跨帧缓存键（T69）。
 ///
 /// 覆盖决定色块形状/颜色的全部输入：布局版本与规模（布局被替换时变化）、地图版本与根节点 id、
@@ -336,25 +411,66 @@ impl FreemindApp {
         }
 
         if self.fit_pending {
-            self.fit_view(rect);
+            let animate = self.fit_animate;
             self.fit_pending = false;
+            self.fit_animate = false;
+            if animate {
+                let target = self.compute_fit_view(rect);
+                self.animate_view_to(target, ctx);
+            } else {
+                self.fit_view(rect);
+            }
         }
         if let Some(id) = self.center_node_pending.take() {
-            self.center_on_node(id);
+            if let Some(target) = self.compute_center_on_node(id) {
+                self.animate_view_to(target, ctx);
+            }
         }
         if let Some(id) = self.ensure_visible_pending.take() {
-            self.ensure_node_visible(id, rect);
+            if let Some(target) = self.compute_ensure_node_visible(id, rect) {
+                self.animate_view_to(target, ctx);
+            }
         }
-        let painter = ui.painter_at(rect);
-        // T34：画布背景由导图主题决定，与界面深浅分离。
-        painter.rect_filled(rect, 0.0, self.style.map_palette().canvas_bg);
+        // 推进平滑视口动画（用户主动适应窗口、缩放按钮、大纲/搜索居中定位）
+        self.step_view_anim(ctx);
 
-        // 计算缩略图区域（用于阻止主画布抢占缩略图交互）
-        let minimap_rect = if self.prefs.show_minimap
+        let painter = ui.painter_at(rect);
+        let pal = self.style.map_palette();
+        // T34：画布背景由导图主题决定，与界面深浅分离。
+        painter.rect_filled(rect, 0.0, pal.canvas_bg);
+        if self.prefs.show_dot_grid && !self.png_need_frame {
+            paint_dot_grid(&painter, rect, self.view, pal.canvas_bg, pal.dark);
+        }
+
+        // 计算缩略图区域与智能收起态：当整张导图完全落在当前视口内且启用自动收起时，
+        // 折叠为右下角小胶囊按钮；导图超出视口或用户主动点击展开时显示完整缩略图。
+        let minimap_allowed = self.prefs.show_minimap
             && !self.png_need_frame
             && rect.width() > 360.0
-            && rect.height() > 260.0
-        {
+            && rect.height() > 260.0;
+        let map_bounds = self.layout.bounds;
+        let map_fits_in_view = map_bounds.is_finite()
+            && map_bounds.width() > 0.0
+            && map_bounds.height() > 0.0
+            && rect
+                .shrink(4.0)
+                .contains_rect(self.view.rect_to_screen(rect, map_bounds));
+        if !map_fits_in_view {
+            self.minimap_force_open = false;
+        }
+        let minimap_auto_hidden =
+            self.prefs.minimap_auto_hide && map_fits_in_view && !self.minimap_force_open;
+        let minimap_show_pill =
+            minimap_allowed && (self.minimap_collapsed || minimap_auto_hidden);
+        let minimap_pill_rect = if minimap_show_pill {
+            Some(Rect::from_min_size(
+                pos2(rect.right() - 88.0, rect.bottom() - 36.0),
+                vec2(76.0, 26.0),
+            ))
+        } else {
+            None
+        };
+        let minimap_rect = if minimap_allowed && !minimap_show_pill {
             Some(Rect::from_min_size(
                 pos2(rect.right() - 188.0, rect.bottom() - 128.0),
                 vec2(176.0, 116.0),
@@ -362,13 +478,14 @@ impl FreemindApp {
         } else {
             None
         };
-        let pointer_in_minimap = minimap_rect
+        let minimap_block_rect = minimap_rect.or(minimap_pill_rect);
+        let pointer_in_minimap = minimap_block_rect
             .zip(ctx.input(|i| i.pointer.hover_pos()))
             .map(|(mr, p)| mr.contains(p))
             .unwrap_or(false);
 
         // 双指缩放/平移优先：手势期间及抬手前不响应单指画布指针。
-        let suppress_pointer = self.handle_touch_canvas_gesture(ctx, rect, minimap_rect);
+        let suppress_pointer = self.handle_touch_canvas_gesture(ctx, rect, minimap_block_rect);
 
         // 背景交互：点击空白取消选择/取消连线模式、拖动平移
         let bg = ui.interact(
@@ -416,6 +533,7 @@ impl FreemindApp {
                 }
             }
         }
+        let mut panning_canvas = false;
         if !suppress_pointer && self.marquee.is_some() && !ctx.input(|i| i.pointer.primary_down()) {
             self.finish_marquee(ctx, rect);
         } else if !suppress_pointer
@@ -424,22 +542,36 @@ impl FreemindApp {
             && !pointer_in_minimap
             && !shift_held
         {
+            self.cancel_view_anim();
             self.view.pan += bg.drag_delta();
+            panning_canvas = true;
         }
         // 中键拖动平移（在画布内）
         if !suppress_pointer && ctx.input(|i| i.pointer.middle_down()) {
             if let Some(p) = ctx.input(|i| i.pointer.hover_pos()) {
                 if rect.contains(p) && !pointer_in_minimap {
+                    self.cancel_view_anim();
                     self.view.pan += ctx.input(|i| i.pointer.delta());
+                    panning_canvas = true;
                 }
             }
         }
-        // 滚轮缩放（围绕鼠标位置）
+        // 滚轮交互：支持默认“滚轮缩放”与偏好“滚轮平移 + Ctrl/Cmd 滚轮缩放”两种模式。
         if let Some(p) = ctx.input(|i| i.pointer.hover_pos()) {
-            if rect.contains(p) && !pointer_in_minimap && !ctx.input(|i| i.modifiers.command) {
-                let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
-                if scroll.abs() > 0.1 {
-                    self.zoom_at(p, rect, scroll);
+            if rect.contains(p) && !pointer_in_minimap {
+                let (delta, cmd) =
+                    ctx.input(|i| (i.smooth_scroll_delta, i.modifiers.command));
+                if self.prefs.wheel_pan {
+                    if cmd {
+                        if delta.y.abs() > 0.1 {
+                            self.zoom_at(p, rect, delta.y);
+                        }
+                    } else if delta.x.abs() > 0.1 || delta.y.abs() > 0.1 {
+                        self.cancel_view_anim();
+                        self.view.pan += delta;
+                    }
+                } else if delta.y.abs() > 0.1 {
+                    self.zoom_at(p, rect, delta.y);
                 }
             }
         }
@@ -449,9 +581,21 @@ impl FreemindApp {
         let mut dbl_node = None;
         let mut drag_start = None;
         let mut fold_toggle = None;
+        let mut quick_add_parent = None;
         let mut hovered_node = None;
-        let mut context_action: Option<ContextAction> = None;
+        let mut hovered_fold = None;
+        let mut hovered_quick_add = None;
+        let mut quick_add_candidate = None;
+        let pointer_hover_pos = ctx.input(|i| i.pointer.hover_pos());
         let is_linking = self.linking_from.is_some();
+        let allow_quick_add = !self.prefs.read_only
+            && editing_id.is_none()
+            && self.drag.is_none()
+            && !is_linking
+            && !suppress_pointer
+            && !pointer_in_minimap
+            && !self.png_need_frame;
+        let mut context_action: Option<ContextAction> = None;
         // T08/T09：选区在帧开始时取一次，供节点右键菜单的批量入口使用
         let selection_ids = self.selected_ids();
         let selection_count = selection_ids.len();
@@ -858,7 +1002,8 @@ impl FreemindApp {
                 });
 
                 // 折叠标记（在节点边缘外侧，单独响应点击）
-                if Self::has_fold_control(node, nb) {
+                let has_fold = Self::has_fold_control(node, nb);
+                if has_fold {
                     let z = view.zoom;
                     let c = if nb.side == Side::Left {
                         pos2(scr.left() - 9.0 * z, scr.center().y)
@@ -867,16 +1012,53 @@ impl FreemindApp {
                     };
                     let mr =
                         Rect::from_center_size(c, vec2(18.0 * z, 18.0 * z).max(vec2(16.0, 16.0)));
-                    if ui
+                    let fold_resp = ui
                         .interact(mr, Id::new((pane_key, "fold", nid)), Sense::click())
-                        .on_hover_text(crate::i18n::trc("折叠/展开节点"))
-                        .clicked()
-                    {
+                        .on_hover_text(crate::i18n::trc("折叠/展开节点"));
+                    if fold_resp.hovered() {
+                        hovered_fold = Some(nid);
+                    }
+                    if fold_resp.clicked() {
                         fold_toggle = Some(nid);
+                    }
+                }
+
+                // 节点悬停快捷 `+` 按钮：指针停留在节点或其外侧扩展热区时显示，点击直接添加子节点。
+                if allow_quick_add {
+                    let z = view.zoom;
+                    let fold_visible = has_fold
+                        && (nb.hidden_children > 0
+                            || hovered_node == Some(nid)
+                            || hovered_fold == Some(nid)
+                            || self.hover_quick_add_node == Some(nid));
+                    let qc = quick_add_center(scr, nb.side, fold_visible, z);
+                    let qr = Rect::from_center_size(
+                        qc,
+                        vec2(18.0 * z, 18.0 * z).max(vec2(16.0, 16.0)),
+                    );
+                    let bridge = scr.union(qr).expand(4.0);
+                    let keep_open = resp.hovered()
+                        || hovered_fold == Some(nid)
+                        || (self.hover_quick_add_node == Some(nid)
+                            && pointer_hover_pos
+                                .map(|p| bridge.contains(p))
+                                .unwrap_or(false));
+                    if keep_open {
+                        quick_add_candidate = Some(nid);
+                        let qa_resp = ui
+                            .interact(qr, Id::new((pane_key, "quick_add", nid)), Sense::click())
+                            .on_hover_text(crate::i18n::trc("添加子节点 (Tab)"));
+                        if qa_resp.hovered() {
+                            hovered_quick_add = Some(nid);
+                        }
+                        if qa_resp.clicked() {
+                            quick_add_parent = Some(nid);
+                        }
                     }
                 }
             }
         }
+        self.hover_quick_add_node = quick_add_candidate;
         // 执行右键菜单动作
         if let Some(action) = context_action {
             self.apply_context_action(action, ctx);
@@ -923,6 +1105,14 @@ impl FreemindApp {
             self.select_only(id);
             self.toggle_fold(ctx);
         }
+        if let Some(id) = quick_add_parent {
+            if self.editing.is_some() {
+                self.commit_edit(ctx);
+            }
+            self.select_only(id);
+            self.add_child_node(ctx);
+            self.hover_quick_add_node = None;
+        }
         if let Some((id, p)) = drag_start {
             // T21：拖动多选中的某个节点时保留多选，由 finish_drag 移动/复制整组；
             // 拖动未选中的节点时恢复单选。
@@ -965,9 +1155,30 @@ impl FreemindApp {
             }
         }
 
+        // 鼠标光标动态反馈：拖动中为抓手，悬停可交互元素为手型，连线模式为十字准星。
+        if !suppress_pointer {
+            if self.drag.is_some() || panning_canvas {
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            } else if self.linking_from.is_some() {
+                ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+            } else if hovered_quick_add.is_some()
+                || hovered_fold.is_some()
+                || hovered_node.is_some()
+                || pointer_in_minimap
+            {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+        }
+
         // 绘制（沿树递归，O(N) 复杂度）
+        let hover_state = CanvasHoverState {
+            hovered_node,
+            hovered_fold,
+            quick_add_node: quick_add_candidate,
+            hovered_quick_add,
+        };
         self.paint_edges(&painter, rect);
-        self.paint_nodes_rec(&painter, rect, editing_id);
+        self.paint_nodes_rec(&painter, rect, editing_id, hover_state);
         self.paint_arrowlinks(&painter, rect);
         if let Some(marquee) = self.marquee {
             let r = Rect::from_two_pos(marquee.start, marquee.current);
@@ -1032,9 +1243,53 @@ impl FreemindApp {
             }
         }
 
-        // 右下角缩略图（Minimap）：PNG 截图帧不绘制
+        // 右下角缩略图（Minimap）：PNG 截图帧不绘制；智能收起或手动收起时显示右下角小胶囊。
         if let Some(mr) = minimap_rect {
             self.paint_minimap(ui, &painter, rect, mr, !suppress_pointer, pane_key);
+        } else if let Some(pr) = minimap_pill_rect {
+            let pill_bg = if pal.dark {
+                Color32::from_rgba_unmultiplied(0x1E, 0x24, 0x33, 225)
+            } else {
+                Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 236)
+            };
+            let pill_border = if pal.dark {
+                Color32::from_rgb(0x47, 0x55, 0x69)
+            } else {
+                Color32::from_rgb(0xCB, 0xD5, 0xE1)
+            };
+            let pill_resp = ui
+                .interact(
+                    pr,
+                    Id::new((pane_key, "minimap_expand_pill")),
+                    if !suppress_pointer {
+                        Sense::click()
+                    } else {
+                        Sense::hover()
+                    },
+                )
+                .on_hover_text(crate::i18n::trc("展开右下角缩略图"));
+            let border = if pill_resp.hovered() {
+                theme::SELECTION
+            } else {
+                pill_border
+            };
+            painter.rect_filled(pr, 13.0, pill_bg);
+            painter.rect_stroke(pr, 13.0, Stroke::new(1.0_f32, border), StrokeKind::Inside);
+            painter.text(
+                pr.center(),
+                Align2::CENTER_CENTER,
+                crate::i18n::trc("缩略图"),
+                FontId::proportional(11.5),
+                if pill_resp.hovered() {
+                    theme::SELECTION
+                } else {
+                    self.prefs.theme.text_muted()
+                },
+            );
+            if !suppress_pointer && pill_resp.clicked() {
+                self.minimap_collapsed = false;
+                self.minimap_force_open = true;
+            }
         }
 
         // 截图（导出 PNG）：在完成布局与 fit 的这一帧请求，下一帧拿到图像
@@ -1494,7 +1749,13 @@ impl FreemindApp {
     }
 
     /// 绘制所有可见节点（视口裁剪；整棵屏幕外子树由 `subtree_bounds` 跳过）。
-    fn paint_nodes_rec(&self, painter: &egui::Painter, canvas: Rect, editing_id: Option<NodeId>) {
+    fn paint_nodes_rec(
+        &self,
+        painter: &egui::Painter,
+        canvas: Rect,
+        editing_id: Option<NodeId>,
+        hover: CanvasHoverState,
+    ) {
         let vp = Viewport {
             view: self.view,
             canvas,
@@ -1507,7 +1768,14 @@ impl FreemindApp {
             &self.layout,
             vp,
             &mut |node, nb, _| {
-                self.paint_node(painter, node, nb, canvas, Some(node.id) == editing_id);
+                self.paint_node(
+                    painter,
+                    node,
+                    nb,
+                    canvas,
+                    Some(node.id) == editing_id,
+                    hover,
+                );
             },
         );
     }
@@ -1637,11 +1905,14 @@ impl FreemindApp {
         nb: &NodeBox,
         canvas: Rect,
         editing: bool,
+        hover: CanvasHoverState,
     ) {
         let rect = self.view.rect_to_screen(canvas, nb.rect);
         let z = self.view.zoom;
         let pal = self.style.map_palette();
         let vis = theme::node_visual_with_palette(node, nb.branch, nb.depth, &pal);
+        let is_selected = self.is_multi_selected(node.id);
+        let is_hovered = hover.hovered_node == Some(node.id);
 
         // 云框（在节点下层，兼容无 COLOR 属性的 <cloud/>；T35：形状与填色）
         if let Some(cloud_raw) = node.cloud.as_deref() {
@@ -1670,12 +1941,22 @@ impl FreemindApp {
             );
         }
 
-        // 选中高亮
-        if self.is_multi_selected(node.id) && !editing {
+        // 选中高亮 / 悬停微高亮
+        if is_selected && !editing {
+            painter.rect_stroke(
+                rect.expand(2.5),
+                (8.5 * z).clamp(4.0, 12.0),
+                Stroke::new((2.2 * z).max(1.6), theme::SELECTION),
+                StrokeKind::Outside,
+            );
+        } else if is_hovered && !editing {
             painter.rect_stroke(
                 rect.expand(2.0),
-                8.0,
-                Stroke::new((2.0 * z).max(1.5), theme::SELECTION),
+                (8.0 * z).clamp(4.0, 11.0),
+                Stroke::new(
+                    (1.5 * z).max(1.2),
+                    theme::with_alpha(theme::SELECTION, 115),
+                ),
                 StrokeKind::Outside,
             );
         }
@@ -1705,8 +1986,16 @@ impl FreemindApp {
             _ => {
                 let radius = match vis.shape {
                     theme::NodeShape::Bubble => (rect.height() * 0.5).max(2.0),
-                    _ => (6.0 * z).max(2.0),
+                    _ => (7.5 * z).max(3.0),
                 };
+                // 极淡柔和投影，赋予节点卡片层次感与呼吸感
+                let shadow_alpha = if pal.dark { 58 } else { 22 };
+                let shadow_offset = vec2(0.0, (1.8 * z).clamp(1.0, 3.0));
+                painter.rect_filled(
+                    rect.translate(shadow_offset),
+                    radius,
+                    Color32::from_black_alpha(shadow_alpha),
+                );
                 painter.rect_filled(rect, radius, vis.fill);
                 if border_pat.is_empty() {
                     painter.rect_stroke(rect, radius, border_stroke, StrokeKind::Inside);
@@ -1735,25 +2024,37 @@ impl FreemindApp {
             );
         }
 
-        // 折叠标记
-        if Self::has_fold_control(node, nb) {
+        // 折叠标记：已折叠节点常驻显示隐藏数量；已展开节点仅在悬停/选中时按需显现 `-`，保持画布整洁。
+        let has_fold = Self::has_fold_control(node, nb);
+        let fold_hovered = hover.hovered_fold == Some(node.id);
+        let show_fold_visual = has_fold
+            && (nb.hidden_children > 0
+                || (!self.png_need_frame
+                    && (is_hovered
+                        || fold_hovered
+                        || hover.quick_add_node == Some(node.id))));
+        if show_fold_visual {
             let c = if nb.side == Side::Left {
                 pos2(rect.left() - 9.0 * z, rect.center().y)
             } else {
                 pos2(rect.right() + 9.0 * z, rect.center().y)
             };
-            let r = (8.0 * z).max(4.0);
-            let fill = if pal.dark {
-                Color32::from_rgb(0x1F, 0x24, 0x30)
+            let base_r = (7.5 * z).max(4.5);
+            let r = if fold_hovered { base_r * 1.12 } else { base_r };
+            let accent = if nb.depth == 0 {
+                pal.root_fill
             } else {
-                Color32::WHITE
+                pal.branch_color(nb.branch)
+            };
+            let (fill, text_color) = if fold_hovered {
+                (accent, Color32::WHITE)
+            } else if pal.dark {
+                (Color32::from_rgb(0x1F, 0x24, 0x30), accent)
+            } else {
+                (Color32::WHITE, accent)
             };
             painter.circle_filled(c, r, fill);
-            painter.circle_stroke(
-                c,
-                r,
-                Stroke::new((1.2 * z).max(1.0), pal.branch_color(nb.branch)),
-            );
+            painter.circle_stroke(c, r, Stroke::new((1.2 * z).max(1.0), accent));
             let label = if nb.hidden_children > 0 {
                 nb.hidden_children.to_string()
             } else {
@@ -1764,7 +2065,42 @@ impl FreemindApp {
                 Align2::CENTER_CENTER,
                 label,
                 FontId::proportional((9.0 * z).max(6.0)),
-                pal.branch_color(nb.branch),
+                text_color,
+            );
+        }
+
+        // 节点悬停快捷 `+` 按钮：鼠标悬停节点时浮现，点击即可添加子节点
+        if hover.quick_add_node == Some(node.id) && !editing && !self.png_need_frame {
+            let qa_hovered = hover.hovered_quick_add == Some(node.id);
+            let qc = quick_add_center(rect, nb.side, show_fold_visual, z);
+            let r = if qa_hovered {
+                (8.5 * z).max(7.5)
+            } else {
+                (7.5 * z).max(6.5)
+            };
+            let (bg, fg, stroke_c) = if qa_hovered {
+                (theme::SELECTION, Color32::WHITE, theme::SELECTION)
+            } else if pal.dark {
+                (
+                    Color32::from_rgb(0x25, 0x2D, 0x3D),
+                    Color32::from_rgb(0x93, 0xC5, 0xFD),
+                    Color32::from_rgb(0x47, 0x55, 0x69),
+                )
+            } else {
+                (
+                    Color32::WHITE,
+                    theme::SELECTION,
+                    Color32::from_rgb(0xBF, 0xDB, 0xFE),
+                )
+            };
+            painter.circle_filled(qc, r, bg);
+            painter.circle_stroke(qc, r, Stroke::new((1.2 * z).max(1.0), stroke_c));
+            painter.text(
+                qc,
+                Align2::CENTER_CENTER,
+                "+",
+                FontId::proportional((10.5 * z).max(9.0)),
+                fg,
             );
         }
 
@@ -2104,6 +2440,43 @@ impl FreemindApp {
             );
         }
 
+        // 右上角一键收起缩略图按钮
+        let collapse_rect = Rect::from_min_size(pos2(mr.right() - 20.0, mr.top() + 4.0), vec2(16.0, 16.0));
+        let collapse_resp = ui
+            .interact(
+                collapse_rect,
+                Id::new((pane_key, "mindmap_minimap_collapse")),
+                if interactive {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                },
+            )
+            .on_hover_text(crate::i18n::trc("收起缩略图"));
+        if collapse_resp.hovered() {
+            painter.rect_filled(
+                collapse_rect,
+                4.0,
+                if pal.dark {
+                    Color32::from_rgba_unmultiplied(0x47, 0x55, 0x69, 140)
+                } else {
+                    Color32::from_rgba_unmultiplied(0xE2, 0xE8, 0xF0, 210)
+                },
+            );
+        }
+        painter.text(
+            collapse_rect.center(),
+            Align2::CENTER_CENTER,
+            "−",
+            FontId::proportional(11.0),
+            self.prefs.theme.text_muted(),
+        );
+        if interactive && collapse_resp.clicked() {
+            self.minimap_collapsed = true;
+            self.minimap_force_open = false;
+            return;
+        }
+
         // 点击或拖动缩略图，直接平移主画布到对应世界坐标
         let resp = ui.interact(
             mr,
@@ -2116,8 +2489,11 @@ impl FreemindApp {
         );
         if interactive && (resp.clicked() || resp.dragged()) {
             if let Some(pos) = resp.interact_pointer_pos() {
-                let target_world = world_b.center() + (pos - inner.center()) / scale;
-                self.view.pan = -(target_world.to_vec2() * self.view.zoom);
+                if !collapse_rect.contains(pos) {
+                    self.cancel_view_anim();
+                    let target_world = world_b.center() + (pos - inner.center()) / scale;
+                    self.view.pan = -(target_world.to_vec2() * self.view.zoom);
+                }
             }
         }
     }
@@ -2792,7 +3168,10 @@ mod tests {
             link_notice: None,
             arrow_editor: None,
             clone_notice: None,
-            prefs: AppPrefs::default(),
+            prefs: AppPrefs {
+                minimap_auto_hide: false,
+                ..AppPrefs::default()
+            },
             color_inputs: crate::app::StyleColorInputs::default(),
             style_brush: None,
             show_preferences: false,
@@ -2804,6 +3183,11 @@ mod tests {
             palette: None,
             canvas: Rect::NOTHING,
             fit_pending: false,
+            fit_animate: false,
+            view_anim: None,
+            minimap_collapsed: false,
+            minimap_force_open: false,
+            hover_quick_add_node: None,
             ensure_visible_pending: None,
             center_node_pending: None,
             font_loaded: None,

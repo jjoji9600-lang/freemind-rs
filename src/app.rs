@@ -48,6 +48,17 @@ mod search;
 mod tabs;
 mod view;
 
+/// 视口平滑过渡动画状态：用于适应窗口、缩放按钮及大纲/搜索居中定位等操作。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ViewAnim {
+    pub(crate) from_pan: Vec2,
+    pub(crate) from_zoom: f32,
+    pub(crate) to_pan: Vec2,
+    pub(crate) to_zoom: f32,
+    pub(crate) start_time: f64,
+    pub(crate) duration: f32,
+}
+
 /// 视图变换：屏幕坐标 = 画布中心 + pan + 世界坐标 * zoom
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct View {
@@ -891,6 +902,14 @@ pub(crate) struct AppPrefs {
     pub(crate) show_outline: bool,
     pub(crate) show_inspector: bool,
     pub(crate) show_minimap: bool,
+    /// 画布点阵背景开关：开启后在画布绘制低对比世界坐标点阵，增强平移/缩放空间感。
+    pub(crate) show_dot_grid: bool,
+    /// 滚轮操作习惯：false = 滚轮缩放（默认）；true = 滚轮平移、Ctrl/Cmd + 滚轮缩放。
+    pub(crate) wheel_pan: bool,
+    /// 缩略图智能显隐：导图完整落在当前视口内时自动收起为右下角小按钮，超出视口时自动展开。
+    pub(crate) minimap_auto_hide: bool,
+    /// 是否已完成首次启动引导展示（首次启动显示教学节点，之后新建默认给干净的中心主题）。
+    pub(crate) welcome_shown: bool,
     /// 常驻富文本备注面板是否展开（T28；可随时收起）
     pub(crate) show_notes_panel: bool,
     /// 历史快照自动记录间隔（秒；T14）
@@ -932,6 +951,10 @@ impl Default for AppPrefs {
             show_outline: false,
             show_inspector: false,
             show_minimap: true,
+            show_dot_grid: true,
+            wheel_pan: false,
+            minimap_auto_hide: true,
+            welcome_shown: false,
             show_notes_panel: false,
             history_interval_secs: 300,
             history_limit: 30,
@@ -1098,6 +1121,23 @@ impl AppPrefs {
                     Some(b) => prefs.show_minimap = b,
                     None => issues.push(crate::ui_fmt!("缩略图配置无效：{value}（已回退默认）")),
                 },
+                "show_dot_grid" => match parse_bool(value) {
+                    Some(b) => prefs.show_dot_grid = b,
+                    None => issues.push(crate::ui_fmt!("画布点阵配置无效：{value}（已回退默认）")),
+                },
+                "wheel_pan" => match parse_bool(value) {
+                    Some(b) => prefs.wheel_pan = b,
+                    None => issues.push(crate::ui_fmt!("滚轮模式配置无效：{value}（已回退默认）")),
+                },
+                "minimap_auto_hide" => match parse_bool(value) {
+                    Some(b) => prefs.minimap_auto_hide = b,
+                    None => issues.push(crate::ui_fmt!("缩略图自动收起配置无效：{value}（已回退默认）")),
+                },
+                "welcome_shown" => {
+                    if let Some(b) = parse_bool(value) {
+                        prefs.welcome_shown = b;
+                    }
+                }
                 "read_only" => match parse_bool(value) {
                     Some(b) => prefs.read_only = b,
                     None => issues.push(crate::ui_fmt!("只读模式配置无效：{value}（已回退默认）")),
@@ -1269,6 +1309,10 @@ impl AppPrefs {
         out.push_str(&format!("show_outline={}\n", self.show_outline));
         out.push_str(&format!("show_inspector={}\n", self.show_inspector));
         out.push_str(&format!("show_minimap={}\n", self.show_minimap));
+        out.push_str(&format!("show_dot_grid={}\n", self.show_dot_grid));
+        out.push_str(&format!("wheel_pan={}\n", self.wheel_pan));
+        out.push_str(&format!("minimap_auto_hide={}\n", self.minimap_auto_hide));
+        out.push_str(&format!("welcome_shown={}\n", self.welcome_shown));
         out.push_str(&format!("read_only={}\n", self.read_only));
         out.push_str(&format!("show_notes_panel={}\n", self.show_notes_panel));
         out.push_str(&format!("language={}\n", self.language.tag()));
@@ -1485,9 +1529,9 @@ pub(crate) struct Document {
 }
 
 impl Document {
-    /// 新建一个空白未命名文档（与 `FreemindApp::new` 的初始文档一致）。
+    /// 新建一个干净的空白未命名文档（日常新建标签页使用，仅含中心主题）。
     fn fresh() -> Self {
-        let map = MindMap::new();
+        let map = MindMap::blank();
         let root = map.root.id;
         let time_baseline = map.clone();
         Self {
@@ -1979,6 +2023,16 @@ pub struct FreemindApp {
     pub(crate) palette: Option<PaletteState>,
     pub(crate) canvas: Rect,
     pub(crate) fit_pending: bool,
+    /// 本次待执行的 `fit_pending` 是否启用平滑视口过渡（用户主动点击/快捷键适应时为 true；首帧/导出为 false）。
+    pub(crate) fit_animate: bool,
+    /// 当前进行中的视口平滑过渡动画（适应窗口、按钮缩放、居中定位等）。
+    pub(crate) view_anim: Option<ViewAnim>,
+    /// 缩略图是否被用户手动收起为右下角小按钮。
+    pub(crate) minimap_collapsed: bool,
+    /// 当 `minimap_auto_hide` 生效时，用户主动点击小按钮强制展开缩略图。
+    pub(crate) minimap_force_open: bool,
+    /// 节点悬停快捷 `+` 按钮的跟踪节点（防止指针从节点移向右侧 `+` 按钮间隙时闪烁）。
+    pub(crate) hover_quick_add_node: Option<NodeId>,
     /// 下帧布局后需自动滚动使该节点可见
     pub(crate) ensure_visible_pending: Option<NodeId>,
     /// 下帧布局后需将该节点居中（用于搜索/大纲跳转）
@@ -2059,7 +2113,7 @@ fn collect_appearance_updates(
 
 impl FreemindApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
-        let (prefs, prefs_issues) = AppPrefs::load_with_issues();
+        let (mut prefs, prefs_issues) = AppPrefs::load_with_issues();
         // T73：首帧前即按偏好的界面语言初始化翻译上下文（初始状态提示也按该语言生成）。
         i18n::set_current(prefs.language.resolve(i18n::system_locale()));
         apply_visuals(&cc.egui_ctx, prefs.theme);
@@ -2087,7 +2141,19 @@ impl FreemindApp {
             };
             status_until = now + 12.0;
         }
-        let map = MindMap::new();
+        // 首次启动且无命令行文件时展示带新手引导节点的导图，之后日常启动默认给干净的中心主题；
+        // 无头截图验证时保持引导图且不落盘修改用户偏好。
+        let is_screenshot = std::env::var_os("EFRAME_SCREENSHOT_TO").is_some();
+        let show_welcome = (!prefs.welcome_shown && initial_path.is_none()) || (is_screenshot && initial_path.is_none());
+        let map = if show_welcome {
+            if !is_screenshot && !prefs.welcome_shown {
+                prefs.welcome_shown = true;
+                prefs.save();
+            }
+            MindMap::new()
+        } else {
+            MindMap::blank()
+        };
         let cached_total_nodes = map.total_nodes();
         let cached_visible_nodes = map.visible_nodes();
         let time_baseline = map.clone();
@@ -2172,6 +2238,11 @@ impl FreemindApp {
             palette: None,
             canvas: Rect::NOTHING,
             fit_pending: true,
+            fit_animate: false,
+            view_anim: None,
+            minimap_collapsed: false,
+            minimap_force_open: false,
+            hover_quick_add_node: None,
             ensure_visible_pending: None,
             center_node_pending: None,
             font_loaded,
@@ -3256,15 +3327,114 @@ fn apply_note_replacement(node: &mut Node, new_note: String) {
     node.note = Some(new_note);
 }
 
-/// 应用主题视觉设置。
+/// 应用定制后的现代浅色/深色界面视觉主题（柔和面板底色、克制分割线、统一圆角与悬停反馈）。
 fn apply_visuals(ctx: &Context, mode: ThemeMode) {
-    match mode {
-        ThemeMode::Light => ctx.set_visuals(egui::Visuals::light()),
-        ThemeMode::Dark => ctx.set_visuals(egui::Visuals::dark()),
-    }
+    use egui::Stroke;
+    let mut visuals = match mode {
+        ThemeMode::Light => {
+            let mut v = egui::Visuals::light();
+            v.panel_fill = Color32::from_rgb(0xFA, 0xFB, 0xFC);
+            v.window_fill = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+            v.extreme_bg_color = Color32::from_rgb(0xF3, 0xF5, 0xF8);
+            v.faint_bg_color = Color32::from_rgb(0xF4, 0xF6, 0xF9);
+            v.window_stroke = Stroke::new(1.0, Color32::from_rgb(0xE2, 0xE8, 0xF0));
+            v.selection.bg_fill = Color32::from_rgb(0xDB, 0xEA, 0xFE);
+            v.selection.stroke = Stroke::new(1.0, theme::SELECTION);
+            v.widgets.noninteractive.bg_fill = Color32::from_rgb(0xFA, 0xFB, 0xFC);
+            v.widgets.noninteractive.bg_stroke =
+                Stroke::new(1.0, Color32::from_rgb(0xE5, 0xE9, 0xF0));
+            v.widgets.noninteractive.fg_stroke =
+                Stroke::new(1.0, Color32::from_rgb(0x33, 0x41, 0x55));
+            v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+            v.widgets.inactive.bg_fill = Color32::from_rgb(0xF1, 0xF5, 0xF9);
+            v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0xE2, 0xE8, 0xF0));
+            v.widgets.inactive.fg_stroke =
+                Stroke::new(1.0, Color32::from_rgb(0x1E, 0x29, 0x3B));
+            v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0xEA, 0xF0, 0xF7);
+            v.widgets.hovered.bg_fill = Color32::from_rgb(0xE8, 0xEE, 0xF6);
+            v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0xCB, 0xD5, 0xE1));
+            v.widgets.hovered.fg_stroke =
+                Stroke::new(1.0, Color32::from_rgb(0x0F, 0x17, 0x2A));
+            v.widgets.active.weak_bg_fill = Color32::from_rgb(0xDB, 0xEA, 0xFE);
+            v.widgets.active.bg_fill = Color32::from_rgb(0xDB, 0xEA, 0xFE);
+            v.widgets.active.bg_stroke = Stroke::new(1.0, theme::SELECTION);
+            v.widgets.active.fg_stroke = Stroke::new(1.0, Color32::from_rgb(0x1D, 0x4E, 0xD8));
+            v.widgets.open.weak_bg_fill = Color32::from_rgb(0xEA, 0xF0, 0xF7);
+            v.widgets.open.bg_fill = Color32::from_rgb(0xEA, 0xF0, 0xF7);
+            v.widgets.open.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0xCB, 0xD5, 0xE1));
+            v.window_shadow = egui::epaint::Shadow {
+                offset: [0, 6],
+                blur: 18,
+                spread: 0,
+                color: Color32::from_black_alpha(26),
+            };
+            v.popup_shadow = egui::epaint::Shadow {
+                offset: [0, 4],
+                blur: 12,
+                spread: 0,
+                color: Color32::from_black_alpha(22),
+            };
+            v
+        }
+        ThemeMode::Dark => {
+            let mut v = egui::Visuals::dark();
+            v.panel_fill = Color32::from_rgb(0x1B, 0x20, 0x2B);
+            v.window_fill = Color32::from_rgb(0x1F, 0x25, 0x33);
+            v.extreme_bg_color = Color32::from_rgb(0x13, 0x17, 0x20);
+            v.faint_bg_color = Color32::from_rgb(0x23, 0x2A, 0x38);
+            v.window_stroke = Stroke::new(1.0, Color32::from_rgb(0x33, 0x3E, 0x52));
+            v.selection.bg_fill = Color32::from_rgb(0x1E, 0x3A, 0x5F);
+            v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(0x60, 0xA5, 0xFA));
+            v.widgets.noninteractive.bg_fill = Color32::from_rgb(0x1B, 0x20, 0x2B);
+            v.widgets.noninteractive.bg_stroke =
+                Stroke::new(1.0, Color32::from_rgb(0x2C, 0x35, 0x47));
+            v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+            v.widgets.inactive.bg_fill = Color32::from_rgb(0x25, 0x2C, 0x3B);
+            v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x33, 0x3E, 0x52));
+            v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x2B, 0x34, 0x46);
+            v.widgets.hovered.bg_fill = Color32::from_rgb(0x2F, 0x39, 0x4C);
+            v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x47, 0x55, 0x69));
+            v.widgets.active.weak_bg_fill = Color32::from_rgb(0x1E, 0x3A, 0x5F);
+            v.widgets.active.bg_fill = Color32::from_rgb(0x1E, 0x3A, 0x5F);
+            v.widgets.active.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x60, 0xA5, 0xFA));
+            v.widgets.open.weak_bg_fill = Color32::from_rgb(0x2B, 0x34, 0x46);
+            v.widgets.open.bg_fill = Color32::from_rgb(0x2B, 0x34, 0x46);
+            v.window_shadow = egui::epaint::Shadow {
+                offset: [0, 8],
+                blur: 22,
+                spread: 0,
+                color: Color32::from_black_alpha(96),
+            };
+            v.popup_shadow = egui::epaint::Shadow {
+                offset: [0, 4],
+                blur: 14,
+                spread: 0,
+                color: Color32::from_black_alpha(80),
+            };
+            v
+        }
+    };
+    let radius = egui::CornerRadius::same(6);
+    visuals.window_corner_radius = egui::CornerRadius::same(10);
+    visuals.menu_corner_radius = egui::CornerRadius::same(8);
+    visuals.widgets.noninteractive.corner_radius = radius;
+    visuals.widgets.inactive.corner_radius = radius;
+    visuals.widgets.hovered.corner_radius = radius;
+    visuals.widgets.active.corner_radius = radius;
+    visuals.widgets.open.corner_radius = radius;
+    visuals.widgets.hovered.expansion = 0.0;
+    visuals.widgets.active.expansion = 0.0;
+    let egui_theme = match mode {
+        ThemeMode::Light => egui::Theme::Light,
+        ThemeMode::Dark => egui::Theme::Dark,
+    };
+    ctx.set_theme(egui_theme);
+    ctx.set_visuals_of(egui_theme, visuals.clone());
+    ctx.set_visuals(visuals);
 }
 
-/// T62：应用界面字号偏好（以 egui 默认样式为基准缩放全部文本样式，避免重复调用叠加缩放）。
+/// T62：应用界面字号偏好（以 egui 默认样式为基准缩放全部文本样式，避免重复调用叠加缩放），
+/// 同时应用统一的舒适控件内边距与菜单留白。
 fn apply_ui_font(ctx: &Context, ui_font_size: f32) {
     let size = if ui_font_size.is_finite() {
         ui_font_size.clamp(11.0, 22.0)
@@ -3279,6 +3449,10 @@ fn apply_ui_font(ctx: &Context, ui_font_size: f32) {
                 font_id.size = base_font.size * scale;
             }
         }
+        style.spacing.button_padding = egui::vec2(7.0, 3.5);
+        style.spacing.item_spacing = egui::vec2(6.0, 5.0);
+        style.spacing.menu_margin = egui::Margin::same(6);
+        style.spacing.window_margin = egui::Margin::same(12);
     });
 }
 // ---------------------------------------------------------------------------

@@ -656,6 +656,17 @@ impl FreemindApp {
                         ui.checkbox(&mut draft.show_minimap, tr(lang, "右下角缩略图"));
                         ui.checkbox(&mut draft.show_notes_panel, tr(lang, "底部常驻备注面板"));
                     });
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut draft.show_dot_grid, tr(lang, "画布点阵背景"));
+                        ui.checkbox(
+                            &mut draft.minimap_auto_hide,
+                            tr(lang, "全图可见时自动收起缩略图"),
+                        );
+                        ui.checkbox(
+                            &mut draft.wheel_pan,
+                            tr(lang, "滚轮平移（Ctrl+滚轮缩放）"),
+                        );
+                    });
                     ui.separator();
 
                     // 快捷键

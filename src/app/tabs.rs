@@ -204,6 +204,8 @@ impl FreemindApp {
         // T33：格式刷不跨标签页/文档复用，切换标签即清除已复制的样式。
         self.style_brush = None;
         self.touch_gesture_suppress = false;
+        self.view_anim = None;
+        self.hover_quick_add_node = None;
         self.clear_view_modes_transient();
         // 链接/箭头编辑窗口、待确认外部打开、链接/克隆提示已按文档存入 Document
         // （T38/T39/T42 + T26）：切焦点/换入换出时随文档保存恢复，不在此清除。

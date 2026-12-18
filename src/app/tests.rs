@@ -93,6 +93,7 @@ fn test_app() -> FreemindApp {
         // 系统语言识别与界面语言切换由 T73 专门用例显式覆盖。
         prefs: AppPrefs {
             language: Language::ZhCn,
+            minimap_auto_hide: false,
             ..AppPrefs::default()
         },
         color_inputs: StyleColorInputs::default(),
@@ -106,6 +107,11 @@ fn test_app() -> FreemindApp {
         palette: None,
         canvas: Rect::NOTHING,
         fit_pending: false,
+        fit_animate: false,
+        view_anim: None,
+        minimap_collapsed: false,
+        minimap_force_open: false,
+        hover_quick_add_node: None,
         ensure_visible_pending: None,
         center_node_pending: None,
         font_loaded: None,
@@ -6055,4 +6061,50 @@ fn t22_撤销与保存不写入搜索临时展开() {
     app.reset_transient_state();
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ux_新偏好序列化往返与新建空白和入门引导分离() {
+    let ctx = Context::default();
+    let mut prefs = AppPrefs::default();
+    assert!(prefs.show_dot_grid);
+    assert!(!prefs.wheel_pan);
+    assert!(prefs.minimap_auto_hide);
+    assert!(!prefs.welcome_shown);
+
+    prefs.show_dot_grid = false;
+    prefs.wheel_pan = true;
+    prefs.minimap_auto_hide = false;
+    prefs.welcome_shown = true;
+    let (parsed, issues) = AppPrefs::from_text_report(&prefs.to_text());
+    assert!(issues.is_empty(), "新增偏好序列化后解析不应产生问题: {issues:?}");
+    assert!(!parsed.show_dot_grid);
+    assert!(parsed.wheel_pan);
+    assert!(!parsed.minimap_auto_hide);
+    assert!(parsed.welcome_shown);
+
+    // 空白导图只有中心主题；入门引导导图带有 3 个提示节点
+    let blank = MindMap::blank();
+    assert_eq!(blank.root.text, "中心主题");
+    assert_eq!(blank.root.children.len(), 0);
+    let welcome = MindMap::new();
+    assert_eq!(welcome.root.children.len(), 3);
+
+    // action_open_welcome 打开入门引导导图；日常新建为干净空白导图
+    let mut app = test_app();
+    app.action_open_welcome(&ctx);
+    assert_eq!(app.map.root.children.len(), 3);
+    assert!(!app.dirty);
+    app.action_new(&ctx);
+    assert_eq!(app.map.root.children.len(), 0);
+
+    // 小图自适应缩放上限收敛在 1.05，避免文字显得过于硕大
+    let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1600.0, 900.0));
+    app.layout = crate::layout::layout(&app.map, &app.style, |_, _| egui::vec2(80.0, 24.0));
+    let fit = app.compute_fit_view(rect);
+    assert!(
+        fit.zoom <= 1.05 + 1e-4,
+        "小图适应窗口不应放大超过 105%，实际 {}",
+        fit.zoom
+    );
 }

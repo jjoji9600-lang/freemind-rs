@@ -1287,9 +1287,19 @@ impl Default for MindMap {
 }
 
 impl MindMap {
-    /// 新建一张空地图（带一个中心主题）。
+    /// 新建一张带新手引导节点的思维导图（用于首次启动与“帮助 → 入门引导”）。
     pub fn new() -> Self {
-        let mut map = Self {
+        let mut map = Self::blank();
+        // 给一个可直接上手的初始结构，用户可随时删改
+        map.add_child(1, "双击节点可编辑", None);
+        map.add_child(1, "Tab 添加子节点，Enter 添加兄弟节点", None);
+        map.add_child(1, "拖动节点可挂到别的节点下", None);
+        map
+    }
+
+    /// 新建一张干净的空白思维导图（仅包含一个“中心主题”根节点，供日常新建与新标签页使用）。
+    pub fn blank() -> Self {
+        Self {
             root: Node::new(1, "中心主题"),
             version: "1.0.1".to_string(),
             extra_attrs: Vec::new(),
@@ -1300,12 +1310,7 @@ impl MindMap {
             unsupported_clone_hooks: Vec::new(),
             next_clone_group: 0,
             next_id: 2,
-        };
-        // 给一个可直接上手的初始结构，用户可随时删改
-        map.add_child(1, "双击节点可编辑", None);
-        map.add_child(1, "Tab 添加子节点，Enter 添加兄弟节点", None);
-        map.add_child(1, "拖动节点可挂到别的节点下", None);
-        map
+        }
     }
 
     /// 以指定文本创建全新地图（只有根节点）。测试与 "新建空白导图" 场景使用。

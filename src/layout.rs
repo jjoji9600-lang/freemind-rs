@@ -114,10 +114,10 @@ pub struct LayoutStyle {
 impl Default for LayoutStyle {
     fn default() -> Self {
         Self {
-            h_gap: 46.0,
-            v_gap: 14.0,
-            pad_x: 12.0,
-            pad_y: 7.0,
+            h_gap: 48.0,
+            v_gap: 16.0,
+            pad_x: 15.0,
+            pad_y: 8.0,
             min_w: 42.0,
             min_h: 28.0,
             root_font: 18.0,

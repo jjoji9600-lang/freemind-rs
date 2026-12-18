@@ -36,8 +36,10 @@ impl FreemindApp {
 
     pub(crate) fn top_bar(&mut self, ctx: &Context) {
         let lang = self.ui_lang();
+        let dark = self.prefs.theme.is_dark();
         // Android 上把系统状态栏/挖孔安全区计入面板内边距，菜单与工具栏不再被系统 UI 遮挡。
-        let mut frame = egui::Frame::side_top_panel(&ctx.style());
+        let mut frame = egui::Frame::side_top_panel(&ctx.style())
+            .inner_margin(egui::Margin::symmetric(10, 5));
         crate::platform::apply_safe_area(
             &mut frame,
             crate::platform::safe_area_insets(ctx),
@@ -48,6 +50,7 @@ impl FreemindApp {
             .frame(frame)
             .show(ctx, |ui| {
                 egui::menu::bar(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
                     ui.menu_button(tr(lang, "文件"), |ui| self.file_menu(ui, ctx));
                     ui.menu_button(tr(lang, "编辑"), |ui| self.edit_menu(ui, ctx));
                     ui.menu_button(tr(lang, "视图"), |ui| self.view_menu(ui, ctx));
@@ -63,11 +66,40 @@ impl FreemindApp {
                             self.show_help = true;
                             ui.close_menu();
                         }
+                        if ui
+                            .button(tr(lang, "打开入门引导导图"))
+                            .on_hover_text(tr(lang, "新建一份带新手操作提示节点的入门示例导图"))
+                            .clicked()
+                        {
+                            self.action_open_welcome(ctx);
+                            ui.close_menu();
+                        }
+                        ui.separator();
                         if ui.button(tr(lang, "关于")).clicked() {
                             self.show_about = true;
                             ui.close_menu();
                         }
                     });
+
+                    ui.separator();
+                    // 高频文档操作：未保存时以柔和强调色提醒
+                    let save_label = if self.dirty && !self.prefs.read_only {
+                        egui::RichText::new(format!("● {}", tr(lang, "保存")))
+                            .color(theme::SELECTION)
+                            .strong()
+                    } else {
+                        egui::RichText::new(tr(lang, "保存"))
+                    };
+                    if ui
+                        .add_enabled(
+                            !self.prefs.read_only && (self.dirty || self.file_path.is_none()),
+                            egui::Button::new(save_label),
+                        )
+                        .on_hover_text(self.all_keys_text(CommandId::Save))
+                        .clicked()
+                    {
+                        self.save_document_async(ctx);
+                    }
 
                     ui.separator();
                     let has_sel = self.selected.is_some();
@@ -92,6 +124,7 @@ impl FreemindApp {
                     {
                         self.delete_selected(ctx);
                     }
+
                     ui.separator();
                     if ui
                         .add_enabled(!self.undo.is_empty(), egui::Button::new(tr(lang, "撤销")))
@@ -107,13 +140,14 @@ impl FreemindApp {
                     {
                         self.do_redo(ctx);
                     }
+
                     ui.separator();
                     if ui
                         .button(tr(lang, "适应窗口"))
                         .on_hover_text(self.all_keys_text(CommandId::FitView))
                         .clicked()
                     {
-                        self.fit_pending = true;
+                        self.request_fit_view();
                     }
                     if ui
                         .button(tr(lang, "逐层收起"))
@@ -135,8 +169,10 @@ impl FreemindApp {
                     {
                         self.unfold_one_level(ctx);
                     }
+
+                    ui.separator();
                     if ui
-                        .selectable_label(self.search.open, tr(lang, "🔍 搜索"))
+                        .selectable_label(self.search.open, tr(lang, "搜索"))
                         .on_hover_text(tr_fmt(
                             lang,
                             "{} 查找；{} 查找替换",
@@ -167,6 +203,8 @@ impl FreemindApp {
                     {
                         self.filter.open = !self.filter.open;
                     }
+
+                    ui.separator();
                     if ui
                         .selectable_label(self.prefs.show_outline, tr(lang, "大纲"))
                         .on_hover_text(tr(lang, "显示/隐藏左侧大纲树"))
@@ -190,7 +228,10 @@ impl FreemindApp {
                             .map(|id| id != self.map.root.id && self.map.find(id).is_some())
                             .unwrap_or(false);
                     if ui
-                        .add_enabled(can_focus, egui::Button::new(tr(lang, "专注")))
+                        .add_enabled(
+                            can_focus,
+                            egui::Button::new(tr(lang, "专注")).selected(self.focus_root.is_some()),
+                        )
                         .on_hover_text(tr(lang, "以主选节点为临时根专注查看；不改原树，Esc 退出还原视图"))
                         .clicked()
                     {
@@ -200,6 +241,8 @@ impl FreemindApp {
                             self.enter_focus(ctx);
                         }
                     }
+
+                    ui.separator();
                     if ui
                         .selectable_label(self.prefs.show_inspector, tr(lang, "样式"))
                         .on_hover_text(tr(lang, "显示/隐藏右侧节点属性与样式面板"))
@@ -232,8 +275,69 @@ impl FreemindApp {
                         self.show_icon_picker = !self.show_icon_picker;
                     }
 
-                    // 右侧显示当前文件名
+                    // 右侧：主题一键切换 + 命令面板胶囊入口 + 特殊模式状态徽标（去除与标题栏/标签页重复的文件名）
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let theme_label = if dark {
+                            tr(lang, "浅色")
+                        } else {
+                            tr(lang, "深色")
+                        };
+                        let theme_tip = if dark {
+                            tr(lang, "切换到浅色纸张主题")
+                        } else {
+                            tr(lang, "切换到深色护眼主题")
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(theme_label)
+                                        .small()
+                                        .color(self.prefs.theme.text_muted()),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text(theme_tip)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            let next = if dark {
+                                ThemeMode::Light
+                            } else {
+                                ThemeMode::Dark
+                            };
+                            self.set_theme(ctx, next);
+                        }
+
+                        // 命令面板胶囊入口：降低导出、模板、样式模式、分屏等高级功能的发现门槛
+                        let pal_key = self.primary_key_text(CommandId::OpenPalette);
+                        let pal_bg = if dark {
+                            Color32::from_rgb(0x25, 0x2D, 0x3D)
+                        } else {
+                            Color32::from_rgb(0xF1, 0xF5, 0xF9)
+                        };
+                        let pal_stroke = if dark {
+                            Color32::from_rgb(0x36, 0x41, 0x56)
+                        } else {
+                            Color32::from_rgb(0xDC, 0xE3, 0xEC)
+                        };
+                        let pal_text = format!("{}  {}", tr(lang, "命令"), pal_key);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(pal_text)
+                                        .small()
+                                        .color(self.prefs.theme.text_muted()),
+                                )
+                                .fill(pal_bg)
+                                .stroke(Stroke::new(1.0, pal_stroke))
+                                .corner_radius(egui::CornerRadius::same(12)),
+                            )
+                            .on_hover_text(tr(lang, "打开命令面板：快速搜索并执行所有功能"))
+                            .clicked()
+                        {
+                            self.open_command_palette();
+                        }
+
                         if self.prefs.read_only {
                             ui.label(
                                 egui::RichText::new(tr(lang, "只读"))
@@ -257,36 +361,35 @@ impl FreemindApp {
                             );
                         }
                         if self.fullscreen {
-                            ui.label(egui::RichText::new(tr(lang, "全屏")).color(self.prefs.theme.text_muted()));
+                            ui.label(
+                                egui::RichText::new(tr(lang, "全屏"))
+                                    .color(self.prefs.theme.text_muted()),
+                            );
                         }
-                        let name = self
-                            .file_path
-                            .as_ref()
-                            .and_then(|p| p.file_name())
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| tr(lang, "未命名").to_string());
-                        ui.label(
-                            egui::RichText::new(if self.dirty {
-                                format!("{name} *")
-                            } else {
-                                name
-                            })
-                            .color(self.prefs.theme.text_muted()),
-                        );
                     });
                 });
             });
 
-        // T25：标签页栏紧贴工具栏下方，显示全部已打开文档、固定标记与未保存星号。
-        let mut tab_frame = egui::Frame::side_top_panel(&ctx.style());
+        // T25：标签页栏紧贴工具栏下方，采用略深的柔和底色衬托圆角标签卡片。
+        let tab_bg = if dark {
+            Color32::from_rgb(0x15, 0x19, 0x22)
+        } else {
+            Color32::from_rgb(0xF1, 0xF5, 0xF9)
+        };
+        let mut tab_frame = egui::Frame::side_top_panel(&ctx.style())
+            .fill(tab_bg)
+            .inner_margin(egui::Margin::symmetric(10, 4));
         crate::platform::apply_safe_area(
             &mut tab_frame,
             crate::platform::safe_area_insets(ctx),
             false,
             false,
         );
+        // 显式锁定标签栏高度（随界面字号自适应），避免内部水平 ScrollArea 首帧高度抖动露出面板底缝。
+        let tab_bar_height = (self.prefs.ui_font_size + 19.0).round();
         egui::TopBottomPanel::top("tabbar")
             .frame(tab_frame)
+            .exact_height(tab_bar_height)
             .show(ctx, |ui| self.tab_bar(ui, ctx));
     }
 
@@ -350,106 +453,180 @@ impl FreemindApp {
         let mut other_for_tab: Option<usize> = None;
         let mut toggle_split: Option<bool> = None;
         let mut rects: Vec<egui::Rect> = Vec::new();
+        ui.spacing_mut().scroll.bar_width = 0.0;
+        ui.spacing_mut().scroll.bar_inner_margin = 0.0;
+        ui.spacing_mut().scroll.bar_outer_margin = 0.0;
         egui::ScrollArea::horizontal()
             .id_salt("tabbar_scroll")
             .auto_shrink([false, true])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| {
+                let dark = self.prefs.theme.is_dark();
+                let active_fill = if dark {
+                    Color32::from_rgb(0x24, 0x2C, 0x3B)
+                } else {
+                    Color32::WHITE
+                };
+                let active_stroke = if dark {
+                    Color32::from_rgb(0x3B, 0x47, 0x5E)
+                } else {
+                    Color32::from_rgb(0xD8, 0xE0, 0xEA)
+                };
+                let inactive_fill = if dark {
+                    Color32::from_rgb(0x1B, 0x20, 0x2B)
+                } else {
+                    Color32::from_rgb(0xE8, 0xEE, 0xF5)
+                };
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     for (i, view) in views.iter().enumerate() {
                         let drag_id = egui::Id::new(("tab_drag", i));
+                        let (fill, stroke) = if view.selected {
+                            (active_fill, Stroke::new(1.0, active_stroke))
+                        } else {
+                            (inactive_fill, Stroke::NONE)
+                        };
                         let resp = ui.dnd_drag_source(drag_id, TabDrag { from: i }, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
-                                let label = ui
-                                    .selectable_label(view.selected, &view.title)
-                                    .on_hover_text(&view.tooltip);
-                                if label.clicked() {
-                                    clicked = Some(i);
-                                }
-                                // 右键菜单：固定/取消固定、关闭（固定标签页仍可通过菜单关闭？
-                                // 否：固定标签页不提供关闭，需先取消固定）。
-                                let _ = label.context_menu(|ui| {
-                                    let pin_label = if view.pinned {
-                                        tr(lang, "取消固定标签页")
-                                    } else {
-                                        tr(lang, "固定标签页")
-                                    };
-                                    if ui.button(pin_label).clicked() {
-                                        pin_toggle = Some(i);
-                                        ui.close_menu();
-                                    }
-                                    if !view.pinned
-                                        && ui
-                                            .button(format!(
+                            egui::Frame::NONE
+                                .fill(fill)
+                                .stroke(stroke)
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .inner_margin(egui::Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        let text_color = if view.selected {
+                                            if dark {
+                                                theme::TEXT_LIGHT
+                                            } else {
+                                                theme::TEXT_DARK
+                                            }
+                                        } else {
+                                            self.prefs.theme.text_muted()
+                                        };
+                                        let mut rt =
+                                            egui::RichText::new(&view.title).color(text_color);
+                                        if view.selected {
+                                            rt = rt.strong();
+                                        }
+                                        let label = ui
+                                            .add(
+                                                egui::Label::new(rt)
+                                                    .sense(Sense::click())
+                                                    .selectable(false),
+                                            )
+                                            .on_hover_text(&view.tooltip)
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        if label.clicked() {
+                                            clicked = Some(i);
+                                        }
+                                        // 右键菜单：固定/取消固定、关闭（固定标签页不可直接关闭，需先取消固定）。
+                                        let _ = label.context_menu(|ui| {
+                                            let pin_label = if view.pinned {
+                                                tr(lang, "取消固定标签页")
+                                            } else {
+                                                tr(lang, "固定标签页")
+                                            };
+                                            if ui.button(pin_label).clicked() {
+                                                pin_toggle = Some(i);
+                                                ui.close_menu();
+                                            }
+                                            if !view.pinned
+                                                && ui
+                                                    .button(format!(
+                                                        "{}{close_hint}",
+                                                        tr(lang, "关闭标签页")
+                                                    ))
+                                                    .clicked()
+                                            {
+                                                close = Some(i);
+                                                ui.close_menu();
+                                            }
+                                            // T26：与分屏交互——把本标签页放到另一窗格显示 / 开启或关闭分屏。
+                                            ui.separator();
+                                            if split_active {
+                                                if i != active_idx
+                                                    && !view.other_pane
+                                                    && ui
+                                                        .button(tr(lang, "在另一窗格显示"))
+                                                        .clicked()
+                                                {
+                                                    other_for_tab = Some(i);
+                                                    ui.close_menu();
+                                                }
+                                                if ui.button(tr(lang, "关闭分屏")).clicked() {
+                                                    toggle_split = Some(false);
+                                                    ui.close_menu();
+                                                }
+                                            } else if i != active_idx
+                                                && ui
+                                                    .button(tr(lang, "在另一窗格打开（分屏）"))
+                                                    .clicked()
+                                            {
+                                                other_for_tab = Some(i);
+                                                ui.close_menu();
+                                            } else if i == active_idx
+                                                && ui.button(tr(lang, "开启左右分屏")).clicked()
+                                            {
+                                                toggle_split = Some(true);
+                                                ui.close_menu();
+                                            }
+                                        });
+                                        if view.pinned {
+                                            ui.label("📌").on_hover_text(tr_fmt(
+                                                lang,
+                                                "已固定：不会随 {} 关闭，排在最前",
+                                                &[&self.primary_key_text(CommandId::CloseTab)],
+                                            ));
+                                        } else if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("×")
+                                                        .small()
+                                                        .color(self.prefs.theme.text_muted()),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .on_hover_text(format!(
                                                 "{}{close_hint}",
                                                 tr(lang, "关闭标签页")
                                             ))
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
                                             .clicked()
-                                    {
-                                        close = Some(i);
-                                        ui.close_menu();
-                                    }
-                                    // T26：与分屏交互——把本标签页放到另一窗格显示 / 开启或关闭分屏。
-                                    ui.separator();
-                                    if split_active {
-                                        if i != active_idx
-                                            && !view.other_pane
-                                            && ui.button(tr(lang, "在另一窗格显示")).clicked()
                                         {
-                                            other_for_tab = Some(i);
-                                            ui.close_menu();
+                                            close = Some(i);
                                         }
-                                        if ui.button(tr(lang, "关闭分屏")).clicked() {
-                                            toggle_split = Some(false);
-                                            ui.close_menu();
-                                        }
-                                    } else if i != active_idx
-                                        && ui.button(tr(lang, "在另一窗格打开（分屏）")).clicked()
-                                    {
-                                        other_for_tab = Some(i);
-                                        ui.close_menu();
-                                    } else if i == active_idx
-                                        && ui.button(tr(lang, "开启左右分屏")).clicked()
-                                    {
-                                        toggle_split = Some(true);
-                                        ui.close_menu();
-                                    }
+                                    });
                                 });
-                                if view.pinned {
-                                    ui.label("📌").on_hover_text(tr_fmt(
-                                        lang,
-                                        "已固定：不会随 {} 关闭，排在最前",
-                                        &[&self.primary_key_text(CommandId::CloseTab)],
-                                    ));
-                                } else if ui
-                                    .small_button("×")
-                                    .on_hover_text(format!(
-                                        "{}{close_hint}",
-                                        tr(lang, "关闭标签页")
-                                    ))
-                                    .clicked()
-                                {
-                                    close = Some(i);
-                                }
-                            });
                         });
                         rects.push(resp.response.rect);
                     }
                     if ui
-                        .button("＋")
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("＋").color(self.prefs.theme.text_muted()),
+                            )
+                            .frame(false),
+                        )
                         .on_hover_text(format!("{}{new_hint}", tr(lang, "新建标签页")))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
                         new_tab = true;
                     }
                     if has_closed
                         && ui
-                            .button("↺")
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("↺").color(self.prefs.theme.text_muted()),
+                                )
+                                .frame(false),
+                            )
                             .on_hover_text(format!(
                                 "{}{reopened_hint}",
                                 tr(lang, "恢复关闭的标签页")
                             ))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
                     {
                         reopen = true;
@@ -1583,7 +1760,7 @@ impl FreemindApp {
             ))
             .clicked()
         {
-            self.fit_pending = true;
+            self.request_fit_view();
             ui.close_menu();
         }
         if ui
@@ -1594,7 +1771,7 @@ impl FreemindApp {
             ))
             .clicked()
         {
-            self.zoom_by(self.canvas, 1.2);
+            self.zoom_by_animated(self.canvas, 1.2, ctx);
             ui.close_menu();
         }
         if ui
@@ -1605,7 +1782,7 @@ impl FreemindApp {
             ))
             .clicked()
         {
-            self.zoom_by(self.canvas, 1.0 / 1.2);
+            self.zoom_by_animated(self.canvas, 1.0 / 1.2, ctx);
             ui.close_menu();
         }
         if ui
@@ -1616,7 +1793,7 @@ impl FreemindApp {
             ))
             .clicked()
         {
-            self.zoom_by(self.canvas, 1.0 / self.view.zoom.max(0.0001));
+            self.set_zoom_animated(self.canvas, 1.0, ctx);
             ui.close_menu();
         }
         ui.separator();
@@ -1798,6 +1975,37 @@ impl FreemindApp {
                 &mut self.prefs.show_minimap,
                 tr(lang, "右下角缩略图 (Minimap)"),
             )
+            .changed()
+        {
+            self.minimap_collapsed = false;
+            self.prefs.save();
+            ui.close_menu();
+        }
+        if self.prefs.show_minimap
+            && ui
+                .checkbox(
+                    &mut self.prefs.minimap_auto_hide,
+                    tr(lang, "全图可见时自动收起缩略图"),
+                )
+                .changed()
+        {
+            self.minimap_force_open = false;
+            self.prefs.save();
+            ui.close_menu();
+        }
+        if ui
+            .checkbox(&mut self.prefs.show_dot_grid, tr(lang, "画布点阵背景"))
+            .changed()
+        {
+            self.prefs.save();
+            ui.close_menu();
+        }
+        if ui
+            .checkbox(
+                &mut self.prefs.wheel_pan,
+                tr(lang, "滚轮平移（Ctrl+滚轮缩放）"),
+            )
+            .on_hover_text(tr(lang, "开启后滚轮/触控板双指滚动平移画布，按住 Ctrl/Cmd 滚轮缩放"))
             .changed()
         {
             self.prefs.save();
@@ -2026,20 +2234,29 @@ impl FreemindApp {
         }
     }
 
-    /// 桌面宽屏底栏的键盘快捷键提示（来自命令表当前绑定，平台感知）。
+    /// 桌面宽屏底栏的上下文键盘快捷键提示（按当前是否选中节点给出精简引导）。
     fn bottom_bar_keyboard_hint(&self, lang: crate::i18n::UiLocale) -> String {
-        tr_fmt(
-            lang,
-            "双击编辑 · {} 子节点 · {} 兄弟 · {} / {} 排序 · 右键样式 · {} 查找 · {} 替换",
-            &[
-                &self.primary_key_text(CommandId::AddChild),
-                &self.primary_key_text(CommandId::AddSibling),
-                &self.primary_key_text(CommandId::MoveUp),
-                &self.primary_key_text(CommandId::MoveDown),
-                &self.primary_key_text(CommandId::Find),
-                &self.primary_key_text(CommandId::Replace),
-            ],
-        )
+        if self.selected.is_some() {
+            tr_fmt(
+                lang,
+                "双击编辑 · {} 子节点 · {} 兄弟 · Space 折叠 · 右键样式 · {} 查找 · {} 命令",
+                &[
+                    &self.primary_key_text(CommandId::AddChild),
+                    &self.primary_key_text(CommandId::AddSibling),
+                    &self.primary_key_text(CommandId::Find),
+                    &self.primary_key_text(CommandId::OpenPalette),
+                ],
+            )
+        } else {
+            tr_fmt(
+                lang,
+                "点击节点选中 · 空白拖动平移 · 滚轮缩放 · {} 查找 · {} 命令",
+                &[
+                    &self.primary_key_text(CommandId::Find),
+                    &self.primary_key_text(CommandId::OpenPalette),
+                ],
+            )
+        }
     }
 
     pub(crate) fn bottom_bar(&mut self, ctx: &Context) {
@@ -2047,7 +2264,8 @@ impl FreemindApp {
         let compact =
             use_compact_bottom_bar(cfg!(target_os = "android"), ctx.screen_rect().width());
         // 底部状态栏避开系统栏/手势区；中央画布仍可铺满安全区之外的可视区域。
-        let mut frame = egui::Frame::side_top_panel(&ctx.style());
+        let mut frame = egui::Frame::side_top_panel(&ctx.style())
+            .inner_margin(egui::Margin::symmetric(10, 4));
         crate::platform::apply_safe_area(
             &mut frame,
             crate::platform::safe_area_insets(ctx),
@@ -2070,7 +2288,7 @@ impl FreemindApp {
             });
     }
 
-    /// 桌面宽屏底栏：保留键盘提示、节点统计与触摸缩放按钮的原有单行布局。
+    /// 桌面宽屏底栏：左侧上下文提示/消息，右侧可点击缩放控制组、节点统计与布局一键切换。
     fn bottom_bar_wide(&mut self, ui: &mut egui::Ui, ctx: &Context, lang: crate::i18n::UiLocale) {
         ui.horizontal(|ui| {
             let now = ctx.input(|i| i.time);
@@ -2084,54 +2302,110 @@ impl FreemindApp {
                 );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(crate::ui_fmt!("缩放 {:.0}%", self.view.zoom * 100.0));
-                // 触屏设备在缩放百分比旁提供可点按的缩放/适应按钮；桌面未收到触摸输入时不改变状态栏。
-                if ctx.input(|i| i.has_touch_screen()) {
-                    let zoom = self.view.zoom;
-                    if ui
-                        .add_enabled(
-                            zoom < 4.0 - 1e-4,
-                            egui::Button::new("+").min_size(egui::vec2(32.0, 26.0)),
-                        )
-                        .clicked()
-                    {
-                        self.zoom_by(self.canvas, 1.2);
-                    }
-                    if ui
-                        .add_enabled(
-                            zoom > 0.15 + 1e-4,
-                            egui::Button::new("-").min_size(egui::vec2(32.0, 26.0)),
-                        )
-                        .clicked()
-                    {
-                        self.zoom_by(self.canvas, 1.0 / 1.2);
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(crate::i18n::trc("适应"))
-                                .min_size(egui::vec2(48.0, 26.0)),
-                        )
-                        .clicked()
-                    {
-                        self.fit_pending = true;
-                    }
+                let touch = ctx.input(|i| i.has_touch_screen());
+                let btn_h = if touch { 26.0 } else { 20.0 };
+                let step_w = if touch { 32.0 } else { 22.0 };
+                let zoom = self.view.zoom;
+
+                // 适应窗口快捷按钮
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new(tr(lang, "适应")).small())
+                            .frame(false)
+                            .min_size(egui::vec2(if touch { 48.0 } else { 32.0 }, btn_h)),
+                    )
+                    .on_hover_text(self.all_keys_text(CommandId::FitView))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.request_fit_view();
                 }
+
+                // 放大按钮
+                if ui
+                    .add_enabled(
+                        zoom < 4.0 - 1e-4,
+                        egui::Button::new("+")
+                            .frame(false)
+                            .min_size(egui::vec2(step_w, btn_h)),
+                    )
+                    .on_hover_text(self.all_keys_text(CommandId::ZoomIn))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.zoom_by_animated(self.canvas, 1.2, ctx);
+                }
+
+                // 可点击缩放百分比：点击弹出快捷比例预设菜单
+                let zoom_text = format!("{:.0}%", zoom * 100.0);
+                ui.menu_button(egui::RichText::new(zoom_text).small(), |ui| {
+                    for pct in [50u32, 75, 100, 125, 150, 200] {
+                        let target = pct as f32 / 100.0;
+                        let selected = (zoom - target).abs() < 0.02;
+                        if ui
+                            .selectable_label(selected, format!("{pct}%"))
+                            .clicked()
+                        {
+                            self.set_zoom_animated(self.canvas, target, ctx);
+                            ui.close_menu();
+                        }
+                    }
+                    ui.separator();
+                    if ui.button(tr(lang, "适应窗口")).clicked() {
+                        self.request_fit_view();
+                        ui.close_menu();
+                    }
+                });
+
+                // 缩小按钮
+                if ui
+                    .add_enabled(
+                        zoom > 0.15 + 1e-4,
+                        egui::Button::new("−")
+                            .frame(false)
+                            .min_size(egui::vec2(step_w, btn_h)),
+                    )
+                    .on_hover_text(self.all_keys_text(CommandId::ZoomOut))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.zoom_by_animated(self.canvas, 1.0 / 1.2, ctx);
+                }
+
                 ui.separator();
-                ui.label(crate::ui_fmt!(
-                    "节点 {} · 可见 {}",
-                    self.cached_total_nodes,
-                    self.cached_visible_nodes
-                ));
+                ui.label(
+                    egui::RichText::new(crate::ui_fmt!(
+                        "节点 {} · 可见 {}",
+                        self.cached_total_nodes,
+                        self.cached_visible_nodes
+                    ))
+                    .small()
+                    .color(self.prefs.theme.text_muted()),
+                );
                 ui.separator();
                 let mode_label = match self.style.mode {
                     LayoutMode::MindMap => crate::i18n::trc("导图"),
                     LayoutMode::LogicRight => crate::i18n::trc("逻辑图"),
                 };
-                ui.label(
-                    egui::RichText::new(mode_label)
-                        .color(self.prefs.theme.text_muted())
-                        .small(),
-                );
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(mode_label)
+                                .color(self.prefs.theme.text_muted())
+                                .small(),
+                        )
+                        .frame(false),
+                    )
+                    .on_hover_text(tr(lang, "点击切换布局模式（双向思维导图 / 逻辑结构图）"))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    let next = match self.style.mode {
+                        LayoutMode::MindMap => LayoutMode::LogicRight,
+                        LayoutMode::LogicRight => LayoutMode::MindMap,
+                    };
+                    self.set_layout_mode(ctx, next);
+                }
                 if self.split_enabled() {
                     ui.separator();
                     ui.label(

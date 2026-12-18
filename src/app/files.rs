@@ -622,7 +622,7 @@ impl FreemindApp {
         // 否则新开一个标签页，原文档保留在原标签页中，不会被覆盖。
         if self.current_tab_is_pristine_blank() {
             self.reset_transient_state();
-            self.map = MindMap::new();
+            self.map = MindMap::blank();
             self.time_baseline = self.map.clone();
             self.undo.clear();
             self.redo.clear();
@@ -631,6 +631,7 @@ impl FreemindApp {
             self.dirty = false;
             self.map_rev += 1;
             self.fit_pending = true;
+            self.fit_animate = false;
             self.set_status(ctx, crate::i18n::trc("已新建思维导图"));
         } else {
             if self.editing.is_some() {
@@ -639,6 +640,35 @@ impl FreemindApp {
             self.append_fresh_tab(false);
             self.set_status(ctx, crate::i18n::trc("已新建思维导图（新标签页）"));
         }
+        self.tabs.session_dirty = true;
+    }
+
+    /// 打开内置入门引导导图（带快速上手提示节点；保留原有文档在其它标签页）。
+    pub(crate) fn action_open_welcome(&mut self, ctx: &Context) {
+        if self.tabs.pending_close.is_some() {
+            self.set_status(ctx, crate::i18n::trc("请先处理标签页关闭确认"));
+            return;
+        }
+        self.clear_import_dialogs(ctx);
+        if self.editing.is_some() {
+            self.commit_edit(ctx);
+        }
+        if !self.current_tab_is_pristine_blank() {
+            self.append_fresh_tab(false);
+        }
+        self.reset_transient_state();
+        self.map = MindMap::new();
+        self.time_baseline = self.map.clone();
+        self.undo.clear();
+        self.redo.clear();
+        self.select_only(self.map.root.id);
+        self.file_path = None;
+        self.dirty = false;
+        self.map_rev = self.map_rev.wrapping_add(1);
+        self.fit_pending = true;
+        self.fit_animate = false;
+        self.cached_title.clear();
+        self.set_status(ctx, crate::i18n::trc("已打开入门引导导图"));
         self.tabs.session_dirty = true;
     }
 

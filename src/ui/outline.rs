@@ -563,17 +563,26 @@ impl FreemindApp {
                             };
                             let is_sel = selected_ids.contains(&row.id);
                             let mods = ui.input(|i| i.modifiers);
-                            let r = ui.dnd_drag_source(
-                                egui::Id::new(("outline_row_drag", row.id)),
-                                row.id,
-                                |ui| ui.selectable_label(is_sel, label),
-                            );
-                            if r.inner.clicked() {
+                            // 手动处理点击与拖动：避免 dnd_drag_source 覆盖在行上强制 Grab（Windows 显示为四向移动光标）
+                            // 并拦截单击/双击事件。点击选中、双击/Enter 编辑、拖动排序仍全部保留。
+                            let row_resp = ui
+                                .add(
+                                    egui::Button::new(label)
+                                        .selected(is_sel)
+                                        .frame(false)
+                                        .sense(Sense::click_and_drag()),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if row_resp.clicked() {
                                 clicked = Some((row.id, mods.command, mods.shift));
                             }
-                            if r.inner.double_clicked() {
+                            if row_resp.double_clicked() {
                                 double_clicked = Some(row.id);
                             }
+                            if row_resp.dragged() {
+                                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                            }
+                            row_resp.dnd_set_drag_payload(row.id);
                         }
                         if let Some(preview) = &note_preview {
                             ui.label(

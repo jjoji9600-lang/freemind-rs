@@ -1523,14 +1523,17 @@ impl FreemindApp {
                                 egui::RichText::new(crate::i18n::trc("未支持内容报告（以下内容不会映射到导图）")).strong(),
                             );
                             if report.unsupported.is_empty() {
-                                ui.label(report.unsupported_summary());
+                                ui.label(crate::i18n::tt(&report.unsupported_summary()));
                             } else {
+                                let english = self.ui_lang() == crate::i18n::UiLocale::En;
                                 egui::ScrollArea::vertical()
                                     .id_salt("xmind_unsupported")
                                     .max_height(160.0)
                                     .show(ui, |ui| {
                                         for (label, count) in &report.unsupported {
-                                            ui.label(format!("· {label}：{count}"));
+                                            let label = crate::i18n::tt(label);
+                                            let sep = if english { ": " } else { "：" };
+                                            ui.label(format!("· {label}{sep}{count}"));
                                         }
                                     });
                             }

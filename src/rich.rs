@@ -2396,7 +2396,7 @@ pub fn paint_doc(
                     painter.text(
                         rect.center(),
                         Align2::CENTER_CENTER,
-                        "图片无法加载",
+                        crate::i18n::trc("图片无法加载"),
                         FontId::proportional((12.0 * scale).max(8.0)),
                         Color32::from_gray(90),
                     );

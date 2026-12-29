@@ -95,12 +95,21 @@ pub fn run_desktop() -> eframe::Result<()> {
 
     // 打开图形界面：第一个参数如果是 .mm 文件则加载
     let initial_path = args.first().map(PathBuf::from);
+    // 恢复上次窗口位置/尺寸/最大化状态（首次启动或读取失败时使用默认 1280×820）。
+    let saved_window = app::saved_window_geometry();
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_inner_size(saved_window.size.unwrap_or([1280.0, 820.0]))
+        .with_min_inner_size([720.0, 480.0])
+        .with_icon(app_icon())
+        .with_title("思维导图 - freemind-rs");
+    if let Some(pos) = saved_window.pos {
+        viewport = viewport.with_position(pos);
+    }
+    if saved_window.maximized {
+        viewport = viewport.with_maximized(true);
+    }
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 820.0])
-            .with_min_inner_size([720.0, 480.0])
-            .with_icon(app_icon())
-            .with_title("思维导图 - freemind-rs"),
+        viewport,
         ..Default::default()
     };
     run_gui(initial_path, options)

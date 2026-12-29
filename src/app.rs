@@ -91,6 +91,40 @@ pub(crate) struct Editing {
     pub(crate) prev_dirty: bool,
     /// 是否为刚进入编辑（跳过第一帧的失焦判断）
     pub(crate) just_opened: bool,
+    /// 进入编辑时是否全选原文字（F2 / 双击重命名；直接键入与新建节点保持光标在末尾）
+    pub(crate) select_all_on_open: bool,
+}
+
+/// 轻量 toast 提示类型（保存 / 导出 / 打印等操作反馈）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToastKind {
+    Success,
+    Info,
+    Error,
+}
+
+/// 一条待显示的 toast 提示（应用级，不随标签页切换）。
+#[derive(Clone, Debug)]
+pub(crate) struct Toast {
+    pub(crate) kind: ToastKind,
+    pub(crate) message: String,
+    pub(crate) expires_at: f64,
+}
+
+/// 首次启动 / 帮助菜单打开的 3 步新手引导状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NewbieGuide {
+    pub(crate) step: usize,
+}
+
+/// 新手引导总步数。
+pub(crate) const NEWBIE_GUIDE_STEPS: usize = 3;
+
+/// 缩略图悬停展开 / 移开收起的计时状态（瞬态，不持久化）。
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct MinimapHover {
+    pub(crate) since: Option<f64>,
+    pub(crate) leave_at: Option<f64>,
 }
 
 /// 专注模式进入前的视图快照（T47）：退出专注时恢复原平移与缩放，不改原树。
@@ -468,6 +502,8 @@ pub(crate) struct DraftEntry {
     pub(crate) preview: String,
     pub(crate) nodes: usize,
     pub(crate) valid: bool,
+    /// 草稿内容哈希（用于“忽略/稍后处理”后跨启动不再重复提醒）。
+    pub(crate) hash: u64,
 }
 
 impl DraftEntry {
@@ -491,6 +527,12 @@ pub(crate) struct DraftRecovery {
     pub(crate) entries: Vec<DraftEntry>,
     pub(crate) selected: usize,
     pub(crate) message: String,
+}
+
+/// 启动时非模态的草稿提醒（不打断进入画布；点击“查看”才打开恢复窗口）。
+#[derive(Clone, Debug)]
+pub(crate) struct DraftNotice {
+    pub(crate) entries: Vec<DraftEntry>,
 }
 
 /// 历史版本对比出的变更类型（T14）。
@@ -907,8 +949,23 @@ pub(crate) struct AppPrefs {
     pub(crate) show_dot_grid: bool,
     /// 滚轮操作习惯：false = 滚轮缩放（默认）；true = 滚轮平移、Ctrl/Cmd + 滚轮缩放。
     pub(crate) wheel_pan: bool,
+    /// 滚轮缩放灵敏度（每单位滚动的指数系数，默认 0.0010；越大越快）。
+    pub(crate) wheel_zoom_sensitivity: f32,
+    /// 已忽略的草稿内容哈希（忽略/稍后处理后，后续启动不再弹出提醒）。
+    pub(crate) ignored_drafts: Vec<u64>,
+    /// 上次窗口位置与尺寸（逻辑点）；None 表示没有保存过。
+    pub(crate) window_x: Option<f32>,
+    pub(crate) window_y: Option<f32>,
+    pub(crate) window_w: Option<f32>,
+    pub(crate) window_h: Option<f32>,
+    pub(crate) window_maximized: bool,
     /// 缩略图智能显隐：导图完整落在当前视口内时自动收起为右下角小按钮，超出视口时自动展开。
     pub(crate) minimap_auto_hide: bool,
+    /// 缩略图是否被用户手动收起为右下角小胶囊（持久化；默认收起，悬停可临时展开）。
+    pub(crate) minimap_collapsed: bool,
+    /// 缩略图相对默认右下角位置的偏移（向右上方向拖动时增大；持久化）。
+    pub(crate) minimap_dx: f32,
+    pub(crate) minimap_dy: f32,
     /// 是否已完成首次启动引导展示（首次启动显示教学节点，之后新建默认给干净的中心主题）。
     pub(crate) welcome_shown: bool,
     /// 常驻富文本备注面板是否展开（T28；可随时收起）
@@ -954,7 +1011,17 @@ impl Default for AppPrefs {
             show_minimap: true,
             show_dot_grid: true,
             wheel_pan: false,
+            wheel_zoom_sensitivity: 0.0010,
+            ignored_drafts: Vec::new(),
+            window_x: None,
+            window_y: None,
+            window_w: None,
+            window_h: None,
+            window_maximized: false,
             minimap_auto_hide: true,
+            minimap_collapsed: true,
+            minimap_dx: 0.0,
+            minimap_dy: 0.0,
             welcome_shown: false,
             show_notes_panel: false,
             history_interval_secs: 300,
@@ -972,6 +1039,34 @@ impl Default for AppPrefs {
             config_path_override: None,
         }
     }
+}
+
+/// 启动前从偏好文件读取的窗口几何（位置、尺寸为逻辑点；不写盘、不修改偏好）。
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SavedWindowGeometry {
+    pub(crate) pos: Option<[f32; 2]>,
+    pub(crate) size: Option<[f32; 2]>,
+    pub(crate) maximized: bool,
+}
+
+/// 读取上次保存的窗口几何（窗口尚未创建时由桌面入口调用）。
+pub(crate) fn saved_window_geometry() -> SavedWindowGeometry {
+    let mut out = SavedWindowGeometry::default();
+    let Some(path) = AppPrefs::config_path() else {
+        return out;
+    };
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return out;
+    };
+    let (prefs, _) = AppPrefs::from_text_report(&content);
+    if let (Some(x), Some(y)) = (prefs.window_x, prefs.window_y) {
+        out.pos = Some([x, y]);
+    }
+    if let (Some(w), Some(h)) = (prefs.window_w, prefs.window_h) {
+        out.size = Some([w, h]);
+    }
+    out.maximized = prefs.window_maximized;
+    out
 }
 
 impl AppPrefs {
@@ -1130,12 +1225,78 @@ impl AppPrefs {
                     Some(b) => prefs.wheel_pan = b,
                     None => issues.push(crate::ui_fmt!("滚轮模式配置无效：{value}（已回退默认）")),
                 },
+                "wheel_zoom_sensitivity" => match value.parse::<f32>() {
+                    Ok(v) if v.is_finite() => {
+                        prefs.wheel_zoom_sensitivity = v.clamp(0.0003, 0.0035);
+                    }
+                    _ => issues.push(crate::ui_fmt!("滚轮缩放灵敏度无效：{value}（已回退默认）")),
+                },
+                "ignored_draft" => {
+                    if let Ok(hash) = value.parse::<u64>() {
+                        if !prefs.ignored_drafts.contains(&hash) {
+                            prefs.ignored_drafts.push(hash);
+                        }
+                    }
+                }
+                "window_x" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        if v.is_finite() {
+                            prefs.window_x = Some(v.clamp(-100_000.0, 100_000.0));
+                        }
+                    }
+                }
+                "window_y" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        if v.is_finite() {
+                            prefs.window_y = Some(v.clamp(-100_000.0, 100_000.0));
+                        }
+                    }
+                }
+                "window_w" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        if v.is_finite() {
+                            prefs.window_w = Some(v.clamp(720.0, 10_000.0));
+                        }
+                    }
+                }
+                "window_h" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        if v.is_finite() {
+                            prefs.window_h = Some(v.clamp(480.0, 10_000.0));
+                        }
+                    }
+                }
+                "window_maximized" => {
+                    if let Some(b) = parse_bool(value) {
+                        prefs.window_maximized = b;
+                    }
+                }
                 "minimap_auto_hide" => match parse_bool(value) {
                     Some(b) => prefs.minimap_auto_hide = b,
                     None => issues.push(crate::ui_fmt!(
                         "缩略图自动收起配置无效：{value}（已回退默认）"
                     )),
                 },
+                "minimap_collapsed" => match parse_bool(value) {
+                    Some(b) => prefs.minimap_collapsed = b,
+                    None => issues.push(crate::ui_fmt!(
+                        "缩略图收起状态配置无效：{value}（已回退默认）"
+                    )),
+                },
+                "minimap_dx" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        if v.is_finite() {
+                            prefs.minimap_dx = v.clamp(0.0, 4000.0);
+                        }
+                    }
+                }
+                "minimap_dy" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        if v.is_finite() {
+                            prefs.minimap_dy = v.clamp(0.0, 4000.0);
+                        }
+                    }
+                }
                 "welcome_shown" => {
                     if let Some(b) = parse_bool(value) {
                         prefs.welcome_shown = b;
@@ -1242,6 +1403,10 @@ impl AppPrefs {
         }
         prefs.recent_files.truncate(10);
         prefs.favorite_files.truncate(20);
+        if prefs.ignored_drafts.len() > 128 {
+            let drop_n = prefs.ignored_drafts.len() - 128;
+            prefs.ignored_drafts.drain(0..drop_n);
+        }
         // 快捷键冲突也作为坏配置提示；冲突组合由分发层拒绝执行。
         for conflict in prefs.conflicts() {
             let names = conflict
@@ -1314,7 +1479,30 @@ impl AppPrefs {
         out.push_str(&format!("show_minimap={}\n", self.show_minimap));
         out.push_str(&format!("show_dot_grid={}\n", self.show_dot_grid));
         out.push_str(&format!("wheel_pan={}\n", self.wheel_pan));
+        out.push_str(&format!(
+            "wheel_zoom_sensitivity={}\n",
+            self.wheel_zoom_sensitivity
+        ));
+        for hash in self.ignored_drafts.iter().take(128) {
+            out.push_str(&format!("ignored_draft={hash}\n"));
+        }
+        if let Some(x) = self.window_x {
+            out.push_str(&format!("window_x={x}\n"));
+        }
+        if let Some(y) = self.window_y {
+            out.push_str(&format!("window_y={y}\n"));
+        }
+        if let Some(w) = self.window_w {
+            out.push_str(&format!("window_w={w}\n"));
+        }
+        if let Some(h) = self.window_h {
+            out.push_str(&format!("window_h={h}\n"));
+        }
+        out.push_str(&format!("window_maximized={}\n", self.window_maximized));
         out.push_str(&format!("minimap_auto_hide={}\n", self.minimap_auto_hide));
+        out.push_str(&format!("minimap_collapsed={}\n", self.minimap_collapsed));
+        out.push_str(&format!("minimap_dx={}\n", self.minimap_dx));
+        out.push_str(&format!("minimap_dy={}\n", self.minimap_dy));
         out.push_str(&format!("welcome_shown={}\n", self.welcome_shown));
         out.push_str(&format!("read_only={}\n", self.read_only));
         out.push_str(&format!("show_notes_panel={}\n", self.show_notes_panel));
@@ -2032,12 +2220,24 @@ pub struct FreemindApp {
     pub(crate) fit_animate: bool,
     /// 当前进行中的视口平滑过渡动画（适应窗口、按钮缩放、居中定位等）。
     pub(crate) view_anim: Option<ViewAnim>,
-    /// 缩略图是否被用户手动收起为右下角小按钮。
-    pub(crate) minimap_collapsed: bool,
-    /// 当 `minimap_auto_hide` 生效时，用户主动点击小按钮强制展开缩略图。
+    /// 当 `minimap_auto_hide` 生效或用户点击小胶囊时，强制展开缩略图。
     pub(crate) minimap_force_open: bool,
+    /// 悬停小胶囊时临时展开缩略图（移开后自动收回）。
+    pub(crate) minimap_peek_open: bool,
+    /// 缩略图悬停展开/移开收回的计时状态。
+    pub(crate) minimap_hover: MinimapHover,
     /// 节点悬停快捷 `+` 按钮的跟踪节点（防止指针从节点移向右侧 `+` 按钮间隙时闪烁）。
     pub(crate) hover_quick_add_node: Option<NodeId>,
+    /// 悬停目标与开始时间（稳定悬停一小段时间后才浮现快捷 `+`，避免扫过节点时按钮乱跳）。
+    pub(crate) quick_add_hover: Option<(NodeId, f64)>,
+    /// 最近保存/导出/打印等操作反馈（toast，应用级）。
+    pub(crate) toasts: Vec<Toast>,
+    /// 新手引导当前步骤（None 表示未显示）。
+    pub(crate) newbie_guide: Option<NewbieGuide>,
+    /// 启动时发现的未忽略草稿提醒（非模态；查看后转入 `draft_recovery` 窗口）。
+    pub(crate) draft_notice: Option<DraftNotice>,
+    /// 上次保存窗口几何的时间（用于合并写偏好，避免每帧写盘）。
+    pub(crate) last_window_save: f64,
     /// 下帧布局后需自动滚动使该节点可见
     pub(crate) ensure_visible_pending: Option<NodeId>,
     /// 下帧布局后需将该节点居中（用于搜索/大纲跳转）
@@ -2148,9 +2348,10 @@ impl FreemindApp {
         }
         // 首次启动且无命令行文件时展示带新手引导节点的导图，之后日常启动默认给干净的中心主题；
         // 无头截图验证时保持引导图且不落盘修改用户偏好。
+        let first_run = !prefs.welcome_shown && initial_path.is_none();
         let is_screenshot = std::env::var_os("EFRAME_SCREENSHOT_TO").is_some();
-        let show_welcome = (!prefs.welcome_shown && initial_path.is_none())
-            || (is_screenshot && initial_path.is_none());
+        let force_guide_shot = std::env::var_os("FREEMIND_SCREENSHOT_GUIDE").is_some();
+        let show_welcome = first_run || (is_screenshot && initial_path.is_none());
         let map = if show_welcome {
             if !is_screenshot && !prefs.welcome_shown {
                 prefs.welcome_shown = true;
@@ -2247,9 +2448,19 @@ impl FreemindApp {
             fit_pending: true,
             fit_animate: false,
             view_anim: None,
-            minimap_collapsed: false,
             minimap_force_open: false,
+            minimap_peek_open: false,
+            minimap_hover: MinimapHover::default(),
             hover_quick_add_node: None,
+            quick_add_hover: None,
+            toasts: Vec::new(),
+            newbie_guide: if (first_run && !is_screenshot) || force_guide_shot {
+                Some(NewbieGuide { step: 0 })
+            } else {
+                None
+            },
+            draft_notice: None,
+            last_window_save: 0.0,
             ensure_visible_pending: None,
             center_node_pending: None,
             font_loaded,
@@ -2300,6 +2511,30 @@ impl FreemindApp {
     pub(crate) fn set_status(&mut self, ctx: &Context, msg: impl Into<String>) {
         self.status = msg.into();
         self.status_until = ctx.input(|i| i.time) + 6.0;
+    }
+
+    /// 推入一条 toast 提示（保存/导出/打印等操作反馈；最多同时保留 3 条）。
+    pub(crate) fn toast(&mut self, ctx: &Context, kind: ToastKind, msg: impl Into<String>) {
+        let now = ctx.input(|i| i.time);
+        let ttl = match kind {
+            ToastKind::Success => 2.8,
+            ToastKind::Info => 4.0,
+            ToastKind::Error => 8.0,
+        };
+        self.toasts.push(Toast {
+            kind,
+            message: msg.into(),
+            expires_at: now + ttl,
+        });
+        if self.toasts.len() > 3 {
+            let extra = self.toasts.len() - 3;
+            self.toasts.drain(0..extra);
+        }
+    }
+
+    /// 从任意入口（帮助菜单 / 首次启动）打开 3 步新手引导。
+    pub(crate) fn open_newbie_guide(&mut self) {
+        self.newbie_guide = Some(NewbieGuide { step: 0 });
     }
 
     /// N-02：加载到含不支持的 FreeMind 克隆 hook 的文件时，把持久化保护警告附到状态提示。
@@ -2519,8 +2754,16 @@ impl FreemindApp {
             };
             let crop = Some((self.canvas, ctx.pixels_per_point()));
             match export::save_color_image(img.as_ref(), crop, &path) {
-                Ok(_) => self.set_status(ctx, crate::ui_fmt!("已导出 PNG：{}", path.display())),
-                Err(e) => self.set_status(ctx, crate::ui_fmt!("导出 PNG 失败：{e}")),
+                Ok(_) => {
+                    let msg = crate::ui_fmt!("已导出 PNG：{}", path.display());
+                    self.set_status(ctx, msg.clone());
+                    self.toast(ctx, ToastKind::Success, msg);
+                }
+                Err(e) => {
+                    let msg = crate::ui_fmt!("导出 PNG 失败：{e}");
+                    self.set_status(ctx, msg.clone());
+                    self.toast(ctx, ToastKind::Error, msg);
+                }
             }
         }
     }
@@ -2568,8 +2811,14 @@ impl FreemindApp {
                 self.show_close_dialog = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             } else {
-                // 干净退出或用户已确认：保存会话（标签页顺序、固定与视图）。
+                // 干净退出或用户已确认：保存窗口几何、会话（标签页顺序、固定与视图）。
+                self.capture_window_geometry(ctx, true);
                 self.save_session();
+                // 正常退出时清空草稿备份；只有崩溃/强退才会在下次启动出现草稿提醒。
+                // 测试/自定义备份根不自动清理，避免影响临时目录中的测试夹具。
+                if self.backup_root.is_none() {
+                    self.clear_all_drafts();
+                }
             }
         }
     }
@@ -2732,6 +2981,65 @@ impl FreemindApp {
         if title != self.cached_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.cached_title = title;
+        }
+    }
+}
+
+impl FreemindApp {
+    /// 把当前窗口位置/尺寸/最大化状态写回偏好（节流合并写盘；窗口未变化不写）。
+    fn capture_window_geometry(&mut self, ctx: &Context, force: bool) {
+        if cfg!(test) || std::env::var_os("EFRAME_SCREENSHOT_TO").is_some() {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        if !force && now - self.last_window_save < 0.35 {
+            return;
+        }
+        self.last_window_save = now;
+        let (maximized, minimized, inner_rect) = ctx.input(|i| {
+            let vp = i.viewport();
+            (
+                vp.maximized.unwrap_or(false),
+                vp.minimized.unwrap_or(false),
+                vp.inner_rect,
+            )
+        });
+        if minimized {
+            return;
+        }
+        let mut changed = false;
+        if maximized {
+            if !self.prefs.window_maximized {
+                self.prefs.window_maximized = true;
+                changed = true;
+            }
+        } else {
+            if self.prefs.window_maximized {
+                self.prefs.window_maximized = false;
+                changed = true;
+            }
+            if let Some(rect) = inner_rect {
+                let (w, h) = (rect.width(), rect.height());
+                if !w.is_finite() || !h.is_finite() || w < 100.0 || h < 100.0 {
+                    return;
+                }
+                let near =
+                    |a: Option<f32>, b: f32| a.map(|v| (v - b).abs() < 0.75).unwrap_or(false);
+                if !near(self.prefs.window_x, rect.left())
+                    || !near(self.prefs.window_y, rect.top())
+                    || !near(self.prefs.window_w, w)
+                    || !near(self.prefs.window_h, h)
+                {
+                    self.prefs.window_x = Some(rect.left());
+                    self.prefs.window_y = Some(rect.top());
+                    self.prefs.window_w = Some(w);
+                    self.prefs.window_h = Some(h);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.prefs.save();
         }
     }
 }
@@ -3256,7 +3564,15 @@ impl eframe::App for FreemindApp {
         }
         self.refresh_history_diff_if_stale();
         self.show_windows(ctx);
+        // 底部选中节点快捷操作条 / 顶部新手引导 / 操作反馈 toast（均在普通窗口之上、截图帧隐藏）。
+        if !self.png_need_frame {
+            self.selection_toolbar_ui(ctx);
+            self.newbie_guide_ui(ctx);
+            self.draft_notice_ui(ctx);
+            self.toast_ui(ctx);
+        }
         // T25：视图/标签页布局变化且指针空闲时把会话落盘；截图/无头验证不覆盖用户真实会话。
+        self.capture_window_geometry(ctx, false);
         self.maybe_save_session(ctx);
     }
 }
@@ -3455,10 +3771,10 @@ fn apply_ui_font(ctx: &Context, ui_font_size: f32) {
                 font_id.size = base_font.size * scale;
             }
         }
-        style.spacing.button_padding = egui::vec2(7.0, 3.5);
-        style.spacing.item_spacing = egui::vec2(6.0, 5.0);
-        style.spacing.menu_margin = egui::Margin::same(6);
-        style.spacing.window_margin = egui::Margin::same(12);
+        style.spacing.button_padding = egui::vec2(9.0, 4.5);
+        style.spacing.item_spacing = egui::vec2(7.0, 5.0);
+        style.spacing.menu_margin = egui::Margin::same(8);
+        style.spacing.window_margin = egui::Margin::same(14);
     });
 }
 // ---------------------------------------------------------------------------

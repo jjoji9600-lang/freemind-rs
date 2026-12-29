@@ -798,6 +798,10 @@ impl FreemindApp {
         } else {
             let prev_dirty = self.dirty;
             self.start_edit(id, false, prev_dirty);
+            // F2 / 双击重命名已有节点：首帧全选原文字，直接打字即可整体替换。
+            if let Some(editing) = self.editing.as_mut() {
+                editing.select_all_on_open = true;
+            }
         }
     }
 

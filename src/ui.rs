@@ -33,6 +33,7 @@ use std::sync::Arc;
 mod dialogs;
 mod menus;
 mod outline;
+mod overlays;
 mod panels;
 mod search_filter;
 mod settings;

@@ -703,6 +703,8 @@ impl FreemindApp {
         let active_uid = self.current_tab_uid();
         self.async_tasks
             .cancel_kind_for_tab(active_uid, |kind| kind.is_save());
+        // 保存成功后将清理本来源的自动草稿/备份；先记录保存前的来源（未命名 → 另存为后为命名）。
+        let draft_source_before = self.current_draft_source();
         // T29/T31：保存前先把未命名文档的暂存图片写入 images/，另存为/首次保存时迁移已有资源
         // 并改写为相对路径；目标已有同名不同内容文件时自动改名，不覆盖、不删除原资源。
         let new_base = path
@@ -810,7 +812,11 @@ impl FreemindApp {
                             resource_report.icons_missing.len()
                         ));
                     }
-                    self.set_status(ctx, msg);
+                    self.set_status(ctx, msg.clone());
+                    self.toast(ctx, ToastKind::Success, msg);
+                    // 保存成功：清理本来源的自动草稿与旧备份，避免下次启动重复提示。
+                    self.prune_drafts_for_source(&draft_source_before);
+                    self.prune_drafts_for_source(&DraftSource::Named(path.to_path_buf()));
                     true
                 }
                 Err(e) => {

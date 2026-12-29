@@ -22,6 +22,7 @@ impl FreemindApp {
             is_new,
             prev_dirty,
             just_opened: true,
+            select_all_on_open: false,
         });
         self.set_primary_selection(id);
         self.ensure_visible_pending = Some(id);
@@ -286,13 +287,100 @@ impl FreemindApp {
             );
             return false;
         }
-        let buf = format!("{current}{typed}");
+        // 空白新建/首次启动导图的占位根节点“中心主题”：直接输入即整体替换，避免变成“中心主题项目计划”。
+        let placeholder_root = id == self.map.root.id && current == "中心主题";
+        let buf = if placeholder_root {
+            typed.to_string()
+        } else {
+            format!("{current}{typed}")
+        };
         let prev_dirty = self.dirty;
         self.start_edit(id, false, prev_dirty);
         if let Some(ed) = self.editing.as_mut() {
             ed.buf = buf;
         }
-        self.set_status(ctx, crate::i18n::trc("直接键入编辑：Enter 确认，Esc 取消"));
+        self.set_status(
+            ctx,
+            crate::i18n::trc("直接键入编辑：Enter 确认，Tab 确认并添加子节点，Esc 取消"),
+        );
+        true
+    }
+
+    /// 编辑中按 Tab / Shift+Tab：提交当前文字并继续新建子节点（Tab）或上方兄弟（Shift+Tab）。
+    ///
+    /// egui TextEdit 默认会把 Tab 当成制表符写进节点文本，这里在快捷键入口先拦截：
+    /// 消费本帧 Tab 事件、提交编辑、再进入新节点的行内编辑（`just_opened` 跳过首帧判断）。
+    pub(in crate::app) fn handle_edit_tab_key(&mut self, ctx: &Context) -> bool {
+        if self.editing.as_ref().is_none_or(|ed| ed.just_opened) {
+            return false;
+        }
+        // 其它窗口/搜索框打开时不拦截 Tab（交由对应输入控件处理）。
+        if self.palette.is_some()
+            || self.show_preferences
+            || self.show_help
+            || self.show_about
+            || self.show_close_dialog
+            || self.search.open
+            || self.filter.open
+            || self.note_editor.is_some()
+            || self.rich_editor.is_some()
+            || self.link_editor.is_some()
+            || self.export_dialog.is_some()
+            || self.print_dialog.is_some()
+            || self.pending_save.is_some()
+        {
+            return false;
+        }
+        let (tab, ime_composing) = ctx.input(|i| {
+            let ime = i.events.iter().any(|e| matches!(e, egui::Event::Ime(_)));
+            let mut shift = false;
+            let mut plain = false;
+            for event in &i.events {
+                if let egui::Event::Key {
+                    key: Key::Tab,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                {
+                    if modifiers.command || modifiers.alt {
+                        continue;
+                    }
+                    if modifiers.shift {
+                        shift = true;
+                    } else {
+                        plain = true;
+                    }
+                }
+            }
+            (
+                if shift {
+                    Some(true)
+                } else if plain {
+                    Some(false)
+                } else {
+                    None
+                },
+                ime,
+            )
+        });
+        let Some(shift) = tab else {
+            return false;
+        };
+        if ime_composing {
+            return false;
+        }
+        // 吃掉 Tab 事件，防止同一帧内 TextEdit 把 '\t' 插进节点文字。
+        ctx.input_mut(|i| {
+            i.events
+                .retain(|e| !matches!(e, egui::Event::Key { key: Key::Tab, .. }));
+        });
+        self.commit_edit(ctx);
+        if shift {
+            self.add_sibling_before_node(ctx);
+        } else {
+            self.add_child_node(ctx);
+        }
         true
     }
 

@@ -302,6 +302,10 @@ impl FreemindApp {
         if crate::patterns::manager_is_open(ctx) {
             return;
         }
+        // 行内编辑中按 Tab / Shift+Tab：提交并新建子节点 / 上方兄弟（避免 TextEdit 把 Tab 写成 '\t'）。
+        if self.editing.is_some() && self.handle_edit_tab_key(ctx) {
+            return;
+        }
         // T61：编辑/弹窗/首选项/命令面板等模态状态阻止所有命令快捷键。
         if self.commands_modal_blocked() {
             return;

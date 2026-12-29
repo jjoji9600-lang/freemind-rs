@@ -12,6 +12,22 @@ const COMPACT_BOTTOM_BAR_FIT_WIDTH: f32 = 56.0;
 const COMPACT_BOTTOM_BAR_GAP: f32 = 6.0;
 
 /// Android 或窄屏使用紧凑触屏底栏；桌面宽屏保留键盘快捷键提示。
+/// 最近打开 / 收藏夹列表显示名：文件名 + 所在目录名，避免不同目录的同名文件无法区分。
+fn recent_file_label(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string());
+    match path
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().to_string())
+    {
+        Some(dir) if !dir.is_empty() => format!("{name}  ·  {dir}"),
+        _ => name,
+    }
+}
+
 fn use_compact_bottom_bar(is_android: bool, screen_width: f32) -> bool {
     is_android || screen_width < COMPACT_BOTTOM_BAR_WIDTH
 }
@@ -37,9 +53,17 @@ impl FreemindApp {
     pub(crate) fn top_bar(&mut self, ctx: &Context) {
         let lang = self.ui_lang();
         let dark = self.prefs.theme.is_dark();
+        // 顶栏响应式阈值：窗口变窄时按优先级收起次要按钮到「更多」菜单，避免高 DPI / 小屏裁切。
+        let screen_width = ctx.screen_rect().width();
+        let show_add_buttons = screen_width >= 640.0;
+        let show_search_btn = screen_width >= 860.0;
+        let show_undo = screen_width >= 900.0;
+        let show_redo = screen_width >= 1040.0;
+        let show_delete = screen_width >= 1180.0;
+        let show_right_extras = screen_width >= 700.0;
         // Android 上把系统状态栏/挖孔安全区计入面板内边距，菜单与工具栏不再被系统 UI 遮挡。
         let mut frame =
-            egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(10, 5));
+            egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(12, 6));
         crate::platform::apply_safe_area(
             &mut frame,
             crate::platform::safe_area_insets(ctx),
@@ -64,6 +88,17 @@ impl FreemindApp {
                             .clicked()
                         {
                             self.show_help = true;
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button(tr(lang, "新手引导"))
+                            .on_hover_text(tr(
+                                lang,
+                                "3 步快速上手：输入改名、Tab 建节点、拖拽/右键与快捷操作条",
+                            ))
+                            .clicked()
+                        {
+                            self.open_newbie_guide();
                             ui.close_menu();
                         }
                         if ui
@@ -103,270 +138,192 @@ impl FreemindApp {
 
                     ui.separator();
                     let has_sel = self.selected.is_some();
-                    if ui
-                        .add_enabled(has_sel, egui::Button::new(tr(lang, "＋ 子节点")))
-                        .on_hover_text(self.all_keys_text(CommandId::AddChild))
-                        .clicked()
-                    {
-                        self.add_child_node(ctx);
+                    if show_add_buttons {
+                        if ui
+                            .add_enabled(
+                                has_sel,
+                                egui::Button::new(
+                                    egui::RichText::new(tr(lang, "＋ 子节点")).strong(),
+                                ),
+                            )
+                            .on_hover_text(self.all_keys_text(CommandId::AddChild))
+                            .clicked()
+                        {
+                            self.add_child_node(ctx);
+                        }
+                        if ui
+                            .add_enabled(
+                                has_sel,
+                                egui::Button::new(
+                                    egui::RichText::new(tr(lang, "＋ 兄弟")).strong(),
+                                ),
+                            )
+                            .on_hover_text(self.key_hint(CommandId::AddSibling))
+                            .clicked()
+                        {
+                            self.add_sibling_node(ctx);
+                        }
                     }
-                    if ui
-                        .add_enabled(has_sel, egui::Button::new(tr(lang, "＋ 兄弟")))
-                        .on_hover_text("Enter")
-                        .clicked()
-                    {
-                        self.add_sibling_node(ctx);
-                    }
-                    if ui
-                        .add_enabled(has_sel, egui::Button::new(tr(lang, "删除")))
-                        .on_hover_text("Delete")
-                        .clicked()
+                    if show_delete
+                        && ui
+                            .add_enabled(has_sel, egui::Button::new(tr(lang, "删除")))
+                            .on_hover_text("Delete")
+                            .clicked()
                     {
                         self.delete_selected(ctx);
                     }
 
-                    ui.separator();
-                    if ui
-                        .add_enabled(!self.undo.is_empty(), egui::Button::new(tr(lang, "撤销")))
-                        .on_hover_text(self.all_keys_text(CommandId::Undo))
-                        .clicked()
-                    {
-                        self.do_undo(ctx);
-                    }
-                    if ui
-                        .add_enabled(!self.redo.is_empty(), egui::Button::new(tr(lang, "重做")))
-                        .on_hover_text(self.all_keys_text(CommandId::Redo))
-                        .clicked()
-                    {
-                        self.do_redo(ctx);
-                    }
-
-                    ui.separator();
-                    if ui
-                        .button(tr(lang, "适应窗口"))
-                        .on_hover_text(self.all_keys_text(CommandId::FitView))
-                        .clicked()
-                    {
-                        self.request_fit_view();
-                    }
-                    if ui
-                        .button(tr(lang, "逐层收起"))
-                        .on_hover_text(tr(
-                            lang,
-                            "从最外层开始逐层向内收起一层；多次点击直到只剩根节点展开",
-                        ))
-                        .clicked()
-                    {
-                        self.fold_one_level(ctx);
-                    }
-                    if ui
-                        .button(tr(lang, "逐层展开"))
-                        .on_hover_text(tr(
-                            lang,
-                            "从最内侧开始逐层向外展开一层；多次点击可逐层展开整张导图",
-                        ))
-                        .clicked()
-                    {
-                        self.unfold_one_level(ctx);
-                    }
-
-                    ui.separator();
-                    if ui
-                        .selectable_label(self.search.open, tr(lang, "搜索"))
-                        .on_hover_text(tr_fmt(
-                            lang,
-                            "{} 查找；{} 查找替换",
-                            &[
-                                &self.primary_key_text(CommandId::Find),
-                                &self.primary_key_text(CommandId::Replace),
-                            ],
-                        ))
-                        .clicked()
-                    {
-                        if self.search.open {
-                            // T22：关闭搜索时统一恢复临时展开的折叠状态。
-                            self.close_search();
-                        } else {
-                            self.open_search();
+                    if show_undo || show_redo {
+                        ui.separator();
+                        if show_undo
+                            && ui
+                                .add_enabled(
+                                    !self.undo.is_empty(),
+                                    egui::Button::new(tr(lang, "撤销")),
+                                )
+                                .on_hover_text(self.all_keys_text(CommandId::Undo))
+                                .clicked()
+                        {
+                            self.do_undo(ctx);
                         }
-                    }
-                    // T23：条件过滤入口（窗口内可编辑条件、AND/OR、保存/加载预设与清除）
-                    let filter_label = if self.filter.active {
-                        crate::ui_fmt!("{}·{}", tr(lang, "筛选"), self.filter.matches.len())
-                    } else {
-                        tr(lang, "筛选").to_string()
-                    };
-                    if ui
-                        .selectable_label(self.filter.open, filter_label)
-                        .on_hover_text(tr(lang, "条件过滤：图标 / 颜色 / 时间 / 属性（AND/OR）"))
-                        .clicked()
-                    {
-                        self.filter.open = !self.filter.open;
-                    }
-
-                    ui.separator();
-                    if ui
-                        .selectable_label(self.prefs.show_outline, tr(lang, "大纲"))
-                        .on_hover_text(tr(lang, "显示/隐藏左侧大纲树"))
-                        .clicked()
-                    {
-                        self.prefs.show_outline = !self.prefs.show_outline;
-                        self.prefs.save();
-                    }
-                    if ui
-                        .selectable_label(self.outline_mode, tr(lang, "大纲编辑"))
-                        .on_hover_text(
-                            tr(lang, "独占大纲编辑（T48）：行内改名、Enter 新增、Tab/Shift+Tab 降/升级、多行粘贴与拖动排序"),
-                        )
-                        .clicked()
-                    {
-                        self.set_outline_mode(!self.outline_mode, ctx);
-                    }
-                    let can_focus = self.focus_root.is_some()
-                        || self
-                            .selected
-                            .map(|id| id != self.map.root.id && self.map.find(id).is_some())
-                            .unwrap_or(false);
-                    if ui
-                        .add_enabled(
-                            can_focus,
-                            egui::Button::new(tr(lang, "专注")).selected(self.focus_root.is_some()),
-                        )
-                        .on_hover_text(tr(lang, "以主选节点为临时根专注查看；不改原树，Esc 退出还原视图"))
-                        .clicked()
-                    {
-                        if self.focus_root.is_some() {
-                            self.exit_focus(ctx);
-                        } else {
-                            self.enter_focus(ctx);
+                        if show_redo
+                            && ui
+                                .add_enabled(
+                                    !self.redo.is_empty(),
+                                    egui::Button::new(tr(lang, "重做")),
+                                )
+                                .on_hover_text(self.all_keys_text(CommandId::Redo))
+                                .clicked()
+                        {
+                            self.do_redo(ctx);
                         }
                     }
 
-                    ui.separator();
-                    if ui
-                        .selectable_label(self.prefs.show_inspector, tr(lang, "样式"))
-                        .on_hover_text(tr(lang, "显示/隐藏右侧节点属性与样式面板"))
-                        .clicked()
-                    {
-                        self.prefs.show_inspector = !self.prefs.show_inspector;
-                        self.prefs.save();
-                    }
-                    if ui
-                        .selectable_label(self.prefs.show_notes_panel, crate::i18n::trc("备注"))
-                        .on_hover_text(crate::i18n::trc("显示/隐藏底部常驻富文本备注面板（T28）"))
-                        .clicked()
-                    {
-                        let visible = !self.prefs.show_notes_panel;
-                        self.set_notes_panel_visible(visible, ctx);
-                    }
-                    // FreeMind 风格图标小窗入口：点击直接开关常驻小窗，内部单击图标即可连续增删。
-                    if ui
-                        .selectable_label(self.show_icon_picker, tr(lang, "图标"))
-                        .on_hover_text(format!(
-                            "{}{}",
-                            tr(
+                    if show_search_btn {
+                        ui.separator();
+                        if ui
+                            .selectable_label(self.search.open, tr(lang, "搜索"))
+                            .on_hover_text(tr_fmt(
                                 lang,
-                                "打开图标选择器小窗：点击图标即可添加或移除，可连续点选多个"
-                            ),
-                            self.key_hint(CommandId::ShowIconPicker)
-                        ))
-                        .clicked()
-                    {
-                        self.show_icon_picker = !self.show_icon_picker;
+                                "{} 查找；{} 查找替换",
+                                &[
+                                    &self.primary_key_text(CommandId::Find),
+                                    &self.primary_key_text(CommandId::Replace),
+                                ],
+                            ))
+                            .clicked()
+                        {
+                            if self.search.open {
+                                // T22：关闭搜索时统一恢复临时展开的折叠状态。
+                                self.close_search();
+                            } else {
+                                self.open_search();
+                            }
+                        }
                     }
+
+                    // 「更多」溢出菜单：承载视图/面板/折叠等低频入口，顶栏保持精简。
+                    ui.menu_button(tr(lang, "更多"), |ui| {
+                        self.top_bar_more_menu(ui, ctx);
+                    });
 
                     // 右侧：主题一键切换 + 命令面板胶囊入口 + 特殊模式状态徽标（去除与标题栏/标签页重复的文件名）
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let theme_label = if dark {
-                            tr(lang, "浅色")
-                        } else {
-                            tr(lang, "深色")
-                        };
-                        let theme_tip = if dark {
-                            tr(lang, "切换到浅色纸张主题")
-                        } else {
-                            tr(lang, "切换到深色护眼主题")
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(theme_label)
-                                        .small()
-                                        .color(self.prefs.theme.text_muted()),
-                                )
-                                .frame(false),
-                            )
-                            .on_hover_text(theme_tip)
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            let next = if dark {
-                                ThemeMode::Light
+                    if show_right_extras {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let theme_label = if dark {
+                                tr(lang, "浅色")
                             } else {
-                                ThemeMode::Dark
+                                tr(lang, "深色")
                             };
-                            self.set_theme(ctx, next);
-                        }
-
-                        // 命令面板胶囊入口：降低导出、模板、样式模式、分屏等高级功能的发现门槛
-                        let pal_key = self.primary_key_text(CommandId::OpenPalette);
-                        let pal_bg = if dark {
-                            Color32::from_rgb(0x25, 0x2D, 0x3D)
-                        } else {
-                            Color32::from_rgb(0xF1, 0xF5, 0xF9)
-                        };
-                        let pal_stroke = if dark {
-                            Color32::from_rgb(0x36, 0x41, 0x56)
-                        } else {
-                            Color32::from_rgb(0xDC, 0xE3, 0xEC)
-                        };
-                        let pal_text = format!("{}  {}", tr(lang, "命令"), pal_key);
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(pal_text)
-                                        .small()
-                                        .color(self.prefs.theme.text_muted()),
+                            let theme_tip = if dark {
+                                tr(lang, "切换到浅色纸张主题")
+                            } else {
+                                tr(lang, "切换到深色护眼主题")
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(theme_label)
+                                            .small()
+                                            .color(self.prefs.theme.text_muted()),
+                                    )
+                                    .frame(false),
                                 )
-                                .fill(pal_bg)
-                                .stroke(Stroke::new(1.0, pal_stroke))
-                                .corner_radius(egui::CornerRadius::same(12)),
-                            )
-                            .on_hover_text(tr(lang, "打开命令面板：快速搜索并执行所有功能"))
-                            .clicked()
-                        {
-                            self.open_command_palette();
-                        }
+                                .on_hover_text(theme_tip)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                let next = if dark {
+                                    ThemeMode::Light
+                                } else {
+                                    ThemeMode::Dark
+                                };
+                                self.set_theme(ctx, next);
+                            }
 
-                        if self.prefs.read_only {
-                            ui.label(
-                                egui::RichText::new(tr(lang, "只读"))
-                                    .color(Color32::from_rgb(0xd9, 0x77, 0x06))
-                                    .strong(),
-                            )
-                            .on_hover_text(tr(lang, "只读模式：禁止修改、撤销重做与保存；在「视图」菜单关闭"));
-                        }
-                        if self.outline_mode {
-                            ui.label(
-                                egui::RichText::new(tr(lang, "大纲编辑"))
-                                    .color(theme::SELECTION)
-                                    .strong(),
-                            );
-                        }
-                        if self.focus_root.is_some() {
-                            ui.label(
-                                egui::RichText::new(tr(lang, "专注"))
-                                    .color(theme::SELECTION)
-                                    .strong(),
-                            );
-                        }
-                        if self.fullscreen {
-                            ui.label(
-                                egui::RichText::new(tr(lang, "全屏"))
-                                    .color(self.prefs.theme.text_muted()),
-                            );
-                        }
-                    });
+                            // 命令面板胶囊入口：降低导出、模板、样式模式、分屏等高级功能的发现门槛
+                            let pal_key = self.primary_key_text(CommandId::OpenPalette);
+                            let pal_bg = if dark {
+                                Color32::from_rgb(0x25, 0x2D, 0x3D)
+                            } else {
+                                Color32::from_rgb(0xF1, 0xF5, 0xF9)
+                            };
+                            let pal_stroke = if dark {
+                                Color32::from_rgb(0x36, 0x41, 0x56)
+                            } else {
+                                Color32::from_rgb(0xDC, 0xE3, 0xEC)
+                            };
+                            let pal_text = format!("{}  {}", tr(lang, "命令"), pal_key);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(pal_text)
+                                            .small()
+                                            .color(self.prefs.theme.text_muted()),
+                                    )
+                                    .fill(pal_bg)
+                                    .stroke(Stroke::new(1.0, pal_stroke))
+                                    .corner_radius(egui::CornerRadius::same(12)),
+                                )
+                                .on_hover_text(tr(lang, "打开命令面板：快速搜索并执行所有功能"))
+                                .clicked()
+                            {
+                                self.open_command_palette();
+                            }
+
+                            if self.prefs.read_only {
+                                ui.label(
+                                    egui::RichText::new(tr(lang, "只读"))
+                                        .color(Color32::from_rgb(0xd9, 0x77, 0x06))
+                                        .strong(),
+                                )
+                                .on_hover_text(tr(
+                                    lang,
+                                    "只读模式：禁止修改、撤销重做与保存；在「视图」菜单关闭",
+                                ));
+                            }
+                            if self.outline_mode {
+                                ui.label(
+                                    egui::RichText::new(tr(lang, "大纲编辑"))
+                                        .color(theme::SELECTION)
+                                        .strong(),
+                                );
+                            }
+                            if self.focus_root.is_some() {
+                                ui.label(
+                                    egui::RichText::new(tr(lang, "专注"))
+                                        .color(theme::SELECTION)
+                                        .strong(),
+                                );
+                            }
+                            if self.fullscreen {
+                                ui.label(
+                                    egui::RichText::new(tr(lang, "全屏"))
+                                        .color(self.prefs.theme.text_muted()),
+                                );
+                            }
+                        });
+                    }
                 });
             });
 
@@ -391,6 +348,155 @@ impl FreemindApp {
             .frame(tab_frame)
             .exact_height(tab_bar_height)
             .show(ctx, |ui| self.tab_bar(ui, ctx));
+    }
+
+    /// 顶栏「更多」溢出菜单：视图/面板/折叠入口（宽窄窗口都可用，避免顶栏按钮堆叠）。
+    fn top_bar_more_menu(&mut self, ui: &mut Ui, ctx: &Context) {
+        let lang = self.ui_lang();
+        if ui
+            .selectable_label(self.search.open, tr(lang, "搜索"))
+            .on_hover_text(tr_fmt(
+                lang,
+                "{} 查找；{} 查找替换",
+                &[
+                    &self.primary_key_text(CommandId::Find),
+                    &self.primary_key_text(CommandId::Replace),
+                ],
+            ))
+            .clicked()
+        {
+            if self.search.open {
+                self.close_search();
+            } else {
+                self.open_search();
+            }
+            ui.close_menu();
+        }
+        ui.separator();
+        if ui
+            .button(format!(
+                "{}{}",
+                tr(lang, "适应窗口"),
+                self.key_hint(CommandId::FitView)
+            ))
+            .clicked()
+        {
+            self.request_fit_view();
+            ui.close_menu();
+        }
+        if ui
+            .button(tr(lang, "逐层收起"))
+            .on_hover_text(tr(
+                lang,
+                "从最外层开始逐层向内收起一层；多次点击直到只剩根节点展开",
+            ))
+            .clicked()
+        {
+            self.fold_one_level(ctx);
+            ui.close_menu();
+        }
+        if ui
+            .button(tr(lang, "逐层展开"))
+            .on_hover_text(tr(
+                lang,
+                "从最内侧开始逐层向外展开一层；多次点击可逐层展开整张导图",
+            ))
+            .clicked()
+        {
+            self.unfold_one_level(ctx);
+            ui.close_menu();
+        }
+        ui.separator();
+        let filter_label = if self.filter.active {
+            crate::ui_fmt!("{}·{}", tr(lang, "筛选"), self.filter.matches.len())
+        } else {
+            tr(lang, "筛选").to_string()
+        };
+        if ui
+            .selectable_label(self.filter.open, filter_label)
+            .on_hover_text(tr(lang, "条件过滤：图标 / 颜色 / 时间 / 属性（AND/OR）"))
+            .clicked()
+        {
+            self.filter.open = !self.filter.open;
+            ui.close_menu();
+        }
+        if ui
+            .selectable_label(self.prefs.show_outline, tr(lang, "大纲"))
+            .on_hover_text(tr(lang, "显示/隐藏左侧大纲树"))
+            .clicked()
+        {
+            self.prefs.show_outline = !self.prefs.show_outline;
+            self.prefs.save();
+            ui.close_menu();
+        }
+        if ui
+            .selectable_label(self.outline_mode, tr(lang, "大纲编辑"))
+            .on_hover_text(tr(
+                lang,
+                "独占大纲编辑（T48）：行内改名、Enter 新增、Tab/Shift+Tab 降/升级、多行粘贴与拖动排序",
+            ))
+            .clicked()
+        {
+            self.set_outline_mode(!self.outline_mode, ctx);
+            ui.close_menu();
+        }
+        let can_focus = self.focus_root.is_some()
+            || self
+                .selected
+                .map(|id| id != self.map.root.id && self.map.find(id).is_some())
+                .unwrap_or(false);
+        if ui
+            .add_enabled(
+                can_focus,
+                egui::Button::new(tr(lang, "专注")).selected(self.focus_root.is_some()),
+            )
+            .on_hover_text(tr(
+                lang,
+                "以主选节点为临时根专注查看；不改原树，Esc 退出还原视图",
+            ))
+            .clicked()
+        {
+            if self.focus_root.is_some() {
+                self.exit_focus(ctx);
+            } else {
+                self.enter_focus(ctx);
+            }
+            ui.close_menu();
+        }
+        ui.separator();
+        if ui
+            .selectable_label(self.prefs.show_inspector, tr(lang, "样式"))
+            .on_hover_text(tr(lang, "显示/隐藏右侧节点属性与样式面板"))
+            .clicked()
+        {
+            self.prefs.show_inspector = !self.prefs.show_inspector;
+            self.prefs.save();
+            ui.close_menu();
+        }
+        if ui
+            .selectable_label(self.prefs.show_notes_panel, crate::i18n::trc("备注"))
+            .on_hover_text(crate::i18n::trc("显示/隐藏底部常驻富文本备注面板（T28）"))
+            .clicked()
+        {
+            let visible = !self.prefs.show_notes_panel;
+            self.set_notes_panel_visible(visible, ctx);
+            ui.close_menu();
+        }
+        if ui
+            .selectable_label(self.show_icon_picker, tr(lang, "图标"))
+            .on_hover_text(format!(
+                "{}{}",
+                tr(
+                    lang,
+                    "打开图标选择器小窗：点击图标即可添加或移除，可连续点选多个"
+                ),
+                self.key_hint(CommandId::ShowIconPicker)
+            ))
+            .clicked()
+        {
+            self.show_icon_picker = !self.show_icon_picker;
+            ui.close_menu();
+        }
     }
 
     /// 标签页栏（T25）：点击切换、拖拽排序、右键固定/关闭、× 关闭、＋ 新建、
@@ -599,6 +705,10 @@ impl FreemindApp {
                                     });
                                 });
                         });
+                        if resp.response.clicked_by(egui::PointerButton::Middle) {
+                            // 中键点击标签页直接关闭（固定标签页仍由 close_tab_request 拒绝并提示）。
+                            close = Some(i);
+                        }
                         rects.push(resp.response.rect);
                     }
                     if ui
@@ -630,6 +740,16 @@ impl FreemindApp {
                             .clicked()
                     {
                         reopen = true;
+                    }
+                    // 双击标签栏空白处新建标签页（与“＋”按钮一致）。
+                    let remaining = ui.available_rect_before_wrap();
+                    if remaining.width() > 8.0 && remaining.height() > 4.0 {
+                        let blank_resp = ui
+                            .interact(remaining, egui::Id::new("tabbar_empty"), Sense::click())
+                            .on_hover_text(tr(lang, "双击空白处新建标签页"));
+                        if blank_resp.double_clicked() {
+                            new_tab = true;
+                        }
                     }
                 });
             });
@@ -780,10 +900,7 @@ impl FreemindApp {
                 );
             } else {
                 for path in &recent {
-                    let label = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| path.display().to_string());
+                    let label = recent_file_label(path);
                     if ui
                         .button(label)
                         .on_hover_text(path.display().to_string())
@@ -813,10 +930,7 @@ impl FreemindApp {
                 );
             } else {
                 for path in &favorites {
-                    let label = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| path.display().to_string());
+                    let label = recent_file_label(path);
                     if ui
                         .button(format!("★ {label}"))
                         .on_hover_text(path.display().to_string())
@@ -1985,9 +2099,16 @@ impl FreemindApp {
                 &mut self.prefs.show_minimap,
                 tr(lang, "右下角缩略图 (Minimap)"),
             )
+            .on_hover_text(tr(
+                lang,
+                "缩略图默认收起为右下角小胶囊，悬停临时展开；拖动左上角可移动位置",
+            ))
             .changed()
         {
-            self.minimap_collapsed = false;
+            self.prefs.minimap_collapsed = false;
+            self.minimap_force_open = false;
+            self.minimap_peek_open = false;
+            self.minimap_hover = Default::default();
             self.prefs.save();
             ui.close_menu();
         }
@@ -2000,6 +2121,7 @@ impl FreemindApp {
                 .changed()
         {
             self.minimap_force_open = false;
+            self.minimap_peek_open = false;
             self.prefs.save();
             ui.close_menu();
         }

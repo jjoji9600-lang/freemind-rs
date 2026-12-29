@@ -95,6 +95,7 @@ fn test_app() -> FreemindApp {
         prefs: AppPrefs {
             language: Language::ZhCn,
             minimap_auto_hide: false,
+            minimap_collapsed: false,
             ..AppPrefs::default()
         },
         color_inputs: StyleColorInputs::default(),
@@ -110,9 +111,15 @@ fn test_app() -> FreemindApp {
         fit_pending: false,
         fit_animate: false,
         view_anim: None,
-        minimap_collapsed: false,
         minimap_force_open: false,
+        minimap_peek_open: false,
+        minimap_hover: Default::default(),
         hover_quick_add_node: None,
+        quick_add_hover: None,
+        toasts: Vec::new(),
+        newbie_guide: None,
+        draft_notice: None,
+        last_window_save: 0.0,
         ensure_visible_pending: None,
         center_node_pending: None,
         font_loaded: None,
@@ -898,13 +905,26 @@ fn t13_启动列出草稿并按副本恢复不覆盖原文件() {
     let draft_before = std::fs::read(&draft).unwrap();
     let original_before = std::fs::read(&original).unwrap();
 
-    // 模拟重启：新实例启动时扫描备份目录并列出草稿
+    // 模拟重启：新实例启动时只显示非模态草稿提醒，不直接打断进入画布
     let mut app = test_app();
     app.backup_root = Some(backups.clone());
     assert!(app.draft_recovery.is_none());
+    assert!(app.draft_notice.is_none());
     app.check_startup_drafts();
+    assert!(
+        app.draft_recovery.is_none(),
+        "启动时不应直接弹出模态恢复窗口"
+    );
     {
-        let rec = app.draft_recovery.as_ref().expect("启动时应发现草稿");
+        let notice = app.draft_notice.as_ref().expect("启动时应发现草稿提醒");
+        assert_eq!(notice.entries.len(), 1);
+        assert_ne!(notice.entries[0].hash, 0);
+    }
+    // 点“查看”后才打开恢复窗口并列出草稿
+    assert!(app.open_draft_notice());
+    assert!(app.draft_notice.is_none());
+    {
+        let rec = app.draft_recovery.as_ref().expect("查看后应打开恢复窗口");
         assert_eq!(rec.entries.len(), 1);
         assert_eq!(rec.selected, 0);
         let entry = &rec.entries[0];
@@ -940,6 +960,8 @@ fn t13_损坏草稿拒绝恢复且不删除备份() {
     app.backup_root = Some(backups.clone());
     let before_map = mm::to_xml(&app.map).unwrap();
     app.check_startup_drafts();
+    assert!(app.draft_recovery.is_none(), "损坏草稿启动时也只显示提醒");
+    assert!(app.open_draft_notice());
     {
         let rec = app.draft_recovery.as_ref().expect("损坏备份也应列出");
         assert_eq!(rec.entries.len(), 1);
@@ -984,6 +1006,8 @@ fn t13_恢复前备份当前未保存修改() {
     app.map.root.text = "当前未保存修改".into();
     app.dirty = true;
     app.check_startup_drafts();
+    assert!(app.draft_notice.is_some());
+    assert!(app.open_draft_notice());
     assert!(app.draft_recovery.is_some());
     let mm_count_before = std::fs::read_dir(&backups)
         .unwrap()
@@ -6584,4 +6608,287 @@ fn t29_未选节点粘贴图片保留错误提示() {
     );
     assert!(!ok);
     assert!(app.status.contains("请先选择一个节点再粘贴图片"));
+}
+
+#[test]
+fn ux_占位根节点直接输入整体替换与重新编辑全选() {
+    let ctx = Context::default();
+    let mut app = test_app();
+    app.map.root.text = "中心主题".to_string();
+    app.select_only(app.map.root.id);
+    app.fit_pending = false;
+    run_shortcuts(
+        &mut app,
+        &ctx,
+        vec![eframe::egui::Event::Text("项目计划".into())],
+        eframe::egui::Modifiers::default(),
+    );
+    let editing = app.editing.as_ref().expect("直接键入应进入编辑");
+    assert_eq!(editing.buf, "项目计划", "占位根节点应整体替换而不是追加");
+    assert!(!editing.select_all_on_open);
+    app.commit_edit(&ctx);
+    assert_eq!(app.map.root.text, "项目计划");
+
+    // F2 / 双击重命名已有节点：标记首帧全选，直接输入即可整体覆盖。
+    app.edit_node(app.map.root.id, &ctx);
+    assert!(
+        app.editing
+            .as_ref()
+            .expect("F2 应进入编辑")
+            .select_all_on_open
+    );
+    app.cancel_edit(&ctx);
+}
+
+#[test]
+fn ux_编辑中tab提交并新建子节点不写入制表符() {
+    let ctx = Context::default();
+    let mut app = test_app();
+    let root = app.map.root.id;
+    app.select_only(root);
+    app.add_child_node(&ctx);
+    let first = app.editing.as_ref().expect("新建子节点应进入编辑").id;
+    {
+        let editing = app.editing.as_mut().unwrap();
+        editing.buf = "子一".to_string();
+        editing.just_opened = false;
+    }
+    run_shortcuts(
+        &mut app,
+        &ctx,
+        vec![key_event(eframe::egui::Key::Tab)],
+        eframe::egui::Modifiers::default(),
+    );
+    assert_eq!(app.map.find(first).unwrap().text, "子一");
+    let editing = app.editing.as_ref().expect("Tab 后应继续编辑新子节点");
+    assert_ne!(editing.id, first);
+    assert_eq!(app.map.parent_of(editing.id), Some(first));
+    assert!(editing.buf.is_empty());
+    assert!(!app.map.find(first).unwrap().text.contains('\t'));
+    app.cancel_edit(&ctx);
+}
+
+#[test]
+fn ux_编辑中shift_tab提交并在上方新建兄弟() {
+    let ctx = Context::default();
+    let mut app = test_app();
+    let root = app.map.root.id;
+    let old = app.map.add_child(root, "旧", None).unwrap();
+    app.select_only(old);
+    let prev_dirty = app.dirty;
+    app.start_edit(old, false, prev_dirty);
+    {
+        let editing = app.editing.as_mut().unwrap();
+        editing.buf = "B".to_string();
+        editing.just_opened = false;
+    }
+    let shift_mods = eframe::egui::Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    let ev = eframe::egui::Event::Key {
+        key: eframe::egui::Key::Tab,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: shift_mods,
+    };
+    run_shortcuts(&mut app, &ctx, vec![ev], shift_mods);
+    assert_eq!(app.map.find(old).unwrap().text, "B");
+    let editing = app.editing.as_ref().expect("Shift+Tab 后应编辑新兄弟");
+    assert_ne!(editing.id, old);
+    assert_eq!(app.map.parent_of(editing.id), Some(root));
+    let ids: Vec<_> = app
+        .map
+        .find(root)
+        .unwrap()
+        .children
+        .iter()
+        .map(|n| n.id)
+        .collect();
+    let new_pos = ids.iter().position(|id| *id == editing.id).unwrap();
+    let old_pos = ids.iter().position(|id| *id == old).unwrap();
+    assert_eq!(new_pos + 1, old_pos, "新兄弟应插在旧节点上方");
+    app.cancel_edit(&ctx);
+}
+
+#[test]
+fn ux_toast入队上限与新手引导开关() {
+    let ctx = Context::default();
+    let mut app = test_app();
+    app.toast(&ctx, ToastKind::Success, "已保存 demo.mm");
+    app.toast(&ctx, ToastKind::Error, "保存失败");
+    assert_eq!(app.toasts.len(), 2);
+    assert_eq!(app.toasts[0].kind, ToastKind::Success);
+    for _ in 0..3 {
+        app.toast(&ctx, ToastKind::Info, "提示");
+    }
+    assert_eq!(app.toasts.len(), 3, "最多同时保留 3 条 toast");
+    assert!(app.toasts.iter().all(|t| t.kind == ToastKind::Info));
+
+    app.open_newbie_guide();
+    assert_eq!(app.newbie_guide, Some(NewbieGuide { step: 0 }));
+}
+
+#[test]
+fn ux_缩略图收起与位置偏好序列化往返() {
+    let mut prefs = AppPrefs::default();
+    assert!(prefs.minimap_collapsed, "缩略图默认收起为小胶囊");
+    assert_eq!(prefs.minimap_dx, 0.0);
+    assert_eq!(prefs.minimap_dy, 0.0);
+    prefs.minimap_collapsed = false;
+    prefs.minimap_dx = 120.5;
+    prefs.minimap_dy = 64.0;
+    let (parsed, issues) = AppPrefs::from_text_report(&prefs.to_text());
+    assert!(issues.is_empty(), "新增偏好解析不应产生问题: {issues:?}");
+    assert!(!parsed.minimap_collapsed);
+    assert_eq!(parsed.minimap_dx, 120.5);
+    assert_eq!(parsed.minimap_dy, 64.0);
+}
+
+#[test]
+fn ux_启动草稿改为非模态提醒且忽略后不再提示() {
+    let dir = t15_dir("draft-ignore");
+    let backups = dir.join("backups");
+    std::fs::create_dir_all(&backups).unwrap();
+    let path = backups.join("autosave.mm");
+    write_file_atomic(
+        &path,
+        r#"<map version="1.0.1"><node TEXT="草稿内容" ID="ID_root"/></map>"#.as_bytes(),
+    )
+    .unwrap();
+    write_backup_meta(&path, &DraftSource::Unnamed);
+
+    let mut app = test_app();
+    app.backup_root = Some(backups.clone());
+    app.check_startup_drafts();
+    assert!(app.draft_recovery.is_none(), "启动不应直接弹模态恢复窗口");
+    let notice = app.draft_notice.as_ref().expect("应显示非模态草稿提醒");
+    assert_eq!(notice.entries.len(), 1);
+    let hash = notice.entries[0].hash;
+    assert_ne!(hash, 0);
+
+    // 点“忽略”：提醒消失、记住哈希、不删除备份文件。
+    app.ignore_draft_notice();
+    assert!(app.draft_notice.is_none());
+    assert!(app.prefs.ignored_drafts.contains(&hash));
+    assert!(path.exists(), "忽略不得删除备份文件");
+
+    // 模拟下次启动：已忽略的草稿不再提醒。
+    let mut next = test_app();
+    next.backup_root = Some(backups.clone());
+    next.prefs.ignored_drafts = app.prefs.ignored_drafts.clone();
+    next.check_startup_drafts();
+    assert!(next.draft_notice.is_none());
+    assert!(next.draft_recovery.is_none());
+    // 手动“文件 → 恢复草稿…”仍可看到全部草稿。
+    assert!(next.reopen_draft_recovery());
+    assert!(next.draft_recovery.is_some());
+    // 恢复窗口“稍后处理”同样记住忽略。
+    next.dismiss_draft_recovery();
+    assert!(next.prefs.ignored_drafts.contains(&hash));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ux_保存成功后清理同来源草稿且清空不碰历史目录() {
+    let ctx = Context::default();
+    let dir = t15_dir("draft-prune");
+    let backups = dir.join("backups");
+    let path = dir.join("doc.mm");
+    write_file_atomic(
+        &path,
+        r#"<map version="1.0.1"><node TEXT="旧内容" ID="ID_root"/></map>"#.as_bytes(),
+    )
+    .unwrap();
+    let mut app = test_app();
+    app.backup_root = Some(backups.clone());
+    app.file_path = Some(path.clone());
+    app.map.root.text = "未保存新内容".into();
+    app.dirty = true;
+    let draft = app.backup_current(&ctx).unwrap();
+    assert!(draft.exists());
+    assert!(backup_meta_path(&draft).exists());
+    assert!(app.save_document(&ctx));
+    assert!(!draft.exists(), "保存成功后应清理同来源草稿");
+    assert!(!backup_meta_path(&draft).exists());
+
+    // 顶层 autosave/备份在正常退出清理时删除；history 子目录中的历史版本保留。
+    let auto = backups.join("autosave.mm");
+    write_file_atomic(
+        &auto,
+        r#"<map version="1.0.1"><node TEXT="自动草稿" ID="ID_root"/></map>"#.as_bytes(),
+    )
+    .unwrap();
+    let history_dir = backups.join("history");
+    std::fs::create_dir_all(&history_dir).unwrap();
+    let history_file = history_dir.join("snap.mm");
+    write_file_atomic(&history_file, b"history").unwrap();
+    app.clear_all_drafts();
+    assert!(!auto.exists(), "正常退出应清理顶层自动草稿");
+    assert!(history_file.exists(), "历史版本子目录不得被清理");
+    app.reset_transient_state();
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ux_窗口几何与滚轮灵敏度偏好序列化往返() {
+    let mut prefs = AppPrefs::default();
+    assert_eq!(prefs.wheel_zoom_sensitivity, 0.0010);
+    assert_eq!(prefs.window_x, None);
+    assert!(!prefs.window_maximized);
+    prefs.wheel_zoom_sensitivity = 0.0020;
+    prefs.window_x = Some(120.5);
+    prefs.window_y = Some(64.0);
+    prefs.window_w = Some(1440.0);
+    prefs.window_h = Some(900.0);
+    prefs.window_maximized = true;
+    prefs.ignored_drafts.push(0xDEAD_BEEF);
+    let (parsed, issues) = AppPrefs::from_text_report(&prefs.to_text());
+    assert!(issues.is_empty(), "新增偏好解析不应产生问题: {issues:?}");
+    assert_eq!(parsed.wheel_zoom_sensitivity, 0.0020);
+    assert_eq!(parsed.window_x, Some(120.5));
+    assert_eq!(parsed.window_y, Some(64.0));
+    assert_eq!(parsed.window_w, Some(1440.0));
+    assert_eq!(parsed.window_h, Some(900.0));
+    assert!(parsed.window_maximized);
+    assert_eq!(parsed.ignored_drafts, vec![0xDEAD_BEEF]);
+}
+
+#[test]
+fn ux_滚轮缩放按灵敏度缩放并保持指针下世界点不动() {
+    let ctx = Context::default();
+    let mut app = test_app();
+    let canvas = Rect::from_min_size(
+        eframe::egui::pos2(0.0, 0.0),
+        eframe::egui::vec2(800.0, 600.0),
+    );
+    app.canvas = canvas;
+    app.view = View {
+        pan: Vec2::ZERO,
+        zoom: 1.0,
+    };
+    let pointer = eframe::egui::pos2(620.0, 420.0);
+    let world_before = app.view.to_world(canvas, pointer);
+    app.wheel_zoom_at(pointer, canvas, 120.0, &ctx);
+    let expected = (120.0_f32 * 0.0010).exp();
+    assert!(
+        (app.view.zoom - expected).abs() < 1e-3,
+        "默认灵敏度下滚轮一格应按 sensitivity*delta 指数缩放"
+    );
+    let world_after = app.view.to_world(canvas, pointer);
+    assert!((world_before.x - world_after.x).abs() < 0.5);
+    assert!((world_before.y - world_after.y).abs() < 0.5);
+
+    // 调高灵敏度：同样滚动量缩放更多。
+    app.view = View {
+        pan: Vec2::ZERO,
+        zoom: 1.0,
+    };
+    app.prefs.wheel_zoom_sensitivity = 0.0020;
+    app.wheel_zoom_at(pointer, canvas, 120.0, &ctx);
+    let faster = (120.0_f32 * 0.0020).exp();
+    assert!((app.view.zoom - faster).abs() < 1e-3);
+    assert!(faster > expected);
 }

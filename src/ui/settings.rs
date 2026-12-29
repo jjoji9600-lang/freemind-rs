@@ -667,6 +667,25 @@ impl FreemindApp {
                             tr(lang, "滚轮平移（Ctrl+滚轮缩放）"),
                         );
                     });
+                    ui.horizontal(|ui| {
+                        ui.label(tr(lang, "滚轮缩放灵敏度："));
+                        ui.add(
+                            egui::Slider::new(&mut draft.wheel_zoom_sensitivity, 0.0004..=0.0030)
+                                .fixed_decimals(4),
+                        )
+                        .on_hover_text(tr(
+                            lang,
+                            "数值越大缩放越快；默认 0.0010（滚轮一格约 13%）",
+                        ));
+                        ui.label(
+                            egui::RichText::new(tr(
+                                lang,
+                                "滚轮缩放已启用平滑过渡；也可勾选上方“滚轮平移”改为 Ctrl+滚轮缩放",
+                            ))
+                            .small()
+                            .color(muted),
+                        );
+                    });
                     ui.separator();
 
                     // 快捷键

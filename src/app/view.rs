@@ -1790,9 +1790,44 @@ impl FreemindApp {
         self.view.pan = pointer - canvas.center() - world.to_vec2() * new_zoom;
     }
 
-    pub(crate) fn zoom_at(&mut self, pointer: Pos2, canvas: Rect, scroll: f32) {
-        let factor = (scroll * 0.0015).exp();
-        self.zoom_about(pointer, canvas, factor);
+    /// 滚轮平滑缩放：基于当前动画目标倍率连续累乘，围绕指针位置平滑过渡（不再一格一跳）。
+    pub(crate) fn wheel_zoom_at(
+        &mut self,
+        pointer: Pos2,
+        canvas: Rect,
+        scroll: f32,
+        ctx: &Context,
+    ) {
+        if !scroll.is_finite() || scroll.abs() < 0.05 {
+            return;
+        }
+        let sensitivity = if self.prefs.wheel_zoom_sensitivity.is_finite() {
+            self.prefs.wheel_zoom_sensitivity.clamp(0.0003, 0.0035)
+        } else {
+            0.0010
+        };
+        let factor = (scroll * sensitivity).exp();
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        // 连续滚动时从“动画目标视图”叠加，避免新事件覆盖掉上一次尚未到达的缩放。
+        let base = self
+            .view_anim
+            .map(|a| View {
+                pan: a.to_pan,
+                zoom: a.to_zoom,
+            })
+            .unwrap_or(self.view);
+        let new_zoom = (base.zoom * factor).clamp(0.15, 4.0);
+        if (new_zoom - base.zoom).abs() < 1e-4 {
+            return;
+        }
+        let world = base.to_world(canvas, pointer);
+        let target = View {
+            zoom: new_zoom,
+            pan: pointer - canvas.center() - world.to_vec2() * new_zoom,
+        };
+        self.animate_view_to(target, ctx);
     }
 
     pub(crate) fn zoom_by(&mut self, canvas: Rect, factor: f32) {

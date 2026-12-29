@@ -110,12 +110,21 @@ impl FreemindApp {
                 .and_then(|m| m.modified())
                 .unwrap_or(UNIX_EPOCH);
             let source = read_backup_source(&path);
-            let (preview, nodes, valid) = match std::fs::read(&path) {
-                Ok(bytes) => match mm::parse(&bytes) {
-                    Ok(map) => (draft_preview(&map), map.total_nodes(), true),
-                    Err(e) => (crate::ui_fmt!("无法解析：{e}"), 0, false),
-                },
-                Err(e) => (crate::ui_fmt!("无法读取：{e}"), 0, false),
+            let (hash, preview, nodes, valid) = match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let hash = content_hash(&bytes);
+                    match mm::parse(&bytes) {
+                        Ok(map) => (hash, draft_preview(&map), map.total_nodes(), true),
+                        Err(e) => (hash, crate::ui_fmt!("无法解析：{e}"), 0, false),
+                    }
+                }
+                Err(e) => (
+                    // 读取失败用路径哈希标识，仍可被“忽略”记住。
+                    content_hash(path.to_string_lossy().as_bytes()),
+                    crate::ui_fmt!("无法读取：{e}"),
+                    0,
+                    false,
+                ),
             };
             entries.push(DraftEntry {
                 path,
@@ -125,6 +134,7 @@ impl FreemindApp {
                 preview,
                 nodes,
                 valid,
+                hash,
             });
         }
         entries.sort_by(|a, b| {
@@ -133,6 +143,72 @@ impl FreemindApp {
                 .then_with(|| a.path.cmp(&b.path))
         });
         entries
+    }
+
+    /// 记住这些草稿为已忽略（“忽略/稍后处理”后不再跨启动提醒；不删除备份文件）。
+    pub(in crate::app) fn remember_ignored_drafts(&mut self, entries: &[DraftEntry]) {
+        let mut changed = false;
+        for entry in entries {
+            if entry.hash != 0 && !self.prefs.ignored_drafts.contains(&entry.hash) {
+                self.prefs.ignored_drafts.push(entry.hash);
+                changed = true;
+            }
+        }
+        if self.prefs.ignored_drafts.len() > 128 {
+            let drop_n = self.prefs.ignored_drafts.len() - 128;
+            self.prefs.ignored_drafts.drain(0..drop_n);
+        }
+        if changed && (!cfg!(test) || self.prefs.config_path_override.is_some()) {
+            self.prefs.save();
+        }
+    }
+
+    /// 清理某来源对应的自动草稿/备份文件（保存成功后调用；不触碰历史版本子目录）。
+    pub(in crate::app) fn prune_drafts_for_source(&self, source: &DraftSource) {
+        let dir = self.backup_dir();
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        for item in rd.flatten() {
+            let path = item.path();
+            if !path.is_file() {
+                continue;
+            }
+            let is_mm = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("mm"))
+                .unwrap_or(false);
+            if !is_mm {
+                continue;
+            }
+            if &read_backup_source(&path) == source {
+                let _ = std::fs::remove_file(&path);
+                let _ = std::fs::remove_file(backup_meta_path(&path));
+            }
+        }
+    }
+
+    /// 正常退出时清空草稿备份：只有异常退出才会在下次启动提醒恢复草稿。
+    pub(crate) fn clear_all_drafts(&self) {
+        let dir = self.backup_dir();
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        for item in rd.flatten() {
+            let path = item.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if name.ends_with(".mm") || name.ends_with(".meta") {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -495,18 +571,29 @@ impl FreemindApp {
         Ok(())
     }
 
-    /// 启动时扫描一次备份目录；有草稿则打开恢复窗口（T13）。
+    /// 启动时扫描一次备份目录；有未忽略草稿时显示非模态提醒（不直接弹恢复窗口，T13）。
     pub(crate) fn check_startup_drafts(&mut self) {
         if self.drafts_scanned {
             return;
         }
         self.drafts_scanned = true;
-        let _ = self.reopen_draft_recovery();
+        let entries: Vec<DraftEntry> = self
+            .scan_drafts()
+            .into_iter()
+            .filter(|e| !self.prefs.ignored_drafts.contains(&e.hash))
+            .collect();
+        self.draft_recovery = None;
+        self.draft_notice = if entries.is_empty() {
+            None
+        } else {
+            Some(DraftNotice { entries })
+        };
     }
 
     /// 手动重新扫描备份目录并打开草稿恢复窗口；没有可恢复草稿时返回 false（T13）。
     pub(crate) fn reopen_draft_recovery(&mut self) -> bool {
         let entries = self.scan_drafts();
+        self.draft_notice = None;
         if entries.is_empty() {
             self.draft_recovery = None;
             return false;
@@ -521,9 +608,37 @@ impl FreemindApp {
         true
     }
 
-    /// 稍后处理/关闭草稿恢复窗口：不删除任何备份文件（T13）。
+    /// 点击启动草稿提醒中的“查看”：把提醒中的条目直接打开为恢复窗口。
+    pub(crate) fn open_draft_notice(&mut self) -> bool {
+        let Some(notice) = self.draft_notice.take() else {
+            return false;
+        };
+        let entries = notice.entries;
+        if entries.is_empty() {
+            return false;
+        }
+        let selected = entries.iter().position(|e| e.valid).unwrap_or(0);
+        self.draft_recovery = Some(DraftRecovery {
+            entries,
+            selected,
+            message: String::new(),
+        });
+        true
+    }
+
+    /// 忽略当前启动草稿提醒：记住内容哈希，后续启动不再提醒；不删除备份文件。
+    pub(crate) fn ignore_draft_notice(&mut self) {
+        let Some(notice) = self.draft_notice.take() else {
+            return;
+        };
+        self.remember_ignored_drafts(&notice.entries);
+    }
+
+    /// 稍后处理/关闭草稿恢复窗口：记住本批草稿为已忽略（下次启动不再重复提醒），但不删除备份文件（T13）。
     pub(crate) fn dismiss_draft_recovery(&mut self) {
-        self.draft_recovery = None;
+        if let Some(rec) = self.draft_recovery.take() {
+            self.remember_ignored_drafts(&rec.entries);
+        }
     }
 
     /// 恢复失败：在窗口和状态栏提示，保留草稿窗口与备份文件。
@@ -870,7 +985,9 @@ impl FreemindApp {
                         .unwrap_or_else(|| idx.saturating_sub(1));
                     self.drop_fresh_active_tab(fallback);
                 }
-                self.set_status(ctx, self.async_message(&e));
+                let msg = self.async_message(&e);
+                self.set_status(ctx, msg.clone());
+                self.toast(ctx, ToastKind::Error, msg);
             }
         }
     }
@@ -915,15 +1032,17 @@ impl FreemindApp {
                         // T41：保存时迁移资源/改写相对路径不代表用户编辑，同步时间基线。
                         self.time_baseline = self.map.clone();
                         self.last_history_rev = self.map_rev;
-                        self.set_status(ctx, crate::ui_fmt!("已保存 {}", path.display()));
+                        let msg = crate::ui_fmt!("已保存 {}", path.display());
+                        self.set_status(ctx, msg.clone());
+                        self.toast(ctx, ToastKind::Success, msg);
+                        self.prune_drafts_for_source(&DraftSource::Named(path.clone()));
                     } else {
-                        self.set_status(
-                            ctx,
-                            crate::ui_fmt!(
-                                "已写入 {}，但保存期间文档又有修改，仍为未保存状态；请再次保存",
-                                path.display()
-                            ),
+                        let msg = crate::ui_fmt!(
+                            "已写入 {}，但保存期间文档又有修改，仍为未保存状态；请再次保存",
+                            path.display()
                         );
+                        self.set_status(ctx, msg.clone());
+                        self.toast(ctx, ToastKind::Info, msg);
                     }
                 } else {
                     let backup_root = self.backup_root.clone();
@@ -948,7 +1067,9 @@ impl FreemindApp {
             }
             Err(e) => {
                 if is_active && same_path {
-                    self.set_status(ctx, self.async_message(&e));
+                    let msg = self.async_message(&e);
+                    self.set_status(ctx, msg.clone());
+                    self.toast(ctx, ToastKind::Error, msg);
                 }
             }
         }
@@ -977,8 +1098,15 @@ impl FreemindApp {
             return;
         }
         match result {
-            Ok(()) => self.set_status(ctx, success_msg),
-            Err(e) => self.set_status(ctx, self.async_message(&e)),
+            Ok(()) => {
+                self.set_status(ctx, success_msg.clone());
+                self.toast(ctx, ToastKind::Success, success_msg);
+            }
+            Err(e) => {
+                let msg = self.async_message(&e);
+                self.set_status(ctx, msg.clone());
+                self.toast(ctx, ToastKind::Error, msg);
+            }
         }
     }
 
@@ -1012,9 +1140,14 @@ impl FreemindApp {
                         outcome.pages
                     )
                 };
-                self.set_status(ctx, msg);
+                self.set_status(ctx, msg.clone());
+                self.toast(ctx, ToastKind::Success, msg);
             }
-            Err(e) => self.set_status(ctx, self.async_message(&e)),
+            Err(e) => {
+                let msg = self.async_message(&e);
+                self.set_status(ctx, msg.clone());
+                self.toast(ctx, ToastKind::Error, msg);
+            }
         }
     }
 

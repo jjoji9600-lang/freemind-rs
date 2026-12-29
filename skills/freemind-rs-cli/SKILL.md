@@ -1,0 +1,158 @@
+---
+name: freemind-rs-cli
+description: Use the freemind-rs command-line tool to export FreeMind .mm mind maps to SVG, PDF, PNG, JPEG, single-file offline HTML, Markdown, and OPML without a GUI. Use when asked to convert, render, export, batch-process, or automate freemind-rs mind maps from a terminal or script.
+---
+
+# freemind-rs CLI
+
+Use the `freemind-rs` desktop executable in command-line mode. No separate CLI binary is required, and no window opens for `--export` or `--help`.
+
+## Scope and safety rules
+
+- **Supported CLI jobs**: `--help`, `--export`, and optional performance commands (`--perf*`, only in builds with the `perf` feature).
+- **Not supported by the CLI**: editing nodes, creating maps, validating/querying map metadata, and running the GUI headlessly. Do not claim those actions succeeded. If the user needs interactive editing, point them to the desktop GUI; if they explicitly want XML-level changes, edit the `.mm` file separately and re-export to verify.
+- **Never modify the input `.mm` file.** Treat it as read-only.
+- **Never silently overwrite** an existing output file or the input file. Use a new name or a dedicated output directory; overwrite only when the user explicitly asks.
+- **Do not launch the GUI** in headless/CI/agent environments. Always use `--export` for conversions.
+- **Quote every path** (spaces, Chinese and other non-ASCII characters are valid). In PowerShell use the call operator, e.g. `& '.\freemind-rs.exe' --export ...`; in bash/zsh use `'path/to/freemind-rs' --export ...`.
+- **There is no `--version` flag.** Do not invent one; use `--help` to inspect usage.
+- **Oracle rule**: verify the process exit code and the produced file before reporting success. Never report a path that was not created.
+
+## Locate the executable
+
+Use the first available in this order:
+
+1. `freemind-rs` (or `freemind-rs.exe` on Windows) already on `PATH`.
+2. A release package extracted from GitHub Releases (the executable is at its root).
+3. Repository build output:
+   - Windows: `target\release\freemind-rs.exe`
+   - Linux/macOS: `target/release/freemind-rs`
+
+If no executable exists and the user wants to build from source:
+
+```bash
+cargo build --release --locked
+./target/release/freemind-rs --help
+```
+
+On Windows use `target\release\freemind-rs.exe`.
+
+## Command reference
+
+```text
+freemind-rs --help
+freemind-rs --export <format> <input.mm> <output-file> [options]
+```
+
+### Formats (`<format>` must be lowercase)
+
+| Format | Result | Notes |
+| --- | --- | --- |
+| `svg` | Vector SVG | Styled text; local images embedded; notes included by default |
+| `pdf` | Single-page vector PDF | Selectable/copyable text; embedded font subset |
+| `png` | Offscreen full-map bitmap | Default scale 2×, opaque; `--transparent` supported |
+| `jpeg` | Offscreen full-map bitmap | Default scale 2×, opaque; transparency is flattened to white |
+| `html` | Single-file offline HTML | Inline CSS/JS, no external dependencies |
+| `md` | Markdown outline | Notes included by default |
+| `opml` | OPML outline | Notes included by default |
+
+### Export options
+
+| Option | Meaning |
+| --- | --- |
+| `--branch <spec>` | Export only one branch as the new root. `<spec>` is a **1-based preorder index** (root = 1), an exact XML `ID` attribute value, or a **unique** node title. Duplicate titles fail — use an index or ID. |
+| `--expanded` | Ignore folding and export all descendants expanded. |
+| `--current-fold` | Keep current folding and omit descendants hidden by folded nodes from the exported output. |
+| `--no-notes` | Do not include notes. |
+| `--notes-appendix` | Append notes appendix for `svg` / `pdf` / `png` / `jpeg` (off by default). |
+| `--scale <factor>` | Bitmap scale (default `2.0`). |
+| `--width <px>` / `--height <px>` | Explicit bitmap width or height; the other side keeps aspect ratio. Use one of `--scale`, `--width`, `--height` per command. |
+| `--transparent` | Transparent background for PNG only (ignored/flattened for JPEG). |
+
+**Default behavior without flags**: export the whole map, preserve the document's folding state as-is, include notes, do **not** append a notes appendix, and render bitmaps at scale 2 with an opaque background. Use `--expanded` when all nodes must be visible; use `--current-fold` when hidden descendants must be excluded from the output.
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Export succeeded (still verify the output file). |
+| `1` | Runtime failure: unreadable/invalid input, failed export, unresolved branch. |
+| `2` | Usage error: missing/unknown arguments or invalid option values. |
+
+Error descriptions go to stderr; successful export prints the output path.
+
+## Standard workflow
+
+1. Confirm the input path exists and ends with `.mm` (FreeMind/Freeplane XML).
+2. Choose the format from the user's requested deliverable:
+   - editable vector / design handoff → `svg`
+   - printable document → `pdf`
+   - shareable image / thumbnail → `png` (or `jpeg`)
+   - browser preview without dependencies → `html`
+   - text outline → `md` or `opml`
+3. Choose a fresh output path in the user's requested directory (or a temp/output directory). Keep the original basename to avoid collisions.
+4. For branch exports, determine a reliable `<spec>`:
+   - Root is `1`; the first child in document order is `2`, etc. (preorder over the XML tree).
+   - Prefer the XML `ID` attribute when it exists; a unique title is acceptable.
+   - If a title matches multiple nodes, do **not** guess — report the ambiguity and use an ID/index.
+5. Run the export. Quote paths. Capture stdout, stderr, and the exit code.
+6. Verify success:
+   - exit code is `0`;
+   - output file exists and is non-empty;
+   - for `svg` the file contains `<svg`; for `pdf` it starts with `%PDF-`; for `png` it starts with the PNG signature; for `jpeg` with `FF D8`; for `html` it contains `<html`; `md`/`opml` are non-empty text.
+   - Only then report the exact command, output format, and absolute/relative output path. If verification fails, report stderr and do not claim success.
+
+## Examples
+
+```bash
+# Inspect usage
+freemind-rs --help
+
+# Whole-map exports
+freemind-rs --export svg  assets/demo.mm out/demo.svg
+freemind-rs --export pdf  assets/demo.mm out/demo.pdf --notes-appendix
+freemind-rs --export html assets/demo.mm out/demo.html
+freemind-rs --export md   assets/demo.mm out/demo.md
+freemind-rs --export opml assets/demo.mm out/demo.opml
+
+# Bitmap exports with explicit size / transparency
+freemind-rs --export png  assets/demo.mm out/demo.png --scale 2 --transparent
+freemind-rs --export png  assets/demo.mm out/demo-2000.png --width 2000
+freemind-rs --export jpeg assets/demo.mm out/demo.jpg --expanded
+
+# Export only one branch: preorder index, ID, or unique title
+freemind-rs --export png assets/demo.mm out/branch.png --branch 2 --current-fold --width 2000
+freemind-rs --export pdf assets/demo.mm out/branch.pdf --branch ID_a
+freemind-rs --export svg assets/demo.mm out/branch.svg --branch "设计要点" --expanded --no-notes
+```
+
+### Windows PowerShell
+
+```powershell
+& '.\freemind-rs.exe' --export pdf 'assets\demo.mm' 'out\demo.pdf' --notes-appendix
+if ($LASTEXITCODE -ne 0) { throw "export failed with exit code $LASTEXITCODE" }
+Get-Item 'out\demo.pdf' | Select-Object FullName, Length
+```
+
+### Batch export (bash)
+
+```bash
+mkdir -p out
+for f in maps/*.mm; do
+  base="$(basename "$f" .mm)"
+  if freemind-rs --export svg "$f" "out/${base}.svg"; then
+    echo "OK   $f -> out/${base}.svg"
+  else
+    echo "FAIL $f (exit $?)" >&2
+  fi
+done
+```
+
+## Troubleshooting
+
+- `exit 2` + “未知的导出选项 / unknown export option”: check spelling; options are listed in `--help`. Do not pass GUI flags to `--export`.
+- `exit 1` + “找不到分支 / 标题匹配到多个节点”: use a 1-based preorder index or the exact XML `ID`.
+- `exit 1` + “读取 / 解析 … 失败”: verify the path, quoting, encoding and that the file is a valid `.mm` (FreeMind XML) file.
+- Windows: the release exe uses the GUI subsystem so double-clicking does not open a black console; when invoked from an existing terminal it attaches to the parent console. When spawned by an agent/script, capture output through pipes/redirection.
+- Output missing despite exit 0 should be treated as a failure; check that the output directory exists and is writable.
+- `--perf*` commands are only available when the binary was built with `--features perf`; never use them for normal exports.

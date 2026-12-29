@@ -148,6 +148,7 @@ cargo build --release                   # target/release/freemind-rs(.exe) ब�
 
 ## 📚 दस्तावेज़
 
+- 🤖 AI CLI Skill (English): [skills/freemind-rs-cli/SKILL.md](skills/freemind-rs-cli/SKILL.md)
 - [पुराना पूरा मैनुअल (चीनी, आर्काइव)](README_FULL_ZH.md) · [Full archived manual (English)](README_FULL_EN.md)
 - [चेंजलॉग](freemind-rs-plan/CHANGELOG.md) · [संगतता मैट्रिक्स](freemind-rs-plan/COMPATIBILITY.md) · [परीक्षण योजना](freemind-rs-plan/TEST_PLAN.md)
 - [रिलीज़ रिकॉर्ड](RELEASES.md) · [RELEASES_EN](RELEASES_EN.md) · [TODO / रोडमैप](freemind-rs-TODO.md)

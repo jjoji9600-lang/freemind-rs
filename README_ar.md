@@ -148,6 +148,7 @@ cargo build --release                   # إنتاج target/release/freemind-rs(
 
 ## 📚 الوثائق
 
+- 🤖 AI CLI Skill (English): [skills/freemind-rs-cli/SKILL.md](skills/freemind-rs-cli/SKILL.md)
 - [الدليل القديم الكامل (بالصينية، مؤرشف)](README_FULL_ZH.md) · [Full archived manual (English)](README_FULL_EN.md)
 - [سجل التغييرات](freemind-rs-plan/CHANGELOG.md) · [مصفوفة التوافق](freemind-rs-plan/COMPATIBILITY.md) · [خطة الاختبار](freemind-rs-plan/TEST_PLAN.md)
 - [سجل الإصدارات](RELEASES.md) · [RELEASES_EN](RELEASES_EN.md) · [TODO / خارطة الطريق](freemind-rs-TODO.md)

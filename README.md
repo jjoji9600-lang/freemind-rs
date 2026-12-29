@@ -129,6 +129,20 @@ freemind-rs --export html assets/demo.mm demo.html
 
 支持 `svg` / `pdf` / `png` / `jpeg` / `html` / `md` / `opml`，无需打开窗口即可批量导出；完整参数见 `freemind-rs --help`。
 
+## 🤖 给 AI 的命令行技能（CLI Skill）
+
+仓库内置了一个 AI 助手可直接学习使用的技能文档：[`skills/freemind-rs-cli/SKILL.md`](skills/freemind-rs-cli/SKILL.md)。它写明了如何安全调用 `freemind-rs --export` 导出 SVG / PDF / PNG / JPEG / HTML / Markdown / OPML，包括参数组合、分支选择、退出码、输出校验与失败处理。
+
+把下面这段提示词复制给任意 AI 助手即可让它自动学会使用：
+
+```text
+请先阅读并严格遵守技能文档 skills/freemind-rs-cli/SKILL.md（仓库地址：https://github.com/jjoji9600-lang/freemind-rs/blob/main/skills/freemind-rs-cli/SKILL.md）。
+
+你通过命令行工具 freemind-rs 完成任务：只使用 freemind-rs --export <svg|pdf|png|jpeg|html|md|opml> <输入.mm> <输出文件> 及技能文档中列出的参数；不要打开图形界面，不要修改或覆盖原始 .mm 文件，输出到新文件，并确认退出码为 0、输出文件存在且非空后再报告结果。命令行不支持的功能请直接说明，不要伪造成功。
+```
+
+适用场景：把 `.mm` 思维导图转换为 PDF / PNG / SVG / HTML / Markdown / OPML、按分支导出、批量导出，或让 AI 在无人值守环境中生成预览图。
+
 ## 🛠️ 构建与测试
 
 需要 Rust 1.80+。

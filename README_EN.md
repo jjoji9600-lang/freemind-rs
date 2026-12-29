@@ -129,6 +129,20 @@ freemind-rs --export html assets/demo.mm demo.html
 
 Supports `svg` / `pdf` / `png` / `jpeg` / `html` / `md` / `opml` without opening a window. Run `freemind-rs --help` for all options.
 
+## 🤖 AI CLI Skill
+
+This repository ships an AI-ready skill document: [`skills/freemind-rs-cli/SKILL.md`](skills/freemind-rs-cli/SKILL.md). It teaches an AI assistant how to safely use `freemind-rs --export` for SVG / PDF / PNG / JPEG / HTML / Markdown / OPML, including flag combinations, branch selection, exit codes, output verification and failure handling.
+
+Copy this prompt to any AI assistant:
+
+```text
+Read and strictly follow the skill at skills/freemind-rs-cli/SKILL.md (repository URL: https://github.com/jjoji9600-lang/freemind-rs/blob/main/skills/freemind-rs-cli/SKILL.md).
+
+Use the freemind-rs command-line tool to complete the task: only run freemind-rs --export <svg|pdf|png|jpeg|html|md|opml> <input.mm> <output-file> and the options documented in the skill. Do not launch the GUI, do not modify or overwrite the source .mm file, write to a new output file, and confirm exit code 0 plus an existing non-empty output before reporting success. If the CLI does not support a requested operation, say so instead of faking success.
+```
+
+Typical uses: convert `.mm` maps to PDF / PNG / SVG / HTML / Markdown / OPML, export a single branch, batch-export maps, or let an AI generate preview images unattended.
+
 ## 🛠️ Build & test
 
 Requires Rust 1.80+.

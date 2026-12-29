@@ -148,6 +148,7 @@ cargo build --release                   # gera target/release/freemind-rs(.exe)
 
 ## 📚 Documentação
 
+- 🤖 AI CLI Skill (English): [skills/freemind-rs-cli/SKILL.md](skills/freemind-rs-cli/SKILL.md)
 - [Manual completo anterior (chinês, arquivado)](README_FULL_ZH.md) · [Full archived manual (English)](README_FULL_EN.md)
 - [Registro de alterações](freemind-rs-plan/CHANGELOG.md) · [Matriz de compatibilidade](freemind-rs-plan/COMPATIBILITY.md) · [Plano de testes](freemind-rs-plan/TEST_PLAN.md)
 - [Histórico de versões](RELEASES.md) · [RELEASES_EN](RELEASES_EN.md) · [TODO / roteiro](freemind-rs-TODO.md)

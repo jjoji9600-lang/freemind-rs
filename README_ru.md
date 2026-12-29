@@ -148,6 +148,7 @@ cargo build --release                   # создать target/release/freemind
 
 ## 📚 Документация
 
+- 🤖 AI CLI Skill (English): [skills/freemind-rs-cli/SKILL.md](skills/freemind-rs-cli/SKILL.md)
 - [Старое полное руководство (китайский, архив)](README_FULL_ZH.md) · [Full archived manual (English)](README_FULL_EN.md)
 - [Список изменений](freemind-rs-plan/CHANGELOG.md) · [Матрица совместимости](freemind-rs-plan/COMPATIBILITY.md) · [План тестирования](freemind-rs-plan/TEST_PLAN.md)
 - [История релизов](RELEASES.md) · [RELEASES_EN](RELEASES_EN.md) · [TODO / план развития](freemind-rs-TODO.md)

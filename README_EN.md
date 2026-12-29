@@ -25,6 +25,25 @@
   <img src="assets/screenshot.png" alt="freemind-rs main window">
 </div>
 
+## 🤖 Let AI Design Your Mind Map
+
+**Copy the prompt below to your AI assistant and let it design a mind map for you:**
+
+```text
+You are a mind-map design expert. First read and strictly follow the skill at skills/freemind-rs-cli/SKILL.md (https://github.com/jjoji9600-lang/freemind-rs/blob/main/skills/freemind-rs-cli/SKILL.md).
+
+Design a clear, well-structured mind map for the topic or material I provide, and create a .mm file that FreeMind / freemind-rs can open:
+1. Extract 4–7 first-level branches around the central topic, each with 2–5 concrete sub-points; use short keywords instead of long paragraphs, and keep the depth within about 4 levels.
+2. Organize the content logically (e.g. what / why / how / risks & next steps) and highlight key items with node colors or notes when useful.
+3. Save the map as a new UTF-8 .mm file (never overwrite existing files), named after the topic.
+4. If freemind-rs is available, export an SVG or PNG preview from the command line (freemind-rs --export svg|png ...) and confirm exit code 0 plus an existing non-empty output file; if commands cannot run, output the complete .mm XML instead.
+5. Finish with a short outline summary and tell me the paths of the generated .mm and preview files.
+
+My topic is: <fill in your topic, audience and desired depth>
+```
+
+> Skill document: [`skills/freemind-rs-cli/SKILL.md`](skills/freemind-rs-cli/SKILL.md) — also covers CLI export options, branch selection, exit codes, output verification and batch export.
+
 ## ✨ Why freemind-rs
 
 | Selling point | What you get |
@@ -128,20 +147,6 @@ freemind-rs --export html assets/demo.mm demo.html
 ```
 
 Supports `svg` / `pdf` / `png` / `jpeg` / `html` / `md` / `opml` without opening a window. Run `freemind-rs --help` for all options.
-
-## 🤖 AI CLI Skill
-
-This repository ships an AI-ready skill document: [`skills/freemind-rs-cli/SKILL.md`](skills/freemind-rs-cli/SKILL.md). It teaches an AI assistant how to safely use `freemind-rs --export` for SVG / PDF / PNG / JPEG / HTML / Markdown / OPML, including flag combinations, branch selection, exit codes, output verification and failure handling.
-
-Copy this prompt to any AI assistant:
-
-```text
-Read and strictly follow the skill at skills/freemind-rs-cli/SKILL.md (repository URL: https://github.com/jjoji9600-lang/freemind-rs/blob/main/skills/freemind-rs-cli/SKILL.md).
-
-Use the freemind-rs command-line tool to complete the task: only run freemind-rs --export <svg|pdf|png|jpeg|html|md|opml> <input.mm> <output-file> and the options documented in the skill. Do not launch the GUI, do not modify or overwrite the source .mm file, write to a new output file, and confirm exit code 0 plus an existing non-empty output before reporting success. If the CLI does not support a requested operation, say so instead of faking success.
-```
-
-Typical uses: convert `.mm` maps to PDF / PNG / SVG / HTML / Markdown / OPML, export a single branch, batch-export maps, or let an AI generate preview images unattended.
 
 ## 🛠️ Build & test
 

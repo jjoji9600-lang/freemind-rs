@@ -25,6 +25,25 @@
   <img src="assets/screenshot.png" alt="Fenêtre principale de freemind-rs">
 </div>
 
+## 🤖 Laissez une IA concevoir votre carte mentale
+
+**Copiez ce prompt dans votre assistant IA pour qu'il conçoive une carte mentale :**
+
+```text
+Vous êtes un expert en conception de cartes mentales. Lisez d'abord et suivez strictement la compétence skills/freemind-rs-cli/SKILL.md (https://github.com/jjoji9600-lang/freemind-rs/blob/main/skills/freemind-rs-cli/SKILL.md).
+
+Concevez une carte mentale claire et bien structurée pour le sujet ou le document que je fournis et créez un fichier .mm que FreeMind / freemind-rs peut ouvrir :
+1. Dégagez 4 à 7 branches de premier niveau autour du sujet central, chacune avec 2 à 5 sous-points concrets ; utilisez des mots-clés courts plutôt que de longs paragraphes et restez généralement sous 4 niveaux.
+2. Organisez le contenu logiquement (quoi / pourquoi / comment / risques et prochaines étapes) et mettez en évidence les points clés avec des couleurs de nœud ou des notes si utile.
+3. Enregistrez la carte dans un nouveau fichier .mm encodé en UTF-8 (n'écrasez jamais un fichier existant), nommé d'après le sujet.
+4. Si freemind-rs est disponible, exportez un aperçu SVG ou PNG en ligne de commande (freemind-rs --export svg|png ...) et vérifiez un code de sortie 0 ainsi qu'un fichier de sortie existant et non vide ; si les commandes ne peuvent pas s'exécuter, affichez directement le XML .mm complet.
+5. Terminez par un court résumé de la structure et indiquez les chemins des fichiers .mm et d'aperçu générés.
+
+Mon sujet : <indiquez le sujet, le public et la profondeur souhaitée>
+```
+
+> Compétence : [`skills/freemind-rs-cli/SKILL.md`](skills/freemind-rs-cli/SKILL.md) — couvre aussi toutes les options d'export CLI, la sélection de branche, les codes de sortie, la vérification des sorties et l'export par lots.
+
 ## ✨ Pourquoi choisir freemind-rs
 
 | Atout | Ce que vous obtenez |

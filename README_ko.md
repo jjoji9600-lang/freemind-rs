@@ -25,6 +25,25 @@
   <img src="assets/screenshot.png" alt="freemind-rs 메인 화면">
 </div>
 
+## 🤖 AI에게 마인드맵 디자인 맡기기
+
+**아래 프롬프트를 복사해 AI에게 전달하면 마인드맵을 디자인해 줍니다:**
+
+```text
+당신은 마인드맵 디자인 전문가입니다. 먼저 스킬 문서 skills/freemind-rs-cli/SKILL.md(https://github.com/jjoji9600-lang/freemind-rs/blob/main/skills/freemind-rs-cli/SKILL.md)를 읽고 엄격히 따르세요.
+
+제가 제공한 주제나 자료를 바탕으로 구조가 명확하고 핵심이 돋보이는 마인드맵을 설계하고, FreeMind / freemind-rs에서 열 수 있는 .mm 파일을 생성하세요:
+1. 중심 주제를 기준으로 1단계 가지 4–7개를 만들고 각 가지 아래에 2–5개의 구체적인 항목을 펼치세요. 긴 문장 대신 짧은 키워드를 사용하고 깊이는 보통 4단계 이내로 유지하세요.
+2. '무엇 / 왜 / 어떻게 / 위험과 다음 단계' 등의 논리로 내용을 구성하고, 필요한 경우 노드 색상이나 메모로 핵심 항목을 강조하세요.
+3. 마인드맵은 새 UTF-8 .mm 파일로 저장하세요(기존 파일 덮어쓰기 금지). 파일 이름은 주제에 맞게 지정하세요.
+4. freemind-rs가 있으면 명령줄로 SVG 또는 PNG 미리보기를 내보내고(freemind-rs --export svg|png ...) 종료 코드 0, 출력 파일 존재 및 비어 있지 않음을 확인하세요. 명령을 실행할 수 없으면 전체 .mm XML 내용을 직접 출력하세요.
+5. 마지막으로 마인드맵 구조를 간단히 요약하고 생성된 .mm 및 미리보기 파일 경로를 알려주세요.
+
+제 주제: <주제, 대상 독자, 원하는 깊이를 입력하세요>
+```
+
+> 스킬 문서: [`skills/freemind-rs-cli/SKILL.md`](skills/freemind-rs-cli/SKILL.md) — CLI 내보내기 옵션, 가지 지정, 종료 코드, 출력 검증, 일괄 내보내기까지 포함합니다.
+
 ## ✨ freemind-rs를 선택하는 이유
 
 | 장점 | 내용 |

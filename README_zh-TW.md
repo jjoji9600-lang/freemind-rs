@@ -25,6 +25,25 @@
   <img src="assets/screenshot.png" alt="freemind-rs 主畫面">
 </div>
 
+## 🤖 讓 AI 幫您設計心智圖
+
+**以下提示詞複製給 AI，讓 AI 幫您設計心智圖：**
+
+```text
+你是一位心智圖設計專家。請先閱讀並嚴格遵守技能文件 skills/freemind-rs-cli/SKILL.md（https://github.com/jjoji9600-lang/freemind-rs/blob/main/skills/freemind-rs-cli/SKILL.md）。
+
+請根據我提供的主題或資料，為我設計一張結構清晰、重點突出的心智圖，並產生可被 FreeMind / freemind-rs 開啟的 .mm 檔案：
+1. 圍繞核心主題提煉 4–7 個一級分支，每個分支下再展開 2–5 個具體要點；使用簡短關鍵詞，避免大段文字，層級一般不超過 4 層。
+2. 依「是什麼 / 為什麼 / 怎麼做 / 風險與下一步」等邏輯組織內容，必要時以節點顏色或備註突出重點。
+3. 將心智圖儲存為新的 UTF-8 .mm 檔案（不要覆蓋既有檔案），檔案名稱使用主題命名。
+4. 如果環境中有 freemind-rs，請用命令列匯出 SVG 或 PNG 預覽（freemind-rs --export svg|png ...），確認結束碼為 0 且輸出檔案存在且非空；如果無法執行命令，請直接輸出完整的 .mm XML 內容。
+5. 最後簡要說明心智圖結構，並告訴我產生的 .mm 與預覽檔案路徑。
+
+我的主題是：<請在這裡填寫你的主題、受眾與期望深度>
+```
+
+> 技能文件：[`skills/freemind-rs-cli/SKILL.md`](skills/freemind-rs-cli/SKILL.md) —— 同時包含命令列匯出全部參數、分支選擇、結束碼、輸出校驗與批次匯出說明。
+
 ## ✨ 為什麼選擇 freemind-rs
 
 | 特色 | 說明 |

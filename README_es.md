@@ -25,6 +25,25 @@
   <img src="assets/screenshot.png" alt="Ventana principal de freemind-rs">
 </div>
 
+## 🤖 Deja que la IA diseñe tu mapa mental
+
+**Copia este prompt en tu asistente de IA para que diseñe un mapa mental por ti:**
+
+```text
+Eres un experto en diseño de mapas mentales. Primero lee y sigue estrictamente la habilidad skills/freemind-rs-cli/SKILL.md (https://github.com/jjoji9600-lang/freemind-rs/blob/main/skills/freemind-rs-cli/SKILL.md).
+
+Diseña un mapa mental claro y bien estructurado para el tema o material que te doy y crea un archivo .mm que FreeMind / freemind-rs pueda abrir:
+1. Extrae 4–7 ramas de primer nivel alrededor del tema central, cada una con 2–5 subpuntos concretos; usa palabras clave breves en lugar de párrafos largos y mantén una profundidad de unos 4 niveles como máximo.
+2. Organiza el contenido con lógica (qué / por qué / cómo / riesgos y siguientes pasos) y destaca los puntos clave con colores de nodo o notas cuando sea útil.
+3. Guarda el mapa como un archivo .mm nuevo en UTF-8 (nunca sobrescribas archivos existentes), con un nombre basado en el tema.
+4. Si freemind-rs está disponible, exporta una vista previa SVG o PNG desde la línea de comandos (freemind-rs --export svg|png ...) y confirma código de salida 0 y un archivo de salida existente y no vacío; si no se pueden ejecutar comandos, muestra el XML .mm completo.
+5. Termina con un breve resumen de la estructura y las rutas de los archivos .mm y de vista previa generados.
+
+Mi tema es: <indica el tema, el público y la profundidad deseada>
+```
+
+> Habilidad: [`skills/freemind-rs-cli/SKILL.md`](skills/freemind-rs-cli/SKILL.md) — incluye todas las opciones de exportación CLI, selección de rama, códigos de salida, verificación de salida y exportación por lotes.
+
 ## ✨ Por qué elegir freemind-rs
 
 | Ventaja | Qué ofrece |

@@ -1,6 +1,6 @@
 ---
 name: freemind-rs-cli
-description: Use the freemind-rs command-line tool to export FreeMind .mm mind maps to SVG, PDF, PNG, JPEG, single-file offline HTML, Markdown, and OPML without a GUI. Use when asked to convert, render, export, batch-process, or automate freemind-rs mind maps from a terminal or script.
+description: Use the freemind-rs command-line tool to export FreeMind .mm mind maps to SVG, PDF, PNG, JPEG, single-file offline HTML, Markdown, and OPML without a GUI, and follow the built-in authoring workflow when asked to design or create a new .mm mind map. Use when asked to design a mind map, convert/render/export/batch-process .mm maps, or automate freemind-rs from a terminal or script.
 ---
 
 # freemind-rs CLI
@@ -11,12 +11,50 @@ Use the `freemind-rs` desktop executable in command-line mode. No separate CLI b
 
 - **Supported CLI jobs**: `--help`, `--export`, and optional performance commands (`--perf*`, only in builds with the `perf` feature).
 - **Not supported by the CLI**: editing nodes, creating maps, validating/querying map metadata, and running the GUI headlessly. Do not claim those actions succeeded. If the user needs interactive editing, point them to the desktop GUI; if they explicitly want XML-level changes, edit the `.mm` file separately and re-export to verify.
-- **Never modify the input `.mm` file.** Treat it as read-only.
+- **Designing a new mind map**: the CLI does not create files, but you can author a new `.mm` XML file yourself following **Authoring a new `.mm` mind map** below, then use `--export` to produce and verify a preview. Never imply that `--export` created or edited the map.
+- **Never modify the input `.mm` file.** Treat it as read-only. When designing a new map, write to a **new** `.mm` file; if it already exists, choose a new name unless the user explicitly approved overwriting.
 - **Never silently overwrite** an existing output file or the input file. Use a new name or a dedicated output directory; overwrite only when the user explicitly asks.
 - **Do not launch the GUI** in headless/CI/agent environments. Always use `--export` for conversions.
 - **Quote every path** (spaces, Chinese and other non-ASCII characters are valid). In PowerShell use the call operator, e.g. `& '.\freemind-rs.exe' --export ...`; in bash/zsh use `'path/to/freemind-rs' --export ...`.
 - **There is no `--version` flag.** Do not invent one; use `--help` to inspect usage.
 - **Oracle rule**: verify the process exit code and the produced file before reporting success. Never report a path that was not created.
+
+## Authoring a new `.mm` mind map
+
+When the user asks you to **design / create / generate a mind map**, author a valid FreeMind XML file yourself (UTF-8), then optionally verify it with `freemind-rs --export`.
+
+### Design checklist
+
+1. Identify the central topic, audience and desired depth (if missing, choose sensible defaults and mention them).
+2. Create **4–7 first-level branches**; give each 2–5 concrete sub-points. Prefer short keywords (roughly 2–12 CJK characters or 1–6 words) over paragraphs. Keep depth generally ≤ 4 levels.
+3. Group ideas logically (for example what / why / how / risks / next steps, or 5W1H) and avoid overlapping branches.
+4. Highlight key nodes sparingly with `COLOR` / `BACKGROUND_COLOR` (hex, e.g. `#1a73e8`) or add brief notes where explanation is needed.
+5. Keep node text concise; put longer explanation in child nodes or notes.
+
+### Minimal `.mm` format (FreeMind 1.0.1 compatible)
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<map version="1.0.1">
+  <node TEXT="中心主题">
+    <node TEXT="分支一" POSITION="right">
+      <node TEXT="要点 1.1"/>
+      <node TEXT="要点 1.2"/>
+    </node>
+    <node TEXT="分支二" POSITION="left">
+      <node TEXT="要点 2.1"/>
+      <node TEXT="要点 2.2"/>
+    </node>
+  </node>
+</map>
+```
+
+- Always escape XML text/attributes: `&` → `&amp;`, `<` → `&lt;`, `>` → `&gt;`, `"` → `&quot;`.
+- Use only standard FreeMind elements/attributes unless the user asks otherwise: `<node TEXT="…" POSITION="left|right" COLOR="#rrggbb" BACKGROUND_COLOR="#rrggbb" FOLDED="true">`, nested `<node>` children, optional `<icon BUILTIN="…"/>`, `<font NAME="…" SIZE="…"/>`, `<richcontent TYPE="NOTE"><html><body><p>…</p></body></html></richcontent>`.
+- Root `<node>` should contain the central topic. Avoid duplicate `ID` values if you add `ID` attributes.
+- Save as UTF-8 with a `.mm` extension, named after the topic (sanitize path separators and illegal filename characters). Do not overwrite the user's source or existing files.
+- After writing, run `freemind-rs --export svg <new.mm> <preview.svg>` (or `png` / `pdf`) if the binary is available. Confirm exit code `0`, non-empty output, and (if you can view images) that the rendered preview looks reasonable. If the CLI is unavailable, validate the XML syntax and offer the generated XML to the user.
+- Report: the `.mm` path, the preview path (if produced), the command used (if any), and a short outline of the structure. If you could not run the CLI or verify the output, say so explicitly.
 
 ## Locate the executable
 

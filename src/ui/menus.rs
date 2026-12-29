@@ -559,6 +559,7 @@ impl FreemindApp {
         let mut other_for_tab: Option<usize> = None;
         let mut toggle_split: Option<bool> = None;
         let mut rects: Vec<egui::Rect> = Vec::new();
+        let mut dragging_tab: Option<String> = None;
         ui.spacing_mut().scroll.bar_width = 0.0;
         ui.spacing_mut().scroll.bar_inner_margin = 0.0;
         ui.spacing_mut().scroll.bar_outer_margin = 0.0;
@@ -592,99 +593,40 @@ impl FreemindApp {
                         } else {
                             (inactive_fill, Stroke::NONE)
                         };
-                        let resp = ui.dnd_drag_source(drag_id, TabDrag { from: i }, |ui| {
-                            egui::Frame::NONE
-                                .fill(fill)
-                                .stroke(stroke)
-                                .corner_radius(egui::CornerRadius::same(6))
-                                .inner_margin(egui::Margin::symmetric(8, 3))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        let text_color = if view.selected {
-                                            if dark {
-                                                theme::TEXT_LIGHT
-                                            } else {
-                                                theme::TEXT_DARK
-                                            }
+                        // 标签页内容只负责绘制：标题为纯展示标签，关闭按钮单独响应；
+                        // 点击切换 / 拖拽排序 / 右键菜单由整块标签区域（不含关闭按钮）的统一交互处理。
+                        // 旧实现用 ui.dnd_drag_source 会在整块标签上强制 Grab 光标并拦截标题点击。
+                        let mut close_btn_rect: Option<egui::Rect> = None;
+                        let frame_resp = egui::Frame::NONE
+                            .fill(fill)
+                            .stroke(stroke)
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let text_color = if view.selected {
+                                        if dark {
+                                            theme::TEXT_LIGHT
                                         } else {
-                                            self.prefs.theme.text_muted()
-                                        };
-                                        let mut rt =
-                                            egui::RichText::new(&view.title).color(text_color);
-                                        if view.selected {
-                                            rt = rt.strong();
+                                            theme::TEXT_DARK
                                         }
-                                        let label = ui
-                                            .add(
-                                                egui::Label::new(rt)
-                                                    .sense(Sense::click())
-                                                    .selectable(false),
-                                            )
-                                            .on_hover_text(&view.tooltip)
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                        if label.clicked() {
-                                            clicked = Some(i);
-                                        }
-                                        // 右键菜单：固定/取消固定、关闭（固定标签页不可直接关闭，需先取消固定）。
-                                        let _ = label.context_menu(|ui| {
-                                            let pin_label = if view.pinned {
-                                                tr(lang, "取消固定标签页")
-                                            } else {
-                                                tr(lang, "固定标签页")
-                                            };
-                                            if ui.button(pin_label).clicked() {
-                                                pin_toggle = Some(i);
-                                                ui.close_menu();
-                                            }
-                                            if !view.pinned
-                                                && ui
-                                                    .button(format!(
-                                                        "{}{close_hint}",
-                                                        tr(lang, "关闭标签页")
-                                                    ))
-                                                    .clicked()
-                                            {
-                                                close = Some(i);
-                                                ui.close_menu();
-                                            }
-                                            // T26：与分屏交互——把本标签页放到另一窗格显示 / 开启或关闭分屏。
-                                            ui.separator();
-                                            if split_active {
-                                                if i != active_idx
-                                                    && !view.other_pane
-                                                    && ui
-                                                        .button(tr(lang, "在另一窗格显示"))
-                                                        .clicked()
-                                                {
-                                                    other_for_tab = Some(i);
-                                                    ui.close_menu();
-                                                }
-                                                if ui.button(tr(lang, "关闭分屏")).clicked() {
-                                                    toggle_split = Some(false);
-                                                    ui.close_menu();
-                                                }
-                                            } else if i != active_idx
-                                                && ui
-                                                    .button(tr(lang, "在另一窗格打开（分屏）"))
-                                                    .clicked()
-                                            {
-                                                other_for_tab = Some(i);
-                                                ui.close_menu();
-                                            } else if i == active_idx
-                                                && ui.button(tr(lang, "开启左右分屏")).clicked()
-                                            {
-                                                toggle_split = Some(true);
-                                                ui.close_menu();
-                                            }
-                                        });
-                                        if view.pinned {
-                                            ui.label("📌").on_hover_text(tr_fmt(
-                                                lang,
-                                                "已固定：不会随 {} 关闭，排在最前",
-                                                &[&self.primary_key_text(CommandId::CloseTab)],
-                                            ));
-                                        } else if ui
+                                    } else {
+                                        self.prefs.theme.text_muted()
+                                    };
+                                    let mut rt = egui::RichText::new(&view.title).color(text_color);
+                                    if view.selected {
+                                        rt = rt.strong();
+                                    }
+                                    ui.add(egui::Label::new(rt).selectable(false));
+                                    if view.pinned {
+                                        ui.label("📌").on_hover_text(tr_fmt(
+                                            lang,
+                                            "已固定：不会随 {} 关闭，排在最前",
+                                            &[&self.primary_key_text(CommandId::CloseTab)],
+                                        ));
+                                    } else {
+                                        let close_resp = ui
                                             .add(
                                                 egui::Button::new(
                                                     egui::RichText::new("×")
@@ -697,19 +639,88 @@ impl FreemindApp {
                                                 "{}{close_hint}",
                                                 tr(lang, "关闭标签页")
                                             ))
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .clicked()
-                                        {
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        close_btn_rect = Some(close_resp.rect);
+                                        if close_resp.clicked() {
                                             close = Some(i);
                                         }
-                                    });
+                                    }
                                 });
-                        });
-                        if resp.response.clicked_by(egui::PointerButton::Middle) {
+                            });
+                        let tab_rect = frame_resp.response.rect;
+                        let drag_rect = if let Some(cr) = close_btn_rect {
+                            let right = (cr.left() - 3.0).max(tab_rect.left());
+                            egui::Rect::from_min_max(
+                                tab_rect.min,
+                                egui::pos2(right, tab_rect.max.y),
+                            )
+                        } else {
+                            tab_rect
+                        };
+                        let tab_resp = ui
+                            .interact(drag_rect, drag_id, Sense::click_and_drag())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(&view.tooltip);
+                        if tab_resp.drag_started() || tab_resp.dragged() {
+                            dragging_tab = Some(view.title.clone());
+                        }
+                        if tab_resp.dragged() {
+                            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                        }
+                        tab_resp.dnd_set_drag_payload(TabDrag { from: i });
+                        if tab_resp.clicked() {
+                            clicked = Some(i);
+                        }
+                        if tab_resp.clicked_by(egui::PointerButton::Middle) {
                             // 中键点击标签页直接关闭（固定标签页仍由 close_tab_request 拒绝并提示）。
                             close = Some(i);
                         }
-                        rects.push(resp.response.rect);
+                        // 右键菜单：固定/取消固定、关闭（固定标签页不可直接关闭，需先取消固定）。
+                        let _ = tab_resp.context_menu(|ui| {
+                            let pin_label = if view.pinned {
+                                tr(lang, "取消固定标签页")
+                            } else {
+                                tr(lang, "固定标签页")
+                            };
+                            if ui.button(pin_label).clicked() {
+                                pin_toggle = Some(i);
+                                ui.close_menu();
+                            }
+                            if !view.pinned
+                                && ui
+                                    .button(format!("{}{close_hint}", tr(lang, "关闭标签页")))
+                                    .clicked()
+                            {
+                                close = Some(i);
+                                ui.close_menu();
+                            }
+                            // T26：与分屏交互——把本标签页放到另一窗格显示 / 开启或关闭分屏。
+                            ui.separator();
+                            if split_active {
+                                if i != active_idx
+                                    && !view.other_pane
+                                    && ui.button(tr(lang, "在另一窗格显示")).clicked()
+                                {
+                                    other_for_tab = Some(i);
+                                    ui.close_menu();
+                                }
+                                if ui.button(tr(lang, "关闭分屏")).clicked() {
+                                    toggle_split = Some(false);
+                                    ui.close_menu();
+                                }
+                            } else if i != active_idx
+                                && ui.button(tr(lang, "在另一窗格打开（分屏）")).clicked()
+                            {
+                                other_for_tab = Some(i);
+                                ui.close_menu();
+                            } else if i == active_idx
+                                && ui.button(tr(lang, "开启左右分屏")).clicked()
+                            {
+                                toggle_split = Some(true);
+                                ui.close_menu();
+                            }
+                        });
+                        rects.push(tab_rect);
                     }
                     if ui
                         .add(
@@ -753,6 +764,42 @@ impl FreemindApp {
                     }
                 });
             });
+        // 拖动标签页时跟随指针绘制轻量幽灵，明确正在拖拽的是哪个标签。
+        if let Some(title) = dragging_tab.as_deref() {
+            if let Some(pos) = ctx.pointer_interact_pos() {
+                let dark = self.prefs.theme.is_dark();
+                let fill = if dark {
+                    Color32::from_rgb(0x2A, 0x33, 0x44)
+                } else {
+                    Color32::WHITE
+                };
+                let text_color = if dark {
+                    theme::TEXT_LIGHT
+                } else {
+                    theme::TEXT_DARK
+                };
+                egui::Area::new(egui::Id::new("tab_drag_ghost"))
+                    .order(egui::Order::Tooltip)
+                    .fixed_pos(pos + egui::vec2(12.0, 10.0))
+                    .interactable(false)
+                    .show(ctx, |ui| {
+                        egui::Frame::NONE
+                            .fill(fill)
+                            .stroke(Stroke::new(1.0_f32, theme::SELECTION))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(8, 3))
+                            .shadow(egui::epaint::Shadow {
+                                offset: [0, 4],
+                                blur: 10,
+                                spread: 0,
+                                color: Color32::from_black_alpha(if dark { 90 } else { 30 }),
+                            })
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new(title).strong().color(text_color));
+                            });
+                    });
+            }
+        }
         // 拖拽释放：指针位于标签栏内时按各标签页中心决定插入位置；拖到栏外忽略。
         if ctx.input(|i| i.pointer.any_released()) {
             if let Some(payload) = egui::DragAndDrop::take_payload::<TabDrag>(ctx) {

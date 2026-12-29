@@ -100,7 +100,7 @@ impl FreemindApp {
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(bg)
-                    .stroke(Stroke::new(1.0, border))
+                    .stroke(Stroke::new(1.0_f32, border))
                     .corner_radius(egui::CornerRadius::same(18))
                     .inner_margin(egui::Margin::symmetric(12, 5))
                     .shadow(egui::epaint::Shadow {
@@ -233,7 +233,7 @@ impl FreemindApp {
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(bg)
-                    .stroke(Stroke::new(1.0, border))
+                    .stroke(Stroke::new(1.0_f32, border))
                     .corner_radius(egui::CornerRadius::same(14))
                     .inner_margin(egui::Margin::same(16))
                     .shadow(egui::epaint::Shadow {
@@ -339,7 +339,7 @@ impl FreemindApp {
                                                         .color(text),
                                                 )
                                                 .fill(Color32::TRANSPARENT)
-                                                .stroke(Stroke::new(1.0, border))
+                                                .stroke(Stroke::new(1.0_f32, border))
                                                 .corner_radius(egui::CornerRadius::same(8)),
                                             )
                                             .clicked()
@@ -422,7 +422,7 @@ impl FreemindApp {
                 .show(ctx, |ui| {
                     let resp = egui::Frame::new()
                         .fill(bg)
-                        .stroke(Stroke::new(1.0, border))
+                        .stroke(Stroke::new(1.0_f32, border))
                         .corner_radius(egui::CornerRadius::same(12))
                         .inner_margin(egui::Margin::symmetric(14, 8))
                         .shadow(egui::epaint::Shadow {
@@ -519,7 +519,7 @@ impl FreemindApp {
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(bg)
-                    .stroke(Stroke::new(1.0, border))
+                    .stroke(Stroke::new(1.0_f32, border))
                     .corner_radius(egui::CornerRadius::same(12))
                     .inner_margin(egui::Margin::symmetric(14, 10))
                     .shadow(egui::epaint::Shadow {

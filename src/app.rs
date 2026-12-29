@@ -3661,29 +3661,31 @@ fn apply_visuals(ctx: &Context, mode: ThemeMode) {
             v.window_fill = Color32::from_rgb(0xFF, 0xFF, 0xFF);
             v.extreme_bg_color = Color32::from_rgb(0xF3, 0xF5, 0xF8);
             v.faint_bg_color = Color32::from_rgb(0xF4, 0xF6, 0xF9);
-            v.window_stroke = Stroke::new(1.0, Color32::from_rgb(0xE2, 0xE8, 0xF0));
+            v.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0xE2, 0xE8, 0xF0));
             v.selection.bg_fill = Color32::from_rgb(0xDB, 0xEA, 0xFE);
-            v.selection.stroke = Stroke::new(1.0, theme::SELECTION);
+            v.selection.stroke = Stroke::new(1.0_f32, theme::SELECTION);
             v.widgets.noninteractive.bg_fill = Color32::from_rgb(0xFA, 0xFB, 0xFC);
             v.widgets.noninteractive.bg_stroke =
-                Stroke::new(1.0, Color32::from_rgb(0xE5, 0xE9, 0xF0));
+                Stroke::new(1.0_f32, Color32::from_rgb(0xE5, 0xE9, 0xF0));
             v.widgets.noninteractive.fg_stroke =
-                Stroke::new(1.0, Color32::from_rgb(0x33, 0x41, 0x55));
+                Stroke::new(1.0_f32, Color32::from_rgb(0x33, 0x41, 0x55));
             v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
             v.widgets.inactive.bg_fill = Color32::from_rgb(0xF1, 0xF5, 0xF9);
-            v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0xE2, 0xE8, 0xF0));
-            v.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(0x1E, 0x29, 0x3B));
+            v.widgets.inactive.bg_stroke =
+                Stroke::new(1.0_f32, Color32::from_rgb(0xE2, 0xE8, 0xF0));
+            v.widgets.inactive.fg_stroke =
+                Stroke::new(1.0_f32, Color32::from_rgb(0x1E, 0x29, 0x3B));
             v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0xEA, 0xF0, 0xF7);
             v.widgets.hovered.bg_fill = Color32::from_rgb(0xE8, 0xEE, 0xF6);
-            v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0xCB, 0xD5, 0xE1));
-            v.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::from_rgb(0x0F, 0x17, 0x2A));
+            v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0xCB, 0xD5, 0xE1));
+            v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x0F, 0x17, 0x2A));
             v.widgets.active.weak_bg_fill = Color32::from_rgb(0xDB, 0xEA, 0xFE);
             v.widgets.active.bg_fill = Color32::from_rgb(0xDB, 0xEA, 0xFE);
-            v.widgets.active.bg_stroke = Stroke::new(1.0, theme::SELECTION);
-            v.widgets.active.fg_stroke = Stroke::new(1.0, Color32::from_rgb(0x1D, 0x4E, 0xD8));
+            v.widgets.active.bg_stroke = Stroke::new(1.0_f32, theme::SELECTION);
+            v.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x1D, 0x4E, 0xD8));
             v.widgets.open.weak_bg_fill = Color32::from_rgb(0xEA, 0xF0, 0xF7);
             v.widgets.open.bg_fill = Color32::from_rgb(0xEA, 0xF0, 0xF7);
-            v.widgets.open.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0xCB, 0xD5, 0xE1));
+            v.widgets.open.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0xCB, 0xD5, 0xE1));
             v.window_shadow = egui::epaint::Shadow {
                 offset: [0, 6],
                 blur: 18,
@@ -3704,21 +3706,22 @@ fn apply_visuals(ctx: &Context, mode: ThemeMode) {
             v.window_fill = Color32::from_rgb(0x1F, 0x25, 0x33);
             v.extreme_bg_color = Color32::from_rgb(0x13, 0x17, 0x20);
             v.faint_bg_color = Color32::from_rgb(0x23, 0x2A, 0x38);
-            v.window_stroke = Stroke::new(1.0, Color32::from_rgb(0x33, 0x3E, 0x52));
+            v.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x33, 0x3E, 0x52));
             v.selection.bg_fill = Color32::from_rgb(0x1E, 0x3A, 0x5F);
-            v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(0x60, 0xA5, 0xFA));
+            v.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x60, 0xA5, 0xFA));
             v.widgets.noninteractive.bg_fill = Color32::from_rgb(0x1B, 0x20, 0x2B);
             v.widgets.noninteractive.bg_stroke =
-                Stroke::new(1.0, Color32::from_rgb(0x2C, 0x35, 0x47));
+                Stroke::new(1.0_f32, Color32::from_rgb(0x2C, 0x35, 0x47));
             v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
             v.widgets.inactive.bg_fill = Color32::from_rgb(0x25, 0x2C, 0x3B);
-            v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x33, 0x3E, 0x52));
+            v.widgets.inactive.bg_stroke =
+                Stroke::new(1.0_f32, Color32::from_rgb(0x33, 0x3E, 0x52));
             v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x2B, 0x34, 0x46);
             v.widgets.hovered.bg_fill = Color32::from_rgb(0x2F, 0x39, 0x4C);
-            v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x47, 0x55, 0x69));
+            v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x47, 0x55, 0x69));
             v.widgets.active.weak_bg_fill = Color32::from_rgb(0x1E, 0x3A, 0x5F);
             v.widgets.active.bg_fill = Color32::from_rgb(0x1E, 0x3A, 0x5F);
-            v.widgets.active.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x60, 0xA5, 0xFA));
+            v.widgets.active.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x60, 0xA5, 0xFA));
             v.widgets.open.weak_bg_fill = Color32::from_rgb(0x2B, 0x34, 0x46);
             v.widgets.open.bg_fill = Color32::from_rgb(0x2B, 0x34, 0x46);
             v.window_shadow = egui::epaint::Shadow {

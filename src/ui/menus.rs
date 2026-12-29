@@ -282,7 +282,7 @@ impl FreemindApp {
                                             .color(self.prefs.theme.text_muted()),
                                     )
                                     .fill(pal_bg)
-                                    .stroke(Stroke::new(1.0, pal_stroke))
+                                    .stroke(Stroke::new(1.0_f32, pal_stroke))
                                     .corner_radius(egui::CornerRadius::same(12)),
                                 )
                                 .on_hover_text(tr(lang, "打开命令面板：快速搜索并执行所有功能"))
@@ -588,7 +588,7 @@ impl FreemindApp {
                     for (i, view) in views.iter().enumerate() {
                         let drag_id = egui::Id::new(("tab_drag", i));
                         let (fill, stroke) = if view.selected {
-                            (active_fill, Stroke::new(1.0, active_stroke))
+                            (active_fill, Stroke::new(1.0_f32, active_stroke))
                         } else {
                             (inactive_fill, Stroke::NONE)
                         };

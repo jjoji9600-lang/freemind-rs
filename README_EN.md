@@ -36,13 +36,15 @@ Design a clear, well-structured mind map for the topic or material I provide, an
 1. Extract 4–7 first-level branches around the central topic, each with 2–5 concrete sub-points; use short keywords instead of long paragraphs, and keep the depth within about 4 levels.
 2. Organize the content logically (e.g. what / why / how / risks & next steps) and highlight key items with node colors or notes when useful.
 3. Save the map as a new UTF-8 .mm file (never overwrite existing files), named after the topic.
-4. If freemind-rs is available, export an SVG or PNG preview from the command line (freemind-rs --export svg|png ...) and confirm exit code 0 plus an existing non-empty output file; if commands cannot run, output the complete .mm XML instead.
+4. Obtain the freemind-rs binary (choose whichever works): prefer an existing `freemind-rs` on PATH / in the current directory / in the repository root / in an extracted release package; otherwise build it with `cargo build --release --locked` (output at `target/release/freemind-rs(.exe)`); or run `python skills/freemind-rs-cli/scripts/fetch_latest_release.py` (or manually download the matching package from https://github.com/jjoji9600-lang/freemind-rs/releases/latest) to get the latest release binary. Then export an SVG or PNG preview (`freemind-rs --export svg|png ...`) and confirm exit code 0 plus an existing non-empty output file; if none of these are available, output the complete .mm XML instead.
 5. Finish with a short outline summary and tell me the paths of the generated .mm and preview files.
 
 My topic is: <fill in your topic, audience and desired depth>
 ```
 
 > Skill document: [`skills/freemind-rs-cli/SKILL.md`](skills/freemind-rs-cli/SKILL.md) — also covers CLI export options, branch selection, exit codes, output verification and batch export.
+>
+> Getting the binary (any option works): use an existing `freemind-rs`, build it with `cargo build --release --locked`, or run `python skills/freemind-rs-cli/scripts/fetch_latest_release.py` to download the matching binary from the latest release (manual download from Releases also works).
 
 ## ✨ Why freemind-rs
 

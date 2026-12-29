@@ -36,7 +36,7 @@
 1. 圍繞核心主題提煉 4–7 個一級分支，每個分支下再展開 2–5 個具體要點；使用簡短關鍵詞，避免大段文字，層級一般不超過 4 層。
 2. 依「是什麼 / 為什麼 / 怎麼做 / 風險與下一步」等邏輯組織內容，必要時以節點顏色或備註突出重點。
 3. 將心智圖儲存為新的 UTF-8 .mm 檔案（不要覆蓋既有檔案），檔案名稱使用主題命名。
-4. 如果環境中有 freemind-rs，請用命令列匯出 SVG 或 PNG 預覽（freemind-rs --export svg|png ...），確認結束碼為 0 且輸出檔案存在且非空；如果無法執行命令，請直接輸出完整的 .mm XML 內容。
+4. 取得 freemind-rs 二進位檔（任選其一）：優先使用環境中既有的 freemind-rs（PATH、目前目錄、倉庫根目錄或解壓包內）；沒有則用 `cargo build --release --locked` 自行編譯（產物位於 `target/release/freemind-rs(.exe)`）；也可以執行 `python skills/freemind-rs-cli/scripts/fetch_latest_release.py`（或手動從 https://github.com/jjoji9600-lang/freemind-rs/releases/latest 下載對應平台包）取得最新 Release 二進位檔。接著用它匯出 SVG 或 PNG 預覽（`freemind-rs --export svg|png ...`），確認結束碼為 0 且輸出檔案存在且非空；如果以上方式都不可用，請直接輸出完整的 .mm XML 內容。
 5. 最後簡要說明心智圖結構，並告訴我產生的 .mm 與預覽檔案路徑。
 
 我的主題是：<請在這裡填寫你的主題、受眾與期望深度>

@@ -36,7 +36,7 @@
 1. 중심 주제를 기준으로 1단계 가지 4–7개를 만들고 각 가지 아래에 2–5개의 구체적인 항목을 펼치세요. 긴 문장 대신 짧은 키워드를 사용하고 깊이는 보통 4단계 이내로 유지하세요.
 2. '무엇 / 왜 / 어떻게 / 위험과 다음 단계' 등의 논리로 내용을 구성하고, 필요한 경우 노드 색상이나 메모로 핵심 항목을 강조하세요.
 3. 마인드맵은 새 UTF-8 .mm 파일로 저장하세요(기존 파일 덮어쓰기 금지). 파일 이름은 주제에 맞게 지정하세요.
-4. freemind-rs가 있으면 명령줄로 SVG 또는 PNG 미리보기를 내보내고(freemind-rs --export svg|png ...) 종료 코드 0, 출력 파일 존재 및 비어 있지 않음을 확인하세요. 명령을 실행할 수 없으면 전체 .mm XML 내용을 직접 출력하세요.
+4. freemind-rs 바이너리 구하기(아무 방법이나 선택): 이미 있는 freemind-rs(PATH, 현재 디렉터리, 저장소 루트, 압축을 푼 패키지)를 우선 사용하고, 없으면 `cargo build --release --locked`로 직접 빌드(결과물 `target/release/freemind-rs(.exe)`)하거나, `python skills/freemind-rs-cli/scripts/fetch_latest_release.py`를 실행(또는 https://github.com/jjoji9600-lang/freemind-rs/releases/latest 에서 해당 플랫폼 패키지를 직접 다운로드)해 최신 릴리스 바이너리를 받으세요. 그런 다음 SVG 또는 PNG 미리보기를 내보내고(`freemind-rs --export svg|png ...`) 종료 코드 0, 출력 파일 존재 및 비어 있지 않음을 확인하세요. 어떤 방법도 불가능하면 전체 .mm XML 내용을 직접 출력하세요.
 5. 마지막으로 마인드맵 구조를 간단히 요약하고 생성된 .mm 및 미리보기 파일 경로를 알려주세요.
 
 제 주제: <주제, 대상 독자, 원하는 깊이를 입력하세요>

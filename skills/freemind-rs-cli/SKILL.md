@@ -56,24 +56,72 @@ When the user asks you to **design / create / generate a mind map**, author a va
 - After writing, run `freemind-rs --export svg <new.mm> <preview.svg>` (or `png` / `pdf`) if the binary is available. Confirm exit code `0`, non-empty output, and (if you can view images) that the rendered preview looks reasonable. If the CLI is unavailable, validate the XML syntax and offer the generated XML to the user.
 - Report: the `.mm` path, the preview path (if produced), the command used (if any), and a short outline of the structure. If you could not run the CLI or verify the output, say so explicitly.
 
-## Locate the executable
+## Acquiring the executable (multiple options)
 
-Use the first available in this order:
+You have three ways to obtain a `freemind-rs` binary. Prefer an existing binary; otherwise choose **either** building from source **or** downloading the latest release depending on what the environment allows. Never claim a binary exists or a step succeeded without verifying it.
+
+### Option A — use an existing binary (fastest)
+
+Check these locations first:
 
 1. `freemind-rs` (or `freemind-rs.exe` on Windows) already on `PATH`.
-2. A release package extracted from GitHub Releases (the executable is at its root).
-3. Repository build output:
+2. Repository root / current directory: `./freemind-rs`, `./freemind-rs.exe`.
+3. An extracted GitHub Release package: the executable sits at the package root next to `README.md`, `demo.mm` and `LICENSE`.
+4. Repository build output:
    - Windows: `target\release\freemind-rs.exe`
    - Linux/macOS: `target/release/freemind-rs`
 
-If no executable exists and the user wants to build from source:
+Verify it runs with `<bin> --help` (exit code 0). Note this skill's own repository root does **not** normally contain a committed binary; release packages do.
+
+### Option B — build it yourself from source
+
+If Rust/Cargo (`rustc` + `cargo`) is installed and the full repository is available:
 
 ```bash
 cargo build --release --locked
 ./target/release/freemind-rs --help
 ```
 
-On Windows use `target\release\freemind-rs.exe`.
+- Windows executable: `target\release\freemind-rs.exe`.
+- Building release mode can take several minutes (LTO is enabled) and needs network access for crates if they are not cached.
+- Linux may need native dependencies (CI installs `libxkbcommon-dev libxkbcommon-x11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev libx11-dev libx11-xcb-dev libwayland-dev`). If those are missing and cannot be installed, use Option C instead.
+- On build failure, do not loop blindly: report the error briefly, then try Option C or fall back to outputting the `.mm` XML.
+
+### Option C — download the latest release binary
+
+Supported prebuilt assets on the [latest release](https://github.com/jjoji9600-lang/freemind-rs/releases/latest) (`https://api.github.com/repos/jjoji9600-lang/freemind-rs/releases/latest`):
+
+| Platform | Asset | Executable inside |
+| --- | --- | --- |
+| Windows x64 | `freemind-rs-windows-x86_64.zip` | `freemind-rs.exe` at archive root |
+| Linux x64 | `freemind-rs-linux-x86_64.tar.gz` | `freemind-rs` inside the archive |
+| macOS Apple Silicon (arm64) | `freemind-rs-macos-arm64.zip` | `freemind-rs` inside the archive |
+
+There is **no prebuilt** macOS Intel, Windows ARM or Linux ARM asset — those platforms require Option B; the Android APK is not a CLI. Never download the Windows installer exe or Android APK for CLI use.
+
+**Easiest way — helper script** (Python 3.9+ standard library only; queries the GitHub API, downloads the matching asset, verifies `SHA256SUMS`, extracts it safely and prints the executable path):
+
+```bash
+python skills/freemind-rs-cli/scripts/fetch_latest_release.py --dir .freemind-rs-bin
+# stdout: absolute path of the freemind-rs executable; use it with --export as usual
+# optional: --tag v0.6.7
+```
+
+If you have network access and Python is available, run this script from the repository root (or copy `fetch_latest_release.py` next to your work). Mark the printed path as your `freemind-rs` binary.
+
+**Manual alternative** (when Python/the script cannot be used):
+
+1. Read the latest release JSON from `https://api.github.com/repos/jjoji9600-lang/freemind-rs/releases/latest` (set a `User-Agent` header).
+2. Find the asset name for the current platform from the table above and download its `browser_download_url` into a temporary directory.
+3. Verify its SHA-256 against the release's `SHA256SUMS` asset.
+4. Extract it: `Expand-Archive` on Windows PowerShell, `tar -xzf` for the Linux tarball, `unzip` on macOS; on Unix run `chmod +x freemind-rs`.
+5. Run `<bin> --help` to confirm it executes, then use the printed executable path.
+
+Downloads are unsigned (SmartScreen/Gatekeeper may warn in a GUI session); in headless environments this usually does not block CLI execution. Only download from the official repository `jjoji9600-lang/freemind-rs`.
+
+### If none of the options work
+
+Say clearly that the binary could not be obtained/built/downloaded, include the key error (no Rust toolchain, no network, unsupported architecture, etc.), and either stop or output the complete `.mm` XML as the fallback deliverable — do not pretend a preview was generated.
 
 ## Command reference
 

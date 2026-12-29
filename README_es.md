@@ -36,7 +36,7 @@ Diseña un mapa mental claro y bien estructurado para el tema o material que te 
 1. Extrae 4–7 ramas de primer nivel alrededor del tema central, cada una con 2–5 subpuntos concretos; usa palabras clave breves en lugar de párrafos largos y mantén una profundidad de unos 4 niveles como máximo.
 2. Organiza el contenido con lógica (qué / por qué / cómo / riesgos y siguientes pasos) y destaca los puntos clave con colores de nodo o notas cuando sea útil.
 3. Guarda el mapa como un archivo .mm nuevo en UTF-8 (nunca sobrescribas archivos existentes), con un nombre basado en el tema.
-4. Si freemind-rs está disponible, exporta una vista previa SVG o PNG desde la línea de comandos (freemind-rs --export svg|png ...) y confirma código de salida 0 y un archivo de salida existente y no vacío; si no se pueden ejecutar comandos, muestra el XML .mm completo.
+4. Obtén el binario de freemind-rs (elige la opción que funcione): usa primero un freemind-rs existente (PATH, directorio actual, raíz del repositorio o paquete extraído); si no existe, compílalo con `cargo build --release --locked` (salida en `target/release/freemind-rs(.exe)`) o ejecuta `python skills/freemind-rs-cli/scripts/fetch_latest_release.py` (o descarga manualmente el paquete de tu plataforma en https://github.com/jjoji9600-lang/freemind-rs/releases/latest) para obtener el último binario publicado. Después exporta una vista previa SVG o PNG (`freemind-rs --export svg|png ...`) y confirma código de salida 0 y un archivo de salida existente y no vacío; si ninguna opción está disponible, muestra el XML .mm completo.
 5. Termina con un breve resumen de la estructura y las rutas de los archivos .mm y de vista previa generados.
 
 Mi tema es: <indica el tema, el público y la profundidad deseada>

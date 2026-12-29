@@ -36,13 +36,15 @@
 1. 围绕核心主题提炼 4–7 个一级分支，每个分支下再展开 2–5 个具体要点；使用简短关键词，避免大段文字，层级一般不超过 4 层。
 2. 按“是什么 / 为什么 / 怎么做 / 风险与下一步”等逻辑组织内容，必要时用节点颜色或备注突出关键项。
 3. 将导图保存为新的 UTF-8 .mm 文件（不要覆盖已有文件），文件名使用主题命名。
-4. 如果环境中有 freemind-rs，请用命令行导出 SVG 或 PNG 预览（freemind-rs --export svg|png ...），确认退出码为 0 且输出文件存在且非空；如果无法执行命令，请直接输出完整的 .mm XML 内容。
+4. 获取 freemind-rs 二进制（任选其一）：优先使用环境中已有的 freemind-rs（PATH、当前目录、仓库根目录或解压包内）；没有则用 `cargo build --release --locked` 自行编译（产物位于 `target/release/freemind-rs(.exe)`）；也可以运行 `python skills/freemind-rs-cli/scripts/fetch_latest_release.py`（或手动从 https://github.com/jjoji9600-lang/freemind-rs/releases/latest 下载对应平台包）获取最新 Release 二进制。然后用它导出 SVG 或 PNG 预览（`freemind-rs --export svg|png ...`），确认退出码为 0 且输出文件存在且非空；如果以上方式都不可用，请直接输出完整的 .mm XML 内容。
 5. 最后简要说明导图结构，并告诉我生成的 .mm 与预览文件路径。
 
 我的主题是：<请在这里填写你的主题、受众和期望深度>
 ```
 
 > 技能文档：[`skills/freemind-rs-cli/SKILL.md`](skills/freemind-rs-cli/SKILL.md) —— 同时包含命令行导出全部参数、分支选择、退出码、输出校验与批量导出说明。
+>
+> 获取二进制（任选其一）：使用现成的 `freemind-rs` / 自行 `cargo build --release --locked` 编译 / 运行 `python skills/freemind-rs-cli/scripts/fetch_latest_release.py` 下载最新 Release 对应平台二进制（也可手动从 Releases 下载）。
 
 ## ✨ 为什么选择 freemind-rs
 

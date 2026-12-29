@@ -2,12 +2,302 @@
 
 use super::*;
 
+/// 无文本粘贴快捷键检测器。
+///
+/// `egui-winit 0.31.1` 会拦截 `Ctrl+V` / `Cmd+V` / `Key::Paste` / Windows `Shift+Insert`
+/// 的按下事件，仅读取系统剪贴板纯文本；当剪贴板里是纯图片或文件列表时，它既不发出
+/// `Event::Paste` 也不发出 `Key(..., pressed: true)`，但松开键时仍会发出孤立的
+/// `Key(..., pressed: false)`。通过每帧幂等追踪按下与松开配对、修饰键时间窗口与近期
+/// `Event::Paste`，可以准确还原无文本粘贴意图且不与普通打字或有文本粘贴冲突。
+#[derive(Default, Debug)]
+pub(crate) struct ClipboardPasteDetector {
+    /// 上次同步过的 egui 累积 pass 序号（保证同一帧内多次调用幂等）。
+    last_pass_nr: Option<u64>,
+    /// 本次按下期间是否收到过 `Key::V` 的 `pressed: true`。
+    v_pressed_seen: bool,
+    /// 本次按下期间是否收到过 `Key::Insert` 的 `pressed: true`。
+    insert_pressed_seen: bool,
+    /// 本次按下期间是否收到过 `Key::Paste` 的 `pressed: true`。
+    paste_key_pressed_seen: bool,
+    /// 最近一次收到 `Event::Paste` 的时间戳（秒），用于抑制松键二次触发。
+    last_paste_event_time: Option<f64>,
+    /// 最近一次按住 Command/Ctrl 的时间戳（秒），兼容先松 Ctrl 再松 V。
+    last_command_time: Option<f64>,
+    /// 最近一次按住 Shift 的时间戳（秒），兼容 Windows 先松 Shift 再松 Insert。
+    last_shift_time: Option<f64>,
+    /// 上一帧 Windows 物理粘贴组合键是否处于按下状态（用于上升沿即时检测）。
+    #[cfg(all(target_os = "windows", not(test)))]
+    win_paste_combo_down: bool,
+    /// 是否已在 Windows 按下瞬间补触发过，用于抑制随后的松键重复粘贴。
+    #[cfg(all(target_os = "windows", not(test)))]
+    win_fired_pending_release: bool,
+    /// 本帧是否检测到了被 `egui-winit` 吞掉按下事件的无文本粘贴快捷键。
+    triggered_this_frame: bool,
+}
+
+impl ClipboardPasteDetector {
+    /// 幂等同步当前帧输入事件；同一帧内重复调用不会丢失 `triggered_this_frame`。
+    pub(crate) fn sync_frame(&mut self, ctx: &Context) {
+        let pass_nr = ctx.cumulative_pass_nr();
+        if self.last_pass_nr == Some(pass_nr) {
+            return;
+        }
+        self.last_pass_nr = Some(pass_nr);
+        self.triggered_this_frame = false;
+
+        let mut saw_paste_event = false;
+        let mut saw_key_press = false;
+        let mut window_lost_focus = false;
+
+        ctx.input(|i| {
+            let now = i.time;
+            let focused = i.focused;
+            let modifiers = i.modifiers;
+            if modifiers.command {
+                self.last_command_time = Some(now);
+            }
+            if modifiers.shift {
+                self.last_shift_time = Some(now);
+            }
+            for event in &i.events {
+                match event {
+                    egui::Event::WindowFocused(false) => {
+                        window_lost_focus = true;
+                        self.v_pressed_seen = false;
+                        self.insert_pressed_seen = false;
+                        self.paste_key_pressed_seen = false;
+                        self.last_paste_event_time = None;
+                        self.last_command_time = None;
+                        self.last_shift_time = None;
+                        #[cfg(all(target_os = "windows", not(test)))]
+                        {
+                            self.win_paste_combo_down = false;
+                            self.win_fired_pending_release = false;
+                        }
+                    }
+                    egui::Event::Paste(_) => {
+                        saw_paste_event = true;
+                        self.last_paste_event_time = Some(now);
+                    }
+                    egui::Event::Key {
+                        key: Key::V,
+                        pressed: true,
+                        ..
+                    } => {
+                        saw_key_press = true;
+                        self.v_pressed_seen = true;
+                    }
+                    egui::Event::Key {
+                        key: Key::Insert,
+                        pressed: true,
+                        ..
+                    } => {
+                        saw_key_press = true;
+                        self.insert_pressed_seen = true;
+                    }
+                    egui::Event::Key {
+                        key: Key::Paste,
+                        pressed: true,
+                        ..
+                    } => {
+                        saw_key_press = true;
+                        self.paste_key_pressed_seen = true;
+                    }
+                    egui::Event::Key {
+                        key: Key::V,
+                        pressed: false,
+                        modifiers: ev_mod,
+                        ..
+                    } => {
+                        #[cfg(all(target_os = "windows", not(test)))]
+                        if self.win_fired_pending_release {
+                            self.win_fired_pending_release = false;
+                            continue;
+                        }
+                        if self.v_pressed_seen {
+                            self.v_pressed_seen = false;
+                        } else if self.last_paste_event_time.is_some_and(|t| now - t <= 0.8) {
+                            self.last_paste_event_time = None;
+                        } else if focused
+                            && !ev_mod.alt
+                            && !modifiers.alt
+                            && (ev_mod.command
+                                || modifiers.command
+                                || self.last_command_time.is_some_and(|t| now - t <= 0.6))
+                        {
+                            self.triggered_this_frame = true;
+                        }
+                    }
+                    egui::Event::Key {
+                        key: Key::Paste,
+                        pressed: false,
+                        ..
+                    } => {
+                        #[cfg(all(target_os = "windows", not(test)))]
+                        if self.win_fired_pending_release {
+                            self.win_fired_pending_release = false;
+                            continue;
+                        }
+                        if self.paste_key_pressed_seen {
+                            self.paste_key_pressed_seen = false;
+                        } else if self.last_paste_event_time.is_some_and(|t| now - t <= 0.8) {
+                            self.last_paste_event_time = None;
+                        } else if focused {
+                            self.triggered_this_frame = true;
+                        }
+                    }
+                    egui::Event::Key {
+                        key: Key::Insert,
+                        pressed: false,
+                        modifiers: ev_mod,
+                        ..
+                    } => {
+                        #[cfg(all(target_os = "windows", not(test)))]
+                        if self.win_fired_pending_release {
+                            self.win_fired_pending_release = false;
+                            continue;
+                        }
+                        if self.insert_pressed_seen {
+                            self.insert_pressed_seen = false;
+                        } else if self.last_paste_event_time.is_some_and(|t| now - t <= 0.8) {
+                            self.last_paste_event_time = None;
+                        } else if cfg!(target_os = "windows")
+                            && focused
+                            && !ev_mod.ctrl
+                            && !ev_mod.alt
+                            && (ev_mod.shift
+                                || modifiers.shift
+                                || self.last_shift_time.is_some_and(|t| now - t <= 0.6))
+                        {
+                            self.triggered_this_frame = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        // Windows 原生即时检测：不依赖 winit focused 或 WM_KEYUP 时序，按下 Ctrl+V 即触发。
+        #[cfg(all(target_os = "windows", not(test)))]
+        if !window_lost_focus {
+            let down_now = windows_paste_combo_down();
+            if down_now && !self.win_paste_combo_down && !saw_paste_event && !saw_key_press {
+                self.triggered_this_frame = true;
+                self.win_fired_pending_release = true;
+            }
+            self.win_paste_combo_down = down_now;
+        }
+        #[cfg(not(all(target_os = "windows", not(test))))]
+        {
+            let _ = (saw_paste_event, saw_key_press, window_lost_focus);
+        }
+    }
+
+    /// 取出并清零本帧的无文本粘贴快捷键触发标记。
+    pub(crate) fn take_empty_paste_shortcut(&mut self) -> bool {
+        let hit = self.triggered_this_frame;
+        self.triggered_this_frame = false;
+        hit
+    }
+}
+
+/// 在 Windows 非测试环境下直接查询当前进程前台窗口是否正在按下 `Ctrl+V` 或 `Shift+Insert`。
+#[cfg(all(target_os = "windows", not(test)))]
+fn windows_paste_combo_down() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetForegroundWindow() -> *mut core::ffi::c_void;
+        fn GetWindowThreadProcessId(hwnd: *mut core::ffi::c_void, process_id: *mut u32) -> u32;
+        fn GetKeyState(n_virt_key: i32) -> i16;
+    }
+    const VK_SHIFT: i32 = 0x10;
+    const VK_CONTROL: i32 = 0x11;
+    const VK_MENU: i32 = 0x12;
+    const VK_INSERT: i32 = 0x2D;
+    const VK_V: i32 = 0x56;
+    // SAFETY：调用标准 Win32 只读窗口/按键状态 API。
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(fg, &mut pid);
+        if pid != std::process::id() {
+            return false;
+        }
+        let ctrl_down = GetKeyState(VK_CONTROL) < 0;
+        let alt_down = GetKeyState(VK_MENU) < 0;
+        let shift_down = GetKeyState(VK_SHIFT) < 0;
+        let v_down = GetKeyState(VK_V) < 0;
+        let ins_down = GetKeyState(VK_INSERT) < 0;
+        (ctrl_down && !alt_down && v_down) || (shift_down && !ctrl_down && !alt_down && ins_down)
+    }
+}
+
 impl FreemindApp {
     // -----------------------------------------------------------------------
     // 快捷键与系统剪贴板事件
     // -----------------------------------------------------------------------
 
+    /// 显式“粘贴图片”入口（供编辑菜单与画布右键菜单调用）。
+    pub(crate) fn paste_image_only(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, crate::i18n::trc("粘贴图片")) {
+            return;
+        }
+        match self.try_paste_clipboard_image_detailed(ctx) {
+            super::attributes::ClipboardImagePasteOutcome::Pasted
+            | super::attributes::ClipboardImagePasteOutcome::HandledWithError => {}
+            super::attributes::ClipboardImagePasteOutcome::NoImage => {
+                let msg = if let Some(summary) = crate::media::clipboard_format_summary() {
+                    crate::ui_fmt!("剪贴板中未检测到可粘贴的图片（当前剪贴板格式：{summary}）")
+                } else {
+                    crate::i18n::trc("剪贴板中未检测到可粘贴的图片").to_string()
+                };
+                self.set_status(ctx, msg);
+            }
+        }
+    }
+
+    /// 统一的非文本事件粘贴入口：优先尝试剪贴板图片/图片文件，再回退内部节点剪贴板与系统纯文本。
+    pub(crate) fn paste_from_clipboard_or_internal(&mut self, ctx: &Context) {
+        if !self.ensure_writable(ctx, crate::i18n::trc("粘贴节点")) {
+            return;
+        }
+        match self.try_paste_clipboard_image_detailed(ctx) {
+            super::attributes::ClipboardImagePasteOutcome::Pasted
+            | super::attributes::ClipboardImagePasteOutcome::HandledWithError => return,
+            super::attributes::ClipboardImagePasteOutcome::NoImage => {}
+        }
+        if !self.clipboard.is_empty() || self.clipboard_text.is_some() {
+            self.paste_into_selected(ctx, None);
+            return;
+        }
+        if let Some(text) = crate::media::clipboard_text() {
+            let paths = crate::media::parse_clipboard_image_paths(&text);
+            if !paths.is_empty() {
+                let items = paths
+                    .into_iter()
+                    .map(crate::media::ClipboardImageItem::FilePath)
+                    .collect();
+                let _ = self.insert_clipboard_images_into_selected(items, ctx);
+                return;
+            }
+            self.paste_into_selected(ctx, Some(&text));
+            return;
+        }
+        if let Some(summary) = crate::media::clipboard_format_summary() {
+            self.set_status(
+                ctx,
+                crate::ui_fmt!("剪贴板为空或无可用图片/文本（当前剪贴板格式：{summary}）"),
+            );
+        } else {
+            self.paste_into_selected(ctx, None);
+        }
+    }
+
     pub(crate) fn handle_shortcuts(&mut self, ctx: &Context) {
+        self.paste_detector.sync_frame(ctx);
         // N-01：样式模式管理窗口打开时屏蔽画布/全局快捷键，避免编辑名称时误应用样式。
         if crate::patterns::manager_is_open(ctx) {
             return;
@@ -36,13 +326,28 @@ impl FreemindApp {
             })
         });
         if let Some(text) = paste_event {
-            // T29：文字剪贴板始终优先（不回退为图片）；只有没有文字时才尝试截图。
+            // T29：若剪贴板文本本身就是本地存在的图片文件路径（含引号 / file://），直接作为图片插入。
+            let paths = crate::media::parse_clipboard_image_paths(&text);
+            if !paths.is_empty() {
+                let items = paths
+                    .into_iter()
+                    .map(crate::media::ClipboardImageItem::FilePath)
+                    .collect();
+                let _ = self.insert_clipboard_images_into_selected(items, ctx);
+                return;
+            }
+            // T29：文字剪贴板始终优先（不回退为图片）；只有没有文字时才尝试截图/图片文件。
             let mode = crate::media::choose_clipboard_paste(Some(&text), true);
             let use_text =
                 mode != "image" && (!text.trim().is_empty() || !self.clipboard.is_empty());
-            if !use_text && !self.try_paste_clipboard_image(ctx) {
+            if use_text || !self.try_paste_clipboard_image(ctx) {
                 self.paste_into_selected(ctx, Some(&text));
             }
+            return;
+        }
+        // T29：egui-winit 0.31 在剪贴板无纯文本时会吞掉 Ctrl+V 按下事件，这里在松键时补触发。
+        if self.paste_detector.take_empty_paste_shortcut() {
+            self.paste_from_clipboard_or_internal(ctx);
             return;
         }
         // T16：直接键入/IME 事件优先于本帧的快捷键，避免候选确认 Enter 建新节点。
@@ -196,12 +501,8 @@ impl FreemindApp {
             CommandId::Copy => self.copy_selected(ctx),
             CommandId::CopyText => self.copy_selected_text(ctx),
             CommandId::Paste => {
-                // T29：没有文字时先尝试剪贴板图片（截图通常无文字），无图片再沿用内部子树粘贴。
-                if !self.try_paste_clipboard_image(ctx)
-                    && (!self.clipboard.is_empty() || self.clipboard_text.is_some())
-                {
-                    self.paste_into_selected(ctx, None);
-                }
+                // T29：统一走剪贴板图片/文件 → 内部剪贴板 → 系统纯文本粘贴。
+                self.paste_from_clipboard_or_internal(ctx);
             }
             CommandId::Duplicate => self.duplicate_selected_branch(ctx),
             CommandId::CloneBranch => self.clone_selected_branch(ctx),

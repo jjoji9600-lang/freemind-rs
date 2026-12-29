@@ -30,6 +30,7 @@ use crate::text;
 use crate::theme::{self, CustomMapTheme, MapTheme, NodeAppearance, ThemeMode};
 use crate::undo::UndoStack;
 use eframe::egui::{self, Color32, Context, Key, Pos2, Rect, Vec2};
+pub(crate) use input::ClipboardPasteDetector;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -1131,7 +1132,9 @@ impl AppPrefs {
                 },
                 "minimap_auto_hide" => match parse_bool(value) {
                     Some(b) => prefs.minimap_auto_hide = b,
-                    None => issues.push(crate::ui_fmt!("缩略图自动收起配置无效：{value}（已回退默认）")),
+                    None => issues.push(crate::ui_fmt!(
+                        "缩略图自动收起配置无效：{value}（已回退默认）"
+                    )),
                 },
                 "welcome_shown" => {
                     if let Some(b) = parse_bool(value) {
@@ -1930,6 +1933,8 @@ pub struct FreemindApp {
     pub(crate) clipboard: Vec<Node>,
     /// 上次复制时写入系统剪贴板的文本（用于区分内部无损粘贴还是外部文本粘贴）
     pub(crate) clipboard_text: Option<String>,
+    /// 无文本粘贴快捷键状态机（绕过 egui-winit 0.31 吞掉无文本 Ctrl+V 按下事件的问题）
+    pub(crate) paste_detector: ClipboardPasteDetector,
     pub(crate) undo: UndoStack,
     pub(crate) redo: UndoStack,
     pub(crate) file_path: Option<PathBuf>,
@@ -2144,7 +2149,8 @@ impl FreemindApp {
         // 首次启动且无命令行文件时展示带新手引导节点的导图，之后日常启动默认给干净的中心主题；
         // 无头截图验证时保持引导图且不落盘修改用户偏好。
         let is_screenshot = std::env::var_os("EFRAME_SCREENSHOT_TO").is_some();
-        let show_welcome = (!prefs.welcome_shown && initial_path.is_none()) || (is_screenshot && initial_path.is_none());
+        let show_welcome = (!prefs.welcome_shown && initial_path.is_none())
+            || (is_screenshot && initial_path.is_none());
         let map = if show_welcome {
             if !is_screenshot && !prefs.welcome_shown {
                 prefs.welcome_shown = true;
@@ -2184,6 +2190,7 @@ impl FreemindApp {
             linking_from: None,
             clipboard: Vec::new(),
             clipboard_text: None,
+            paste_detector: ClipboardPasteDetector::default(),
             undo: UndoStack::new(),
             redo: UndoStack::new(),
             file_path: None,
@@ -3196,6 +3203,7 @@ impl eframe::App for FreemindApp {
         }
         self.tick_autosave(ctx);
         self.tick_history(ctx);
+        self.paste_detector.sync_frame(ctx);
         self.handle_screenshot_events(ctx);
         self.handle_close_request(ctx);
         self.update_title(ctx);
@@ -3348,13 +3356,11 @@ fn apply_visuals(ctx: &Context, mode: ThemeMode) {
             v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
             v.widgets.inactive.bg_fill = Color32::from_rgb(0xF1, 0xF5, 0xF9);
             v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0xE2, 0xE8, 0xF0));
-            v.widgets.inactive.fg_stroke =
-                Stroke::new(1.0, Color32::from_rgb(0x1E, 0x29, 0x3B));
+            v.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(0x1E, 0x29, 0x3B));
             v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0xEA, 0xF0, 0xF7);
             v.widgets.hovered.bg_fill = Color32::from_rgb(0xE8, 0xEE, 0xF6);
             v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0xCB, 0xD5, 0xE1));
-            v.widgets.hovered.fg_stroke =
-                Stroke::new(1.0, Color32::from_rgb(0x0F, 0x17, 0x2A));
+            v.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::from_rgb(0x0F, 0x17, 0x2A));
             v.widgets.active.weak_bg_fill = Color32::from_rgb(0xDB, 0xEA, 0xFE);
             v.widgets.active.bg_fill = Color32::from_rgb(0xDB, 0xEA, 0xFE);
             v.widgets.active.bg_stroke = Stroke::new(1.0, theme::SELECTION);

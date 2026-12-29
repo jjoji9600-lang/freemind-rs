@@ -62,8 +62,721 @@ pub fn choose_clipboard_paste(external_text: Option<&str>, has_image: bool) -> &
     }
 }
 
+/// 从系统剪贴板读取到的图片条目（截图/编码位图或文件管理器复制的图片文件）。
+#[derive(Clone, Debug)]
+pub enum ClipboardImageItem {
+    /// 剪贴板图片原始编码字节（PNG / JPEG / GIF / WebP 等，BMP 会转码为 PNG）
+    ImageBytes { name: String, bytes: Vec<u8> },
+    /// 剪贴板文件列表中的本地图片路径（如资源管理器 Ctrl+C 复制的图片文件）
+    FilePath(PathBuf),
+}
+
+/// 裁切 PNG 字节流至 `IEND` chunk 末尾（含 4 字节 CRC），兼容 Windows `GlobalSize()` 尾随 0 填充。
+///
+/// 若输入不是合法 PNG 魔数或未找到完整 `IEND`，原样返回输入切片。
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub fn trim_png_to_iend(bytes: &[u8]) -> &[u8] {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 8 || &bytes[..8] != PNG_SIG {
+        return bytes;
+    }
+    let mut pos = 8usize;
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        let chunk_type = &bytes[pos + 4..pos + 8];
+        let Some(end) = pos
+            .checked_add(12)
+            .and_then(|v| v.checked_add(len))
+            .filter(|&end| end <= bytes.len())
+        else {
+            break;
+        };
+        if chunk_type == b"IEND" {
+            return &bytes[..end];
+        }
+        pos = end;
+    }
+    bytes
+}
+
+/// 把单行剪贴板文本解析为本地图片路径（兼容成对引号与 `file://` URL）。
+fn parse_single_image_path(line: &str) -> Option<PathBuf> {
+    let mut s = line.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        s = s[1..s.len() - 1].trim();
+    }
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    let path_str = if lower.starts_with("file://") {
+        let mut p = percent_decode(&s[7..]);
+        if let Some(rest) = p.strip_prefix("localhost") {
+            p = rest.to_string();
+        }
+        if cfg!(windows)
+            && p.len() >= 3
+            && p.starts_with('/')
+            && p.as_bytes()[1].is_ascii_alphabetic()
+            && p.as_bytes()[2] == b':'
+        {
+            p = p[1..].to_string();
+        }
+        p
+    } else {
+        s.to_string()
+    };
+    let path = PathBuf::from(path_str);
+    if path.is_file() && is_image_path(&path) {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+/// 解析剪贴板纯文本是否为 1 行或多行本地存在的图片文件路径（含引号或 `file://` URL）。
+///
+/// 只有当所有非空行均指向本地存在且受支持的图片文件时才返回路径列表，否则返回空列表。
+pub fn parse_clipboard_image_paths(text: &str) -> Vec<PathBuf> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        let Some(path) = parse_single_image_path(line) else {
+            return Vec::new();
+        };
+        out.push(path);
+    }
+    out
+}
+
+/// 从剪贴板 HTML 片段中提取 `<img src="...">` 对应的图片条目（支持常见位图 data URI 与本地文件）。
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub fn extract_images_from_clipboard_html(html: &str) -> Vec<ClipboardImageItem> {
+    use base64::Engine as _;
+    let mut out = Vec::new();
+    for src in html_image_srcs(html) {
+        let trimmed = src.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("data:") {
+            let Some(comma_idx) = rest.find(',') else {
+                continue;
+            };
+            let header = &rest[..comma_idx];
+            if !header.contains(";base64") {
+                continue;
+            }
+            let mime = header.split(';').next().unwrap_or("").trim();
+            let (name, is_bmp) = match mime {
+                "image/png" => ("screenshot.png", false),
+                "image/jpeg" | "image/jpg" => ("clipboard.jpg", false),
+                "image/gif" => ("clipboard.gif", false),
+                "image/webp" => ("clipboard.webp", false),
+                "image/bmp" | "image/x-ms-bmp" => ("screenshot.png", true),
+                _ => continue,
+            };
+            let payload = &trimmed["data:".len() + comma_idx + 1..];
+            let compact: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(compact.as_bytes())
+            else {
+                continue;
+            };
+            let checked = if !is_bmp {
+                trim_png_to_iend(&bytes)
+            } else {
+                &bytes
+            };
+            let Ok(decoded) = image::load_from_memory(checked) else {
+                continue;
+            };
+            if decoded.width() == 0 || decoded.height() == 0 {
+                continue;
+            }
+            let final_bytes = if is_bmp {
+                let mut png = Vec::new();
+                if decoded
+                    .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                    .is_err()
+                {
+                    continue;
+                }
+                png
+            } else {
+                checked.to_vec()
+            };
+            out.push(ClipboardImageItem::ImageBytes {
+                name: name.to_string(),
+                bytes: final_bytes,
+            });
+        } else if let Some(path) = parse_single_image_path(trimmed) {
+            out.push(ClipboardImageItem::FilePath(path));
+        }
+    }
+    out
+}
+
+/// 将 RGBA 像素数组编码为 PNG 字节流。
+#[cfg(not(target_os = "android"))]
+fn encode_rgba_to_png(width: u32, height: u32, rgba_bytes: Vec<u8>) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))?;
+    if rgba_bytes.len() != expected {
+        return None;
+    }
+    let rgba = image::RgbaImage::from_raw(width, height, rgba_bytes)?;
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(rgba)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .ok()?;
+    Some(out)
+}
+
+/// Windows 原生剪贴板读取实现（零新依赖）：
+/// 覆盖 CF_HDROP、PNG/image/png/WebP/JPEG/JFIF/GIF/BMP、CF_BITMAP(GetDIBits)、CF_DIB、HTML Format。
+#[cfg(target_os = "windows")]
+mod win_clipboard {
+    use super::*;
+    use core::ffi::c_void;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    const CF_BITMAP: u32 = 2;
+    const CF_DIB: u32 = 8;
+    const CF_HDROP: u32 = 15;
+    #[cfg(not(test))]
+    const CF_DIBV5: u32 = 17;
+    #[cfg(not(test))]
+    const CF_UNICODETEXT: u32 = 13;
+    #[cfg(not(test))]
+    const CF_TEXT: u32 = 1;
+    const BI_RGB: u32 = 0;
+    const DIB_RGB_COLORS: u32 = 0;
+    const MAX_DIM: u32 = 16_384;
+    const MAX_PIXELS_BYTES: usize = 256 * 1024 * 1024;
+
+    #[repr(C)]
+    struct BitmapInfoHeader {
+        bi_size: u32,
+        bi_width: i32,
+        bi_height: i32,
+        bi_planes: u16,
+        bi_bit_count: u16,
+        bi_compression: u32,
+        bi_size_image: u32,
+        bi_x_pels_per_meter: i32,
+        bi_y_pels_per_meter: i32,
+        bi_clr_used: u32,
+        bi_clr_important: u32,
+    }
+
+    #[repr(C)]
+    struct BitmapInfo {
+        bmi_header: BitmapInfoHeader,
+        bmi_colors: [u32; 1],
+    }
+
+    #[repr(C)]
+    struct WinBitmap {
+        bm_type: i32,
+        bm_width: i32,
+        bm_height: i32,
+        bm_width_bytes: i32,
+        bm_planes: u16,
+        bm_bits_pixel: u16,
+        bm_bits: *mut c_void,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(hwnd_new_owner: *mut c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn IsClipboardFormatAvailable(format: u32) -> i32;
+        fn GetClipboardData(format: u32) -> *mut c_void;
+        fn RegisterClipboardFormatW(lpsz_format: *const u16) -> u32;
+        #[cfg(not(test))]
+        fn EnumClipboardFormats(format: u32) -> u32;
+        #[cfg(not(test))]
+        fn GetClipboardFormatNameW(format: u32, buf: *mut u16, max_count: i32) -> i32;
+        fn GetDC(hwnd: *mut c_void) -> *mut c_void;
+        fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalLock(hmem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(hmem: *mut c_void) -> i32;
+        fn GlobalSize(hmem: *mut c_void) -> usize;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn GetObjectW(h: *mut c_void, c: i32, pv: *mut c_void) -> i32;
+        fn GetDIBits(
+            hdc: *mut c_void,
+            hbm: *mut c_void,
+            start: u32,
+            clines: u32,
+            lpv_bits: *mut c_void,
+            lpbmi: *mut BitmapInfo,
+            usage: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn DragQueryFileW(hdrop: *mut c_void, i_file: u32, lpsz_file: *mut u16, cch: u32) -> u32;
+    }
+
+    /// RAII 剪贴板锁：打开时最多重试 6 次（兼容截图工具刚写入剪贴板的短暂占用）。
+    struct WinClipboardGuard;
+
+    impl WinClipboardGuard {
+        fn open() -> Option<Self> {
+            for attempt in 0..6 {
+                // SAFETY：传入空窗口句柄打开当前线程剪贴板。
+                if unsafe { OpenClipboard(core::ptr::null_mut()) } != 0 {
+                    return Some(Self);
+                }
+                if attempt + 1 < 6 {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+            }
+            None
+        }
+    }
+
+    impl Drop for WinClipboardGuard {
+        fn drop(&mut self) {
+            // SAFETY：与成功的 OpenClipboard 成对调用。
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
+    fn register_format(name: &str) -> Option<u32> {
+        let mut wide: Vec<u16> = std::ffi::OsStr::new(name).encode_wide().collect();
+        wide.push(0);
+        // SAFETY：wide 以 NUL 结尾。
+        let id = unsafe { RegisterClipboardFormatW(wide.as_ptr()) };
+        if id == 0 {
+            None
+        } else {
+            Some(id)
+        }
+    }
+
+    fn read_clipboard_format_bytes(format: u32) -> Option<Vec<u8>> {
+        // SAFETY：调用方已持有 WinClipboardGuard。
+        unsafe {
+            if IsClipboardFormatAvailable(format) == 0 {
+                return None;
+            }
+            let handle = GetClipboardData(format);
+            if handle.is_null() {
+                return None;
+            }
+            let size = GlobalSize(handle);
+            if size == 0 || size > MAX_PIXELS_BYTES {
+                return None;
+            }
+            let ptr = GlobalLock(handle) as *const u8;
+            if ptr.is_null() {
+                return None;
+            }
+            let bytes = core::slice::from_raw_parts(ptr, size).to_vec();
+            let _ = GlobalUnlock(handle);
+            Some(bytes)
+        }
+    }
+
+    fn read_cf_hdrop() -> Vec<ClipboardImageItem> {
+        let mut out = Vec::new();
+        // SAFETY：调用方已持有 WinClipboardGuard。
+        unsafe {
+            if IsClipboardFormatAvailable(CF_HDROP) == 0 {
+                return out;
+            }
+            let hdrop = GetClipboardData(CF_HDROP);
+            if hdrop.is_null() {
+                return out;
+            }
+            let count = DragQueryFileW(hdrop, u32::MAX, core::ptr::null_mut(), 0);
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, core::ptr::null_mut(), 0);
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; len as usize + 1];
+                let got = DragQueryFileW(hdrop, i, buf.as_mut_ptr(), buf.len() as u32);
+                if got == 0 {
+                    continue;
+                }
+                let path = PathBuf::from(OsString::from_wide(&buf[..got as usize]));
+                if path.is_file() && is_image_path(&path) {
+                    out.push(ClipboardImageItem::FilePath(path));
+                }
+            }
+        }
+        out
+    }
+
+    fn read_encoded_images() -> Option<ClipboardImageItem> {
+        const FORMATS: &[(&str, &str, bool)] = &[
+            ("PNG", "screenshot.png", false),
+            ("image/png", "screenshot.png", false),
+            ("image/webp", "clipboard.webp", false),
+            ("WEBP", "clipboard.webp", false),
+            ("image/jpeg", "clipboard.jpg", false),
+            ("JFIF", "clipboard.jpg", false),
+            ("JPEG", "clipboard.jpg", false),
+            ("image/gif", "clipboard.gif", false),
+            ("GIF", "clipboard.gif", false),
+            ("image/bmp", "screenshot.png", true),
+        ];
+        for &(fmt_name, file_name, is_bmp) in FORMATS {
+            let Some(fmt_id) = register_format(fmt_name) else {
+                continue;
+            };
+            let Some(raw) = read_clipboard_format_bytes(fmt_id) else {
+                continue;
+            };
+            let slice = if file_name == "screenshot.png" && !is_bmp {
+                trim_png_to_iend(&raw)
+            } else {
+                raw.as_slice()
+            };
+            let Ok(decoded) = image::load_from_memory(slice) else {
+                continue;
+            };
+            if decoded.width() == 0 || decoded.height() == 0 {
+                continue;
+            }
+            let bytes = if is_bmp {
+                let mut png = Vec::new();
+                if decoded
+                    .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                    .is_err()
+                {
+                    continue;
+                }
+                png
+            } else {
+                slice.to_vec()
+            };
+            return Some(ClipboardImageItem::ImageBytes {
+                name: file_name.to_string(),
+                bytes,
+            });
+        }
+        None
+    }
+
+    fn read_cf_bitmap_png() -> Option<ClipboardImageItem> {
+        // SAFETY：调用方已持有 WinClipboardGuard。
+        unsafe {
+            if IsClipboardFormatAvailable(CF_BITMAP) == 0 {
+                return None;
+            }
+            let hbm = GetClipboardData(CF_BITMAP);
+            if hbm.is_null() {
+                return None;
+            }
+            let mut bm = WinBitmap {
+                bm_type: 0,
+                bm_width: 0,
+                bm_height: 0,
+                bm_width_bytes: 0,
+                bm_planes: 0,
+                bm_bits_pixel: 0,
+                bm_bits: core::ptr::null_mut(),
+            };
+            let got = GetObjectW(
+                hbm,
+                core::mem::size_of::<WinBitmap>() as i32,
+                (&mut bm as *mut WinBitmap).cast(),
+            );
+            if got == 0 || bm.bm_width <= 0 || bm.bm_height <= 0 {
+                return None;
+            }
+            let w = bm.bm_width as u32;
+            let h = bm.bm_height as u32;
+            if w > MAX_DIM || h > MAX_DIM {
+                return None;
+            }
+            let total = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+            if total > MAX_PIXELS_BYTES {
+                return None;
+            }
+            let hdc = GetDC(core::ptr::null_mut());
+            if hdc.is_null() {
+                return None;
+            }
+            let mut bmi = BitmapInfo {
+                bmi_header: BitmapInfoHeader {
+                    bi_size: core::mem::size_of::<BitmapInfoHeader>() as u32,
+                    bi_width: bm.bm_width,
+                    // 负高度请求自顶向下的 RGB 像素行顺序。
+                    bi_height: -bm.bm_height,
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: BI_RGB,
+                    bi_size_image: total as u32,
+                    bi_x_pels_per_meter: 0,
+                    bi_y_pels_per_meter: 0,
+                    bi_clr_used: 0,
+                    bi_clr_important: 0,
+                },
+                bmi_colors: [0],
+            };
+            let mut bgra = vec![0u8; total];
+            let lines = GetDIBits(
+                hdc,
+                hbm,
+                0,
+                h,
+                bgra.as_mut_ptr().cast(),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+            let _ = ReleaseDC(core::ptr::null_mut(), hdc);
+            if lines <= 0 {
+                return None;
+            }
+            let all_alpha_zero = bgra.chunks_exact(4).all(|px| px[3] == 0);
+            for px in bgra.chunks_exact_mut(4) {
+                px.swap(0, 2); // BGRA -> RGBA
+                if all_alpha_zero {
+                    px[3] = 255;
+                }
+            }
+            let png = encode_rgba_to_png(w, h, bgra)?;
+            Some(ClipboardImageItem::ImageBytes {
+                name: "screenshot.png".to_string(),
+                bytes: png,
+            })
+        }
+    }
+
+    fn read_cf_dib_png() -> Option<ClipboardImageItem> {
+        let dib = read_clipboard_format_bytes(CF_DIB)?;
+        if dib.len() < 40 {
+            return None;
+        }
+        let header_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]) as usize;
+        if header_size < 40 || header_size > dib.len() {
+            return None;
+        }
+        let bit_count = u16::from_le_bytes([dib[14], dib[15]]);
+        let compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
+        let clr_used = u32::from_le_bytes([dib[32], dib[33], dib[34], dib[35]]) as usize;
+        let palette_bytes = if clr_used > 0 {
+            clr_used.saturating_mul(4)
+        } else if bit_count <= 8 {
+            (1usize << bit_count).saturating_mul(4)
+        } else if compression == 3 && header_size == 40 {
+            // BI_BITFIELDS 额外 3 个 DWORD 掩码
+            12
+        } else {
+            0
+        };
+        let off_bits = 14usize
+            .checked_add(header_size)?
+            .checked_add(palette_bytes)?;
+        let file_size = 14usize.checked_add(dib.len())?;
+        let mut bmp = Vec::with_capacity(file_size);
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&(file_size as u32).to_le_bytes());
+        bmp.extend_from_slice(&0u16.to_le_bytes());
+        bmp.extend_from_slice(&0u16.to_le_bytes());
+        bmp.extend_from_slice(&(off_bits as u32).to_le_bytes());
+        bmp.extend_from_slice(&dib);
+        let decoded = image::load_from_memory(&bmp).ok()?;
+        let mut png = Vec::new();
+        decoded
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .ok()?;
+        Some(ClipboardImageItem::ImageBytes {
+            name: "screenshot.png".to_string(),
+            bytes: png,
+        })
+    }
+
+    fn read_html_images() -> Vec<ClipboardImageItem> {
+        let Some(fmt_id) = register_format("HTML Format") else {
+            return Vec::new();
+        };
+        let Some(bytes) = read_clipboard_format_bytes(fmt_id) else {
+            return Vec::new();
+        };
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        let html = String::from_utf8_lossy(&bytes[..end]);
+        extract_images_from_clipboard_html(&html)
+    }
+
+    /// 按可靠性顺序读取 Windows 剪贴板图片。
+    pub(super) fn read_images() -> Vec<ClipboardImageItem> {
+        if let Some(_guard) = WinClipboardGuard::open() {
+            let files = read_cf_hdrop();
+            if !files.is_empty() {
+                return files;
+            }
+            if let Some(item) = read_encoded_images() {
+                return vec![item];
+            }
+            if let Some(item) = read_cf_bitmap_png() {
+                return vec![item];
+            }
+            if let Some(item) = read_cf_dib_png() {
+                return vec![item];
+            }
+            let html_imgs = read_html_images();
+            if !html_imgs.is_empty() {
+                return html_imgs;
+            }
+        }
+        // 最终兜底：arboard 读图（兼容其他边缘编码）。
+        if let Ok(mut clipboard) = arboard::Clipboard::new() {
+            if let Ok(img) = clipboard.get_image() {
+                if let Some(png) =
+                    encode_rgba_to_png(img.width as u32, img.height as u32, img.bytes.into_owned())
+                {
+                    return vec![ClipboardImageItem::ImageBytes {
+                        name: "screenshot.png".to_string(),
+                        bytes: png,
+                    }];
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    /// 返回当前 Windows 剪贴板前 6 个可用格式名（仅格式名，不含任何内容），用于无图诊断。
+    #[cfg(not(test))]
+    pub(super) fn format_summary() -> Option<String> {
+        let _guard = WinClipboardGuard::open()?;
+        let mut names = Vec::new();
+        let mut fmt = 0u32;
+        for _ in 0..64 {
+            // SAFETY：调用方已持有 WinClipboardGuard。
+            fmt = unsafe { EnumClipboardFormats(fmt) };
+            if fmt == 0 {
+                break;
+            }
+            let name = match fmt {
+                CF_TEXT => "CF_TEXT".to_string(),
+                CF_BITMAP => "CF_BITMAP".to_string(),
+                CF_DIB => "CF_DIB".to_string(),
+                CF_UNICODETEXT => "CF_UNICODETEXT".to_string(),
+                CF_HDROP => "CF_HDROP".to_string(),
+                CF_DIBV5 => "CF_DIBV5".to_string(),
+                _ => {
+                    let mut buf = [0u16; 128];
+                    let len =
+                        unsafe { GetClipboardFormatNameW(fmt, buf.as_mut_ptr(), buf.len() as i32) };
+                    if len > 0 {
+                        OsString::from_wide(&buf[..len as usize])
+                            .to_string_lossy()
+                            .to_string()
+                    } else {
+                        format!("format#{fmt}")
+                    }
+                }
+            };
+            if !names.contains(&name) {
+                names.push(name);
+            }
+            if names.len() >= 6 {
+                break;
+            }
+        }
+        if names.is_empty() {
+            None
+        } else {
+            Some(names.join(", "))
+        }
+    }
+}
+
+/// 读取系统剪贴板中的图片条目：优先读取文件列表中的本地图片文件（保留原格式与文件名），
+/// 否则读取剪贴板常见图片格式与位图（PNG / JPEG / GIF / WebP / BMP / DIB / HTML img）。
+#[cfg(target_os = "windows")]
+pub fn clipboard_images() -> Vec<ClipboardImageItem> {
+    win_clipboard::read_images()
+}
+
+/// 读取系统剪贴板中的图片条目：优先读取文件列表中的本地图片文件（保留原格式与文件名），
+/// 否则读取剪贴板位图并编码为 PNG；没有图片或读取失败返回空列表。
+#[cfg(all(not(target_os = "android"), not(target_os = "windows")))]
+pub fn clipboard_images() -> Vec<ClipboardImageItem> {
+    // 仅在桌面构建使用 arboard（已在 egui-winit 依赖图中，MIT/Apache-2.0）。
+    let Ok(mut clipboard) = arboard::Clipboard::new() else {
+        return Vec::new();
+    };
+    // 1. 优先处理文件管理器 Ctrl+C 复制的图片文件列表。
+    if let Ok(files) = clipboard.get().file_list() {
+        let images: Vec<ClipboardImageItem> = files
+            .into_iter()
+            .filter(|p| p.is_file() && is_image_path(p))
+            .map(ClipboardImageItem::FilePath)
+            .collect();
+        if !images.is_empty() {
+            return images;
+        }
+    }
+    // 2. 回退到剪贴板位图（截图工具 / 浏览器复制图片等）。
+    let img = match clipboard.get_image() {
+        Ok(img) => img,
+        Err(arboard::Error::ContentNotAvailable) => return Vec::new(),
+        Err(_) => return Vec::new(),
+    };
+    let Some(out) = encode_rgba_to_png(img.width as u32, img.height as u32, img.bytes.into_owned())
+    else {
+        return Vec::new();
+    };
+    vec![ClipboardImageItem::ImageBytes {
+        name: "screenshot.png".to_string(),
+        bytes: out,
+    }]
+}
+
+/// Android 暂无剪贴板图片后端：返回空列表，文字粘贴行为不受影响。
+#[cfg(target_os = "android")]
+pub fn clipboard_images() -> Vec<ClipboardImageItem> {
+    Vec::new()
+}
+
+/// 返回当前剪贴板可用格式名摘要（仅 Windows 非测试环境，不含任何剪贴板内容）。
+#[cfg(all(target_os = "windows", not(test)))]
+pub fn clipboard_format_summary() -> Option<String> {
+    win_clipboard::format_summary()
+}
+
+/// 非 Windows 或测试环境不读取宿主机剪贴板格式摘要。
+#[cfg(any(not(target_os = "windows"), test))]
+pub fn clipboard_format_summary() -> Option<String> {
+    None
+}
+
 /// 读取系统剪贴板中的图片并编码为 PNG；没有图片或读取失败返回 `None`。
 #[cfg(not(target_os = "android"))]
+#[allow(dead_code)]
 pub fn clipboard_image_png() -> Option<Vec<u8>> {
     // 仅在桌面构建使用 arboard（已在 egui-winit 依赖图中，MIT/Apache-2.0）。
     let mut clipboard = arboard::Clipboard::new().ok()?;
@@ -86,7 +799,26 @@ pub fn clipboard_image_png() -> Option<Vec<u8>> {
 
 /// Android 暂无剪贴板图片后端：返回 `None`，文字粘贴行为不受影响。
 #[cfg(target_os = "android")]
+#[allow(dead_code)]
 pub fn clipboard_image_png() -> Option<Vec<u8>> {
+    None
+}
+
+/// 读取系统剪贴板中的纯文本（统一 `\r\n` 为 `\n`）；空白、非桌面或测试环境返回 `None`。
+#[cfg(all(not(target_os = "android"), not(test)))]
+pub fn clipboard_text() -> Option<String> {
+    let mut clipboard = arboard::Clipboard::new().ok()?;
+    let text = clipboard.get_text().ok()?.replace("\r\n", "\n");
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// Android 或测试环境不读取宿主机系统剪贴板文本，避免污染单元测试。
+#[cfg(any(target_os = "android", test))]
+pub fn clipboard_text() -> Option<String> {
     None
 }
 

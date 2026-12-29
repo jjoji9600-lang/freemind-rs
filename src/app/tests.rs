@@ -48,6 +48,7 @@ fn test_app() -> FreemindApp {
         linking_from: None,
         clipboard: Vec::new(),
         clipboard_text: None,
+        paste_detector: ClipboardPasteDetector::default(),
         undo: UndoStack::new(),
         redo: UndoStack::new(),
         file_path: None,
@@ -6077,7 +6078,10 @@ fn ux_新偏好序列化往返与新建空白和入门引导分离() {
     prefs.minimap_auto_hide = false;
     prefs.welcome_shown = true;
     let (parsed, issues) = AppPrefs::from_text_report(&prefs.to_text());
-    assert!(issues.is_empty(), "新增偏好序列化后解析不应产生问题: {issues:?}");
+    assert!(
+        issues.is_empty(),
+        "新增偏好序列化后解析不应产生问题: {issues:?}"
+    );
     assert!(!parsed.show_dot_grid);
     assert!(parsed.wheel_pan);
     assert!(!parsed.minimap_auto_hide);
@@ -6107,4 +6111,477 @@ fn ux_新偏好序列化往返与新建空白和入门引导分离() {
         "小图适应窗口不应放大超过 105%，实际 {}",
         fit.zoom
     );
+}
+
+fn paste_test_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+    let img = image::RgbaImage::from_fn(w, h, |_, _| image::Rgba(rgba));
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .unwrap();
+    out
+}
+
+fn run_detector_step(
+    ctx: &Context,
+    det: &mut ClipboardPasteDetector,
+    time: f64,
+    focused: bool,
+    modifiers: egui::Modifiers,
+    events: Vec<egui::Event>,
+) -> bool {
+    let raw = egui::RawInput {
+        time: Some(time),
+        focused,
+        modifiers,
+        events,
+        ..Default::default()
+    };
+    let mut triggered = false;
+    let _ = ctx.run(raw, |ctx| {
+        det.sync_frame(ctx);
+        triggered = det.take_empty_paste_shortcut();
+    });
+    triggered
+}
+
+#[test]
+fn t29_剪贴板粘贴快捷键检测器状态机() {
+    let ctx = Context::default();
+    let mut det = ClipboardPasteDetector::default();
+    let ctrl = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    };
+    let shift = egui::Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    let none = egui::Modifiers::NONE;
+
+    // 1. 纯图片 Ctrl+V：先松 V（Ctrl 仍按下）
+    assert!(run_detector_step(
+        &ctx,
+        &mut det,
+        1.0,
+        true,
+        ctrl,
+        vec![egui::Event::Key {
+            key: Key::V,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: ctrl,
+        }],
+    ));
+
+    // 2. 纯图片 Ctrl+V：先松 Ctrl 再松 V（利用 last_command_time 窗口）
+    assert!(!run_detector_step(&ctx, &mut det, 2.0, true, ctrl, vec![]));
+    assert!(run_detector_step(
+        &ctx,
+        &mut det,
+        2.2,
+        true,
+        none,
+        vec![egui::Event::Key {
+            key: Key::V,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: none,
+        }],
+    ));
+
+    // 3. 连续两次 Ctrl+V 每次均触发
+    assert!(run_detector_step(
+        &ctx,
+        &mut det,
+        3.0,
+        true,
+        ctrl,
+        vec![egui::Event::Key {
+            key: Key::V,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: ctrl,
+        }],
+    ));
+    assert!(run_detector_step(
+        &ctx,
+        &mut det,
+        3.3,
+        true,
+        ctrl,
+        vec![egui::Event::Key {
+            key: Key::V,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: ctrl,
+        }],
+    ));
+
+    // 4. 普通输入 v（有按下事件）不误触发
+    assert!(!run_detector_step(
+        &ctx,
+        &mut det,
+        4.0,
+        true,
+        none,
+        vec![egui::Event::Key {
+            key: Key::V,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: none,
+        }],
+    ));
+    assert!(!run_detector_step(
+        &ctx,
+        &mut det,
+        4.1,
+        true,
+        none,
+        vec![egui::Event::Key {
+            key: Key::V,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: none,
+        }],
+    ));
+
+    // 5. 有文本 Event::Paste 后松 V 不二次触发
+    assert!(!run_detector_step(
+        &ctx,
+        &mut det,
+        5.0,
+        true,
+        ctrl,
+        vec![egui::Event::Paste("hello".to_string())],
+    ));
+    assert!(!run_detector_step(
+        &ctx,
+        &mut det,
+        5.1,
+        true,
+        ctrl,
+        vec![egui::Event::Key {
+            key: Key::V,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: ctrl,
+        }],
+    ));
+
+    // 6. 窗口失焦清状态，之后孤立松 V 不误触发
+    assert!(!run_detector_step(&ctx, &mut det, 6.0, true, ctrl, vec![]));
+    assert!(!run_detector_step(
+        &ctx,
+        &mut det,
+        6.1,
+        false,
+        none,
+        vec![egui::Event::WindowFocused(false)],
+    ));
+    assert!(!run_detector_step(
+        &ctx,
+        &mut det,
+        6.2,
+        true,
+        none,
+        vec![egui::Event::Key {
+            key: Key::V,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: none,
+        }],
+    ));
+
+    // 7. Windows 下 Shift+Insert 松开触发无文本粘贴
+    let shift_insert = run_detector_step(
+        &ctx,
+        &mut det,
+        7.0,
+        true,
+        shift,
+        vec![egui::Event::Key {
+            key: Key::Insert,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: shift,
+        }],
+    );
+    assert_eq!(shift_insert, cfg!(target_os = "windows"));
+}
+
+#[test]
+fn t29_handle_shortcuts外部文本粘贴回归() {
+    let ctx = Context::default();
+    let mut app = test_app();
+    let root = app.map.root.id;
+    app.select_only(root);
+    let before = app.map.total_nodes();
+
+    run_shortcuts(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Paste("- A\n  - B".to_string())],
+        egui::Modifiers::NONE,
+    );
+
+    assert_eq!(app.map.total_nodes(), before + 2);
+    let a = app
+        .map
+        .root
+        .children
+        .iter()
+        .find(|n| n.text == "A")
+        .expect("应插入外部文本节点 A");
+    assert_eq!(a.children.len(), 1);
+    assert_eq!(a.children[0].text, "B");
+}
+
+#[test]
+fn t29_批量粘贴图片条目与只读保护() {
+    let ctx = Context::default();
+    let dir = t15_dir("paste-batch-images");
+    let map_path = dir.join("map.mm");
+    let p1 = dir.join("one.png");
+    let p2 = dir.join("two.png");
+    std::fs::write(&p1, paste_test_png(4, 4, [255, 0, 0, 255])).unwrap();
+    std::fs::write(&p2, paste_test_png(6, 5, [0, 255, 0, 255])).unwrap();
+
+    let mut app = test_app();
+    app.file_path = Some(map_path);
+    let root = app.map.root.id;
+    app.select_only(root);
+
+    let items = vec![
+        crate::media::ClipboardImageItem::ImageBytes {
+            name: "shot.png".to_string(),
+            bytes: paste_test_png(3, 3, [0, 0, 255, 255]),
+        },
+        crate::media::ClipboardImageItem::FilePath(p1.clone()),
+        crate::media::ClipboardImageItem::FilePath(p2.clone()),
+    ];
+    assert!(app.insert_clipboard_images_into_selected(items, &ctx));
+    assert_eq!(app.undo.len(), 1);
+    let html = app.map.find(root).unwrap().rich_html.clone().unwrap();
+    assert_eq!(html.matches("<img ").count(), 3);
+    assert!(app.status.contains("已粘贴 3 张图片"));
+
+    // 只读模式拒绝写入且不改变节点/磁盘文件数
+    let images_dir = dir.join("images");
+    let count_before = std::fs::read_dir(&images_dir).unwrap().count();
+    let html_before = html.clone();
+    app.prefs.read_only = true;
+    assert!(!app.insert_clipboard_images_into_selected(
+        vec![crate::media::ClipboardImageItem::FilePath(p1)],
+        &ctx
+    ));
+    assert_eq!(
+        app.map.find(root).unwrap().rich_html.as_deref(),
+        Some(html_before.as_str())
+    );
+    assert_eq!(
+        std::fs::read_dir(&images_dir).unwrap().count(),
+        count_before
+    );
+}
+
+#[test]
+fn t29_行内编辑贴图保留新建节点与已有文字() {
+    let ctx = Context::default();
+    let mut app = test_app();
+    let root = app.map.root.id;
+    app.select_only(root);
+
+    // 1. 按 Tab 新建空子节点处于行内编辑时直接贴图，节点不被回滚删除，撤销一次可撤回
+    let before_nodes = app.map.total_nodes();
+    app.add_child_node(&ctx);
+    let new_id = app.editing.as_ref().expect("应进入新建节点编辑态").id;
+    let edit_id = egui::Id::new((app.current_pane_key(), "inline_node_editor", new_id));
+    assert!(app.paste_clipboard_images_into_editing(
+        String::new(),
+        edit_id,
+        vec![crate::media::ClipboardImageItem::ImageBytes {
+            name: "shot.png".to_string(),
+            bytes: paste_test_png(8, 6, [10, 20, 30, 255]),
+        }],
+        &ctx,
+    ));
+    assert!(app.editing.is_none());
+    assert_eq!(app.map.total_nodes(), before_nodes + 1);
+    assert_eq!(app.undo.len(), 1);
+    let html = app.map.find(new_id).unwrap().rich_html.as_deref().unwrap();
+    assert!(html.contains("<img "));
+    assert!(html.contains("pending-image://"));
+
+    app.do_undo(&ctx);
+    assert_eq!(app.map.total_nodes(), before_nodes);
+
+    // 2. 已有文字节点编辑时贴图保留文字并追加图片，压入 1 次撤销
+    let child = app.map.add_child(root, "初始标题", None).unwrap();
+    app.select_only(child);
+    let prev_dirty = app.dirty;
+    app.start_edit(child, false, prev_dirty);
+    let edit_id2 = egui::Id::new((app.current_pane_key(), "inline_node_editor", child));
+    assert!(app.paste_clipboard_images_into_editing(
+        "修改后的标题".to_string(),
+        edit_id2,
+        vec![crate::media::ClipboardImageItem::ImageBytes {
+            name: "shot2.png".to_string(),
+            bytes: paste_test_png(5, 5, [40, 50, 60, 255]),
+        }],
+        &ctx,
+    ));
+    assert!(app.editing.is_none());
+    assert_eq!(app.undo.len(), 1);
+    let html2 = app.map.find(child).unwrap().rich_html.as_deref().unwrap();
+    assert!(html2.contains("修改后的标题"));
+    assert!(html2.contains("<img "));
+}
+
+#[test]
+fn t29_裁切png尾随填充并正常解码() {
+    let raw = paste_test_png(4, 3, [12, 34, 56, 255]);
+    let mut padded = raw.clone();
+    padded.extend_from_slice(&[0u8; 37]);
+    let trimmed = crate::media::trim_png_to_iend(&padded);
+    assert_eq!(trimmed.len(), raw.len());
+    let decoded = image::load_from_memory(trimmed).expect("裁切后的 PNG 应正常解码");
+    assert_eq!((decoded.width(), decoded.height()), (4, 3));
+    // 非 PNG 数据原样返回
+    let not_png = b"hello world";
+    assert_eq!(crate::media::trim_png_to_iend(not_png), not_png);
+}
+
+#[test]
+fn t29_解析剪贴板本地图片路径与拒绝普通文本() {
+    let dir = t15_dir("parse-clipboard-img-paths");
+    let p1 = dir.join("a.png");
+    let p2 = dir.join("b.jpg");
+    let txt = dir.join("note.txt");
+    std::fs::write(&p1, paste_test_png(2, 2, [1, 2, 3, 255])).unwrap();
+    std::fs::write(&p2, b"fake-jpg-placeholder").unwrap();
+    std::fs::write(&txt, b"hello").unwrap();
+
+    // 单行普通路径
+    assert_eq!(
+        crate::media::parse_clipboard_image_paths(&p1.to_string_lossy()),
+        vec![p1.clone()]
+    );
+    // 带双引号路径
+    let quoted = format!("\"{}\"", p1.to_string_lossy());
+    assert_eq!(
+        crate::media::parse_clipboard_image_paths(&quoted),
+        vec![p1.clone()]
+    );
+    // file:// URL（Windows / Unix 通用规范化）
+    let p1_slash = p1.to_string_lossy().replace('\\', "/");
+    let file_url = if p1_slash.starts_with('/') {
+        format!("file://{p1_slash}")
+    } else {
+        format!("file:///{p1_slash}")
+    };
+    assert_eq!(
+        crate::media::parse_clipboard_image_paths(&file_url),
+        vec![p1.clone()]
+    );
+    // 多行全部为图片
+    let multi = format!("{}\n{}\n", p1.to_string_lossy(), p2.to_string_lossy());
+    assert_eq!(
+        crate::media::parse_clipboard_image_paths(&multi),
+        vec![p1, p2]
+    );
+    // 拒绝非图片、不存在路径、普通文本
+    assert!(crate::media::parse_clipboard_image_paths(&txt.to_string_lossy()).is_empty());
+    assert!(crate::media::parse_clipboard_image_paths("普通文字节点").is_empty());
+    assert!(
+        crate::media::parse_clipboard_image_paths(&dir.join("missing.png").to_string_lossy())
+            .is_empty()
+    );
+}
+
+#[test]
+fn t29_从剪贴板html提取data_uri和本地图片() {
+    use base64::Engine as _;
+    let dir = t15_dir("clipboard-html-images");
+    let local = dir.join("local.png");
+    let png = paste_test_png(3, 2, [200, 100, 50, 255]);
+    std::fs::write(&local, &png).unwrap();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    let local_slash = local.to_string_lossy().replace('\\', "/");
+    let file_url = if local_slash.starts_with('/') {
+        format!("file://{local_slash}")
+    } else {
+        format!("file:///{local_slash}")
+    };
+    let html = format!(
+        r#"<html><body><img src="data:image/png;base64,{b64}"/><img src="{file_url}"/></body></html>"#
+    );
+    let items = crate::media::extract_images_from_clipboard_html(&html);
+    assert_eq!(items.len(), 2);
+    assert!(matches!(
+        &items[0],
+        crate::media::ClipboardImageItem::ImageBytes { name, .. } if name == "screenshot.png"
+    ));
+    assert!(matches!(
+        &items[1],
+        crate::media::ClipboardImageItem::FilePath(p) if p == &local
+    ));
+}
+
+#[test]
+fn t29_handle_shortcuts粘贴本地png路径自动插图() {
+    let ctx = Context::default();
+    let dir = t15_dir("shortcut-paste-png-path");
+    let map_path = dir.join("map.mm");
+    let img_path = dir.join("clip.png");
+    std::fs::write(&img_path, paste_test_png(5, 4, [20, 180, 90, 255])).unwrap();
+
+    let mut app = test_app();
+    app.file_path = Some(map_path);
+    let root = app.map.root.id;
+    app.select_only(root);
+
+    run_shortcuts(
+        &mut app,
+        &ctx,
+        vec![egui::Event::Paste(img_path.to_string_lossy().to_string())],
+        egui::Modifiers::NONE,
+    );
+
+    let html = app
+        .map
+        .find(root)
+        .unwrap()
+        .rich_html
+        .as_deref()
+        .expect("应作为图片插入富文本而不是普通子节点");
+    assert!(html.contains("<img "));
+    assert!(html.contains("images/"));
+    assert_eq!(app.map.root.children.len(), 0);
+}
+
+#[test]
+fn t29_未选节点粘贴图片保留错误提示() {
+    let ctx = Context::default();
+    let mut app = test_app();
+    app.clear_selection();
+    let ok = app.insert_clipboard_images_into_selected(
+        vec![crate::media::ClipboardImageItem::ImageBytes {
+            name: "shot.png".to_string(),
+            bytes: paste_test_png(2, 2, [1, 1, 1, 255]),
+        }],
+        &ctx,
+    );
+    assert!(!ok);
+    assert!(app.status.contains("请先选择一个节点再粘贴图片"));
 }

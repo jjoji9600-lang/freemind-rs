@@ -640,15 +640,16 @@ impl FreemindApp {
             if let Some(src) = pending_view_image {
                 self.open_image_viewer(&src, Some(id));
             }
-            // T29：编辑期间 Ctrl+V 粘贴截图：外部文字粘贴事件优先，有文字时不当作图片。
-            let wants_image_paste = ctx.input(|i| {
-                i.modifiers.command
-                    && i.key_pressed(Key::V)
-                    && !i
-                        .events
-                        .iter()
-                        .any(|e| matches!(e, egui::Event::Paste(s) if !s.trim().is_empty()))
+            // T29：编辑期间 Ctrl+V 粘贴截图/图片文件：外部文字粘贴事件优先，有文字时不当作图片。
+            self.paste_detector.sync_frame(ctx);
+            let has_non_empty_paste = ctx.input(|i| {
+                i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::Paste(s) if !s.trim().is_empty()))
             });
+            let wants_image_paste = !has_non_empty_paste
+                && (self.paste_detector.take_empty_paste_shortcut()
+                    || ctx.input(|i| i.modifiers.command && i.key_pressed(Key::V)));
             // 插入图片：放在窗口外处理文件对话框、暂存与地图目录复制
             if pending_image {
                 if let Some(path) =
@@ -659,18 +660,22 @@ impl FreemindApp {
             }
             let mut markups: Vec<(String, String)> = Vec::new();
             if wants_image_paste {
-                if let Some(bytes) = crate::media::clipboard_image_png() {
-                    let dims = crate::rich::image_dimensions(&bytes);
-                    match self.stage_image_bytes("screenshot.png", bytes) {
-                        Ok(src) => {
+                for item in crate::media::clipboard_images() {
+                    match self.stage_clipboard_image_item(item) {
+                        Ok((src, dims, is_file)) => {
                             let markup = crate::rich::image_markup_sized(
                                 &src,
                                 dims.map(|d| d.0),
                                 dims.map(|d| d.1),
                             );
-                            markups.push((markup, crate::ui_fmt!("已粘贴截图 {src}")));
+                            let msg = if is_file {
+                                crate::ui_fmt!("已粘贴图片 {src}")
+                            } else {
+                                crate::ui_fmt!("已粘贴截图 {src}")
+                            };
+                            markups.push((markup, msg));
                         }
-                        Err(e) => status = crate::ui_fmt!("粘贴截图失败：{e}"),
+                        Err(e) => status = crate::ui_fmt!("粘贴图片失败：{e}"),
                     }
                 }
             }

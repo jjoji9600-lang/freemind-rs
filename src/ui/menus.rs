@@ -38,8 +38,8 @@ impl FreemindApp {
         let lang = self.ui_lang();
         let dark = self.prefs.theme.is_dark();
         // Android 上把系统状态栏/挖孔安全区计入面板内边距，菜单与工具栏不再被系统 UI 遮挡。
-        let mut frame = egui::Frame::side_top_panel(&ctx.style())
-            .inner_margin(egui::Margin::symmetric(10, 5));
+        let mut frame =
+            egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(10, 5));
         crate::platform::apply_safe_area(
             &mut frame,
             crate::platform::safe_area_insets(ctx),
@@ -1205,13 +1205,10 @@ impl FreemindApp {
             ui.close_menu();
         }
         if ui
-            .add_enabled(
-                has_sel && !self.clipboard.is_empty(),
-                egui::Button::new(paste_label),
-            )
+            .add_enabled(has_sel, egui::Button::new(paste_label))
             .clicked()
         {
-            self.paste_into_selected(ctx, None);
+            self.paste_from_clipboard_or_internal(ctx);
             ui.close_menu();
         }
         ui.separator();
@@ -1321,9 +1318,9 @@ impl FreemindApp {
             .add_enabled(has_sel, egui::Button::new(tr(lang, "插入图片…")))
             .on_hover_text(tr(
                 lang,
-                crate::i18n::trc(crate::i18n::trc(
-                    "把本地图片插入当前选中节点的富文本（未保存时暂存，保存生成 images/ 相对路径）",
-                )),
+                crate::i18n::trc(
+                    "把本地图片插入当前选中节点的富文本（也可直接 Ctrl+V 粘贴截图/复制的图片文件，或拖入窗口）",
+                ),
             ))
             .clicked()
         {
@@ -1332,6 +1329,19 @@ impl FreemindApp {
             {
                 self.insert_image_file_into_selected(&path, ctx);
             }
+            ui.close_menu();
+        }
+        if ui
+            .add_enabled(has_sel, egui::Button::new(tr(lang, "粘贴图片 (Ctrl+V)")))
+            .on_hover_text(tr(
+                lang,
+                crate::i18n::trc(
+                    "直接从系统剪贴板粘贴 PNG / JPEG / GIF / WebP / BMP 图片或复制的图片文件",
+                ),
+            ))
+            .clicked()
+        {
+            self.paste_image_only(ctx);
             ui.close_menu();
         }
         if ui
@@ -2005,7 +2015,10 @@ impl FreemindApp {
                 &mut self.prefs.wheel_pan,
                 tr(lang, "滚轮平移（Ctrl+滚轮缩放）"),
             )
-            .on_hover_text(tr(lang, "开启后滚轮/触控板双指滚动平移画布，按住 Ctrl/Cmd 滚轮缩放"))
+            .on_hover_text(tr(
+                lang,
+                "开启后滚轮/触控板双指滚动平移画布，按住 Ctrl/Cmd 滚轮缩放",
+            ))
             .changed()
         {
             self.prefs.save();
@@ -2264,8 +2277,8 @@ impl FreemindApp {
         let compact =
             use_compact_bottom_bar(cfg!(target_os = "android"), ctx.screen_rect().width());
         // 底部状态栏避开系统栏/手势区；中央画布仍可铺满安全区之外的可视区域。
-        let mut frame = egui::Frame::side_top_panel(&ctx.style())
-            .inner_margin(egui::Margin::symmetric(10, 4));
+        let mut frame =
+            egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(10, 4));
         crate::platform::apply_safe_area(
             &mut frame,
             crate::platform::safe_area_insets(ctx),
@@ -2342,10 +2355,7 @@ impl FreemindApp {
                     for pct in [50u32, 75, 100, 125, 150, 200] {
                         let target = pct as f32 / 100.0;
                         let selected = (zoom - target).abs() < 0.02;
-                        if ui
-                            .selectable_label(selected, format!("{pct}%"))
-                            .clicked()
-                        {
+                        if ui.selectable_label(selected, format!("{pct}%")).clicked() {
                             self.set_zoom_animated(self.canvas, target, ctx);
                             ui.close_menu();
                         }

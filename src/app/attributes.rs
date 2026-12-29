@@ -1196,6 +1196,7 @@ impl FreemindApp {
     }
 
     /// 把图片字节（如剪贴板截图）插入到当前选中节点的富文本中（T29 粘贴截图入口）。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn insert_image_bytes_into_selected(
         &mut self,
         name: &str,
@@ -1226,17 +1227,230 @@ impl FreemindApp {
         }
     }
 
-    /// 尝试把系统剪贴板中的图片插入当前选中节点；没有图片时返回 false（保持文字粘贴路径）。
-    pub(crate) fn try_paste_clipboard_image(&mut self, ctx: &Context) -> bool {
-        if !self.ensure_writable(ctx, crate::i18n::trc("粘贴图片")) {
-            return true;
+    /// 把单条剪贴板图片条目（截图 PNG 字节或本地图片文件）暂存为资源引用。
+    ///
+    /// 返回 `(src, dims, is_file)`：
+    /// - `src` 为 `images/…` 或 `pending-image://…`；
+    /// - `dims` 为图片像素尺寸（读取失败为 `None`）；
+    /// - `is_file` 表示来源是否为本地图片文件（用于区分状态栏提示文案）。
+    pub(crate) fn stage_clipboard_image_item(
+        &self,
+        item: crate::media::ClipboardImageItem,
+    ) -> Result<StagedClipboardImage, String> {
+        match item {
+            crate::media::ClipboardImageItem::FilePath(path) => {
+                let src = self.rich_image_src(&path)?;
+                let dims = image::image_dimensions(&path).ok();
+                Ok((src, dims, true))
+            }
+            crate::media::ClipboardImageItem::ImageBytes { name, bytes } => {
+                let dims = crate::rich::image_dimensions(&bytes);
+                let src = self.stage_image_bytes(&name, bytes)?;
+                Ok((src, dims, false))
+            }
         }
-        let Some(bytes) = crate::media::clipboard_image_png() else {
-            return false;
-        };
-        self.insert_image_bytes_into_selected("screenshot.png", bytes, ctx)
     }
 
+    /// 把一组剪贴板图片条目追加到当前选中节点的富文本中（一次撤销）。
+    pub(crate) fn insert_clipboard_images_into_selected(
+        &mut self,
+        items: Vec<crate::media::ClipboardImageItem>,
+        ctx: &Context,
+    ) -> bool {
+        if items.is_empty() {
+            return false;
+        }
+        if !self.ensure_writable(ctx, crate::i18n::trc("粘贴图片")) {
+            return false;
+        }
+        let Some(id) = self.selected.filter(|id| self.map.find(*id).is_some()) else {
+            self.set_status(ctx, crate::i18n::trc("请先选择一个节点再粘贴图片"));
+            return false;
+        };
+        let mut combined_markup = String::new();
+        let mut last_src = String::new();
+        let mut last_is_file = false;
+        let mut last_err: Option<String> = None;
+        let mut ok_count = 0usize;
+        for item in items {
+            match self.stage_clipboard_image_item(item) {
+                Ok((src, dims, is_file)) => {
+                    combined_markup.push_str(&crate::rich::image_markup_sized(
+                        &src,
+                        dims.map(|d| d.0),
+                        dims.map(|d| d.1),
+                    ));
+                    last_src = src;
+                    last_is_file = is_file;
+                    ok_count += 1;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+        if ok_count == 0 {
+            if let Some(err) = last_err {
+                self.set_status(ctx, err);
+            }
+            return false;
+        }
+        if self.insert_image_markup_into_node(id, &combined_markup, ctx) {
+            let msg = if ok_count == 1 {
+                if last_is_file {
+                    crate::ui_fmt!("已粘贴图片 {last_src}")
+                } else {
+                    crate::ui_fmt!("已粘贴截图 {last_src}")
+                }
+            } else {
+                crate::ui_fmt!("已粘贴 {ok_count} 张图片")
+            };
+            self.set_status(ctx, msg);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 在行内编辑节点（含按 Tab/Enter 新建的空子节点）时直接粘贴图片。
+    ///
+    /// - 克隆保护或只读模式下拒绝修改并保留提示；
+    /// - 全部图片暂存失败时保留原编辑状态；
+    /// - 至少成功 1 张时退出行内编辑，新建节点复用建节点时的撤销记录，
+    ///   已有节点压入一次撤销，保留已输入文字并追加 `<img>` 富文本标记。
+    pub(crate) fn paste_clipboard_images_into_editing(
+        &mut self,
+        buf: String,
+        edit_id: egui::Id,
+        items: Vec<crate::media::ClipboardImageItem>,
+        ctx: &Context,
+    ) -> bool {
+        if items.is_empty() {
+            return false;
+        }
+        let Some(ed_id) = self.editing.as_ref().map(|e| e.id) else {
+            return false;
+        };
+        if self.prefs.read_only {
+            self.set_status(
+                ctx,
+                crate::i18n::trc("只读模式：已禁止插入图片或写入图片资源"),
+            );
+            return false;
+        }
+        if self.map.unsupported_clone_affects(ed_id) {
+            self.set_status(
+                ctx,
+                crate::i18n::trc("该节点位于不支持的 FreeMind 克隆保护范围，已取消粘贴图片"),
+            );
+            return false;
+        }
+        let mut combined_markup = String::new();
+        let mut last_src = String::new();
+        let mut last_is_file = false;
+        let mut last_err: Option<String> = None;
+        let mut ok_count = 0usize;
+        for item in items {
+            match self.stage_clipboard_image_item(item) {
+                Ok((src, dims, is_file)) => {
+                    combined_markup.push_str(&crate::rich::image_markup_sized(
+                        &src,
+                        dims.map(|d| d.0),
+                        dims.map(|d| d.1),
+                    ));
+                    last_src = src;
+                    last_is_file = is_file;
+                    ok_count += 1;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+        if ok_count == 0 {
+            if let Some(err) = last_err {
+                self.set_status(ctx, err);
+            }
+            return false;
+        }
+        let Some(ed) = self.editing.take() else {
+            return false;
+        };
+        ctx.memory_mut(|m| {
+            m.surrender_focus(edit_id);
+        });
+        let Some(node) = self.map.find(ed.id) else {
+            return false;
+        };
+        let original = node.rich_html.clone();
+        let text_trimmed = buf.trim_end();
+        let text_inner = crate::rich::markup_from_plain(text_trimmed);
+        let new_inner = format!("{text_inner}{combined_markup}");
+        let full = crate::rich::rebuild_html(original.as_deref(), &new_inner);
+        let plain = crate::rich::html_to_plain(&full);
+        if !ed.is_new {
+            self.push_undo();
+        }
+        if let Some(n) = self.map.find_mut(ed.id) {
+            n.rich_html = Some(full);
+            n.text = plain;
+        }
+        self.touch();
+        self.set_primary_selection(ed.id);
+        self.ensure_visible_pending = Some(ed.id);
+        let msg = if ok_count == 1 {
+            if last_is_file {
+                crate::ui_fmt!("已粘贴图片 {last_src}")
+            } else {
+                crate::ui_fmt!("已粘贴截图 {last_src}")
+            }
+        } else {
+            crate::ui_fmt!("已粘贴 {ok_count} 张图片")
+        };
+        self.set_status(ctx, msg);
+        true
+    }
+
+    /// 尝试把系统剪贴板中的图片插入当前选中节点，并区分“已粘贴 / 有图但失败或受阻 / 无图”。
+    pub(crate) fn try_paste_clipboard_image_detailed(
+        &mut self,
+        ctx: &Context,
+    ) -> ClipboardImagePasteOutcome {
+        if !self.ensure_writable(ctx, crate::i18n::trc("粘贴图片")) {
+            return ClipboardImagePasteOutcome::HandledWithError;
+        }
+        let items = crate::media::clipboard_images();
+        if items.is_empty() {
+            return ClipboardImagePasteOutcome::NoImage;
+        }
+        if self.insert_clipboard_images_into_selected(items, ctx) {
+            ClipboardImagePasteOutcome::Pasted
+        } else {
+            ClipboardImagePasteOutcome::HandledWithError
+        }
+    }
+
+    /// 尝试把系统剪贴板中的图片插入当前选中节点；没有图片时返回 false（保持文字粘贴路径）。
+    pub(crate) fn try_paste_clipboard_image(&mut self, ctx: &Context) -> bool {
+        !matches!(
+            self.try_paste_clipboard_image_detailed(ctx),
+            ClipboardImagePasteOutcome::NoImage
+        )
+    }
+}
+
+/// 暂存后的剪贴板图片信息：`(资源引用, 可选像素尺寸, 是否来自本地图片文件)`。
+type StagedClipboardImage = (String, Option<(u32, u32)>, bool);
+
+/// 剪贴板图片粘贴结果（用于避免错误提示被后续文字粘贴逻辑覆盖）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClipboardImagePasteOutcome {
+    Pasted,
+    HandledWithError,
+    NoImage,
+}
+
+impl FreemindApp {
     /// 打开图片放大查看窗口（T30）。
     pub(crate) fn open_image_viewer(&mut self, src: &str, node: Option<NodeId>) {
         self.image_viewer = Some(ImageViewer {

@@ -649,6 +649,11 @@ impl FreemindApp {
             if self.editing.is_none() {
                 self.outline_paste_multiline(&text, ctx);
             }
+        } else if not_editing && keyboard_free {
+            self.paste_detector.sync_frame(ctx);
+            if self.paste_detector.take_empty_paste_shortcut() {
+                self.paste_from_clipboard_or_internal(ctx);
+            }
         }
         if let Some((id, command, shift)) = clicked {
             if self.editing.is_some() {

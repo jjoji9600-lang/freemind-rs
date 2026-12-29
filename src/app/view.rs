@@ -1734,9 +1734,8 @@ impl FreemindApp {
 
     /// 启动平滑视口过渡动画（PNG 导出、无头截图或测试环境下直接一步到位，保证确定性）。
     pub(crate) fn animate_view_to(&mut self, target: View, ctx: &Context) {
-        let instant = cfg!(test)
-            || self.png_need_frame
-            || std::env::var_os("EFRAME_SCREENSHOT_TO").is_some();
+        let instant =
+            cfg!(test) || self.png_need_frame || std::env::var_os("EFRAME_SCREENSHOT_TO").is_some();
         let same_pan = (self.view.pan - target.pan).length_sq() < 0.25;
         let same_zoom = (self.view.zoom - target.zoom).abs() < 1e-4;
         if instant || (same_pan && same_zoom) {
@@ -1826,10 +1825,7 @@ impl FreemindApp {
 
     /// 围绕画布中心按比例平滑缩放（按钮/快捷键 `+`/`-` 使用）。
     pub(crate) fn zoom_by_animated(&mut self, canvas: Rect, factor: f32, ctx: &Context) {
-        let base_zoom = self
-            .view_anim
-            .map(|a| a.to_zoom)
-            .unwrap_or(self.view.zoom);
+        let base_zoom = self.view_anim.map(|a| a.to_zoom).unwrap_or(self.view.zoom);
         self.set_zoom_animated(canvas, base_zoom * factor, ctx);
     }
 

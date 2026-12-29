@@ -1735,6 +1735,8 @@ impl FreemindApp {
         let mut link_url = self.note_panel.link_url.clone();
         let mut pending_action: Option<RichToolbarAction> = None;
         let mut pending_view_image: Option<String> = None;
+        let mut note_edit_id: Option<egui::Id> = None;
+        let mut note_focused = false;
         let mut do_save = false;
         let mut do_cancel = false;
         let mut do_close = false;
@@ -1825,6 +1827,8 @@ impl FreemindApp {
                         .desired_width(f32::INFINITY)
                         .hint_text(crate::i18n::trc("在此编辑备注标记，或使用「编辑备注 / 链接」弹窗…")),
                 );
+                note_edit_id = Some(resp.id);
+                note_focused = resp.has_focus();
                 if let Some(action) = pending_action.take() {
                     let status = apply_rich_toolbar_action(ctx, &mut markup, resp.id, action);
                     self.note_panel.status = status;
@@ -1905,6 +1909,50 @@ impl FreemindApp {
         self.note_panel.link_url = link_url;
         if let Some(src) = pending_view_image {
             self.open_image_viewer(&src, selected);
+        }
+        // T29：备注面板输入框聚焦时支持 Ctrl+V 直接粘贴截图或图片文件。
+        if node.is_some() && !read_only && note_focused {
+            self.paste_detector.sync_frame(ctx);
+            let has_non_empty_paste = ctx.input(|i| {
+                i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::Paste(s) if !s.trim().is_empty()))
+            });
+            let wants_image_paste = !has_non_empty_paste
+                && (self.paste_detector.take_empty_paste_shortcut()
+                    || ctx.input(|i| i.modifiers.command && i.key_pressed(Key::V)));
+            if wants_image_paste {
+                let items = crate::media::clipboard_images();
+                for item in items {
+                    match self.stage_clipboard_image_item(item) {
+                        Ok((src, dims, is_file)) => {
+                            let img_markup = crate::rich::image_markup_sized(
+                                &src,
+                                dims.map(|d| d.0),
+                                dims.map(|d| d.1),
+                            );
+                            let range = note_edit_id
+                                .and_then(|tid| egui::text_edit::TextEditState::load(ctx, tid))
+                                .and_then(|s| s.cursor.char_range());
+                            let (start, end) = super::char_range_bounds(&markup, range);
+                            let (new_html, ns, ne) =
+                                crate::rich::replace_selection(&markup, start, end, &img_markup);
+                            markup = new_html;
+                            if let Some(tid) = note_edit_id {
+                                super::set_text_cursor(ctx, tid, ns, ne);
+                            }
+                            self.note_panel.status = if is_file {
+                                crate::ui_fmt!("已粘贴图片 {src}")
+                            } else {
+                                crate::ui_fmt!("已粘贴截图 {src}")
+                            };
+                        }
+                        Err(e) => {
+                            self.note_panel.status = crate::ui_fmt!("粘贴图片失败：{e}");
+                        }
+                    }
+                }
+            }
         }
         if let Some(id) = selected {
             if markup != initial_markup && !read_only {

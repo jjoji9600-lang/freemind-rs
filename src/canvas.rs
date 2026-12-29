@@ -460,8 +460,7 @@ impl FreemindApp {
         }
         let minimap_auto_hidden =
             self.prefs.minimap_auto_hide && map_fits_in_view && !self.minimap_force_open;
-        let minimap_show_pill =
-            minimap_allowed && (self.minimap_collapsed || minimap_auto_hidden);
+        let minimap_show_pill = minimap_allowed && (self.minimap_collapsed || minimap_auto_hidden);
         let minimap_pill_rect = if minimap_show_pill {
             Some(Rect::from_min_size(
                 pos2(rect.right() - 88.0, rect.bottom() - 36.0),
@@ -559,8 +558,7 @@ impl FreemindApp {
         // 滚轮交互：支持默认“滚轮缩放”与偏好“滚轮平移 + Ctrl/Cmd 滚轮缩放”两种模式。
         if let Some(p) = ctx.input(|i| i.pointer.hover_pos()) {
             if rect.contains(p) && !pointer_in_minimap {
-                let (delta, cmd) =
-                    ctx.input(|i| (i.smooth_scroll_delta, i.modifiers.command));
+                let (delta, cmd) = ctx.input(|i| (i.smooth_scroll_delta, i.modifiers.command));
                 if self.prefs.wheel_pan {
                     if cmd {
                         if delta.y.abs() > 0.1 {
@@ -810,6 +808,10 @@ impl FreemindApp {
                         context_action = Some(ContextAction::Paste(nid));
                         ui.close_menu();
                     }
+                    if ui.button(crate::i18n::trc("粘贴图片")).clicked() {
+                        context_action = Some(ContextAction::PasteImage(nid));
+                        ui.close_menu();
+                    }
                     if !is_root {
                         ui.separator();
                         if ui.button(crate::i18n::trc("上移 (Alt+↑)")).clicked() {
@@ -1032,10 +1034,8 @@ impl FreemindApp {
                             || hovered_fold == Some(nid)
                             || self.hover_quick_add_node == Some(nid));
                     let qc = quick_add_center(scr, nb.side, fold_visible, z);
-                    let qr = Rect::from_center_size(
-                        qc,
-                        vec2(18.0 * z, 18.0 * z).max(vec2(16.0, 16.0)),
-                    );
+                    let qr =
+                        Rect::from_center_size(qc, vec2(18.0 * z, 18.0 * z).max(vec2(16.0, 16.0)));
                     let bridge = scr.union(qr).expand(4.0);
                     let keep_open = resp.hovered()
                         || hovered_fold == Some(nid)
@@ -1508,7 +1508,11 @@ impl FreemindApp {
             }
             ContextAction::Paste(id) => {
                 self.select_only(id);
-                self.paste_into_selected(ctx, None);
+                self.paste_from_clipboard_or_internal(ctx);
+            }
+            ContextAction::PasteImage(id) => {
+                self.select_only(id);
+                self.paste_image_only(ctx);
             }
             ContextAction::MoveUp(id) => {
                 self.select_only(id);
@@ -1953,10 +1957,7 @@ impl FreemindApp {
             painter.rect_stroke(
                 rect.expand(2.0),
                 (8.0 * z).clamp(4.0, 11.0),
-                Stroke::new(
-                    (1.5 * z).max(1.2),
-                    theme::with_alpha(theme::SELECTION, 115),
-                ),
+                Stroke::new((1.5 * z).max(1.2), theme::with_alpha(theme::SELECTION, 115)),
                 StrokeKind::Outside,
             );
         }
@@ -2030,9 +2031,7 @@ impl FreemindApp {
         let show_fold_visual = has_fold
             && (nb.hidden_children > 0
                 || (!self.png_need_frame
-                    && (is_hovered
-                        || fold_hovered
-                        || hover.quick_add_node == Some(node.id))));
+                    && (is_hovered || fold_hovered || hover.quick_add_node == Some(node.id))));
         if show_fold_visual {
             let c = if nb.side == Side::Left {
                 pos2(rect.left() - 9.0 * z, rect.center().y)
@@ -2260,6 +2259,23 @@ impl FreemindApp {
             }
             return;
         }
+        // T29：行内编辑（含 Tab/Enter 新建的空子节点）时直接 Ctrl+V 粘贴截图/图片文件。
+        self.paste_detector.sync_frame(ctx);
+        let has_non_empty_paste = ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Paste(s) if !s.trim().is_empty()))
+        });
+        let wants_image_paste = !has_non_empty_paste
+            && (self.paste_detector.take_empty_paste_shortcut()
+                || ctx.input(|i| i.modifiers.command && i.key_pressed(Key::V)));
+        if wants_image_paste {
+            let items = crate::media::clipboard_images();
+            if !items.is_empty() {
+                self.paste_clipboard_images_into_editing(buf, edit_id, items, ctx);
+                return;
+            }
+        }
         // T71：IME 组合期间 egui TextEdit 可能因候选操作暂时失焦；
         // 不清空编辑状态并重新请求焦点，保证组合与节点编辑状态连续。
         if ime_composing && resp.lost_focus() {
@@ -2441,7 +2457,8 @@ impl FreemindApp {
         }
 
         // 右上角一键收起缩略图按钮
-        let collapse_rect = Rect::from_min_size(pos2(mr.right() - 20.0, mr.top() + 4.0), vec2(16.0, 16.0));
+        let collapse_rect =
+            Rect::from_min_size(pos2(mr.right() - 20.0, mr.top() + 4.0), vec2(16.0, 16.0));
         let collapse_resp = ui
             .interact(
                 collapse_rect,
@@ -2513,6 +2530,7 @@ enum ContextAction {
     Duplicate(NodeId),
     Cut(NodeId),
     Paste(NodeId),
+    PasteImage(NodeId),
     MoveUp(NodeId),
     MoveDown(NodeId),
     MergeSiblings(NodeId),
@@ -3127,6 +3145,7 @@ mod tests {
             linking_from: None,
             clipboard: Vec::new(),
             clipboard_text: None,
+            paste_detector: crate::app::ClipboardPasteDetector::default(),
             undo: crate::undo::UndoStack::new(),
             redo: crate::undo::UndoStack::new(),
             file_path: None,
